@@ -19,7 +19,7 @@ jobs:
           - platform: linux
             os: ubuntu-24.04
             shell: bash
-            coverage_flags: --coverage
+            coverage_flags: --coverage -fprofile-update=atomic
             gcov: gcov
           - platform: windows
             os: windows-2022
@@ -29,8 +29,9 @@ jobs:
           - platform: macos
             os: macos-15
             shell: bash
-            coverage_flags: -fprofile-instr-generate -fcoverage-mapping
     runs-on: ${{ matrix.os }}
+    env:
+      LLVM_BUILD: ${{ matrix.platform == 'macos' && 'build' || 'build/llvm' }}
     defaults:
       run:
         shell: ${{ matrix.shell }}
@@ -44,7 +45,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite-dev libpam0g-dev libpam-modules ninja-build gcovr
+          sudo apt-get install -y --no-install-recommends libpcsclite-dev libpam0g-dev libpam-modules ninja-build gcovr clang llvm libclang-rt-dev
 
       - name: Install Windows dependencies
         if: runner.os == 'Windows'
@@ -54,23 +55,18 @@ jobs:
           install: >-
             mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-gcovr
+            mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-compiler-rt mingw-w64-ucrt-x86_64-llvm-tools
 
-      - name: Request CMake target metadata for LLVM coverage
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p build/.cmake/api/v1/query build/profiles
-          touch build/.cmake/api/v1/query/codemodel-v2
-
-      - name: Configure with coverage
+      - name: Configure with GCC coverage
+        if: runner.os != 'macOS'
         env:
           COVERAGE_FLAGS: ${{ matrix.coverage_flags }}
         run: >-
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Debug
           -DCMAKE_EXPORT_COMPILE_COMMANDS=ON "-DCMAKE_CXX_FLAGS=$COVERAGE_FLAGS"
 
-      - name: Build and test
-        env:
-          LLVM_PROFILE_FILE: ${{ github.workspace }}/build/profiles/%m-%p.profraw
+      - name: Build and test with GCC
+        if: runner.os != 'macOS'
         run: |
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure --no-tests=error
@@ -102,9 +98,19 @@ jobs:
         if: runner.os != 'macOS'
         run: python3 .github/scripts/check_coverage.py
 
-      - name: Require 100% line coverage (AppleClang)
-        if: runner.os == 'macOS'
-        run: python3 .github/scripts/check_coverage.py --llvm
+      - name: Require 100% LLVM source line and branch coverage
+        env:
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/${{ env.LLVM_BUILD }}/profiles/%m-%p.profraw
+        run: |
+          if [[ "$RUNNER_OS" != Windows ]]; then export PATH="/usr/bin:$PATH"; fi
+          mkdir -p "$LLVM_BUILD/.cmake/api/v1/query" "$LLVM_BUILD/profiles"
+          touch "$LLVM_BUILD/.cmake/api/v1/query/codemodel-v2"
+          cmake -S . -B "$LLVM_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            "-DCMAKE_CXX_FLAGS=-fprofile-instr-generate -fcoverage-mapping -fprofile-update=atomic"
+          cmake --build "$LLVM_BUILD" --parallel
+          ctest --test-dir "$LLVM_BUILD" --output-on-failure --no-tests=error
+          python3 .github/scripts/check_coverage.py --llvm "$LLVM_BUILD"
 
   sonar:
     name: sonar
@@ -157,15 +163,33 @@ jobs:
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
-      - name: Require zero open bugs, vulnerabilities and high-severity issues
+      - name: Require zero findings and zero hotspots awaiting review
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.ref_name }}
         run: |
-          params=(--data-urlencode componentKeys=mateusz-klatt_pyloros --data-urlencode resolved=false --data-urlencode ps=1)
+          project=mateusz-klatt_pyloros
+          scope="branch=$BRANCH"
           if [[ -n "$PR_NUMBER" ]]; then
-            params+=(--data-urlencode "pullRequest=$PR_NUMBER")
+            scope="pullRequest=$PR_NUMBER"
           fi
-          for filter in types=BUG,VULNERABILITY impactSeverities=HIGH,BLOCKER; do
-            response=$(curl --fail --silent --show-error --retry 3 --get https://sonarcloud.io/api/issues/search "${params[@]}" --data-urlencode "$filter")
-            jq -e --arg filter "$filter" 'if .paging.total == 0 then true else error("Open issues for " + $filter + ": " + (.paging.total | tostring)) end' <<<"$response"
-          done
+          api() {
+            local endpoint=$1
+            shift
+            curl --fail --silent --show-error --retry 3 --get "https://sonarcloud.io/api/$endpoint" \
+              --data-urlencode "$scope" "$@"
+          }
+
+          issues=$(api issues/search --data-urlencode "componentKeys=$project" --data-urlencode ps=1 \
+            --data-urlencode issueStatuses=OPEN,CONFIRMED,ACCEPTED,DEFERRED)
+          jq -se 'if length == 1 and .[0].paging.total == 0 and .[0].issues == [] then "Findings: 0"
+                  else error("Expected zero findings, received " + (.[0].paging.total | tostring)) end' <<<"$issues"
+
+          hotspots=$(api measures/component --data-urlencode "component=$project" \
+            --data-urlencode metricKeys=security_hotspots_to_review_status)
+          jq -se --arg project "$project" --arg pr "$PR_NUMBER" '
+            if length == 1 and .[0].component.key == $project
+              and (.[0].component.pullRequest // "") == $pr
+              and [.[0].component.measures[] | select(.metric == "security_hotspots_to_review_status").value] == ["0"]
+            then "Hotspots awaiting review: 0"
+            else error("Expected a zero hotspot count for the analyzed project and revision scope") end' <<<"$hotspots"

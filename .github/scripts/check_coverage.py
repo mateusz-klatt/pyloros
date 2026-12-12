@@ -1,5 +1,6 @@
-"""Require a hit on every production line reported by the platform compiler."""
+"""Require complete production line coverage and LLVM source branch coverage."""
 
+import argparse
 import json
 from pathlib import Path
 import subprocess
@@ -18,13 +19,12 @@ def gcovr_counts():
         missed = [line.attrib["lineNumber"] for line in lines if line.attrib["covered"] != "true"]
         if missed:
             print(f"{path}: uncovered lines {', '.join(missed)}")
-        yield path.resolve(), len(lines) - len(missed), len(lines)
+        yield path.resolve(), {"lines": (len(lines) - len(missed), len(lines))}
 
 
-def llvm_counts():
+def llvm_counts(build):
     # Include every executable and loadable library, including test binaries
     # that link the production objects against a simulated PC/SC backend.
-    build = Path("build")
     reply = build / ".cmake/api/v1/reply"
     index = read_json(sorted(reply.glob("index-*.json"))[-1])
     model = read_json(reply / index["reply"]["codemodel-v2"]["jsonFile"])
@@ -48,35 +48,43 @@ def llvm_counts():
     for source in json.loads(result.stdout)["data"][0]["files"]:
         path = Path(source["filename"]).resolve()
         if path.is_relative_to(Path.cwd() / "src") or path.is_relative_to(Path.cwd() / "include"):
-            lines = source["summary"]["lines"]
-            yield path, lines["covered"], lines["count"]
+            summary = source["summary"]
+            yield path, {key: (summary[key]["covered"], summary[key]["count"])
+                         for key in ("lines", "branches")}
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--llvm", nargs="?", type=Path, const=Path("build"), metavar="BUILD_DIR")
+    args = parser.parse_args()
     root = Path.cwd()
-    database = read_json(Path("build/compile_commands.json"))
+    build = args.llvm or Path("build")
+    database = read_json(build / "compile_commands.json")
     compiled = {(Path(entry["directory"]) / entry["file"]).resolve() for entry in database}
     production = {path for path in compiled if path.is_relative_to(root / "src")}
     if not production:
         sys.exit("No compiled production units found")
 
     observed = set()
-    total = 0
-    hits = 0
-    counts = llvm_counts() if sys.argv[1:] == ["--llvm"] else gcovr_counts()
-    for path, covered, count in counts:
-        if count:
+    metrics = ("lines", "branches") if args.llvm else ("lines",)
+    hits = dict.fromkeys(metrics, 0)
+    totals = dict.fromkeys(metrics, 0)
+    counts = llvm_counts(build) if args.llvm else gcovr_counts()
+    for path, results in counts:
+        if results["lines"][1]:
             observed.add(path)
-        if covered != count:
-            print(f"{path.relative_to(root)}: covered {covered}/{count} lines")
-        total += count
-        hits += covered
+        for key, (covered, count) in results.items():
+            if covered != count:
+                print(f"{path.relative_to(root)}: covered {covered}/{count} {key}")
+            totals[key] += count
+            hits[key] += covered
 
     missing = production - observed
     for path in sorted(missing):
         print(f"{path.relative_to(root)}: compiled unit missing from coverage")
-    print(f"Covered {hits}/{total} production lines.")
-    if missing or hits != total or total == 0:
+    for key in metrics:
+        print(f"Covered {hits[key]}/{totals[key]} production {key}.")
+    if missing or hits != totals or not all(totals.values()):
         sys.exit(1)
 
 
