@@ -1,6 +1,5 @@
 #include "pyloros/diagnostics.hpp"
 
-#include <cctype>
 #include <stdexcept>
 #include <string_view>
 
@@ -11,8 +10,13 @@ std::string words(std::string_view name)
 {
     std::string result{" "};
     for (const char byte : name) {
-        const auto ch = static_cast<unsigned char>(byte);
-        result += std::isalnum(ch) ? static_cast<char>(std::tolower(ch)) : ' ';
+        if (byte >= 'A' && byte <= 'Z') {
+            result += static_cast<char>(byte + ('a' - 'A'));
+        } else if ((byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9')) {
+            result += byte;
+        } else {
+            result += ' ';
+        }
     }
     return result + ' ';
 }
