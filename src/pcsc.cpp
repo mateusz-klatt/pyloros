@@ -43,6 +43,8 @@ void check_status(PcscStatus status, const char* operation)
     } else if (status == static_cast<PcscStatus>(SCARD_E_NO_SMARTCARD)
                || status == static_cast<PcscStatus>(SCARD_W_REMOVED_CARD)) {
         message << " Place a test card on the contactless reader.";
+    } else if (status == static_cast<PcscStatus>(SCARD_W_SECURITY_VIOLATION)) {
+        message << " Check access permissions for the PC/SC service and reader.";
     }
     throw std::runtime_error(message.str());
 }

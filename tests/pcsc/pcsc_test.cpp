@@ -153,6 +153,11 @@ void test_read()
         check_resources(0, 0, 0);
     }
     service = {};
+    service.establish_result = static_cast<Status>(SCARD_W_SECURITY_VIOLATION);
+    expect_error(read_card, "Check access permissions for the PC/SC service and reader");
+    check_resources(0, 0, 0);
+
+    service = {};
     service.connect_result = static_cast<Status>(SCARD_E_NO_SMARTCARD);
     expect_error(read_card, "Place a test card");
     check_resources(1, 0, 0);
