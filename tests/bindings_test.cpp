@@ -7,6 +7,9 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
+#include <sys/stat.h>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 
@@ -46,6 +49,102 @@ void expect_rejection(Operation operation, const char* message)
         return;
     }
     throw std::runtime_error(message);
+}
+
+template<typename Operation>
+void expect_invalid_argument(Operation operation, const char* message)
+{
+    try {
+        operation();
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    throw std::runtime_error(message);
+}
+
+template<typename Operation>
+void expect_unsafe_storage(Operation operation, const char* message)
+{
+    try {
+        operation();
+    } catch (const std::system_error&) {
+        throw std::runtime_error(message);
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).find("Unsafe UID binding storage")
+            != std::string_view::npos) {
+            return;
+        }
+        throw std::runtime_error(message);
+    }
+    throw std::runtime_error(message);
+}
+
+void test_binding_comparison_and_lengths(const BindingDirectory& store, const fs::path& directory)
+{
+    constexpr std::array<std::uint8_t, 4> uid4{0x01, 0x02, 0x03, 0x04};
+    constexpr std::array<std::uint8_t, 4> uid4_first_byte_flipped{0x02, 0x02, 0x03, 0x04};
+    enroll_binding(store, "byte-zero", uid4);
+    check(matches_binding(store, "byte-zero", uid4), "Enrolled four-byte UID did not match");
+    check(!matches_binding(store, "byte-zero", uid4_first_byte_flipped),
+          "UID differing only in byte zero matched");
+
+    constexpr std::array<std::uint8_t, 7> uid7{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
+    enroll_binding(store, "seven-byte", uid7);
+    check(matches_binding(store, "seven-byte", uid7), "Enrolled seven-byte UID did not match");
+    check(!matches_binding(store, "seven-byte", std::span(uid7).first(4)),
+          "Shorter UID prefix matched a seven-byte binding");
+
+    constexpr std::array<std::uint8_t, 5> uid5{0x01, 0x02, 0x03, 0x04, 0x05};
+    expect_invalid_argument([&] { enroll_binding(store, "five-byte", uid5); },
+                            "Five-byte UID was enrolled");
+    check(!fs::exists(directory / "five-byte"), "Rejected five-byte enrollment created a file");
+    check(!matches_binding(store, "five-byte", uid5), "Five-byte UID matched");
+
+    expect_invalid_argument([&] { enroll_binding(store, "plus+user", uid4); },
+                            "Account name containing '+' was enrolled");
+    check(!fs::exists(directory / "plus+user"), "Rejected '+' account enrollment created a file");
+    check(!matches_binding(store, "plus+user", uid4), "Account name containing '+' matched");
+}
+
+void test_storage_metadata_checks(const BindingDirectory& store, const fs::path& directory)
+{
+    constexpr std::array<std::uint8_t, 4> uid4{0x01, 0x02, 0x03, 0x04};
+
+    // Changing store directory mode while keeping the binding at 0600 must fail match lookup.
+    enroll_binding(store, "dir-mode-check", uid4);
+    check(matches_binding(store, "dir-mode-check", uid4), "Valid binding failed before mode test");
+    struct RestoreDirMode {
+        const char* path;
+        ~RestoreDirMode() { ::chmod(path, 0700); }
+    };
+    {
+        RestoreDirMode guard{store.path};
+        check(::chmod(store.path, 0770) == 0, "chmod 0770 on store directory failed");
+        expect_unsafe_storage([&] { matches_binding(store, "dir-mode-check", uid4); },
+                              "Match accepted a binding in a mode-0770 store directory");
+    }
+
+    // Owner execute bit (0700) on a binding file must be rejected.
+    enroll_binding(store, "exec-binding", uid4);
+    check(::chmod((directory / "exec-binding").c_str(), 0700) == 0, "chmod 0700 on binding failed");
+    expect_unsafe_storage([&] { matches_binding(store, "exec-binding", uid4); },
+                          "Match accepted an owner-executable binding file");
+
+    // Special mode bits (sticky bit -> 01600) on a binding file must be rejected.
+    enroll_binding(store, "sticky-binding", uid4);
+    const auto sticky_path = directory / "sticky-binding";
+    check(::chmod(sticky_path.c_str(), 01600) == 0, "chmod 01600 on binding failed");
+    struct stat sticky_stat{};
+    check(::stat(sticky_path.c_str(), &sticky_stat) == 0 && (sticky_stat.st_mode & 07777) == 01600,
+          "Sticky bit was not preserved on test binding");
+    expect_unsafe_storage([&] { matches_binding(store, "sticky-binding", uid4); },
+                          "Match accepted a binding with sticky bit set");
+
+    // World permission bits (0604) on a binding file must be rejected.
+    enroll_binding(store, "world-binding", uid4);
+    check(::chmod((directory / "world-binding").c_str(), 0604) == 0, "chmod 0604 on binding failed");
+    expect_unsafe_storage([&] { matches_binding(store, "world-binding", uid4); },
+                          "Match accepted a world-readable binding file");
 }
 
 void test_bindings()
@@ -143,6 +242,8 @@ void test_bindings()
     for (const auto& entry : fs::directory_iterator(directory)) {
         check(!entry.path().filename().string().starts_with(".enroll-"), "Pending binding left behind");
     }
+    test_binding_comparison_and_lengths(store, directory);
+    test_storage_metadata_checks(store, directory);
     test_binding_io(store);
 }
 
