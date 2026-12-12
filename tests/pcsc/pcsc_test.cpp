@@ -17,6 +17,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -38,8 +39,11 @@ struct Service {
     Word size_report = 10;
     Word size_after_first_fill{};
     Word fill_report = 10;
+    std::vector<std::uint8_t> reply{response.begin(), response.end()};
     Word response_report = response.size();
-    unsigned opened{}, released{}, connected{}, disconnected{}, transmitted{}, size_queries{};
+    Word transmit_capacity{};
+    unsigned opened{}, released{}, connected{}, disconnected{}, transmitted{}, size_queries{},
+        list_calls{}, list_fill_calls{};
     bool invalid_call{};
 };
 
@@ -127,6 +131,23 @@ void test_list()
     service.fill_report = 0;
     check(list_readers().empty(), "Reader data returned beyond the final reported length");
     check_resources(3, 0, 0);
+
+    // An initial successful zero-size query must return immediately without a second call.
+    service = {};
+    service.size_report = 0;
+    check(list_readers().empty(), "Zero-length reader list reported as populated");
+    check(service.list_calls == 1 && service.size_queries == 1 && service.list_fill_calls == 0,
+          "Zero-length reader list performed an extra SCardListReaders call");
+    check_resources(1, 0, 0);
+
+    // Size one must not take the zero-length fast path; fill errors must surface.
+    service = {};
+    service.size_report = 1;
+    service.list_fill_result = static_cast<Status>(SCARD_E_INSUFFICIENT_BUFFER);
+    expect_error(list_readers, "Listing PC/SC readers");
+    check(service.size_queries == 2 && service.list_fill_calls == 2,
+          "Size-one reader list skipped the fill call");
+    check_resources(1, 0, 0);
 }
 
 void test_read()
@@ -176,6 +197,37 @@ void test_read()
     service.response_report = 259;
     expect_error(read_card, "Oversized PC/SC response");
     check_resources(1, 1, 1);
+
+    // Transmit must advertise exactly the 258-byte response buffer capacity.
+    service = {};
+    const auto standard = read_card();
+    check(std::ranges::equal(standard, response), "Incorrect Get UID reply");
+    check(service.transmit_capacity == 258, "SCardTransmit advertised an unexpected buffer capacity");
+    check_resources(1, 1, 1);
+
+    // Raw backend must accept responses longer than 12 bytes (up to full 258 bytes).
+    service = {};
+    service.reply.assign(
+        {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x90, 0x00});
+    service.response_report = static_cast<Word>(service.reply.size());
+    const auto thirteen = read_card();
+    check(service.transmit_capacity == 258, "Unexpected capacity for 13-byte raw response");
+    check(thirteen == service.reply, "13-byte raw PC/SC response was not returned intact");
+    check_resources(1, 1, 1);
+
+    // A response filling the exact 258-byte capacity must succeed and be returned in full.
+    service = {};
+    service.reply.resize(258);
+    for (std::size_t i = 0; i < 256; ++i) {
+        service.reply[i] = static_cast<std::uint8_t>((i + 1) & 0xff);
+    }
+    service.reply[256] = 0x90;
+    service.reply[257] = 0x00;
+    service.response_report = 258;
+    const auto full = read_card();
+    check(service.transmit_capacity == 258, "Unexpected capacity for 258-byte raw response");
+    check(full == service.reply, "Full 258-byte raw PC/SC response was not returned intact");
+    check_resources(1, 1, 1);
 }
 
 } // namespace
@@ -213,12 +265,14 @@ Status PCSC_CALL SCardListReaders(
 #endif
     SCARDCONTEXT handle, const char* groups, char* buffer, Word* length)
 {
+    ++service.list_calls;
     service.invalid_call |= handle != context || groups != nullptr;
     if (!buffer) {
         ++service.size_queries;
         *length = service.size_report;
         return service.list_size_result;
     }
+    ++service.list_fill_calls;
     if (service.size_after_first_fill != 0) {
         service.size_report = service.size_after_first_fill;
         service.size_after_first_fill = 0;
@@ -265,11 +319,12 @@ Status PCSC_CALL SCardTransmit(SCARDHANDLE handle, const SCARD_IO_REQUEST* pci,
     service.invalid_call |= handle != card || pci != expected_pci || receive_pci != nullptr
                             || size != get_uid.size() || !command
                             || !std::equal(get_uid.begin(), get_uid.end(), command);
+    service.transmit_capacity = length ? *length : 0;
     ++service.transmitted;
-    if (*length < response.size()) {
+    if (!length || !output || *length < service.reply.size()) {
         return static_cast<Status>(SCARD_E_INSUFFICIENT_BUFFER);
     }
-    std::copy(response.begin(), response.end(), output);
+    std::copy(service.reply.begin(), service.reply.end(), output);
     *length = service.response_report;
     return service.transmit_result;
 }

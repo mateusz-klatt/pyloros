@@ -18,6 +18,7 @@ extern "C" int __real_pam_get_user(pam_handle_t*, const char**, const char*);
 namespace {
 
 std::array<char, 256> log_message{};
+unsigned list_readers_calls = 0;
 
 } // namespace
 
@@ -39,12 +40,23 @@ std::string take_pam_test_log()
     return message;
 }
 
+unsigned take_pam_test_list_calls()
+{
+    const unsigned calls = list_readers_calls;
+    list_readers_calls = 0;
+    return calls;
+}
+
 extern "C" int __wrap_pam_get_user(pam_handle_t* handle, const char** user, const char* prompt)
 {
     const char* mode = std::getenv("PYLOROS_PAM_TEST_CASE");
     if (mode && std::string_view(mode) == "missing-user-on-success") {
         *user = nullptr;
         return PAM_SUCCESS;
+    }
+    if (mode && std::string_view(mode) == "user-error-with-name") {
+        *user = "enrolled-user";
+        return PAM_SYSTEM_ERR;
     }
     return __real_pam_get_user(handle, user, prompt);
 }
@@ -68,6 +80,7 @@ std::string_view scenario()
 
 std::vector<std::string> list_readers()
 {
+    ++list_readers_calls;
     if (scenario() == "service-stopped") {
         throw std::runtime_error("PC/SC service unavailable during enumeration");
     }
