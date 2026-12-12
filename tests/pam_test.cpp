@@ -7,8 +7,11 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace fs = std::filesystem;
+
+std::string take_pam_test_log();
 
 namespace {
 
@@ -41,7 +44,7 @@ int reject_prompt(int, const pam_message**, pam_response**, void*)
     return PAM_CONV_ERR;
 }
 
-int authenticate(const fs::path& directory, const char* user)
+int authenticate(const fs::path& directory, const char* user, int flags)
 {
     const pam_conv conversation{reject_prompt, nullptr};
     pam_handle_t* handle = nullptr;
@@ -49,7 +52,7 @@ int authenticate(const fs::path& directory, const char* user)
     if (start != PAM_SUCCESS) {
         throw std::runtime_error("pam_start_confdir failed with code " + std::to_string(start));
     }
-    int status = pam_authenticate(handle, 0);
+    int status = pam_authenticate(handle, flags);
     if (status == PAM_SUCCESS) {
         status = pam_setcred(handle, PAM_ESTABLISH_CRED);
     }
@@ -60,7 +63,7 @@ int authenticate(const fs::path& directory, const char* user)
 }
 
 void check(const fs::path& directory, const char* label, const char* scenario, const char* user,
-           const std::string& stack, int expected)
+           const std::string& stack, int expected, std::string_view expected_log = {}, int flags = 0)
 {
     {
         std::ofstream policy;
@@ -72,10 +75,13 @@ void check(const fs::path& directory, const char* label, const char* scenario, c
     if (setenv("PYLOROS_PAM_TEST_CASE", scenario, 1) != 0) {
         throw std::runtime_error("Cannot set fake reader state");
     }
-    const int actual = authenticate(directory, user);
+    const int actual = authenticate(directory, user, flags);
     if (actual != expected) {
         throw std::runtime_error(std::string(label) + " got PAM code " + std::to_string(actual)
                                  + ", expected " + std::to_string(expected));
+    }
+    if (take_pam_test_log() != expected_log) {
+        throw std::runtime_error(std::string(label) + " produced an unexpected PAM log");
     }
 }
 
@@ -89,7 +95,7 @@ int main(int argc, char** argv)
         }
         // The module must reject malformed C ABI inputs without throwing.
         const char* null_argument[] = {nullptr};
-        if (pam_sm_authenticate(nullptr, 0, 0, nullptr) != PAM_AUTH_ERR
+        if (pam_sm_authenticate(nullptr, 0, 1, nullptr) != PAM_AUTH_ERR
             || pam_sm_setcred(nullptr, 0, 0, nullptr) != PAM_CRED_ERR
             || pam_sm_setcred(nullptr, 0, 1, nullptr) != PAM_CRED_ERR
             || pam_sm_setcred(nullptr, 0, 1, null_argument) != PAM_CRED_ERR) {
@@ -102,23 +108,33 @@ int main(int argc, char** argv)
         const std::string auth = "auth required " + module.string();
         const std::string required = auth + "\n";
         constexpr auto enrolled = "enrolled-user";
+        constexpr auto reader_failure = "Cannot read a card using the configured PC/SC readers";
+        constexpr auto options_failure = "Invalid Pyloros PAM module options";
+        constexpr auto binding_failure = "Cannot verify the Pyloros account binding";
         check(directory, "enrolled card", "present", enrolled, required, PAM_SUCCESS);
         check(directory, "different user", "present", "another-user", required, PAM_AUTH_ERR);
         check(directory, "username prompt rejected", "present", nullptr, required, PAM_AUTH_ERR);
         check(directory, "empty username", "present", "", required, PAM_AUTH_ERR);
         check(directory, "PAM returned success without a username", "missing-user-on-success",
               enrolled, required, PAM_AUTH_ERR);
-        for (const char* scenario : {"wrong-uid", "no-reader", "no-card", "bad-status", "service-stopped", "unexpected-exception"}) {
-            check(directory, scenario, scenario, enrolled, required, PAM_AUTH_ERR);
+        check(directory, "wrong UID", "wrong-uid", enrolled, required, PAM_AUTH_ERR);
+        for (const char* scenario : {"no-reader", "no-card", "bad-status", "service-stopped"}) {
+            check(directory, scenario, scenario, enrolled, required, PAM_AUTH_ERR, reader_failure);
         }
-        check(directory, "ambiguous readers", "multiple-readers", enrolled, required, PAM_AUTH_ERR);
+        check(directory, "silent reader failure", "service-stopped", enrolled, required, PAM_AUTH_ERR,
+              {}, PAM_SILENT | PAM_DISALLOW_NULL_AUTHTOK);
+        check(directory, "binding failure", "binding-error", enrolled, required, PAM_AUTH_ERR, binding_failure);
+        check(directory, "unexpected exception", "unexpected-exception", enrolled, required, PAM_AUTH_ERR,
+              binding_failure);
+        check(directory, "ambiguous readers", "multiple-readers", enrolled, required, PAM_AUTH_ERR, reader_failure);
         check(directory, "unescaped slot bracket", "multiple-readers", enrolled,
-              auth + " [reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC] 00 00]\n", PAM_AUTH_ERR);
+              auth + " [reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC] 00 00]\n", PAM_AUTH_ERR,
+              options_failure);
         check(directory, "escaped slot bracket", "multiple-readers", enrolled,
               auth + " [reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC\\] 00 00]\n", PAM_SUCCESS);
-        check(directory, "different reader", "present", enrolled, auth + " reader=missing\n", PAM_AUTH_ERR);
-        check(directory, "empty reader option", "present", enrolled, auth + " reader=\n", PAM_AUTH_ERR);
-        check(directory, "unknown argument", "present", enrolled, auth + " invalid\n", PAM_AUTH_ERR);
+        check(directory, "different reader", "present", enrolled, auth + " reader=missing\n", PAM_AUTH_ERR, reader_failure);
+        check(directory, "empty reader option", "present", enrolled, auth + " reader=\n", PAM_AUTH_ERR, options_failure);
+        check(directory, "unknown argument", "present", enrolled, auth + " invalid\n", PAM_AUTH_ERR, options_failure);
         const std::string both_accepted = required + "auth required pam_permit.so\n";
         check(directory, "both factors accepted", "present", enrolled, both_accepted, PAM_SUCCESS);
         check(directory, "card required", "wrong-uid", enrolled, both_accepted, PAM_AUTH_ERR);

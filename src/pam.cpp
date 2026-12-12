@@ -2,7 +2,9 @@
 #include "pyloros/diagnostics.hpp"
 #include "pyloros/pcsc.hpp"
 
+#include <security/pam_ext.h>
 #include <security/pam_modules.h>
+#include <syslog.h>
 
 #include <optional>
 #include <span>
@@ -30,20 +32,28 @@ std::optional<std::string> reader_argument(int argc, const char** argv)
 
 } // namespace
 
-extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int, int argc, const char** argv)
+extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int flags, int argc, const char** argv)
 {
+    if (pamh == nullptr) {
+        return PAM_AUTH_ERR;
+    }
+    const char* failure_message = "Invalid Pyloros PAM module options";
     try {
         const auto requested = reader_argument(argc, argv);
         const char* user = nullptr;
-        if (pamh == nullptr || pam_get_user(pamh, &user, nullptr) != PAM_SUCCESS
-            || user == nullptr || *user == '\0') {
+        if (pam_get_user(pamh, &user, nullptr) != PAM_SUCCESS || user == nullptr || *user == '\0') {
             return PAM_AUTH_ERR;
         }
+        failure_message = "Cannot read a card using the configured PC/SC readers";
         const auto reader = pyloros::select_reader(pyloros::list_readers(), requested);
         const auto response = pyloros::read_uid_response(reader);
         const auto uid = std::span(response).first(pyloros::uid_length(response));
+        failure_message = "Cannot verify the Pyloros account binding";
         return pyloros::matches_binding(user, uid) ? PAM_SUCCESS : PAM_AUTH_ERR;
     } catch (...) {
+        if ((flags & PAM_SILENT) == 0) {
+            pam_syslog(pamh, LOG_WARNING, "%s", failure_message);
+        }
         return PAM_AUTH_ERR;
     }
 }

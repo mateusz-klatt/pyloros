@@ -2,14 +2,42 @@
 #include "pyloros/pcsc.hpp"
 
 #include <security/pam_modules.h>
+#include <syslog.h>
 
 #include <algorithm>
 #include <array>
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 extern "C" int __real_pam_get_user(pam_handle_t*, const char**, const char*);
+
+namespace {
+
+std::array<char, 256> log_message{};
+
+} // namespace
+
+extern "C" void __wrap_pam_syslog(const pam_handle_t* handle, int priority, const char* format, ...)
+{
+    if (handle == nullptr || priority != LOG_WARNING || log_message.front() != '\0') {
+        std::abort();
+    }
+    std::va_list args;
+    va_start(args, format);
+    std::vsnprintf(log_message.data(), log_message.size(), format, args);
+    va_end(args);
+}
+
+std::string take_pam_test_log()
+{
+    const std::string message(log_message.data());
+    log_message.front() = '\0';
+    return message;
+}
 
 extern "C" int __wrap_pam_get_user(pam_handle_t* handle, const char** user, const char* prompt)
 {
@@ -68,6 +96,9 @@ std::vector<std::uint8_t> read_uid_response(const std::string& reader)
 
 bool matches_binding(std::string_view user, std::span<const std::uint8_t> uid)
 {
+    if (scenario() == "binding-error") {
+        throw std::runtime_error("Cannot open a binding file for enrolled-user");
+    }
     if (scenario() == "unexpected-exception") {
         struct Unexpected {};
         throw Unexpected{};
