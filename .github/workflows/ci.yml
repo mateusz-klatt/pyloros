@@ -41,6 +41,17 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
+      - name: Build and test with Visual Studio 2022
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          build_dir="$RUNNER_TEMP/pyloros-msvc"
+          cmake -S . -B "$build_dir" -G "Visual Studio 17 2022" -A x64
+          for config in Debug Release; do
+            cmake --build "$build_dir" --config "$config" --parallel
+            ctest --test-dir "$build_dir" -C "$config" --output-on-failure --no-tests=error
+          done
+
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
