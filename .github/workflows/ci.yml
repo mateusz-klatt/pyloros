@@ -56,6 +56,7 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-gcovr
             mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-compiler-rt mingw-w64-ucrt-x86_64-llvm-tools
+            mingw-w64-ucrt-x86_64-lld
 
       - name: Configure with GCC coverage
         if: runner.os != 'macOS'
@@ -102,7 +103,12 @@ jobs:
         env:
           LLVM_PROFILE_FILE: ${{ github.workspace }}/${{ env.LLVM_BUILD }}/profiles/%m-%p.profraw
         run: |
-          if [[ "$RUNNER_OS" != Windows ]]; then export PATH="/usr/bin:$PATH"; fi
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # GNU ld misplaces the LLVM coverage sections in PE executables.
+            export LDFLAGS="-fuse-ld=lld"
+          else
+            export PATH="/usr/bin:$PATH"
+          fi
           mkdir -p "$LLVM_BUILD/.cmake/api/v1/query" "$LLVM_BUILD/profiles"
           touch "$LLVM_BUILD/.cmake/api/v1/query/codemodel-v2"
           cmake -S . -B "$LLVM_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++ \
