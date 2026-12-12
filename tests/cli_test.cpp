@@ -121,6 +121,9 @@ int main()
         expect_usage_error({"enroll"});
         expect_usage_error({"enroll", ""});
         expect_usage_error({"enroll", "--reader", picc});
+        expect_usage_error({"enroll", "two words"});
+        expect_usage_error({"enroll", ".hidden"});
+        expect_usage_error({"enroll", std::string(33, 'a')});
         already_enrolled = true;
         const auto conflict = run({"enroll", "test-user"});
         require(conflict.status == 1 && conflict.out.empty() && conflict.err == "pylorosctl: Binding already exists\n"

@@ -12,6 +12,8 @@ void enroll_binding(std::string_view user, std::span<const std::uint8_t> uid);
 
 namespace detail {
 
+bool valid_account_name(std::string_view user);
+
 struct BindingDirectory {
     const char* path;
     uid_t owner;
