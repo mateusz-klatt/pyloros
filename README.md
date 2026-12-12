@@ -96,10 +96,20 @@ binding. Removing that account's binding file revokes the card. Supported
 account names are up to 32 ASCII letters, digits, underscores, dots or hyphens
 and must start with a letter, digit or underscore.
 
-With multiple readers, pass `--reader` at enrollment and add
-`[reader=exact PC/SC name]` to the module line in `pyloros-test`. The two
-`required` entries make authentication fail if either check fails. For the
-service policy syntax, see the [Linux-PAM manual](https://man7.org/linux/man-pages/man5/pam.conf.5.html).
+With one ACR1252 contactless slot, leave reader selection on automatic.
+PC/SC can change the numeric suffixes when you reconnect the device.
+With multiple readers, pass the current full slot name from `pylorosctl readers` to
+`--reader` at enrollment. In the `pyloros-test` PAM file, wrap the whole
+`reader=…` argument in square brackets to preserve spaces. Within the reader
+name, keep each `[` literal and write each `]` as `\]`. The final unescaped
+`]` ends the argument. For the Linux ACR1252 PICC slot, the module line is
+
+```text
+auth required /usr/local/lib/pyloros/pam_pyloros.so [reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC\] 00 00]
+```
+
+The two `required` entries in `pyloros-test` make authentication fail if
+either check fails. See the [Linux-PAM configuration manual](https://man7.org/linux/man-pages/man5/pam.conf.5.html).
 
 ## Roadmap
 

@@ -1,7 +1,9 @@
 #include "pyloros/diagnostics.hpp"
 
+#include <clocale>
 #include <iostream>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 
@@ -45,6 +47,29 @@ void test_selection()
     expect_rejection([&] { select({"ACS ACR1252 1S CL Reader 0"}, {}); }, "Unmarked reader selected");
 }
 
+void test_observed_reader_names()
+{
+    const std::string linux_picc = "ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC] 00 00";
+    const std::string linux_sam = "ACS ACR1252 Dual Reader [ACR1252 Dual Reader SAM] 01 00";
+    const std::string reattached_picc = "ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC] 01 00";
+    const std::string reattached_sam = "ACS ACR1252 Dual Reader [ACR1252 Dual Reader SAM] 00 00";
+    const std::string windows_picc = "ACS ACR1252 Dual Reader PICC 0";
+    const std::string windows_sam = "ACS ACR1252 Dual Reader SAM 0";
+    for (const auto& slots : {std::pair{linux_picc, linux_sam}, std::pair{reattached_picc, reattached_sam},
+                              std::pair{windows_picc, windows_sam}}) {
+        const auto& [picc, sam] = slots;
+        const std::vector<std::string> readers{sam, picc};
+        check(pyloros::select_reader(readers, {}) == picc, "Automatic selection missed the observed PICC slot");
+        check(pyloros::select_reader(readers, picc) == picc, "Exact name missed the observed PICC slot");
+        expect_rejection([&] { pyloros::select_reader(readers, sam); }, "Observed SAM slot accepted");
+    }
+    // PC/SC returns OS strings. Non-ASCII bytes delimit the model and slot
+    // tokens, and the name returned to the native API must be byte-for-byte intact.
+    const std::string mixed_case = "aCr1252U\xD6" "pIcC";
+    check(pyloros::select_reader({mixed_case}, {}) == mixed_case, "Reader token boundaries changed");
+    expect_rejection([] { pyloros::select_reader({"ACS ACR1252 NOTPICC"}, {}); }, "Partial slot token accepted");
+}
+
 void test_uid_response()
 {
     for (const std::size_t length : {4U, 7U, 10U}) {
@@ -64,10 +89,14 @@ void test_uid_response()
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     try {
+        if (argc == 2) {
+            check(std::setlocale(LC_CTYPE, argv[1]) != nullptr, "Requested test locale is unavailable");
+        }
         test_selection();
+        test_observed_reader_names();
         test_uid_response();
         return 0;
     } catch (const std::exception& error) {

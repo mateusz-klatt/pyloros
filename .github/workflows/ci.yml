@@ -75,6 +75,12 @@ jobs:
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure --no-tests=error
 
+      - name: Test reader names in the Turkish locale
+        if: runner.os == 'Linux'
+        run: |
+          localedef --no-archive -i tr_TR -f ISO-8859-9 "$RUNNER_TEMP/tr_TR.ISO-8859-9"
+          LOCPATH="$RUNNER_TEMP" build/diagnostics_test tr_TR.ISO-8859-9
+
       - name: Collect GCC line and branch coverage
         if: runner.os != 'macOS'
         env:

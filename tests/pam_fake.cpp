@@ -10,7 +10,7 @@
 namespace pyloros {
 namespace {
 
-constexpr std::string_view reader_name = "ACS ACR1252U Test PICC";
+constexpr std::string_view reader_name = "ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC] 00 00";
 constexpr std::array<std::uint8_t, 4> enrolled_uid{0x11, 0x22, 0x33, 0x44};
 
 std::string_view scenario()
@@ -28,6 +28,9 @@ std::vector<std::string> list_readers()
 {
     if (scenario() == "no-reader") {
         return {};
+    }
+    if (scenario() == "multiple-readers") {
+        return {"ACS ACR1252U Test PICC", std::string(reader_name)};
     }
     return {std::string(reader_name)};
 }

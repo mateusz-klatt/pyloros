@@ -105,8 +105,11 @@ int main(int argc, char** argv)
         for (const char* scenario : {"wrong-uid", "no-reader", "no-card", "bad-status", "unexpected-exception"}) {
             check(directory, scenario, scenario, enrolled, required, PAM_AUTH_ERR);
         }
-        check(directory, "named reader", "present", enrolled,
-              auth + " [reader=ACS ACR1252U Test PICC]\n", PAM_SUCCESS);
+        check(directory, "ambiguous readers", "multiple-readers", enrolled, required, PAM_AUTH_ERR);
+        check(directory, "unescaped slot bracket", "multiple-readers", enrolled,
+              auth + " [reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC] 00 00]\n", PAM_AUTH_ERR);
+        check(directory, "escaped slot bracket", "multiple-readers", enrolled,
+              auth + " [reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC\\] 00 00]\n", PAM_SUCCESS);
         check(directory, "different reader", "present", enrolled, auth + " reader=missing\n", PAM_AUTH_ERR);
         check(directory, "unknown argument", "present", enrolled, auth + " invalid\n", PAM_AUTH_ERR);
         const std::string both_accepted = required + "auth required pam_permit.so\n";
