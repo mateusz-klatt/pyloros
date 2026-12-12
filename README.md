@@ -75,6 +75,11 @@ The command recognizes slot names marked `PICC` or `Contactless`.
 Exit status `0` means the command succeeded, `1` indicates an operational
 error, and `2` indicates invalid arguments.
 
+On Linux, PC/SC status `0x8010006a` indicates that access was denied. On hosts
+using pcsc-lite with polkit, ask the administrator to check the session's access
+to the daemon and to the card. The upstream policy allows active local sessions
+by default. [pcsc-lite polkit policy](https://github.com/LudovicRousseau/PCSC/blob/master/doc/org.debian.pcsc-lite.policy)
+
 ## Try the Linux PAM prototype
 
 The automated PAM tests run with `ctest`. For a manual trial on a Linux host

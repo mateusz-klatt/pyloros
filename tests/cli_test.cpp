@@ -119,11 +119,17 @@ int main()
         require(enrollment.status == 0 && enrollment.out == "Card enrolled.\n"
                 && reads == 1 && enrollments == 1, "Single enrollment");
         expect_usage_error({"enroll"});
-        expect_usage_error({"enroll", ""});
-        expect_usage_error({"enroll", "--reader", picc});
-        expect_usage_error({"enroll", "two words"});
-        expect_usage_error({"enroll", ".hidden"});
-        expect_usage_error({"enroll", std::string(33, 'a')});
+        constexpr std::string_view account_error =
+            "pylorosctl: Invalid account name. Use 1 to 32 ASCII letters, digits, "
+            "underscores, dots or hyphens. Start with a letter, digit or underscore.\n";
+        const std::string oversized_account(33, 'a');
+        for (const auto invalid : std::initializer_list<std::string_view>{"", "--reader", "two words",
+                                                                          ".hidden", oversized_account}) {
+            const auto result = run({"enroll", invalid, "--reader", picc});
+            require(result.status == 2 && result.out.empty() && result.err == account_error
+                    && enumerations == 0 && reads == 0 && enrollments == 0,
+                    "Invalid account name must be reported before accessing the reader");
+        }
         already_enrolled = true;
         const auto conflict = run({"enroll", "test-user"});
         require(conflict.status == 1 && conflict.out.empty() && conflict.err == "pylorosctl: Binding already exists\n"
