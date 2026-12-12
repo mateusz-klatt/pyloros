@@ -54,5 +54,8 @@ jobs:
           runner.os == 'Linux' && github.event_name == 'push' &&
           github.repository == 'mateusz-klatt/pyloros' && env.HAS_SONAR_TOKEN == 'true'
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        # JGit in the scanner cannot read this repository's SHA-256 index.
+        with:
+          args: -Dsonar.scm.disabled=true -Dsonar.scm.revision=${{ github.sha }}
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
