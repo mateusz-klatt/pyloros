@@ -45,6 +45,8 @@ void test_selection()
     expect_rejection([&] { select({windows}, "PICC"); }, "Partial reader name accepted");
     expect_rejection([&] { select({windows, windows}, windows); }, "Duplicate full name accepted");
     expect_rejection([&] { select({"ACS ACR1252 1S CL Reader 0"}, {}); }, "Unmarked reader selected");
+    const std::string incomplete = "ACS ACR1252U Dual PICC-SAM Reader [PICC";
+    expect_rejection([&] { select({incomplete}, incomplete); }, "Incomplete slot label overrode SAM marker");
 }
 
 void test_observed_reader_names()
@@ -65,7 +67,7 @@ void test_observed_reader_names()
     }
     // PC/SC returns OS strings. Non-ASCII bytes delimit the model and slot
     // tokens, and the name returned to the native API must be byte-for-byte intact.
-    const std::string mixed_case = "aCr1252U\xD6" "pIcC";
+    const std::string mixed_case = "aCr1252U\xD6" "pIcC{0}";
     check(pyloros::select_reader({mixed_case}, {}) == mixed_case, "Reader token boundaries changed");
     expect_rejection([] { pyloros::select_reader({"ACS ACR1252 NOTPICC"}, {}); }, "Partial slot token accepted");
 }

@@ -1,11 +1,25 @@
 #include "bindings.hpp"
 #include "pyloros/pcsc.hpp"
 
+#include <security/pam_modules.h>
+
 #include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
+
+extern "C" int __real_pam_get_user(pam_handle_t*, const char**, const char*);
+
+extern "C" int __wrap_pam_get_user(pam_handle_t* handle, const char** user, const char* prompt)
+{
+    const char* mode = std::getenv("PYLOROS_PAM_TEST_CASE");
+    if (mode && std::string_view(mode) == "missing-user-on-success") {
+        *user = nullptr;
+        return PAM_SUCCESS;
+    }
+    return __real_pam_get_user(handle, user, prompt);
+}
 
 namespace pyloros {
 namespace {
@@ -26,6 +40,9 @@ std::string_view scenario()
 
 std::vector<std::string> list_readers()
 {
+    if (scenario() == "service-stopped") {
+        throw std::runtime_error("PC/SC service unavailable during enumeration");
+    }
     if (scenario() == "no-reader") {
         return {};
     }

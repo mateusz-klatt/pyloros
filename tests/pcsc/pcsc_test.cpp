@@ -98,11 +98,22 @@ void test_list()
     check_resources(4, 0, 0);
 
     service = {};
+    service.establish_result = static_cast<Status>(SCARD_E_NO_SERVICE);
+    expect_error(list_readers, "Opening the PC/SC service");
+    check_resources(0, 0, 0);
+    service.establish_result = SCARD_S_SUCCESS;
+    service.list_size_result = static_cast<Status>(SCARD_E_SERVICE_STOPPED);
+    expect_error(list_readers, "Listing PC/SC readers");
+    check_resources(1, 0, 0);
+
+    service = {};
     service.fill_report = service.size_report + 1;
     expect_error(list_readers, "Oversized PC/SC reader list");
     service.fill_report = 4;
     expect_error(list_readers, "Malformed PC/SC reader list");
-    check_resources(2, 0, 0);
+    service.fill_report = 0;
+    check(list_readers().empty(), "Reader data returned beyond the final reported length");
+    check_resources(3, 0, 0);
 }
 
 void test_read()
