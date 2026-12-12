@@ -36,9 +36,10 @@ struct Service {
     Word protocol = SCARD_PROTOCOL_T1;
     std::string names{"PICC\0SAM\0\0", 10};
     Word size_report = 10;
+    Word size_after_first_fill{};
     Word fill_report = 10;
     Word response_report = response.size();
-    unsigned opened{}, released{}, connected{}, disconnected{}, transmitted{};
+    unsigned opened{}, released{}, connected{}, disconnected{}, transmitted{}, size_queries{};
     bool invalid_call{};
 };
 
@@ -93,9 +94,21 @@ void test_list()
     service.size_report = 10;
     service.list_fill_result = static_cast<Status>(SCARD_E_NO_READERS_AVAILABLE);
     check(list_readers().empty(), "Disconnected reader included in result");
+    check_resources(3, 0, 0);
+
+    service = {};
+    service.size_report = 5;
+    service.size_after_first_fill = 10;
+    check(list_readers() == std::vector<std::string>{"PICC", "SAM"},
+          "Newly connected reader missing after retry");
+    check(service.size_queries == 2, "Reader list size was not queried again");
+    check_resources(1, 0, 0);
+
+    service = {};
     service.list_fill_result = static_cast<Status>(SCARD_E_INSUFFICIENT_BUFFER);
     expect_error(list_readers, "Listing PC/SC readers");
-    check_resources(4, 0, 0);
+    check(service.size_queries == 2, "An unstable reader list must be retried only once");
+    check_resources(1, 0, 0);
 
     service = {};
     service.establish_result = static_cast<Status>(SCARD_E_NO_SERVICE);
@@ -197,8 +210,14 @@ Status PCSC_CALL SCardListReaders(
 {
     service.invalid_call |= handle != context || groups != nullptr;
     if (!buffer) {
+        ++service.size_queries;
         *length = service.size_report;
         return service.list_size_result;
+    }
+    if (service.size_after_first_fill != 0) {
+        service.size_report = service.size_after_first_fill;
+        service.size_after_first_fill = 0;
+        return static_cast<Status>(SCARD_E_INSUFFICIENT_BUFFER);
     }
     const auto count = std::min<std::size_t>(*length, service.names.size());
     std::copy_n(service.names.begin(), count, buffer);
