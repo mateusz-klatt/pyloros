@@ -1,4 +1,5 @@
 #include <security/pam_appl.h>
+#include <security/pam_modules.h>
 
 #include <cstdlib>
 #include <filesystem>
@@ -48,7 +49,10 @@ int authenticate(const fs::path& directory, const char* user)
     if (start != PAM_SUCCESS) {
         throw std::runtime_error("pam_start_confdir failed with code " + std::to_string(start));
     }
-    const int status = pam_authenticate(handle, 0);
+    int status = pam_authenticate(handle, 0);
+    if (status == PAM_SUCCESS) {
+        status = pam_setcred(handle, PAM_ESTABLISH_CRED);
+    }
     if (pam_end(handle, status) != PAM_SUCCESS) {
         throw std::runtime_error("pam_end failed");
     }
@@ -82,6 +86,12 @@ int main(int argc, char** argv)
     try {
         if (argc != 2) {
             throw std::runtime_error("Expected path to the PAM test module");
+        }
+        // The module must reject malformed C ABI inputs without throwing.
+        if (pam_sm_authenticate(nullptr, 0, 0, nullptr) != PAM_AUTH_ERR
+            || pam_sm_setcred(nullptr, 0, 0, nullptr) != PAM_CRED_ERR
+            || pam_sm_setcred(nullptr, 0, 1, nullptr) != PAM_CRED_ERR) {
+            throw std::runtime_error("Invalid PAM entry point arguments accepted");
         }
         PrivateConfiguration config;
         const auto& directory = config.directory;
