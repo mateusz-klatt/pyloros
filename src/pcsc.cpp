@@ -97,26 +97,31 @@ std::vector<std::string> parse_reader_names(std::string_view remaining)
 std::vector<std::string> list_readers()
 {
     Context context;
-    PcscWord length = 0;
-    auto status = list_names(context.handle, nullptr, nullptr, &length);
-    if (status == static_cast<PcscStatus>(SCARD_E_NO_READERS_AVAILABLE)) {
-        return {};
-    }
-    check_status(status, "Listing PC/SC readers");
-    if (length == 0) {
-        return {};
-    }
+    for (int attempt = 0;; ++attempt) {
+        PcscWord length = 0;
+        auto status = list_names(context.handle, nullptr, nullptr, &length);
+        if (status == static_cast<PcscStatus>(SCARD_E_NO_READERS_AVAILABLE)) {
+            return {};
+        }
+        check_status(status, "Listing PC/SC readers");
+        if (length == 0) {
+            return {};
+        }
 
-    std::vector<char> names(length);
-    status = list_names(context.handle, nullptr, names.data(), &length);
-    if (status == static_cast<PcscStatus>(SCARD_E_NO_READERS_AVAILABLE)) {
-        return {}; // All readers were disconnected between the two calls.
+        std::vector<char> names(length);
+        status = list_names(context.handle, nullptr, names.data(), &length);
+        if (status == static_cast<PcscStatus>(SCARD_E_NO_READERS_AVAILABLE)) {
+            return {}; // All readers were disconnected between the two calls.
+        }
+        if (status == static_cast<PcscStatus>(SCARD_E_INSUFFICIENT_BUFFER) && attempt == 0) {
+            continue; // A reader may have been connected after the size query.
+        }
+        check_status(status, "Listing PC/SC readers");
+        if (length > names.size()) {
+            throw std::runtime_error("Oversized PC/SC reader list");
+        }
+        return parse_reader_names({names.data(), length});
     }
-    check_status(status, "Listing PC/SC readers");
-    if (length > names.size()) {
-        throw std::runtime_error("Oversized PC/SC reader list");
-    }
-    return parse_reader_names({names.data(), length});
 }
 
 std::vector<std::uint8_t> read_uid_response(const std::string& reader)
