@@ -1,0 +1,112 @@
+#include <security/pam_appl.h>
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+class PrivateConfiguration {
+public:
+    PrivateConfiguration()
+    {
+        char pattern[] = "/tmp/pyloros-pam-test.XXXXXX";
+        const char* name = mkdtemp(pattern);
+        if (!name) {
+            throw std::runtime_error("Cannot create private PAM configuration directory");
+        }
+        directory = name;
+    }
+
+    ~PrivateConfiguration()
+    {
+        std::error_code ignored;
+        fs::remove_all(directory, ignored);
+    }
+
+    PrivateConfiguration(const PrivateConfiguration&) = delete;
+    PrivateConfiguration& operator=(const PrivateConfiguration&) = delete;
+
+    fs::path directory;
+};
+
+int reject_prompt(int, const pam_message**, pam_response**, void*)
+{
+    return PAM_CONV_ERR;
+}
+
+int authenticate(const fs::path& directory, const char* user)
+{
+    const pam_conv conversation{reject_prompt, nullptr};
+    pam_handle_t* handle = nullptr;
+    const int start = pam_start_confdir("pyloros-test", user, &conversation, directory.c_str(), &handle);
+    if (start != PAM_SUCCESS) {
+        throw std::runtime_error("pam_start_confdir failed with code " + std::to_string(start));
+    }
+    const int status = pam_authenticate(handle, 0);
+    if (pam_end(handle, status) != PAM_SUCCESS) {
+        throw std::runtime_error("pam_end failed");
+    }
+    return status;
+}
+
+void check(const fs::path& directory, const char* label, const char* scenario, const char* user,
+           const std::string& stack, int expected)
+{
+    {
+        std::ofstream policy;
+        policy.exceptions(std::ios::badbit | std::ios::failbit);
+        policy.open(directory / "pyloros-test");
+        policy << stack;
+        policy.close();
+    }
+    if (setenv("PYLOROS_PAM_TEST_CASE", scenario, 1) != 0) {
+        throw std::runtime_error("Cannot set fake reader state");
+    }
+    const int actual = authenticate(directory, user);
+    if (actual != expected) {
+        throw std::runtime_error(std::string(label) + " got PAM code " + std::to_string(actual)
+                                 + ", expected " + std::to_string(expected));
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    try {
+        if (argc != 2) {
+            throw std::runtime_error("Expected path to the PAM test module");
+        }
+        PrivateConfiguration config;
+        const auto& directory = config.directory;
+        const auto module = directory / "pam_pyloros_test.so";
+        fs::create_symlink(fs::canonical(argv[1]), module);
+        const std::string auth = "auth required " + module.string();
+        const std::string required = auth + "\n";
+        constexpr auto enrolled = "enrolled-user";
+        check(directory, "enrolled card", "present", enrolled, required, PAM_SUCCESS);
+        check(directory, "different user", "present", "another-user", required, PAM_AUTH_ERR);
+        for (const char* scenario : {"wrong-uid", "no-reader", "no-card", "bad-status", "unexpected-exception"}) {
+            check(directory, scenario, scenario, enrolled, required, PAM_AUTH_ERR);
+        }
+        check(directory, "named reader", "present", enrolled,
+              auth + " [reader=ACS ACR1252U Test PICC]\n", PAM_SUCCESS);
+        check(directory, "different reader", "present", enrolled, auth + " reader=missing\n", PAM_AUTH_ERR);
+        check(directory, "unknown argument", "present", enrolled, auth + " invalid\n", PAM_AUTH_ERR);
+        const std::string both_accepted = required + "auth required pam_permit.so\n";
+        check(directory, "both factors accepted", "present", enrolled, both_accepted, PAM_SUCCESS);
+        check(directory, "card required", "wrong-uid", enrolled, both_accepted, PAM_AUTH_ERR);
+        check(directory, "second factor required", "present", enrolled,
+              required + "auth required pam_deny.so\n", PAM_AUTH_ERR);
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

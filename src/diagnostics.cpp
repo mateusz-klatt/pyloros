@@ -1,0 +1,80 @@
+#include "pyloros/diagnostics.hpp"
+
+#include <cctype>
+#include <stdexcept>
+#include <string_view>
+
+namespace pyloros {
+namespace {
+
+std::string words(std::string_view name)
+{
+    std::string result{" "};
+    for (const char byte : name) {
+        const auto ch = static_cast<unsigned char>(byte);
+        result += std::isalnum(ch) ? static_cast<char>(std::tolower(ch)) : ' ';
+    }
+    return result + ' ';
+}
+
+bool matches_reader(std::string_view name, bool explicit_name)
+{
+    const auto model = words(name);
+    if (!explicit_name && model.find(" acr1252 ") == std::string::npos
+                       && model.find(" acr1252u ") == std::string::npos) {
+        return false;
+    }
+
+    // pcsc-lite can put both slot types in the common product name and
+    // distinguish the actual USB interface in square brackets.
+    const auto open = name.rfind('[');
+    const auto close = name.rfind(']');
+    const auto slot = open < close && close != std::string_view::npos
+                        ? words(name.substr(open + 1, close - open - 1))
+                        : model;
+    return slot.find(" sam ") == std::string::npos
+        && (slot.find(" picc ") != std::string::npos
+            || slot.find(" contactless ") != std::string::npos);
+}
+
+} // namespace
+
+std::string select_reader(const std::vector<std::string>& readers,
+                          const std::optional<std::string>& requested)
+{
+    const std::string* selected = nullptr;
+    for (const auto& reader : readers) {
+        if (requested && reader != *requested) {
+            continue;
+        }
+        if (!matches_reader(reader, requested.has_value())) {
+            continue;
+        }
+        if (selected) {
+            throw std::runtime_error("Multiple contactless readers match. Select a unique reader by its full name.");
+        }
+        selected = &reader;
+    }
+    if (!selected) {
+        throw std::runtime_error(requested ? "Requested contactless reader is unavailable."
+                                           : "No ACR1252 contactless reader found.");
+    }
+    return *selected;
+}
+
+std::size_t uid_length(std::span<const std::uint8_t> response)
+{
+    if (response.size() < 2) {
+        throw std::runtime_error("Get UID response is missing its status word.");
+    }
+    const auto length = response.size() - 2;
+    if (response[length] != 0x90 || response[length + 1] != 0x00) {
+        throw std::runtime_error("Reader returned a failure status for Get UID.");
+    }
+    if (length != 4 && length != 7 && length != 10) {
+        throw std::runtime_error("Reader returned an unsupported UID length.");
+    }
+    return length;
+}
+
+} // namespace pyloros

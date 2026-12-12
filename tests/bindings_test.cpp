@@ -1,0 +1,135 @@
+#include "bindings.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <thread>
+#include <unistd.h>
+
+namespace {
+
+namespace fs = std::filesystem;
+using pyloros::detail::BindingDirectory;
+using pyloros::detail::enroll_binding;
+using pyloros::detail::matches_binding;
+
+struct TestDirectory {
+    char path[40] = "/tmp/pyloros-bindings-XXXXXX";
+    TestDirectory()
+    {
+        if (!::mkdtemp(path)) throw std::runtime_error("mkdtemp failed");
+    }
+    ~TestDirectory()
+    {
+        std::error_code error;
+        fs::remove_all(path, error);
+    }
+};
+
+void check(bool success, const char* message)
+{
+    if (!success) throw std::runtime_error(message);
+}
+
+template<typename Operation>
+void expect_rejection(Operation operation, const char* message)
+{
+    try {
+        operation();
+    } catch (const std::exception&) {
+        return;
+    }
+    throw std::runtime_error(message);
+}
+
+void test_bindings()
+{
+    const TestDirectory temp;
+    const BindingDirectory store{temp.path, ::geteuid(), ::getegid()};
+    const fs::path directory(temp.path);
+    constexpr std::array<std::uint8_t, 4> first{0x00, 0xA5, 0x00, 0xFF};
+    constexpr std::array<std::uint8_t, 4> second{0x00, 0xA5, 0x00, 0x00};
+    constexpr auto account = "_test.user-1";
+
+    check(!matches_binding(store, account, first), "Absent binding matched");
+    enroll_binding(store, account, first);
+    check(matches_binding(store, account, first), "Enrolled UID did not match");
+    check(!matches_binding(store, account, second), "Mismatched UID accepted");
+    check(!matches_binding(store, "another", first), "Binding shared between accounts");
+    expect_rejection([&] { enroll_binding(store, account, second); }, "Enrollment replaced binding");
+    check(matches_binding(store, account, first), "Original binding lost after second enrollment");
+
+    for (const std::size_t length : {7U, 10U}) {
+        std::array<std::uint8_t, 10> data{};
+        const auto uid = std::span(data).first(length);
+        const std::string user = "test" + std::to_string(length);
+        enroll_binding(store, user, uid);
+        check(matches_binding(store, user, uid), "Supported UID length did not match");
+    }
+    const auto short_uid = std::span(first).first(3);
+    expect_rejection([&] { enroll_binding(store, "new", short_uid); }, "Invalid UID enrolled");
+    check(!matches_binding(store, account, short_uid), "Invalid UID matched");
+    for (auto user : {"", ".enroll-1-0", "a/b", "../user", "-user", "user name"}) {
+        expect_rejection([&] { enroll_binding(store, user, first); }, "Invalid account enrolled");
+        check(!matches_binding(store, user, first), "Invalid account matched");
+    }
+
+    std::ofstream(directory / "partial").put('\0');
+    fs::permissions(directory / "partial", fs::perms::owner_read | fs::perms::owner_write);
+    check(!matches_binding(store, "partial", first), "Short binding matched");
+    fs::create_symlink(account, directory / "alias");
+    expect_rejection([&] { matches_binding(store, "alias", first); }, "Symlink followed");
+    expect_rejection([&] { enroll_binding(store, "alias", second); }, "Symlink overwritten");
+    const auto link = directory / "dirlink";
+    fs::create_directory_symlink(directory, link);
+    BindingDirectory symlink_store{link.c_str(), store.owner, store.group};
+    expect_rejection([&] { matches_binding(symlink_store, account, first); }, "Directory symlink followed");
+
+    fs::permissions(directory / account, fs::perms::group_read, fs::perm_options::add);
+    expect_rejection([&] { matches_binding(store, account, first); }, "Group-readable file accepted");
+    fs::permissions(directory, fs::perms::group_exec, fs::perm_options::add);
+    expect_rejection([&] { enroll_binding(store, "other", second); }, "Insecure directory accepted");
+    fs::permissions(directory, fs::perms::owner_all);
+    const BindingDirectory other_owner{store.path, store.owner ^ 1U, store.group};
+    expect_rejection([&] { enroll_binding(other_owner, "other", second); }, "Invalid owner accepted");
+
+    std::atomic<int> ready{0};
+    std::atomic<int> successes{0};
+    auto contender = [&](auto uid) {
+        ++ready;
+        while (ready.load() < 2) std::this_thread::yield();
+        try {
+            enroll_binding(store, "race", uid);
+            ++successes;
+        } catch (const std::system_error& error) {
+            if (error.code() != std::errc::file_exists) throw;
+        }
+    };
+    std::thread a(contender, first);
+    std::thread b(contender, second);
+    a.join();
+    b.join();
+    check(successes == 1, "Concurrent enrollment did not produce exactly one winner");
+    check(matches_binding(store, "race", first) != matches_binding(store, "race", second),
+          "Concurrent enrollment left an invalid binding");
+    for (const auto& entry : fs::directory_iterator(directory)) {
+        check(!entry.path().filename().string().starts_with(".enroll-"), "Pending binding left behind");
+    }
+}
+
+} // namespace
+
+int main()
+{
+    try {
+        test_bindings();
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

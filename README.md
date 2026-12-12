@@ -1,0 +1,92 @@
+# Pyloros
+
+Pyloros is a C++ project for NFC authentication on Linux. Its CLI,
+`pylorosctl`, checks an ACS ACR1252U contactless reader on Linux or Windows.
+The experimental Linux-PAM module checks a card against the binding for a
+local account. The example PAM service requires both the enrolled card and
+the account password. A card UID can be copied.
+
+## Build and test
+
+On Ubuntu, install the compiler, CMake and PC/SC development files:
+
+```sh
+sudo apt install build-essential cmake pkg-config libpcsclite-dev libpam0g-dev libpam-modules
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+```
+
+On Windows, use Visual Studio 2022 with the Desktop development with C++
+workload and the Windows SDK. Run these commands in a developer shell:
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Debug
+ctest --test-dir build -C Debug --output-on-failure
+```
+
+CTest exercises reader selection, response validation and command handling with
+synthetic data. On Linux it also checks binding storage and loads a test build
+of the module through Linux-PAM (1.4 or newer) using a private service directory
+and simulated card responses. The suite runs as an ordinary user without a
+reader. Use `-DPYLOROS_BUILD_PAM=OFF` for a Linux build without PAM dependencies.
+
+## Try a reader
+
+For physical reads on Ubuntu, install `pcscd` and `libccid` and start the
+PC/SC service. A reader connected to Windows can be used directly with the
+Windows executable, `build\Debug\pylorosctl.exe`.
+
+```sh
+./build/pylorosctl readers
+./build/pylorosctl uid
+```
+
+Place a contactless test card on the reader before running `uid`. The command
+selects the ACR1252 contactless slot by name, sends one Get UID command and
+checks the status word and UID length. A successful read prints a line such as
+`UID read successfully (7 bytes).`
+
+If several readers match, pass the exact contactless slot name from `readers`:
+
+```sh
+./build/pylorosctl uid --reader "ACS ACR1252 1S CL Reader PICC 0"
+```
+
+The command recognizes slot names marked `PICC` or `Contactless`.
+Exit status `0` means the command succeeded, `1` indicates an operational
+error, and `2` indicates invalid arguments.
+
+## Try the Linux PAM prototype
+
+The automated PAM tests run with `ctest`. For a manual trial on a Linux host
+with a local reader, use a test card and a local Unix account that has a
+password. The following commands install a dedicated `pyloros-test` service
+using the default CMake prefix of `/usr/local`.
+
+```sh
+sudo apt install pamtester pcscd libccid
+sudo cmake --install build
+sudo install -d -o root -g root -m 0700 /etc/security/pyloros
+sudo install -o root -g root -m 0644 examples/pam.d/pyloros-test /etc/pam.d/pyloros-test
+sudo /usr/local/bin/pylorosctl enroll "$(id -un)"
+sudo pamtester pyloros-test "$(id -un)" authenticate
+```
+
+Place the card on the reader before enrollment and before authentication.
+Each operation reads it once. Enrollment creates one private binary file
+per account under `/etc/security/pyloros` and refuses to replace an existing
+binding. Removing that account's binding file revokes the card. Supported
+account names are up to 32 ASCII letters, digits, underscores, dots or hyphens
+and must start with a letter, digit or underscore.
+
+With multiple readers, pass `--reader` at enrollment and add
+`[reader=exact PC/SC name]` to the module line in `pyloros-test`. The two
+`required` entries make authentication fail if either check fails. For the
+service policy syntax, see the [Linux-PAM manual](https://man7.org/linux/man-pages/man5/pam.conf.5.html).
+
+## Roadmap
+
+Remote access to a shared reader and verification of hardware-generated
+challenge responses on each client are planned milestones.

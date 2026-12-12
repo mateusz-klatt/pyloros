@@ -1,0 +1,3 @@
+# Dedicated test service for local Unix accounts.
+auth required /usr/local/lib/pyloros/pam_pyloros.so
+auth required pam_unix.so
