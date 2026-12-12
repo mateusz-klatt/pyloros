@@ -51,9 +51,12 @@ void test_observed_reader_names()
 {
     const std::string linux_picc = "ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC] 00 00";
     const std::string linux_sam = "ACS ACR1252 Dual Reader [ACR1252 Dual Reader SAM] 01 00";
+    const std::string reattached_picc = "ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC] 01 00";
+    const std::string reattached_sam = "ACS ACR1252 Dual Reader [ACR1252 Dual Reader SAM] 00 00";
     const std::string windows_picc = "ACS ACR1252 Dual Reader PICC 0";
     const std::string windows_sam = "ACS ACR1252 Dual Reader SAM 0";
-    for (const auto& slots : {std::pair{linux_picc, linux_sam}, std::pair{windows_picc, windows_sam}}) {
+    for (const auto& slots : {std::pair{linux_picc, linux_sam}, std::pair{reattached_picc, reattached_sam},
+                              std::pair{windows_picc, windows_sam}}) {
         const auto& [picc, sam] = slots;
         const std::vector<std::string> readers{sam, picc};
         check(pyloros::select_reader(readers, {}) == picc, "Automatic selection missed the observed PICC slot");

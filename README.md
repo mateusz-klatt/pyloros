@@ -96,7 +96,9 @@ binding. Removing that account's binding file revokes the card. Supported
 account names are up to 32 ASCII letters, digits, underscores, dots or hyphens
 and must start with a letter, digit or underscore.
 
-With multiple readers, pass the full slot name from `pylorosctl readers` to
+With one ACR1252 contactless slot, leave reader selection on automatic.
+PC/SC can change the numeric suffixes when you reconnect the device.
+With multiple readers, pass the current full slot name from `pylorosctl readers` to
 `--reader` at enrollment. In the `pyloros-test` PAM file, wrap the whole
 `reader=…` argument in square brackets to preserve spaces. Within the reader
 name, keep each `[` literal and write each `]` as `\]`. The final unescaped
