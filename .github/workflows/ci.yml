@@ -4,58 +4,146 @@ on:
   push:
     branches: [master]
   pull_request:
+    branches: [master]
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  coverage:
+    name: coverage (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022]
+        include:
+          - platform: linux
+            os: ubuntu-24.04
+            shell: bash
+            gcov: gcov
+          - platform: windows
+            os: windows-2022
+            shell: msys2 {0}
+            gcov: gcov
+          - platform: macos
+            os: macos-15
+            shell: bash
+            gcov: xcrun llvm-cov gcov
     runs-on: ${{ matrix.os }}
-    env:
-      HAS_SONAR_TOKEN: ${{ secrets.SONAR_TOKEN != '' }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
-      - name: Install Linux build dependencies
+      - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite-dev libpam0g-dev libpam-modules pkg-config ninja-build gcovr
+          sudo apt-get install -y --no-install-recommends libpcsclite-dev libpam0g-dev libpam-modules ninja-build gcovr
+
+      - name: Install Windows dependencies
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: UCRT64
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-gcovr
+
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: brew install gcovr
 
       - name: Configure with coverage
-        if: runner.os == 'Linux'
         run: >-
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
           -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_CXX_FLAGS=--coverage
 
-      - name: Configure with Visual Studio
-        if: runner.os == 'Windows'
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+      - name: Build and test
+        run: |
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure --no-tests=error
 
-      - name: Build
-        run: cmake --build build --config Debug --parallel
+      - name: Collect production line and branch coverage
+        env:
+          GCOV_COMMAND: ${{ matrix.gcov }}
+        run: >-
+          gcovr --root . --filter src/ --filter include/ --gcov-executable "$GCOV_COMMAND"
+          --sonarqube build/coverage.xml build
 
-      - name: Test
-        run: ctest --test-dir build -C Debug --output-on-failure --no-tests=error
-
-      - name: Generate coverage report
+      - name: Keep the Linux report for SonarQube Cloud
         if: runner.os == 'Linux'
-        run: gcovr --root . --filter src/ --filter include/ --sonarqube build/coverage.xml build
-
-      - name: Analyze with SonarQube Cloud
-        if: >-
-          runner.os == 'Linux' && github.event_name == 'push' &&
-          github.repository == 'mateusz-klatt/pyloros' && env.HAS_SONAR_TOKEN == 'true'
-        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
-        # JGit in the scanner cannot read this repository's SHA-256 index.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          args: -Dsonar.scm.disabled=true -Dsonar.scm.revision=${{ github.sha }}
+          name: linux-coverage
+          path: build/coverage.xml
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Require 100% line coverage
+        run: python3 .github/scripts/check_coverage.py
+
+  sonar:
+    name: sonar
+    needs: coverage
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: sonar-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    env:
+      REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - name: Require credentials for analysis
+        env:
+          TRUSTED: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
+          HAS_TOKEN: ${{ secrets.SONAR_TOKEN != '' }}
+        run: |
+          if [[ "$TRUSTED" != true || "$HAS_TOKEN" != true ]]; then
+            echo "::error::Sonar needs a trusted same-repository revision and SONAR_TOKEN. A maintainer can submit the reviewed revision from a repository branch."
+            exit 1
+          fi
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ env.REVISION }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare sources and Linux compilation database
+        env:
+          BASE: ${{ github.base_ref || 'master' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpcsclite-dev libpam0g-dev ninja-build
+          bash .github/scripts/sonar_checkout.sh "$GITHUB_WORKSPACE/scan" "$BASE"
+          cmake -S scan -B scan/build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-coverage
+          path: scan/build
+
+      - name: Scan and wait for the SonarQube Cloud quality gate
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        with:
+          projectBaseDir: scan
+          args: -Dsonar.scm.revision=${{ env.REVISION }}
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+      - name: Require zero open bugs, vulnerabilities and high-severity issues
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          params=(--data-urlencode componentKeys=mateusz-klatt_pyloros --data-urlencode resolved=false --data-urlencode ps=1)
+          if [[ -n "$PR_NUMBER" ]]; then
+            params+=(--data-urlencode "pullRequest=$PR_NUMBER")
+          fi
+          for filter in types=BUG,VULNERABILITY impactSeverities=HIGH,BLOCKER; do
+            response=$(curl --fail --silent --show-error --retry 3 --get https://sonarcloud.io/api/issues/search "${params[@]}" --data-urlencode "$filter")
+            jq -e --arg filter "$filter" 'if .paging.total == 0 then true else error("Open issues for " + $filter + ": " + (.paging.total | tostring)) end' <<<"$response"
+          done
