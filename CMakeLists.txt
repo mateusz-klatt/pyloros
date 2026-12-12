@@ -30,7 +30,7 @@ target_link_libraries(pylorosctl PRIVATE pyloros_diagnostics pyloros_pcsc)
 install(TARGETS pylorosctl RUNTIME DESTINATION bin)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_library(pyloros_bindings STATIC src/bindings.cpp)
+    add_library(pyloros_bindings STATIC src/account_name.cpp src/bindings.cpp)
     target_link_libraries(pylorosctl PRIVATE pyloros_bindings)
 endif()
 
@@ -58,6 +58,7 @@ if(BUILD_TESTING)
     add_test(NAME cli_help COMMAND pylorosctl --help)
 
     if(TARGET pyloros_bindings)
+        target_link_libraries(cli_test PRIVATE pyloros_bindings)
         find_package(Threads REQUIRED)
         add_executable(bindings_test tests/bindings_test.cpp tests/bindings_io.cpp)
         target_link_options(bindings_test PRIVATE

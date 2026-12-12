@@ -48,7 +48,7 @@ int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostr
         if (!args.empty() && args[0] == "uid") {
             args = args.subspan(1);
 #ifdef __linux__
-        } else if (args.size() >= 2 && args[0] == "enroll" && !args[1].empty() && !args[1].starts_with('-')) {
+        } else if (args.size() >= 2 && args[0] == "enroll" && detail::valid_account_name(args[1])) {
             user = args[1];
             args = args.subspan(2);
 #endif

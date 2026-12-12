@@ -38,11 +38,8 @@ public:
 
 bool valid_input(std::string_view user, std::span<const std::uint8_t> uid)
 {
-    constexpr std::string_view allowed =
-        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
     return (uid.size() == 4 || uid.size() == 7 || uid.size() == 10)
-        && !user.empty() && user.size() <= 32 && user.front() != '.' && user.front() != '-'
-        && user.find_first_not_of(allowed) == std::string_view::npos;
+        && detail::valid_account_name(user);
 }
 
 struct stat verify(int fd, const detail::BindingDirectory& store, mode_t mode)
