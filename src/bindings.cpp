@@ -19,7 +19,12 @@ constexpr detail::BindingDirectory system_store{"/etc/security/pyloros", 0, 0};
 class Fd {
 public:
     explicit Fd(int descriptor) : value(descriptor) {}
-    ~Fd() { if (value >= 0) ::close(value); }
+    ~Fd()
+    {
+        if (value >= 0) {
+            ::close(value);
+        }
+    }
     Fd(const Fd&) = delete;
     Fd& operator=(const Fd&) = delete;
 
@@ -100,7 +105,6 @@ private:
             }
         }
     }
-
 };
 
 } // namespace
@@ -113,14 +117,18 @@ bool detail::matches_binding(const BindingDirectory& store, std::string_view use
     }
     const Fd dir{open_store(store)};
     if (dir.value < 0) {
-        if (errno == ENOENT) return false;
+        if (errno == ENOENT) {
+            return false;
+        }
         io_error("Open UID binding directory");
     }
     verify(dir.value, store, S_IFDIR | 0700);
     const std::string name(user);
     const Fd file{::openat(dir.value, name.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)};
     if (file.value < 0) {
-        if (errno == ENOENT) return false;
+        if (errno == ENOENT) {
+            return false;
+        }
         io_error("Open UID binding");
     }
     const auto status = verify(file.value, store, S_IFREG | 0600);
@@ -132,10 +140,14 @@ bool detail::matches_binding(const BindingDirectory& store, std::string_view use
     while (done < uid.size()) {
         const auto count = ::read(file.value, data.data() + done, uid.size() - done);
         if (count < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                continue;
+            }
             io_error("Read UID binding");
         }
-        if (count == 0) return false;
+        if (count == 0) {
+            return false;
+        }
         done += static_cast<std::size_t>(count);
     }
     return std::equal(uid.begin(), uid.end(), data.begin());
@@ -148,15 +160,27 @@ void detail::enroll_binding(const BindingDirectory& store, std::string_view user
         throw std::invalid_argument("Invalid account name or UID length for enrollment.");
     }
     const Fd dir{open_store(store)};
-    if (dir.value < 0) io_error("Open UID binding directory");
+    if (dir.value < 0) {
+        io_error("Open UID binding directory");
+    }
     verify(dir.value, store, S_IFDIR | 0700);
     PendingBinding pending(dir.value);
-    if (::fchmod(pending.fd(), 0600) < 0) io_error("Set UID binding permissions");
+    if (::fchmod(pending.fd(), 0600) < 0) {
+        io_error("Set UID binding permissions");
+    }
     verify(pending.fd(), store, S_IFREG | 0600);
-    const auto count = ::write(pending.fd(), uid.data(), uid.size());
-    if (count < 0) io_error("Write UID binding");
-    if (static_cast<std::size_t>(count) != uid.size()) {
-        throw std::runtime_error("Incomplete UID binding write.");
+    while (!uid.empty()) {
+        const auto count = ::write(pending.fd(), uid.data(), uid.size());
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            io_error("Write UID binding");
+        }
+        if (count == 0) {
+            throw std::runtime_error("Incomplete UID binding write.");
+        }
+        uid = uid.subspan(static_cast<std::size_t>(count));
     }
     pending.publish(std::string(user));
 }

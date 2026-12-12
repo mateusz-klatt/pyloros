@@ -1,7 +1,7 @@
 # Pyloros
 
 Pyloros is a C++ project for NFC authentication on Linux. Its CLI,
-`pylorosctl`, checks an ACS ACR1252U contactless reader on Linux or Windows.
+`pylorosctl`, checks an ACS ACR1252U contactless reader on Linux, Windows or macOS.
 The experimental Linux-PAM module checks a card against the binding for a
 local account. The example PAM service requires both the enrolled card and
 the account password. A card UID can be copied.
@@ -24,6 +24,15 @@ workload and the Windows SDK. Run these commands in a developer shell:
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Debug
 ctest --test-dir build -C Debug --output-on-failure
+```
+
+On macOS, install the Xcode Command Line Tools and CMake. The build links
+against the PC/SC framework in the macOS SDK.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
 ```
 
 CTest exercises reader selection, response validation and command handling with

@@ -10,6 +10,8 @@
 #include <thread>
 #include <unistd.h>
 
+void test_binding_io(const pyloros::detail::BindingDirectory& store);
+
 namespace {
 
 namespace fs = std::filesystem;
@@ -55,8 +57,20 @@ void test_bindings()
     constexpr std::array<std::uint8_t, 4> second{0x00, 0xA5, 0x00, 0x00};
     constexpr auto account = "_test.user-1";
 
+    // Both production entry points reject traversal before opening /etc.
+    check(!pyloros::matches_binding("../root", first), "Traversal matched through production API");
+    expect_rejection([&] { pyloros::enroll_binding("../root", first); }, "Traversal enrolled through production API");
+    const auto missing = directory / "missing";
+    const BindingDirectory missing_store{missing.c_str(), store.owner, store.group};
+    check(!matches_binding(missing_store, account, first), "Missing binding directory matched");
+    expect_rejection([&] { enroll_binding(missing_store, account, first); }, "Missing directory created");
+
     check(!matches_binding(store, account, first), "Absent binding matched");
+    const auto abandoned = directory / (".enroll-" + std::to_string(::getpid()) + "-0");
+    std::ofstream(abandoned).put('x');
     enroll_binding(store, account, first);
+    check(fs::file_size(abandoned) == 1, "Enrollment replaced an abandoned temporary file");
+    fs::remove(abandoned);
     check(matches_binding(store, account, first), "Enrolled UID did not match");
     check(!matches_binding(store, account, second), "Mismatched UID accepted");
     check(!matches_binding(store, "another", first), "Binding shared between accounts");
@@ -119,6 +133,7 @@ void test_bindings()
     for (const auto& entry : fs::directory_iterator(directory)) {
         check(!entry.path().filename().string().starts_with(".enroll-"), "Pending binding left behind");
     }
+    test_binding_io(store);
 }
 
 } // namespace
