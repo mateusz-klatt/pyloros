@@ -32,7 +32,7 @@ std::optional<std::string> reader_argument(int argc, const char** argv)
 
 } // namespace
 
-extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int flags, int argc, const char** argv)
+extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int, int argc, const char** argv)
 {
     if (pamh == nullptr) {
         return PAM_AUTH_ERR;
@@ -51,9 +51,7 @@ extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int flags, int argc, cons
         failure_message = "Cannot verify the Pyloros account binding";
         return pyloros::matches_binding(user, uid) ? PAM_SUCCESS : PAM_AUTH_ERR;
     } catch (...) {
-        if ((flags & PAM_SILENT) == 0) {
-            pam_syslog(pamh, LOG_WARNING, "%s", failure_message);
-        }
+        pam_syslog(pamh, LOG_WARNING, "%s", failure_message);
         return PAM_AUTH_ERR;
     }
 }

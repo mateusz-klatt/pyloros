@@ -39,14 +39,16 @@ public:
     fs::path directory;
 };
 
-int reject_prompt(int, const pam_message**, pam_response**, void*)
+int reject_prompt(int, const pam_message**, pam_response**, void* context)
 {
+    *static_cast<bool*>(context) = true;
     return PAM_CONV_ERR;
 }
 
 int authenticate(const fs::path& directory, const char* user, int flags)
 {
-    const pam_conv conversation{reject_prompt, nullptr};
+    bool prompted = false;
+    const pam_conv conversation{reject_prompt, &prompted};
     pam_handle_t* handle = nullptr;
     const int start = pam_start_confdir("pyloros-test", user, &conversation, directory.c_str(), &handle);
     if (start != PAM_SUCCESS) {
@@ -58,6 +60,9 @@ int authenticate(const fs::path& directory, const char* user, int flags)
     }
     if (pam_end(handle, status) != PAM_SUCCESS) {
         throw std::runtime_error("pam_end failed");
+    }
+    if (user != nullptr && prompted) {
+        throw std::runtime_error("Unexpected PAM conversation for a known username");
     }
     return status;
 }
@@ -121,8 +126,8 @@ int main(int argc, char** argv)
         for (const char* scenario : {"no-reader", "no-card", "bad-status", "service-stopped"}) {
             check(directory, scenario, scenario, enrolled, required, PAM_AUTH_ERR, reader_failure);
         }
-        check(directory, "silent reader failure", "service-stopped", enrolled, required, PAM_AUTH_ERR,
-              {}, PAM_SILENT | PAM_DISALLOW_NULL_AUTHTOK);
+        check(directory, "reader failure in a silent service", "service-stopped", enrolled, required, PAM_AUTH_ERR,
+              reader_failure, PAM_SILENT | PAM_DISALLOW_NULL_AUTHTOK);
         check(directory, "binding failure", "binding-error", enrolled, required, PAM_AUTH_ERR, binding_failure);
         check(directory, "unexpected exception", "unexpected-exception", enrolled, required, PAM_AUTH_ERR,
               binding_failure);

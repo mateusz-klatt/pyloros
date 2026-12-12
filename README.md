@@ -113,6 +113,10 @@ auth required /usr/local/lib/pyloros/pam_pyloros.so [reader=ACS ACR1252 Dual Rea
 The two `required` entries in `pyloros-test` make authentication fail if
 either check fails. See the [Linux-PAM configuration manual](https://man7.org/linux/man-pages/man5/pam.conf.5.html).
 
+The module sends operational warnings to the system log for invalid options,
+failed card reads and binding store errors. These warnings are available to
+administrators even when a PAM service such as `sudo` requests silent operation.
+
 ## Roadmap
 
 Remote access to a shared reader and verification of hardware-generated
