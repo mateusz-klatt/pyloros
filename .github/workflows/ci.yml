@@ -19,15 +19,17 @@ jobs:
           - platform: linux
             os: ubuntu-24.04
             shell: bash
+            coverage_flags: --coverage
             gcov: gcov
           - platform: windows
             os: windows-2022
             shell: msys2 {0}
+            coverage_flags: --coverage
             gcov: gcov
           - platform: macos
             os: macos-15
             shell: bash
-            gcov: xcrun llvm-cov gcov
+            coverage_flags: -fprofile-instr-generate -fcoverage-mapping
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -53,21 +55,28 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-gcovr
 
-      - name: Install macOS dependencies
+      - name: Request CMake target metadata for LLVM coverage
         if: runner.os == 'macOS'
-        run: brew install gcovr
+        run: |
+          mkdir -p build/.cmake/api/v1/query build/profiles
+          touch build/.cmake/api/v1/query/codemodel-v2
 
       - name: Configure with coverage
+        env:
+          COVERAGE_FLAGS: ${{ matrix.coverage_flags }}
         run: >-
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
-          -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_CXX_FLAGS=--coverage
+          -DCMAKE_EXPORT_COMPILE_COMMANDS=ON "-DCMAKE_CXX_FLAGS=$COVERAGE_FLAGS"
 
       - name: Build and test
+        env:
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/build/profiles/%m-%p.profraw
         run: |
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure --no-tests=error
 
-      - name: Collect production line and branch coverage
+      - name: Collect GCC line and branch coverage
+        if: runner.os != 'macOS'
         env:
           GCOV_COMMAND: ${{ matrix.gcov }}
         run: >-
@@ -83,8 +92,13 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-      - name: Require 100% line coverage
+      - name: Require 100% line coverage (GCC)
+        if: runner.os != 'macOS'
         run: python3 .github/scripts/check_coverage.py
+
+      - name: Require 100% line coverage (AppleClang)
+        if: runner.os == 'macOS'
+        run: python3 .github/scripts/check_coverage.py --llvm
 
   sonar:
     name: sonar
@@ -131,7 +145,9 @@ jobs:
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         with:
           projectBaseDir: scan
-          args: -Dsonar.scm.revision=${{ env.REVISION }}
+          args: >-
+            -Dsonar.scm.revision=${{ env.REVISION }}
+            -Dsonar.cfamily.compile-commands=${{ github.workspace }}/scan/build/compile_commands.json
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 

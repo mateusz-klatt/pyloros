@@ -41,6 +41,12 @@ of the module through Linux-PAM (1.4 or newer) using a private service directory
 and simulated card responses. The suite runs as an ordinary user without a
 reader. Use `-DPYLOROS_BUILD_PAM=OFF` for a Linux build without PAM dependencies.
 
+Changes to the default branch go through pull requests. CI requires every
+executable line of production C++ to be exercised on each supported OS. Linux,
+Windows and macOS report coverage independently. A separate SonarQube Cloud
+check enforces the quality gate and rejects open bugs, vulnerabilities and
+high-severity findings.
+
 ## Try a reader
 
 For physical reads on Ubuntu, install `pcscd` and `libccid` and start the
