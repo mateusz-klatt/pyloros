@@ -88,9 +88,11 @@ int main(int argc, char** argv)
             throw std::runtime_error("Expected path to the PAM test module");
         }
         // The module must reject malformed C ABI inputs without throwing.
+        const char* null_argument[] = {nullptr};
         if (pam_sm_authenticate(nullptr, 0, 0, nullptr) != PAM_AUTH_ERR
             || pam_sm_setcred(nullptr, 0, 0, nullptr) != PAM_CRED_ERR
-            || pam_sm_setcred(nullptr, 0, 1, nullptr) != PAM_CRED_ERR) {
+            || pam_sm_setcred(nullptr, 0, 1, nullptr) != PAM_CRED_ERR
+            || pam_sm_setcred(nullptr, 0, 1, null_argument) != PAM_CRED_ERR) {
             throw std::runtime_error("Invalid PAM entry point arguments accepted");
         }
         PrivateConfiguration config;
@@ -102,7 +104,11 @@ int main(int argc, char** argv)
         constexpr auto enrolled = "enrolled-user";
         check(directory, "enrolled card", "present", enrolled, required, PAM_SUCCESS);
         check(directory, "different user", "present", "another-user", required, PAM_AUTH_ERR);
-        for (const char* scenario : {"wrong-uid", "no-reader", "no-card", "bad-status", "unexpected-exception"}) {
+        check(directory, "username prompt rejected", "present", nullptr, required, PAM_AUTH_ERR);
+        check(directory, "empty username", "present", "", required, PAM_AUTH_ERR);
+        check(directory, "PAM returned success without a username", "missing-user-on-success",
+              enrolled, required, PAM_AUTH_ERR);
+        for (const char* scenario : {"wrong-uid", "no-reader", "no-card", "bad-status", "service-stopped", "unexpected-exception"}) {
             check(directory, scenario, scenario, enrolled, required, PAM_AUTH_ERR);
         }
         check(directory, "ambiguous readers", "multiple-readers", enrolled, required, PAM_AUTH_ERR);
@@ -111,6 +117,7 @@ int main(int argc, char** argv)
         check(directory, "escaped slot bracket", "multiple-readers", enrolled,
               auth + " [reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC\\] 00 00]\n", PAM_SUCCESS);
         check(directory, "different reader", "present", enrolled, auth + " reader=missing\n", PAM_AUTH_ERR);
+        check(directory, "empty reader option", "present", enrolled, auth + " reader=\n", PAM_AUTH_ERR);
         check(directory, "unknown argument", "present", enrolled, auth + " invalid\n", PAM_AUTH_ERR);
         const std::string both_accepted = required + "auth required pam_permit.so\n";
         check(directory, "both factors accepted", "present", enrolled, both_accepted, PAM_SUCCESS);

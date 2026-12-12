@@ -46,6 +46,16 @@ int fail_with(int error)
     return -1;
 }
 
+template<typename Read>
+ssize_t simulate_read(size_t count, Read real_read)
+{
+    if (triggered(Fault::read_error)) return fail_with(EIO);
+    if (triggered(Fault::read_interrupt)) return fail_with(EINTR);
+    if (triggered(Fault::eof)) return 0;
+    if (triggered(Fault::short_read) && count > 1) count = 1;
+    return real_read(count);
+}
+
 void require(bool condition, const char* message)
 {
     if (!condition) throw std::runtime_error(message);
@@ -75,6 +85,9 @@ int __real_openat(int dir, const char* name, int flags, ...);
 int __real_fsync(int fd);
 int __real_fchmod(int fd, mode_t mode);
 ssize_t __real_read(int fd, void* buffer, size_t count);
+#ifdef __GLIBC__
+ssize_t __real___read_chk(int fd, void* buffer, size_t count, size_t capacity);
+#endif
 ssize_t __real_write(int fd, const void* buffer, size_t count);
 
 int __wrap_fstat(int fd, struct stat* status)
@@ -134,12 +147,16 @@ int __wrap_fchmod(int fd, mode_t mode)
 
 ssize_t __wrap_read(int fd, void* buffer, size_t count)
 {
-    if (triggered(Fault::read_error)) return fail_with(EIO);
-    if (triggered(Fault::read_interrupt)) return fail_with(EINTR);
-    if (triggered(Fault::eof)) return 0;
-    if (triggered(Fault::short_read)) count = 1;
-    return __real_read(fd, buffer, count);
+    return simulate_read(count, [&](size_t n) { return __real_read(fd, buffer, n); });
 }
+
+#ifdef __GLIBC__
+ssize_t __wrap___read_chk(int fd, void* buffer, size_t count, size_t capacity)
+{
+    if (count > capacity) return __real___read_chk(fd, buffer, count, capacity);
+    return simulate_read(count, [&](size_t n) { return __real___read_chk(fd, buffer, n, capacity); });
+}
+#endif
 
 ssize_t __wrap_write(int fd, const void* buffer, size_t count)
 {

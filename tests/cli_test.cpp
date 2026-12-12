@@ -21,6 +21,7 @@ unsigned int reads{};
 bool disconnected{};
 #ifdef __linux__
 unsigned int enrollments{};
+bool already_enrolled{};
 #endif
 
 struct Result {
@@ -46,6 +47,13 @@ void require(bool condition, const char* message)
     if (!condition) {
         throw std::runtime_error(message);
     }
+}
+
+void expect_usage_error(std::initializer_list<std::string_view> args)
+{
+    const auto result = run(args);
+    require(result.status == 2 && result.out.empty() && result.err.starts_with("Usage:")
+            && enumerations == 0 && reads == 0, "Invalid command must show usage before reader access");
 }
 
 } // namespace
@@ -77,6 +85,9 @@ void enroll_binding(std::string_view user, std::span<const std::uint8_t> uid)
     ++enrollments;
     require(user == "test-user" && uid.size() == response.size() - 2
             && std::equal(uid.begin(), uid.end(), response.begin()), "Enrollment arguments");
+    if (already_enrolled) {
+        throw std::runtime_error("Binding already exists");
+    }
 }
 #endif
 
@@ -85,8 +96,11 @@ void enroll_binding(std::string_view user, std::span<const std::uint8_t> uid)
 int main()
 {
     try {
-        require(run({}).status == 2 && enumerations == 0, "Empty arguments");
-        require(run({"uid", "--reader"}).status == 2 && enumerations == 0, "Missing reader argument");
+        expect_usage_error({});
+        expect_usage_error({"readers", "extra"});
+        expect_usage_error({"uid", "--reader"});
+        expect_usage_error({"uid", "--reader", ""});
+        expect_usage_error({"uid", "--unknown", picc});
         require(run({"readers"}).out == "No PC/SC readers found.\n", "Empty reader list");
         require(run({"uid"}).status == 1 && reads == 0, "No readers");
 
@@ -104,7 +118,13 @@ int main()
         const auto enrollment = run({"enroll", "test-user", "--reader", picc});
         require(enrollment.status == 0 && enrollment.out == "Card enrolled.\n"
                 && reads == 1 && enrollments == 1, "Single enrollment");
-        require(run({"enroll"}).status == 2 && reads == 0, "Missing enrollment user");
+        expect_usage_error({"enroll"});
+        expect_usage_error({"enroll", ""});
+        expect_usage_error({"enroll", "--reader", picc});
+        already_enrolled = true;
+        const auto conflict = run({"enroll", "test-user"});
+        require(conflict.status == 1 && conflict.out.empty() && conflict.err == "pylorosctl: Binding already exists\n"
+                && reads == 1 && enrollments == 1, "Conflicting enrollment must fail without retrying");
 #endif
 
         response.back() = 0x01;

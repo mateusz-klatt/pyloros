@@ -76,6 +76,14 @@ void test_bindings()
     check(!matches_binding(store, "another", first), "Binding shared between accounts");
     expect_rejection([&] { enroll_binding(store, account, second); }, "Enrollment replaced binding");
     check(matches_binding(store, account, first), "Original binding lost after second enrollment");
+    const std::string longest_name(32, 'u');
+    enroll_binding(store, longest_name, first);
+    check(matches_binding(store, longest_name, first), "32-byte account rejected");
+    const auto oversized = longest_name + 'x';
+    expect_rejection([&] { enroll_binding(store, oversized, first); }, "Oversized account enrolled");
+    check(!matches_binding(store, oversized, first), "Oversized account matched");
+    check(!matches_binding(store, std::string(account) + '\0' + "other", first),
+          "Account with embedded NUL aliased an enrolled account");
 
     for (const std::size_t length : {7U, 10U}) {
         std::array<std::uint8_t, 10> data{};
@@ -103,6 +111,8 @@ void test_bindings()
     BindingDirectory symlink_store{link.c_str(), store.owner, store.group};
     expect_rejection([&] { matches_binding(symlink_store, account, first); }, "Directory symlink followed");
 
+    const BindingDirectory wrong_group{store.path, store.owner, store.group ^ 1U};
+    expect_rejection([&] { matches_binding(wrong_group, account, first); }, "Wrong directory group accepted");
     fs::permissions(directory / account, fs::perms::group_read, fs::perm_options::add);
     expect_rejection([&] { matches_binding(store, account, first); }, "Group-readable file accepted");
     fs::permissions(directory, fs::perms::group_exec, fs::perm_options::add);

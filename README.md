@@ -41,11 +41,13 @@ of the module through Linux-PAM (1.4 or newer) using a private service directory
 and simulated card responses. The suite runs as an ordinary user without a
 reader. Use `-DPYLOROS_BUILD_PAM=OFF` for a Linux build without PAM dependencies.
 
-Changes to the default branch go through pull requests. CI requires every
-executable line of production C++ to be exercised on each supported OS. Linux,
-Windows and macOS report coverage independently. A separate SonarQube Cloud
-check enforces the quality gate and rejects open bugs, vulnerabilities and
-high-severity findings.
+Changes to the default branch go through pull requests. On Linux, Windows and
+macOS, CI requires tests to exercise every executable line and both outcomes of
+every source condition reported by LLVM for that platform. Linux and Windows
+also check line coverage with GCC. SonarQube Cloud receives the full Linux GCC
+report, whose branch counts include compiler-generated exception paths. CI
+requires the Sonar quality gate to pass, zero findings of any severity
+(including accepted and deferred issues), and zero security hotspots awaiting review.
 
 ## Try a reader
 
