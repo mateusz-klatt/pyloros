@@ -58,7 +58,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite-dev libpam0g-dev libpam-modules libssl-dev ninja-build gcovr clang llvm libclang-rt-dev
+          sudo apt-get install -y --no-install-recommends libpcsclite-dev libpam0g-dev libpam-modules libssl-dev ninja-build gcovr clang llvm libclang-rt-dev python3-cryptography
+
+      - name: Test the loopback HTTP prototype
+        if: runner.os == 'Linux'
+        run: /usr/bin/python3 -B examples/loopback/test_loopback.py
 
       - name: Install Windows dependencies
         if: runner.os == 'Windows'
