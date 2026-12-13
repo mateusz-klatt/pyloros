@@ -105,6 +105,9 @@ binding. Removing that account's binding file revokes the card. Supported
 account names are up to 32 ASCII letters, digits, underscores, dots or hyphens
 and must start with a letter, digit or underscore.
 
+Run the PAM test host with root access to the binding store. The enrolled
+account can be an ordinary user. See the [PAM binding-store access model](docs/pam-binding-access.md).
+
 With one ACR1252 contactless slot, leave reader selection on automatic.
 PC/SC can change the numeric suffixes when you reconnect the device.
 With multiple readers, pass the current full slot name from `pylorosctl readers` to
