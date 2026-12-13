@@ -1,0 +1,114 @@
+#pragma once
+
+#include "pyloros/piv.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+namespace pyloros::remote_reader {
+
+using Fingerprint = std::array<std::uint8_t, 32>;
+using Clock = std::function<std::chrono::steady_clock::time_point()>;
+using Signer = std::function<piv::Bytes(const piv::Challenge&)>;
+
+inline constexpr std::string_view challenge_path{"/v1/pyloros/challenge"};
+inline constexpr std::string_view content_type{"application/octet-stream"};
+inline constexpr std::size_t max_http_message_size = 4096;
+inline constexpr std::size_t max_pem_size = 16384;
+inline constexpr std::chrono::seconds default_challenge_lifetime{5};
+
+struct TlsCredentials {
+    std::string ca_pem;
+    std::string cert_pem;
+    std::string key_pem;
+};
+
+struct ExchangeResult {
+    bool verified = false;
+    int http_status = 0;
+    std::string authorized_client_host;
+};
+
+// Compute the SHA-256 leaf certificate fingerprint from a PEM-encoded X.509 certificate.
+Fingerprint certificate_sha256_pem(std::string_view cert_pem);
+
+// Format and strictly parse 64-character lowercase hexadecimal SHA-256 fingerprints.
+std::string fingerprint_hex(const Fingerprint& fingerprint);
+Fingerprint parse_fingerprint_hex(std::string_view hex);
+
+// Strict HTTP/1.1 framing for the /v1/pyloros/challenge exchange.
+piv::Bytes format_challenge_request(std::string_view host_header, const piv::Challenge& challenge);
+piv::Challenge parse_challenge_request(std::span<const std::uint8_t> raw, std::string_view expected_host);
+piv::Bytes format_challenge_response(std::span<const std::uint8_t> der_signature);
+piv::Bytes format_error_response(int status_code, std::string_view reason);
+piv::Bytes parse_challenge_response(std::span<const std::uint8_t> raw);
+
+// Thread-safe allowlist of enrolled client leaf certificate SHA-256 fingerprints.
+class ClientAllowlist {
+public:
+    void enroll(const Fingerprint& fingerprint, std::string host_name);
+    bool revoke(const Fingerprint& fingerprint);
+    bool rotate(const Fingerprint& old_fingerprint, const Fingerprint& new_fingerprint, std::string host_name);
+    std::optional<std::string> lookup(const Fingerprint& fingerprint) const;
+
+private:
+    mutable std::mutex mutex_;
+    std::unordered_map<std::string, std::string> entries_;
+};
+
+// Single-use, atomically consumed client verification attempt bound to server, account, key and deadline.
+class PendingAttempt {
+public:
+    PendingAttempt(std::string expected_server_dns,
+                   std::string target_account,
+                   const piv::P256PublicKey& enrolled_public_key,
+                   const piv::Challenge& challenge,
+                   std::chrono::steady_clock::duration lifetime = default_challenge_lifetime);
+
+    PendingAttempt(std::string expected_server_dns,
+                   std::string target_account,
+                   const piv::P256PublicKey& enrolled_public_key,
+                   const piv::Challenge& challenge,
+                   std::chrono::steady_clock::duration lifetime,
+                   Clock clock);
+
+    const std::string& expected_server_dns() const noexcept;
+    const std::string& target_account() const noexcept;
+    const piv::Challenge& challenge() const noexcept;
+    std::chrono::steady_clock::time_point deadline() const noexcept;
+
+    void abort() noexcept;
+    bool verify(std::span<const std::uint8_t> der_signature, std::string_view verified_server_dns);
+
+private:
+    std::string expected_server_dns_;
+    std::string target_account_;
+    piv::P256PublicKey enrolled_public_key_;
+    piv::Challenge challenge_;
+    Clock clock_;
+    std::chrono::steady_clock::time_point deadline_;
+    bool consumed_ = false;
+    std::mutex mutex_;
+};
+
+// Execute a full in-memory TLS 1.3 mutual-authentication challenge exchange over an
+// OpenSSL BIO pair, enforcing RFC 9525 DNS SAN verification, clientAuth/serverAuth EKU,
+// leaf certificate fingerprint allowlist authorization, strict HTTP/1.1 framing, and
+// single-use P-256 signature verification via PendingAttempt.
+ExchangeResult exchange_over_mtls_pair(const TlsCredentials& client_credentials,
+                                       const TlsCredentials& server_credentials,
+                                       std::string_view server_dns_name,
+                                       std::string_view host_header,
+                                       const ClientAllowlist& allowlist,
+                                       const Signer& signer,
+                                       PendingAttempt& attempt);
+
+} // namespace pyloros::remote_reader

@@ -1,0 +1,591 @@
+#include "pyloros/remote_reader.hpp"
+
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <memory>
+#include <stdexcept>
+#include <utility>
+
+namespace pyloros::remote_reader {
+namespace {
+
+using View = std::span<const std::uint8_t>;
+
+constexpr std::size_t max_p256_der_signature_size = 72;
+constexpr std::size_t bio_pair_buffer_size = 16384;
+constexpr std::size_t fingerprint_hex_size = 64;
+
+template<typename T, auto Free>
+using OpenSslPtr = std::unique_ptr<T, decltype(Free)>;
+
+void require(bool condition, const char* message)
+{
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+char ascii_lower(char ch) noexcept
+{
+    if (ch >= 'A' && ch <= 'Z') {
+        return static_cast<char>(ch + ('a' - 'A'));
+    }
+    return ch;
+}
+
+std::string to_lower_ascii(std::string_view input)
+{
+    std::string out(input);
+    for (char& ch : out) {
+        ch = ascii_lower(ch);
+    }
+    return out;
+}
+
+std::string_view trim_ows(std::string_view value) noexcept
+{
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
+        value.remove_suffix(1);
+    }
+    return value;
+}
+
+bool is_clean_header_token(std::string_view value) noexcept
+{
+    if (value.empty()) {
+        return false;
+    }
+    for (unsigned char ch : value) {
+        if (ch <= 0x20 || ch >= 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_clean_reason_phrase(std::string_view value) noexcept
+{
+    if (value.empty()) {
+        return false;
+    }
+    for (unsigned char ch : value) {
+        if (ch < 0x20 || ch >= 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::uint8_t parse_hex_nibble(char ch)
+{
+    if (ch >= '0' && ch <= '9') {
+        return static_cast<std::uint8_t>(ch - '0');
+    }
+    const char lower = ascii_lower(ch);
+    require(lower >= 'a', "Invalid hexadecimal fingerprint character");
+    require(lower <= 'f', "Invalid hexadecimal fingerprint character");
+    return static_cast<std::uint8_t>(10 + (lower - 'a'));
+}
+
+std::size_t parse_decimal_size(std::string_view text)
+{
+    require(!text.empty(), "Empty Content-Length header");
+    std::size_t value = 0;
+    const auto* begin = text.data();
+    const auto* end = begin + text.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, value);
+    require(ec == std::errc{}, "Invalid Content-Length header");
+    require(ptr == end, "Trailing characters in Content-Length header");
+    return value;
+}
+
+std::string bytes_to_ascii(View raw)
+{
+    std::string out(raw.size(), '\0');
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        out[i] = static_cast<char>(raw[i]);
+    }
+    return out;
+}
+
+piv::Bytes ascii_to_bytes(std::string_view text, View suffix = {})
+{
+    piv::Bytes out(text.size() + suffix.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        out[i] = static_cast<std::uint8_t>(text[i]);
+    }
+    for (std::size_t i = 0; i < suffix.size(); ++i) {
+        out[text.size() + i] = suffix[i];
+    }
+    return out;
+}
+
+struct ParsedHttp {
+    std::string start_line;
+    std::unordered_map<std::string, std::string> headers;
+    View body;
+};
+
+ParsedHttp split_http_message(View raw)
+{
+    require(!raw.empty(), "Empty HTTP message");
+    require(raw.size() <= max_http_message_size, "Oversized HTTP message");
+    const std::string text = bytes_to_ascii(raw);
+    const std::string_view view(text);
+    const auto header_end = view.find("\r\n\r\n");
+    require(header_end != std::string_view::npos, "Unterminated HTTP headers");
+
+    const auto head = view.substr(0, header_end);
+    const auto first_crlf = head.find("\r\n");
+    require(first_crlf != std::string_view::npos, "Missing HTTP headers");
+
+    ParsedHttp parsed;
+    parsed.start_line = std::string(head.substr(0, first_crlf));
+    parsed.body = raw.subspan(header_end + 4);
+
+    std::size_t pos = first_crlf + 2;
+    for (;;) {
+        const auto next = head.find("\r\n", pos);
+        const auto line = next == std::string_view::npos ? head.substr(pos) : head.substr(pos, next - pos);
+        const auto colon = line.find(':');
+        require(colon != std::string_view::npos, "Malformed HTTP header line");
+        require(colon > 0, "Empty HTTP header name");
+        const auto name = to_lower_ascii(line.substr(0, colon));
+        const auto value = std::string(trim_ows(line.substr(colon + 1)));
+        require(parsed.headers.emplace(name, value).second, "Duplicate HTTP header");
+        if (next == std::string_view::npos) {
+            break;
+        }
+        pos = next + 2;
+    }
+    return parsed;
+}
+
+std::string_view require_header(const ParsedHttp& http, std::string_view name)
+{
+    const auto it = http.headers.find(std::string(name));
+    require(it != http.headers.end(), "Missing required HTTP header");
+    return it->second;
+}
+
+OpenSslPtr<X509, X509_free> read_cert_pem(std::string_view pem)
+{
+    require(!pem.empty(), "X.509 certificate PEM is empty");
+    require(pem.size() <= max_pem_size, "X.509 certificate PEM is too large");
+    OpenSslPtr<BIO, BIO_free> bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())), BIO_free);
+    require(bio != nullptr, "Could not allocate certificate PEM reader");
+    OpenSslPtr<X509, X509_free> cert(PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr), X509_free);
+    require(cert != nullptr, "Could not parse X.509 certificate PEM");
+    return cert;
+}
+
+OpenSslPtr<EVP_PKEY, EVP_PKEY_free> read_private_key_pem(std::string_view pem)
+{
+    require(!pem.empty(), "Private key PEM is empty");
+    require(pem.size() <= max_pem_size, "Private key PEM is too large");
+    OpenSslPtr<BIO, BIO_free> bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())), BIO_free);
+    require(bio != nullptr, "Could not allocate private key PEM reader");
+    OpenSslPtr<EVP_PKEY, EVP_PKEY_free> key(
+        PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
+    require(key != nullptr, "Could not parse private key PEM");
+    return key;
+}
+
+Fingerprint certificate_sha256(const X509* cert)
+{
+    Fingerprint digest{};
+    unsigned int length = 0;
+    require(X509_digest(cert, EVP_sha256(), digest.data(), &length) == 1, "Could not hash peer certificate");
+    require(length == digest.size(), "Unexpected peer certificate digest length");
+    return digest;
+}
+
+OpenSslPtr<SSL_CTX, SSL_CTX_free> create_mtls_context(const TlsCredentials& creds, bool is_server)
+{
+    const SSL_METHOD* method = is_server ? TLS_server_method() : TLS_client_method();
+    OpenSslPtr<SSL_CTX, SSL_CTX_free> ctx(SSL_CTX_new(method), SSL_CTX_free);
+    require(ctx != nullptr, "Could not allocate OpenSSL TLS context");
+
+    require(SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION) == 1, "Could not set TLS 1.3 minimum");
+    require(SSL_CTX_set_max_proto_version(ctx.get(), TLS1_3_VERSION) == 1, "Could not set TLS 1.3 maximum");
+    SSL_CTX_set_options(ctx.get(), SSL_OP_NO_TICKET);
+    require(SSL_CTX_set_num_tickets(ctx.get(), 0) == 1, "Could not disable TLS 1.3 session tickets");
+    SSL_CTX_set_session_cache_mode(ctx.get(), SSL_SESS_CACHE_OFF);
+    require(SSL_CTX_set_max_early_data(ctx.get(), 0) == 1, "Could not disable TLS 1.3 early data");
+
+    const int verify_mode = is_server ? (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT) : SSL_VERIFY_PEER;
+    SSL_CTX_set_verify(ctx.get(), verify_mode, nullptr);
+    const int purpose = is_server ? X509_PURPOSE_SSL_CLIENT : X509_PURPOSE_SSL_SERVER;
+    require(SSL_CTX_set_purpose(ctx.get(), purpose) == 1, "Could not set X.509 verification purpose");
+
+    const auto ca_cert = read_cert_pem(creds.ca_pem);
+    OpenSslPtr<X509_STORE, X509_STORE_free> store(X509_STORE_new(), X509_STORE_free);
+    require(store != nullptr, "Could not allocate private X.509 trust store");
+    require(X509_STORE_add_cert(store.get(), ca_cert.get()) == 1, "Could not add private trust anchor");
+    SSL_CTX_set_cert_store(ctx.get(), store.release());
+
+    const auto host_cert = read_cert_pem(creds.cert_pem);
+    const auto host_key = read_private_key_pem(creds.key_pem);
+    require(SSL_CTX_use_certificate(ctx.get(), host_cert.get()) == 1, "Could not load host certificate");
+    require(SSL_CTX_use_PrivateKey(ctx.get(), host_key.get()) == 1, "Could not load host private key");
+    require(SSL_CTX_check_private_key(ctx.get()) == 1, "Host certificate and private key mismatch");
+    return ctx;
+}
+
+bool handshake_step(SSL* ssl, bool is_server)
+{
+    const int rc = is_server ? SSL_accept(ssl) : SSL_connect(ssl);
+    if (rc == 1) {
+        return true;
+    }
+    require(SSL_get_error(ssl, rc) == SSL_ERROR_WANT_READ,
+            is_server ? "mTLS server handshake failed" : "mTLS client handshake failed");
+    return false;
+}
+
+void pump_handshake(SSL* client_ssl, SSL* server_ssl)
+{
+    int done_sides = 0;
+    while (done_sides < 2) {
+        done_sides = static_cast<int>(handshake_step(client_ssl, false))
+                   + static_cast<int>(handshake_step(server_ssl, true));
+    }
+    require(SSL_version(client_ssl) == TLS1_3_VERSION, "Client did not negotiate TLS 1.3");
+    require(SSL_version(server_ssl) == TLS1_3_VERSION, "Server did not negotiate TLS 1.3");
+}
+
+piv::Bytes transfer_tls_message(SSL* writer, View outbound, SSL* reader, bool close_after_write)
+{
+    require(outbound.size() <= max_http_message_size, "Oversized outbound HTTP payload over mTLS");
+    std::size_t written = 0;
+    while (written < outbound.size()) {
+        const int rc = SSL_write(writer, outbound.data() + written,
+                                 static_cast<int>(outbound.size() - written));
+        require(rc > 0, "mTLS write failed");
+        written += static_cast<std::size_t>(rc);
+    }
+    if (close_after_write) {
+        require(SSL_shutdown(writer) >= 0, "mTLS shutdown failed");
+    }
+    std::array<std::uint8_t, max_http_message_size> buffer{};
+    std::size_t received = 0;
+    std::array<std::uint8_t, 1024> chunk{};
+    for (;;) {
+        const int rd = SSL_read(reader, chunk.data(), static_cast<int>(chunk.size()));
+        if (rd <= 0) {
+            const int err = SSL_get_error(reader, rd);
+            require(err == (close_after_write ? SSL_ERROR_ZERO_RETURN : SSL_ERROR_WANT_READ),
+                    "mTLS read failed");
+            return {buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(received)};
+        }
+        require(received + static_cast<std::size_t>(rd) <= buffer.size(),
+                "Oversized HTTP payload over mTLS");
+        std::copy_n(chunk.begin(), rd, buffer.begin() + static_cast<std::ptrdiff_t>(received));
+        received += static_cast<std::size_t>(rd);
+    }
+}
+
+int parse_http_status_code(std::string_view status_line)
+{
+    require(status_line.starts_with("HTTP/1.1 "), "Unexpected HTTP response version");
+    const auto rest = status_line.substr(9);
+    require(rest.size() >= 3, "Truncated HTTP status code");
+    int code = 0;
+    const auto [ptr, ec] = std::from_chars(rest.data(), rest.data() + 3, code);
+    require(ec == std::errc{}, "Invalid HTTP status code");
+    require(ptr == rest.data() + 3, "Incomplete HTTP status code");
+    return code;
+}
+
+} // namespace
+
+Fingerprint certificate_sha256_pem(std::string_view cert_pem)
+{
+    const auto cert = read_cert_pem(cert_pem);
+    return certificate_sha256(cert.get());
+}
+
+std::string fingerprint_hex(const Fingerprint& fingerprint)
+{
+    constexpr std::string_view digits{"0123456789abcdef"};
+    std::array<char, fingerprint_hex_size> buffer{};
+    for (std::size_t i = 0; i < fingerprint.size(); ++i) {
+        buffer[2 * i] = digits[(fingerprint[i] >> 4) & 0x0f];
+        buffer[2 * i + 1] = digits[fingerprint[i] & 0x0f];
+    }
+    return {buffer.data(), buffer.size()};
+}
+
+Fingerprint parse_fingerprint_hex(std::string_view hex)
+{
+    require(hex.size() == fingerprint_hex_size, "Fingerprint hex must be 64 characters");
+    Fingerprint out{};
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        const auto high = parse_hex_nibble(hex[2 * i]);
+        const auto low = parse_hex_nibble(hex[2 * i + 1]);
+        out[i] = static_cast<std::uint8_t>((high << 4) | low);
+    }
+    return out;
+}
+
+piv::Bytes format_challenge_request(std::string_view host_header, const piv::Challenge& challenge)
+{
+    require(is_clean_header_token(host_header), "Invalid Host header");
+    std::string header = "POST ";
+    header += challenge_path;
+    header += " HTTP/1.1\r\nHost: ";
+    header += host_header;
+    header += "\r\nContent-Type: ";
+    header += content_type;
+    header += "\r\nContent-Length: 32\r\nConnection: close\r\n\r\n";
+
+    return ascii_to_bytes(header, challenge);
+}
+
+piv::Challenge parse_challenge_request(View raw, std::string_view expected_host)
+{
+    const auto http = split_http_message(raw);
+    require(http.start_line == "POST /v1/pyloros/challenge HTTP/1.1", "Unexpected HTTP request line");
+    require(require_header(http, "host") == expected_host, "Mismatched Host header");
+    require(require_header(http, "content-type") == content_type, "Unsupported Content-Type header");
+    require(!http.headers.contains("transfer-encoding"), "Transfer-Encoding is not permitted");
+    require(parse_decimal_size(require_header(http, "content-length")) == sizeof(piv::Challenge),
+            "Unexpected Content-Length for challenge request");
+    require(http.body.size() == sizeof(piv::Challenge), "Challenge body size mismatch");
+
+    piv::Challenge challenge{};
+    std::ranges::copy(http.body, challenge.begin());
+    return challenge;
+}
+
+piv::Bytes format_challenge_response(View der_signature)
+{
+    require(!der_signature.empty(), "Empty signature for HTTP response");
+    require(der_signature.size() <= max_p256_der_signature_size, "Oversized signature for HTTP response");
+    std::string header = "HTTP/1.1 200 OK\r\nContent-Type: ";
+    header += content_type;
+    header += "\r\nContent-Length: ";
+    header += std::to_string(der_signature.size());
+    header += "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+
+    return ascii_to_bytes(header, der_signature);
+}
+
+piv::Bytes format_error_response(int status_code, std::string_view reason)
+{
+    require(status_code >= 400, "HTTP error status code must be >= 400");
+    require(status_code <= 599, "HTTP error status code must be <= 599");
+    require(is_clean_reason_phrase(reason), "Invalid HTTP error reason phrase");
+    std::string response = "HTTP/1.1 ";
+    response += std::to_string(status_code);
+    response += ' ';
+    response += reason;
+    response += "\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+
+    return ascii_to_bytes(response);
+}
+
+piv::Bytes parse_challenge_response(View raw)
+{
+    const auto http = split_http_message(raw);
+    require(parse_http_status_code(http.start_line) == 200, "Remote reader returned non-200 status");
+    require(require_header(http, "content-type") == content_type, "Unexpected response Content-Type");
+    require(!http.headers.contains("transfer-encoding"), "Response Transfer-Encoding is not permitted");
+    const auto declared_length = parse_decimal_size(require_header(http, "content-length"));
+    require(declared_length > 0, "Empty response signature length");
+    require(declared_length <= max_p256_der_signature_size, "Oversized response signature length");
+    require(http.body.size() == declared_length, "Response body length mismatch");
+    return {http.body.begin(), http.body.end()};
+}
+
+void ClientAllowlist::enroll(const Fingerprint& fingerprint, std::string host_name)
+{
+    require(!host_name.empty(), "Client host name must not be empty");
+    std::scoped_lock lock(mutex_);
+    entries_[fingerprint_hex(fingerprint)] = std::move(host_name);
+}
+
+bool ClientAllowlist::revoke(const Fingerprint& fingerprint)
+{
+    std::scoped_lock lock(mutex_);
+    return entries_.erase(fingerprint_hex(fingerprint)) > 0;
+}
+
+bool ClientAllowlist::rotate(const Fingerprint& old_fingerprint,
+                             const Fingerprint& new_fingerprint,
+                             std::string host_name)
+{
+    require(!host_name.empty(), "Client host name must not be empty");
+    std::scoped_lock lock(mutex_);
+    const bool removed = entries_.erase(fingerprint_hex(old_fingerprint)) > 0;
+    entries_[fingerprint_hex(new_fingerprint)] = std::move(host_name);
+    return removed;
+}
+
+std::optional<std::string> ClientAllowlist::lookup(const Fingerprint& fingerprint) const
+{
+    std::scoped_lock lock(mutex_);
+    if (const auto it = entries_.find(fingerprint_hex(fingerprint)); it != entries_.end()) {
+        return it->second;
+    }
+    return std::nullopt;
+}
+
+PendingAttempt::PendingAttempt(std::string expected_server_dns,
+                               std::string target_account,
+                               const piv::P256PublicKey& enrolled_public_key,
+                               const piv::Challenge& challenge,
+                               std::chrono::steady_clock::duration lifetime)
+    : PendingAttempt(std::move(expected_server_dns),
+                     std::move(target_account),
+                     enrolled_public_key,
+                     challenge,
+                     lifetime,
+                     [] { return std::chrono::steady_clock::now(); })
+{
+}
+
+PendingAttempt::PendingAttempt(std::string expected_server_dns,
+                               std::string target_account,
+                               const piv::P256PublicKey& enrolled_public_key,
+                               const piv::Challenge& challenge,
+                               std::chrono::steady_clock::duration lifetime,
+                               Clock clock)
+    : expected_server_dns_(std::move(expected_server_dns)),
+      target_account_(std::move(target_account)),
+      enrolled_public_key_(enrolled_public_key),
+      challenge_(challenge),
+      clock_(std::move(clock))
+{
+    require(is_clean_header_token(expected_server_dns_), "Invalid expected server DNS name");
+    require(!target_account_.empty(), "Target account must not be empty");
+    require(static_cast<bool>(clock_), "Clock must be provided");
+    require(lifetime > std::chrono::steady_clock::duration::zero(), "Attempt lifetime must be positive");
+    static_cast<void>(piv::read_public_key_bytes(enrolled_public_key_));
+    deadline_ = clock_() + lifetime;
+}
+
+const std::string& PendingAttempt::expected_server_dns() const noexcept
+{
+    return expected_server_dns_;
+}
+
+const std::string& PendingAttempt::target_account() const noexcept
+{
+    return target_account_;
+}
+
+const piv::Challenge& PendingAttempt::challenge() const noexcept
+{
+    return challenge_;
+}
+
+std::chrono::steady_clock::time_point PendingAttempt::deadline() const noexcept
+{
+    return deadline_;
+}
+
+void PendingAttempt::abort() noexcept
+{
+    std::scoped_lock lock(mutex_);
+    consumed_ = true;
+}
+
+bool PendingAttempt::verify(View der_signature, std::string_view verified_server_dns)
+{
+    std::scoped_lock lock(mutex_);
+    if (consumed_) {
+        return false;
+    }
+    consumed_ = true;
+    if (verified_server_dns != expected_server_dns_) {
+        return false;
+    }
+    if (clock_() >= deadline_) {
+        return false;
+    }
+    try {
+        piv::verify_signature(enrolled_public_key_, challenge_, der_signature);
+    } catch (const std::runtime_error&) {
+        return false;
+    }
+    return clock_() < deadline_;
+}
+
+ExchangeResult exchange_over_mtls_pair(const TlsCredentials& client_credentials,
+                                       const TlsCredentials& server_credentials,
+                                       std::string_view server_dns_name,
+                                       std::string_view host_header,
+                                       const ClientAllowlist& allowlist,
+                                       const Signer& signer,
+                                       PendingAttempt& attempt)
+{
+    require(is_clean_header_token(server_dns_name), "Invalid server DNS name");
+    require(static_cast<bool>(signer), "Signer callback must be provided");
+
+    const auto client_ctx = create_mtls_context(client_credentials, false);
+    const auto server_ctx = create_mtls_context(server_credentials, true);
+
+    OpenSslPtr<SSL, SSL_free> client_ssl(SSL_new(client_ctx.get()), SSL_free);
+    OpenSslPtr<SSL, SSL_free> server_ssl(SSL_new(server_ctx.get()), SSL_free);
+    require(client_ssl != nullptr, "Could not allocate OpenSSL client SSL session");
+    require(server_ssl != nullptr, "Could not allocate OpenSSL server SSL session");
+
+    const std::string sni(server_dns_name);
+    require(SSL_set_tlsext_host_name(client_ssl.get(), sni.c_str()) == 1, "Could not set TLS SNI");
+    SSL_set_hostflags(client_ssl.get(), X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    require(SSL_set1_host(client_ssl.get(), sni.c_str()) == 1, "Could not configure DNS SAN hostname check");
+
+    BIO* client_bio = nullptr;
+    BIO* server_bio = nullptr;
+    require(BIO_new_bio_pair(&client_bio, bio_pair_buffer_size, &server_bio, bio_pair_buffer_size) == 1,
+            "Could not allocate OpenSSL BIO pair");
+    SSL_set_bio(client_ssl.get(), client_bio, client_bio);
+    SSL_set_bio(server_ssl.get(), server_bio, server_bio);
+
+    pump_handshake(client_ssl.get(), server_ssl.get());
+
+    const auto request_bytes = format_challenge_request(host_header, attempt.challenge());
+    const auto server_request = transfer_tls_message(client_ssl.get(), request_bytes, server_ssl.get(), false);
+
+    OpenSslPtr<X509, X509_free> peer_cert(SSL_get1_peer_certificate(server_ssl.get()), X509_free);
+    require(peer_cert != nullptr, "Missing authenticated client certificate");
+    const auto client_fp = certificate_sha256(peer_cert.get());
+    ExchangeResult result;
+    piv::Bytes server_response;
+    if (const auto authorized_host = allowlist.lookup(client_fp); !authorized_host.has_value()) {
+        result.http_status = 403;
+        server_response = format_error_response(403, "Forbidden");
+    } else {
+        result.authorized_client_host = *authorized_host;
+        const auto challenge = parse_challenge_request(server_request, host_header);
+        const auto signature = signer(challenge);
+        result.http_status = 200;
+        server_response = format_challenge_response(signature);
+    }
+
+    const auto client_response = transfer_tls_message(server_ssl.get(), server_response, client_ssl.get(), true);
+
+    if (result.http_status != 200) {
+        attempt.abort();
+        result.verified = false;
+        return result;
+    }
+
+    const auto signature = parse_challenge_response(client_response);
+    result.verified = attempt.verify(signature, server_dns_name);
+    return result;
+}
+
+} // namespace pyloros::remote_reader
