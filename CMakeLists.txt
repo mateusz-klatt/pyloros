@@ -12,6 +12,9 @@ endif()
 add_library(pyloros_diagnostics STATIC src/diagnostics.cpp)
 target_include_directories(pyloros_diagnostics PUBLIC include)
 
+add_library(pyloros_presentation STATIC src/presentation.cpp)
+target_include_directories(pyloros_presentation PUBLIC include)
+
 find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 add_library(pyloros_emv STATIC src/emv_key.cpp src/emv_card.cpp src/emv_legacy_digest.cpp)
 target_include_directories(pyloros_emv PUBLIC include)
@@ -63,6 +66,10 @@ if(BUILD_TESTING)
     add_executable(diagnostics_test tests/diagnostics_test.cpp)
     target_link_libraries(diagnostics_test PRIVATE pyloros_diagnostics)
     add_test(NAME diagnostics COMMAND diagnostics_test)
+
+    add_executable(presentation_test tests/presentation_test.cpp)
+    target_link_libraries(presentation_test PRIVATE pyloros_presentation)
+    add_test(NAME card_presentation COMMAND presentation_test)
 
     add_executable(emv_test tests/emv_test.cpp)
     target_link_libraries(emv_test PRIVATE pyloros_emv OpenSSL::Crypto)

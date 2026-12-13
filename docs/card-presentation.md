@@ -71,9 +71,14 @@ These cases cover the dedicated-token hardware pilot in
 
 ## Run the evaluation
 
-The simulated coordinator uses Python's standard library and runs without a
-physical reader, card, or PAM configuration change. It exercises all fourteen
-acceptance scenarios above, plus admission and deadline-boundary checks.
+The C++20 coordinator library (`pyloros_presentation` in
+`include/pyloros/presentation.hpp` and `src/presentation.cpp`) implements all
+fourteen acceptance scenarios above plus admission, deadline-boundary and
+quarantine checks under CTest (`card_presentation`) on Linux, Windows and
+macOS.
+
+The standalone Python simulator also runs without a physical reader, card, or
+PAM configuration change and exercises the same scenarios:
 
 ```sh
 python3 -B examples/card-presentation/card_presentation.py
