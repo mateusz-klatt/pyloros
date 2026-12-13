@@ -41,7 +41,8 @@ extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int, int argc, const char
     try {
         const auto requested = reader_argument(argc, argv);
         const char* user = nullptr;
-        if (pam_get_user(pamh, &user, nullptr) != PAM_SUCCESS || user == nullptr || *user == '\0') {
+        if (pam_get_user(pamh, &user, nullptr) != PAM_SUCCESS || user == nullptr
+            || !pyloros::detail::valid_account_name(user)) {
             return PAM_AUTH_ERR;
         }
         failure_message = "Cannot read a card using the configured PC/SC readers";
