@@ -6,7 +6,9 @@
 #ifdef __linux__
 #include "bindings.hpp"
 #include "pyloros/piv.hpp"
+#include "pyloros/token.hpp"
 #include <memory>
+#include <openssl/bn.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #endif
@@ -38,6 +40,9 @@ unsigned int emv_sessions{};
 #ifdef __linux__
 unsigned int enrollments{};
 unsigned int piv_enrollments{};
+unsigned int key_enrollments{};
+bool last_key_add_flag{};
+pyloros::token::EnrolledKey expected_enrolled_key{};
 unsigned int piv_sessions{};
 unsigned int enrollment_sessions{};
 unsigned int picc_data_reads{};
@@ -57,7 +62,7 @@ Result run(std::initializer_list<std::string_view> args)
 {
     enumerations = reads = emv_sessions = 0;
 #ifdef __linux__
-    enrollments = piv_enrollments = piv_sessions = enrollment_sessions = picc_data_reads = 0;
+    enrollments = piv_enrollments = key_enrollments = piv_sessions = enrollment_sessions = picc_data_reads = 0;
 #endif
     std::ostringstream out;
     std::ostringstream err;
@@ -122,6 +127,9 @@ void test_emv()
 #ifdef __linux__
             && help.out.find("       pylorosctl enroll <user> [--reader <exact PC/SC name>]\n") != std::string::npos
             && help.out.find("       pylorosctl enroll-piv <user> <public-key.pem> [--reader <exact PC/SC name>]\n")
+                != std::string::npos
+            && help.out.find("       pylorosctl enroll-key <user> <piv-p256|emv-mastercard-cda|emv-visa-fdda> "
+                             "<public-key.pem> [--add] [--offline | --reader <exact PC/SC name>]\n")
                 != std::string::npos
 #endif
             && help.out.ends_with(pyloros::emv_usage) && enumerations == 0,
@@ -366,6 +374,113 @@ void test_piv_enrollment()
             && conflict.err == "pylorosctl: Binding already exists\n"
             && piv_sessions == 1 && piv_enrollments == 1,
             "Conflicting PIV enrollment must fail without retrying");
+
+    // Multi-token enroll-key tests (PIV P-256, Mastercard CDA, Visa fDDA, live + offline + --add).
+    already_enrolled = false;
+    PkeyPtr rsa_key(EVP_RSA_gen(1024), &EVP_PKEY_free);
+    require(rsa_key != nullptr, "Failed to generate test RSA key");
+    const auto rsa_pem = to_pem(rsa_key.get());
+    const auto rsa_pub = pyloros::emv::read_public_key(rsa_pem);
+    files.write("emv.pem", rsa_pem);
+    const auto rsa_path = (files.directory / "emv.pem").string();
+
+    auto sign_emv_dynamic = [&](std::uint8_t format, const std::vector<std::uint8_t>& dyn,
+                                const std::vector<std::uint8_t>& ctx_tail) {
+        const std::size_t mod_len = rsa_pub.modulus.size();
+        const std::size_t pad_body = mod_len - 21;
+        std::vector<std::uint8_t> block(mod_len, 0xbb);
+        block[0] = 0x6a;
+        block[1] = format;
+        block[2] = 0x01;
+        block[3] = static_cast<std::uint8_t>(dyn.size());
+        std::ranges::copy(dyn, block.begin() + 4);
+        std::vector<std::uint8_t> to_hash(block.begin() + 1, block.begin() + static_cast<std::ptrdiff_t>(pad_body));
+        to_hash.insert(to_hash.end(), ctx_tail.begin(), ctx_tail.end());
+        std::array<std::uint8_t, 20> sha1{};
+        require(EVP_Q_digest(nullptr, "SHA1", nullptr, to_hash.data(), to_hash.size(), sha1.data(), nullptr) == 1,
+                "SHA-1 failed");
+        std::ranges::copy(sha1, block.begin() + static_cast<std::ptrdiff_t>(pad_body));
+        block.back() = 0xbc;
+        BIGNUM* raw_n = nullptr;
+        BIGNUM* raw_d = nullptr;
+        require(EVP_PKEY_get_bn_param(rsa_key.get(), "n", &raw_n) == 1
+                && EVP_PKEY_get_bn_param(rsa_key.get(), "d", &raw_d) == 1,
+                "Missing RSA components");
+        std::unique_ptr<BIGNUM, decltype(&BN_free)> n(raw_n, &BN_free);
+        std::unique_ptr<BIGNUM, decltype(&BN_free)> d(raw_d, &BN_free);
+        std::unique_ptr<BIGNUM, decltype(&BN_free)> m(
+            BN_bin2bn(block.data(), static_cast<int>(block.size()), nullptr), &BN_free);
+        std::unique_ptr<BIGNUM, decltype(&BN_free)> s(BN_new(), &BN_free);
+        std::unique_ptr<BN_CTX, decltype(&BN_CTX_free)> ctx(BN_CTX_new(), &BN_CTX_free);
+        require(m && s && ctx && BN_mod_exp(s.get(), m.get(), d.get(), n.get(), ctx.get()) == 1,
+                "RSA signing failed");
+        std::vector<std::uint8_t> sig(mod_len);
+        require(BN_bn2binpad(s.get(), sig.data(), static_cast<int>(sig.size())) == static_cast<int>(sig.size()),
+                "RSA padding failed");
+        return sig;
+    };
+
+    expect_usage_error({"enroll-key"});
+    expect_usage_error({"enroll-key", "test-user", "piv-p256"});
+    expect_usage_error({"enroll-key", "-x", "piv-p256", key_path});
+    expect_usage_error({"enroll-key", "test-user", "-x", key_path});
+    expect_usage_error({"enroll-key", "test-user", "piv-p256", ""});
+    expect_usage_error({"enroll-key", "test-user", "piv-p256", "--offline"});
+    expect_usage_error({"enroll-key", "test-user", "piv-p256", key_path, "--bad"});
+    expect_usage_error({"enroll-key", "test-user", "piv-p256", key_path, "--reader", ""});
+    expect_usage_error({"enroll-key", "test-user", "piv-p256", key_path, "--unknown", picc});
+    expect_usage_error({"enroll-key", "test-user", "piv-p256", key_path, "--offline", "--reader", picc});
+
+    const auto bad_key_user = run({"enroll-key", ".hidden", "piv-p256", key_path, "--offline"});
+    require(bad_key_user.status == 2 && bad_key_user.err == account_error && key_enrollments == 0,
+            "Invalid account name for enroll-key must fail before reading key");
+    const auto bad_kind = run({"enroll-key", "test-user", "unknown-kind", key_path, "--offline"});
+    require(bad_kind.status == 1 && enumerations == 0 && key_enrollments == 0,
+            "Unsupported token kind for enroll-key must fail before reader access");
+
+    // Offline enrollment (remote sudo host without a local NFC reader) for Walletmor Mastercard CDA & Visa.
+    expected_enrolled_key = pyloros::token::EnrolledKey{pyloros::token::Kind::emv_mastercard_cda, rsa_pub};
+    const auto off_mc = run({"enroll-key", "test-user", "emv-mastercard-cda", rsa_path, "--offline"});
+    require(off_mc.status == 0 && off_mc.out == "Key enrolled (emv-mastercard-cda).\n"
+            && enumerations == 0 && piv_sessions == 0 && key_enrollments == 1 && !last_key_add_flag,
+            "Offline Mastercard CDA enrollment failed");
+
+    expected_enrolled_key = pyloros::token::EnrolledKey{pyloros::token::Kind::emv_visa_fdda, rsa_pub};
+    const auto off_visa = run({"enroll-key", "test-user", "emv-visa-fdda", rsa_path, "--add", "--offline"});
+    require(off_visa.status == 0 && off_visa.out == "Key enrolled (emv-visa-fdda).\n"
+            && enumerations == 0 && piv_sessions == 0 && key_enrollments == 1 && last_key_add_flag,
+            "Offline Visa fDDA --add enrollment failed");
+
+    // Live Mastercard CDA tap-and-verify enrollment with --add --reader.
+    expected_enrolled_key = pyloros::token::EnrolledKey{pyloros::token::Kind::emv_mastercard_cda, rsa_pub};
+    std::size_t emv_step = 0;
+    const auto base_mc = emv_fixture::replies(Profile::mastercard_cda);
+    piv_responder = [&](std::span<const std::uint8_t> command) -> std::vector<std::uint8_t> {
+        if (std::ranges::equal(command, select_cmd)) {
+            emv_step = 0;
+            return {0x6a, 0x82};
+        }
+        if (emv_step < base_mc.size() - 1) {
+            return base_mc[emv_step++];
+        }
+        const auto un = command.subspan(command.size() - 5, 4);
+        std::vector<std::uint8_t> dyn{0x04, 0x11, 0x22, 0x33, 0x44, 0x80};
+        dyn.insert(dyn.end(), 28, 0x55);
+        const auto sig = sign_emv_dynamic(0x05, dyn, {un.begin(), un.end()});
+        return emv_fixture::ok(emv_fixture::tlv(
+            "77", emv_fixture::join({emv_fixture::hex(emv_vectors::cda_response_without_sdad),
+                                     emv_fixture::tlv("9F4B", sig)})));
+    };
+    const auto live_mc = run({"enroll-key", "test-user", "emv-mastercard-cda", rsa_path, "--add", "--reader", picc});
+    require(live_mc.status == 0 && live_mc.out == "Key enrolled (emv-mastercard-cda).\n"
+            && piv_sessions == 1 && key_enrollments == 1 && last_key_add_flag,
+            "Live Mastercard CDA enrollment failed");
+
+    // Live token-kind mismatch (Mastercard tapped while enrolling a PIV key) must fail without enrolling.
+    expected_enrolled_key = pyloros::token::EnrolledKey{pyloros::token::Kind::piv_p256, expected_piv_key};
+    const auto kind_mismatch = run({"enroll-key", "test-user", "piv-p256", key_path});
+    require(kind_mismatch.status == 1 && piv_sessions == 1 && key_enrollments == 0,
+            "Mismatched card type during live enroll-key was accepted");
 }
 #endif
 
@@ -442,6 +557,18 @@ void enroll_piv_binding(std::string_view user, std::span<const std::uint8_t> pub
     ++piv_enrollments;
     require(user == "test-user" && std::ranges::equal(public_key, expected_piv_key),
             "PIV enrollment arguments");
+    if (already_enrolled) {
+        throw std::runtime_error("Binding already exists");
+    }
+}
+
+void enroll_key_binding(std::string_view user, const token::EnrolledKey& key, bool add_to_existing)
+{
+    ++key_enrollments;
+    last_key_add_flag = add_to_existing;
+    require(user == "test-user" && key.kind == expected_enrolled_key.kind
+                && key.public_key == expected_enrolled_key.public_key,
+            "Multi-key enrollment arguments");
     if (already_enrolled) {
         throw std::runtime_error("Binding already exists");
     }

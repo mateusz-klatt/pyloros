@@ -22,6 +22,7 @@ namespace fs = std::filesystem;
 using pyloros::BindingKind;
 using pyloros::detail::BindingDirectory;
 using pyloros::detail::enroll_binding;
+using pyloros::detail::enroll_key_binding;
 using pyloros::detail::enroll_piv_binding;
 using pyloros::detail::load_binding;
 using pyloros::detail::matches_binding;
@@ -199,7 +200,9 @@ void test_piv_bindings(const BindingDirectory& store, const fs::path& directory)
     enroll_piv_binding(store, "piv-user", key_a);
     check(fs::file_size(directory / "piv-user") == 77, "PIV binding has unexpected file size");
     const auto loaded = load_binding(store, "piv-user");
-    check(loaded.kind == BindingKind::piv_p256 && std::ranges::equal(loaded.piv_public_key, key_a),
+    check(loaded.kind == BindingKind::keys && loaded.keys.size() == 1
+              && loaded.keys[0].kind == pyloros::token::Kind::piv_p256
+              && std::ranges::equal(std::get<pyloros::piv::P256PublicKey>(loaded.keys[0].public_key), key_a),
           "Enrolled PIV public key did not round-trip");
     check(!matches_binding(store, "piv-user", uid4), "PIV binding matched a UID lookup");
 
@@ -220,7 +223,9 @@ void test_piv_bindings(const BindingDirectory& store, const fs::path& directory)
           "Removed UID binding still loaded");
     enroll_piv_binding(store, "migrate-user", key_b);
     const auto migrated = load_binding(store, "migrate-user");
-    check(migrated.kind == BindingKind::piv_p256 && std::ranges::equal(migrated.piv_public_key, key_b),
+    check(migrated.kind == BindingKind::keys && migrated.keys.size() == 1
+              && migrated.keys[0].kind == pyloros::token::Kind::piv_p256
+              && std::ranges::equal(std::get<pyloros::piv::P256PublicKey>(migrated.keys[0].public_key), key_b),
           "Migrated PIV binding did not load cleanly");
     check(!matches_binding(store, "migrate-user", uid4),
           "Migrated PIV account still matched its revoked UID");
@@ -237,6 +242,10 @@ void test_piv_bindings(const BindingDirectory& store, const fs::path& directory)
     write_raw("bad-size-binding", bad_size);
     expect_rejection([&] { load_binding(store, "bad-size-binding"); },
                      "Unsupported binding size loaded without error");
+    std::vector<std::uint8_t> oversized_keys(16385, 'a');
+    write_raw("oversized-binding", oversized_keys);
+    expect_rejection([&] { load_binding(store, "oversized-binding"); },
+                     "Oversized binding loaded without error");
 
     std::array<std::uint8_t, 77> bad_magic{};
     bad_magic[12] = 0x04;
@@ -251,6 +260,133 @@ void test_piv_bindings(const BindingDirectory& store, const fs::path& directory)
     write_raw("bad-tag-piv", bad_tag);
     expect_rejection([&] { load_binding(store, "bad-tag-piv"); },
                      "PIV binding with invalid SEC1 point tag loaded");
+
+    // Multi-key PYLOROSKEYS1 enrollment, upgrade from legacy PYLOROSPIV1, and validation.
+    using pyloros::emv::RsaPublicKey;
+    using pyloros::token::EnrolledKey;
+    using pyloros::token::Kind;
+
+    auto make_rsa = [](std::size_t bytes, std::uint8_t seed, std::vector<std::uint8_t> exp) {
+        std::vector<std::uint8_t> mod(bytes, seed);
+        mod.front() = 0x81;
+        mod.back() = static_cast<std::uint8_t>(seed | 0x01U);
+        return RsaPublicKey{std::move(mod), std::move(exp)};
+    };
+    const EnrolledKey piv_entry_a{Kind::piv_p256, key_a};
+    const EnrolledKey mc_entry{Kind::emv_mastercard_cda, make_rsa(128, 0x2a, {0x03})};
+    const EnrolledKey visa_entry{Kind::emv_visa_fdda, make_rsa(256, 0x4c, {0x01, 0x00, 0x01})};
+
+    // Reject invalid key variants, RSA sizes, leading zero, even modulus, and unsupported exponent.
+    expect_invalid_argument([&] { pyloros::enroll_key_binding("../root", mc_entry); },
+                            "Traversal enrolled multi-key binding through production API");
+    expect_invalid_argument([&] { enroll_key_binding(store, "bad-var1", EnrolledKey{Kind::piv_p256, make_rsa(128, 1, {3})}); },
+                            "Mismatched PIV variant enrolled");
+    expect_invalid_argument([&] { enroll_key_binding(store, "bad-var2", EnrolledKey{Kind::piv_p256, compressed}); },
+                            "Compressed PIV variant enrolled");
+    expect_invalid_argument([&] { enroll_key_binding(store, "bad-var3", EnrolledKey{Kind::emv_mastercard_cda, key_a}); },
+                            "Mismatched EMV variant enrolled");
+    expect_invalid_argument([&] { enroll_key_binding(store, "bad-rsa1", EnrolledKey{Kind::emv_mastercard_cda, make_rsa(127, 1, {3})}); },
+                            "Undersized RSA key enrolled");
+    expect_invalid_argument([&] { enroll_key_binding(store, "bad-rsa2", EnrolledKey{Kind::emv_mastercard_cda, make_rsa(257, 1, {3})}); },
+                            "Oversized RSA key enrolled");
+    auto leading_zero = make_rsa(128, 1, {3});
+    leading_zero.modulus.front() = 0x00;
+    expect_invalid_argument([&] { enroll_key_binding(store, "bad-rsa3", EnrolledKey{Kind::emv_mastercard_cda, leading_zero}); },
+                            "Leading-zero RSA modulus enrolled");
+    auto even_mod = make_rsa(128, 2, {3});
+    even_mod.modulus.back() = 0x02;
+    expect_invalid_argument([&] { enroll_key_binding(store, "bad-rsa4", EnrolledKey{Kind::emv_mastercard_cda, even_mod}); },
+                            "Even RSA modulus enrolled");
+    expect_invalid_argument([&] { enroll_key_binding(store, "bad-rsa5", EnrolledKey{Kind::emv_visa_fdda, make_rsa(128, 1, {5})}); },
+                            "Unsupported RSA exponent enrolled");
+
+    // Fresh multi-key account starting with Walletmor Mastercard CDA, adding YubiKey PIV and Visa fDDA.
+    enroll_key_binding(store, "multi-user", mc_entry, true);
+    expect_rejection([&] { enroll_key_binding(store, "multi-user", visa_entry, false); },
+                     "Non-add key enrollment overwrote existing multi-key binding");
+    enroll_key_binding(store, "multi-user", piv_entry_a, true);
+    enroll_key_binding(store, "multi-user", visa_entry, true);
+    const auto multi = load_binding(store, "multi-user");
+    check(multi.kind == BindingKind::keys && multi.keys.size() == 3
+              && multi.keys[0].kind == Kind::emv_mastercard_cda
+              && multi.keys[1].kind == Kind::piv_p256
+              && multi.keys[2].kind == Kind::emv_visa_fdda
+              && multi.keys[0].public_key == mc_entry.public_key
+              && multi.keys[1].public_key == piv_entry_a.public_key
+              && multi.keys[2].public_key == visa_entry.public_key,
+          "Multi-key binding did not round-trip all 3 credential types");
+    check(!matches_binding(store, "multi-user", uid4), "Multi-key binding matched a UID lookup");
+
+    // Duplicate key rejection (same kind & key) and refusal to add keys onto legacy UID binding.
+    expect_rejection([&] { enroll_key_binding(store, "multi-user", mc_entry, true); },
+                     "Duplicate key added to multi-key binding");
+    expect_rejection([&] { enroll_key_binding(store, "load-uid4", mc_entry, true); },
+                     "Added cryptographic key onto legacy UID binding");
+
+    // Upgrading an existing 77-byte PYLOROSPIV1 file via add_to_existing preserves the PIV key.
+    enroll_key_binding(store, "piv-user", mc_entry, true);
+    const auto upgraded = load_binding(store, "piv-user");
+    check(upgraded.kind == BindingKind::keys && upgraded.keys.size() == 2
+              && upgraded.keys[0].kind == Kind::piv_p256
+              && upgraded.keys[1].kind == Kind::emv_mastercard_cda,
+          "Upgrading 77-byte PIV binding to multi-key format lost existing PIV key");
+
+    // Enforce max_enrolled_keys limit (16 keys max on disk and during enrollment).
+    for (std::size_t i = 0; i < pyloros::max_enrolled_keys; ++i) {
+        auto k = key_a;
+        k[1] = static_cast<std::uint8_t>(i);
+        enroll_key_binding(store, "max-keys-user", EnrolledKey{Kind::piv_p256, k}, i > 0);
+    }
+    auto seventeenth = key_a;
+    seventeenth[1] = 0xff;
+    expect_rejection([&] { enroll_key_binding(store, "max-keys-user", EnrolledKey{Kind::piv_p256, seventeenth}, true); },
+                     "Enrolled more than max_enrolled_keys keys");
+    const auto maxed = load_binding(store, "max-keys-user");
+    check(maxed.kind == BindingKind::keys && maxed.keys.size() == pyloros::max_enrolled_keys,
+          "Max-keys account did not load 16 keys");
+
+    // Corrupted PYLOROSKEYS1 files must all fail closed.
+    const auto write_text = [&](const char* name, std::string_view text) {
+        const auto target = directory / name;
+        std::ofstream out(target, std::ios::binary);
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        out.close();
+        fs::permissions(target, fs::perms::owner_read | fs::perms::owner_write);
+    };
+    std::string valid_piv_line = "piv-p256 04" + std::string(128, 'a') + "\n";
+    std::string seventeen_lines = "PYLOROSKEYS1\n";
+    for (std::size_t i = 0; i <= pyloros::max_enrolled_keys; ++i) {
+        constexpr std::string_view hex = "0123456789abcdef";
+        std::string line = "piv-p256 04";
+        line.push_back(hex[(i >> 4) & 0xf]);
+        line.push_back(hex[i & 0xf]);
+        line.append(126, 'b');
+        line.push_back('\n');
+        seventeen_lines.append(line);
+    }
+    for (const auto& [name, text] : std::initializer_list<std::pair<const char*, std::string>>{
+             {"keys-bad-hdr", "WRONGHEADER1\n" + valid_piv_line},
+             {"keys-empty", "PYLOROSKEYS1\n"},
+             {"keys-no-nl", "PYLOROSKEYS1\npiv-p256 04" + std::string(128, 'a')},
+             {"keys-no-space", "PYLOROSKEYS1\npiv-p256\n"},
+             {"keys-odd-hex", "PYLOROSKEYS1\npiv-p256 04a\n"},
+             {"keys-empty-hex", "PYLOROSKEYS1\npiv-p256 \n"},
+             {"keys-bad-hi", "PYLOROSKEYS1\npiv-p256 Z4" + std::string(128, 'a') + "\n"},
+             {"keys-bad-lo", "PYLOROSKEYS1\npiv-p256 0Z" + std::string(128, 'a') + "\n"},
+             {"keys-bad-lo-low", "PYLOROSKEYS1\npiv-p256 0/" + std::string(128, 'a') + "\n"},
+             {"keys-bad-lo-mid", "PYLOROSKEYS1\npiv-p256 0:" + std::string(128, 'a') + "\n"},
+             {"keys-bad-lo-high", "PYLOROSKEYS1\npiv-p256 0g" + std::string(128, 'a') + "\n"},
+             {"keys-short-piv", "PYLOROSKEYS1\npiv-p256 04" + std::string(126, 'a') + "\n"},
+             {"keys-bad-kind", "PYLOROSKEYS1\nunknown-kind 0405\n"},
+             {"keys-no-colon", "PYLOROSKEYS1\nemv-mastercard-cda 81" + std::string(254, '1') + "\n"},
+             {"keys-bad-mod", "PYLOROSKEYS1\nemv-mastercard-cda ZZ:03\n"},
+             {"keys-bad-exp", "PYLOROSKEYS1\nemv-visa-fdda 81" + std::string(254, '1') + ":ZZ\n"},
+             {"keys-dup", "PYLOROSKEYS1\n" + valid_piv_line + valid_piv_line},
+             {"keys-too-many", seventeen_lines},
+         }) {
+        write_text(name, text);
+        expect_rejection([&] { load_binding(store, name); }, "Corrupted PYLOROSKEYS1 file loaded");
+    }
 }
 
 void test_bindings()

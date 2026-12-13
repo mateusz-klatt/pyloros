@@ -51,7 +51,8 @@ install(TARGETS pylorosctl RUNTIME DESTINATION bin)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_library(pyloros_bindings STATIC src/account_name.cpp src/bindings.cpp)
-    target_link_libraries(pylorosctl PRIVATE pyloros_bindings pyloros_piv)
+    target_include_directories(pyloros_bindings PUBLIC include)
+    target_link_libraries(pylorosctl PRIVATE pyloros_bindings pyloros_token)
 endif()
 
 if(PYLOROS_BUILD_PAM)
@@ -60,7 +61,7 @@ if(PYLOROS_BUILD_PAM)
     add_library(pam_pyloros MODULE src/pam.cpp)
     set_target_properties(pam_pyloros PROPERTIES PREFIX "")
     target_include_directories(pam_pyloros PRIVATE "${PAM_INCLUDE_DIR}")
-    target_link_libraries(pam_pyloros PRIVATE pyloros_diagnostics pyloros_pcsc pyloros_bindings pyloros_piv "${PAM_LIBRARY}")
+    target_link_libraries(pam_pyloros PRIVATE pyloros_diagnostics pyloros_pcsc pyloros_bindings pyloros_token "${PAM_LIBRARY}")
     target_link_options(pam_pyloros PRIVATE
         "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/pam_pyloros.map")
     set_property(TARGET pam_pyloros APPEND PROPERTY LINK_DEPENDS
@@ -104,13 +105,13 @@ if(BUILD_TESTING)
         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_process.cmake)
 
     if(TARGET pyloros_bindings)
-        target_link_libraries(cli_test PRIVATE pyloros_bindings pyloros_piv)
+        target_link_libraries(cli_test PRIVATE pyloros_bindings pyloros_token)
         find_package(Threads REQUIRED)
         add_executable(bindings_test tests/bindings_test.cpp tests/bindings_io.cpp)
         target_link_options(bindings_test PRIVATE
             "LINKER:--wrap=open" "LINKER:--wrap=fstat" "LINKER:--wrap=openat" "LINKER:--wrap=fsync"
-            "LINKER:--wrap=fchmod" "LINKER:--wrap=linkat" "LINKER:--wrap=unlinkat" "LINKER:--wrap=close"
-            "LINKER:--wrap=read" "LINKER:--wrap=__read_chk" "LINKER:--wrap=write")
+            "LINKER:--wrap=fchmod" "LINKER:--wrap=linkat" "LINKER:--wrap=renameat" "LINKER:--wrap=unlinkat"
+            "LINKER:--wrap=close" "LINKER:--wrap=read" "LINKER:--wrap=__read_chk" "LINKER:--wrap=write")
         target_include_directories(bindings_test PRIVATE src)
         target_link_libraries(bindings_test PRIVATE pyloros_bindings Threads::Threads)
         add_test(NAME account_bindings COMMAND bindings_test)
@@ -119,7 +120,7 @@ if(BUILD_TESTING)
     if(TARGET pam_pyloros)
         add_library(pam_test_module SHARED src/pam.cpp src/account_name.cpp tests/pam_fake.cpp)
         target_include_directories(pam_test_module PRIVATE src "${PAM_INCLUDE_DIR}")
-        target_link_libraries(pam_test_module PRIVATE pyloros_diagnostics pyloros_piv OpenSSL::Crypto "${PAM_LIBRARY}")
+        target_link_libraries(pam_test_module PRIVATE pyloros_diagnostics pyloros_token OpenSSL::Crypto "${PAM_LIBRARY}")
         target_link_options(pam_test_module PRIVATE "LINKER:--wrap=pam_get_user" "LINKER:--wrap=pam_syslog")
         add_executable(pam_test tests/pam_test.cpp)
         target_include_directories(pam_test PRIVATE "${PAM_INCLUDE_DIR}")

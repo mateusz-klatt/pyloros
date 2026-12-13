@@ -1,28 +1,33 @@
 #pragma once
 
-#include <array>
+#include "pyloros/token.hpp"
+
 #include <cstdint>
 #include <span>
 #include <string_view>
 #include <sys/types.h>
+#include <vector>
 
 namespace pyloros {
 
 enum class BindingKind {
     none,
     uid,
-    piv_p256,
+    keys,
 };
 
 struct AccountBinding {
     BindingKind kind{BindingKind::none};
-    std::array<std::uint8_t, 65> piv_public_key{};
+    std::vector<token::EnrolledKey> keys;
 };
+
+inline constexpr std::size_t max_enrolled_keys = 16;
 
 bool matches_binding(std::string_view user, std::span<const std::uint8_t> uid);
 void enroll_binding(std::string_view user, std::span<const std::uint8_t> uid);
 AccountBinding load_binding(std::string_view user);
 void enroll_piv_binding(std::string_view user, std::span<const std::uint8_t> public_key);
+void enroll_key_binding(std::string_view user, const token::EnrolledKey& key, bool add_to_existing = false);
 
 namespace detail {
 
@@ -41,6 +46,8 @@ void enroll_binding(const BindingDirectory& store, std::string_view user,
 AccountBinding load_binding(const BindingDirectory& store, std::string_view user);
 void enroll_piv_binding(const BindingDirectory& store, std::string_view user,
                         std::span<const std::uint8_t> public_key);
+void enroll_key_binding(const BindingDirectory& store, std::string_view user,
+                        const token::EnrolledKey& key, bool add_to_existing = false);
 
 } // namespace detail
 } // namespace pyloros

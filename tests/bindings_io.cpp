@@ -18,7 +18,7 @@ namespace {
 
 enum class Fault {
     none, open_store_denied, inspect, wrong_pending_group, create, sync, permissions,
-    unlink_error, fake_short_size,
+    unlink_error, rename_error, fake_short_size,
     read_error, read_interrupt, short_read, eof,
     write_error, write_interrupt, short_write, stalled_write,
 };
@@ -195,6 +195,7 @@ int __real_openat(int dir, const char* name, int flags, ...);
 int __real_fsync(int fd);
 int __real_fchmod(int fd, mode_t mode);
 int __real_linkat(int olddirfd, const char* oldpath, int newdirfd, const char* newpath, int flags);
+int __real_renameat(int olddirfd, const char* oldpath, int newdirfd, const char* newpath);
 int __real_unlinkat(int dirfd, const char* pathname, int flags);
 int __real_close(int fd);
 ssize_t __real_read(int fd, void* buffer, size_t count);
@@ -327,6 +328,12 @@ int __wrap_linkat(int olddirfd, const char* oldpath, int newdirfd, const char* n
     return __real_linkat(olddirfd, oldpath, newdirfd, newpath, flags);
 }
 
+int __wrap_renameat(int olddirfd, const char* oldpath, int newdirfd, const char* newpath)
+{
+    if (triggered(Fault::rename_error)) return fail_with(EIO);
+    return __real_renameat(olddirfd, oldpath, newdirfd, newpath);
+}
+
 int __wrap_unlinkat(int dirfd, const char* pathname, int flags)
 {
     ++unlinkat_calls;
@@ -442,19 +449,52 @@ void test_binding_io(const pyloros::detail::BindingDirectory& store)
     require(pyloros::matches_binding("public-test", uid), "Public APIs disagreed on the system store");
     pyloros::enroll_piv_binding("public-piv-test", piv_key);
     const auto public_piv = pyloros::load_binding("public-piv-test");
-    require(public_piv.kind == pyloros::BindingKind::piv_p256
-                && std::ranges::equal(public_piv.piv_public_key, piv_key),
+    require(public_piv.kind == pyloros::BindingKind::keys && public_piv.keys.size() == 1
+                && public_piv.keys[0].kind == pyloros::token::Kind::piv_p256
+                && std::ranges::equal(std::get<pyloros::piv::P256PublicKey>(public_piv.keys[0].public_key), piv_key),
             "Public PIV APIs disagreed on the system store");
+    auto piv_key_2 = piv_key;
+    piv_key_2.back() ^= 0xff;
+    pyloros::enroll_key_binding("public-piv-test",
+                                pyloros::token::EnrolledKey{pyloros::token::Kind::piv_p256, piv_key_2}, true);
+    const auto public_multi = pyloros::load_binding("public-piv-test");
+    require(public_multi.kind == pyloros::BindingKind::keys && public_multi.keys.size() == 2,
+            "Public multi-key add failed");
     mapped_system_directory = nullptr;
     require(matches_binding(store, "public-test", uid), "Enrollment missed the mapped store");
+
+    // Truncated 77-byte PIV read and truncated PYLOROSKEYS1 read must both fail closed.
+    pyloros::detail::enroll_piv_binding(store, "trunc-piv", piv_key);
     inject(Fault::eof);
     bool piv_eof_rejected = false;
     try {
-        static_cast<void>(pyloros::detail::load_binding(store, "public-piv-test"));
+        static_cast<void>(pyloros::detail::load_binding(store, "trunc-piv"));
     } catch (const std::runtime_error&) {
         piv_eof_rejected = true;
     }
     require(piv_eof_rejected && next == Fault::none, "Truncated PIV binding read was accepted");
+
+    inject(Fault::eof);
+    bool multi_eof_rejected = false;
+    try {
+        static_cast<void>(pyloros::detail::load_binding(store, "public-piv-test"));
+    } catch (const std::runtime_error&) {
+        multi_eof_rejected = true;
+    }
+    require(multi_eof_rejected && next == Fault::none, "Truncated multi-key binding read was accepted");
+
+    // Failed renameat during multi-key update must preserve original keys and clean up pending file.
+    auto piv_key_3 = piv_key;
+    piv_key_3[2] ^= 0xff;
+    inject(Fault::rename_error);
+    expect_errno([&] {
+        pyloros::detail::enroll_key_binding(
+            store, "public-piv-test",
+            pyloros::token::EnrolledKey{pyloros::token::Kind::piv_p256, piv_key_3}, true);
+    }, EIO);
+    require(!has_pending_entry(store.path), "Failed renameat left a pending temporary file");
+    require(pyloros::detail::load_binding(store, "public-piv-test").keys.size() == 2,
+            "Failed renameat corrupted the existing multi-key binding");
 
     // Undersized binding must be rejected on st_size before attempting read().
     const auto undersized = std::filesystem::path(store.path) / "undersized-read";
