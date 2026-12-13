@@ -1,0 +1,35 @@
+if(NOT DEFINED EXECUTABLE OR EXECUTABLE STREQUAL "")
+    message(FATAL_ERROR "EXECUTABLE must be set")
+endif()
+
+execute_process(
+    COMMAND "${EXECUTABLE}" --help
+    RESULT_VARIABLE help_status
+    OUTPUT_VARIABLE help_stdout
+    ERROR_VARIABLE help_stderr
+)
+if(NOT help_status EQUAL 0)
+    message(FATAL_ERROR "Expected --help exit status 0, got ${help_status}")
+endif()
+if(NOT help_stdout MATCHES "^Usage:")
+    message(FATAL_ERROR "Expected --help usage text on stdout, got: ${help_stdout}")
+endif()
+if(NOT help_stderr STREQUAL "")
+    message(FATAL_ERROR "Expected empty stderr for --help, got: ${help_stderr}")
+endif()
+
+execute_process(
+    COMMAND "${EXECUTABLE}" --invalid
+    RESULT_VARIABLE invalid_status
+    OUTPUT_VARIABLE invalid_stdout
+    ERROR_VARIABLE invalid_stderr
+)
+if(NOT invalid_status EQUAL 2)
+    message(FATAL_ERROR "Expected --invalid exit status 2, got ${invalid_status}")
+endif()
+if(NOT invalid_stdout STREQUAL "")
+    message(FATAL_ERROR "Expected empty stdout for --invalid, got: ${invalid_stdout}")
+endif()
+if(NOT invalid_stderr MATCHES "^Usage:")
+    message(FATAL_ERROR "Expected --invalid usage text on stderr, got: ${invalid_stderr}")
+endif()

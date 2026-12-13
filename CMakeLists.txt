@@ -64,7 +64,9 @@ if(BUILD_TESTING)
     target_include_directories(cli_test PRIVATE src)
     target_link_libraries(cli_test PRIVATE pyloros_diagnostics pyloros_emv OpenSSL::Crypto)
     add_test(NAME cli_with_simulated_reader COMMAND cli_test)
-    add_test(NAME cli_help COMMAND pylorosctl --help)
+    add_test(NAME cli_help COMMAND ${CMAKE_COMMAND}
+        -DEXECUTABLE=$<TARGET_FILE:pylorosctl>
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_process.cmake)
 
     if(TARGET pyloros_bindings)
         target_link_libraries(cli_test PRIVATE pyloros_bindings)
@@ -72,7 +74,7 @@ if(BUILD_TESTING)
         add_executable(bindings_test tests/bindings_test.cpp tests/bindings_io.cpp)
         target_link_options(bindings_test PRIVATE
             "LINKER:--wrap=open" "LINKER:--wrap=fstat" "LINKER:--wrap=openat" "LINKER:--wrap=fsync"
-            "LINKER:--wrap=fchmod" "LINKER:--wrap=linkat" "LINKER:--wrap=close"
+            "LINKER:--wrap=fchmod" "LINKER:--wrap=linkat" "LINKER:--wrap=unlinkat" "LINKER:--wrap=close"
             "LINKER:--wrap=read" "LINKER:--wrap=__read_chk" "LINKER:--wrap=write")
         target_include_directories(bindings_test PRIVATE src)
         target_link_libraries(bindings_test PRIVATE pyloros_bindings Threads::Threads)

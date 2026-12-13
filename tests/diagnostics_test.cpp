@@ -1,11 +1,24 @@
 #include "pyloros/diagnostics.hpp"
 
+#include <array>
 #include <clocale>
+#include <concepts>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace {
+
+constexpr auto select_reader_call = [](auto&&... args)
+    -> decltype(pyloros::select_reader(static_cast<decltype(args)>(args)...)) {
+    return pyloros::select_reader(static_cast<decltype(args)>(args)...);
+};
+static_assert(std::invocable<decltype(select_reader_call),
+                             const std::vector<std::string>&,
+                             const std::optional<std::string>&>);
+static_assert(!std::invocable<decltype(select_reader_call), const std::vector<std::string>&>);
 
 void check(bool condition, const char* message)
 {
@@ -20,6 +33,18 @@ void expect_rejection(Operation operation, const char* message)
     try {
         operation();
     } catch (const std::runtime_error&) {
+        return;
+    }
+    throw std::logic_error(message);
+}
+
+template<typename Operation>
+void expect_rejection_message(Operation operation, std::string_view expected, const char* message)
+{
+    try {
+        operation();
+    } catch (const std::runtime_error& error) {
+        check(std::string_view(error.what()) == expected, message);
         return;
     }
     throw std::logic_error(message);
@@ -47,6 +72,28 @@ void test_selection()
     expect_rejection([&] { select({"ACS ACR1252 1S CL Reader 0"}, {}); }, "Unmarked reader selected");
     const std::string incomplete = "ACS ACR1252U Dual PICC-SAM Reader [PICC";
     expect_rejection([&] { select({incomplete}, incomplete); }, "Incomplete slot label overrode SAM marker");
+
+    // Normalization boundaries and bracketed slot parsing contracts.
+    check(select({"ACR1252@PICC"}, {}) == "ACR1252@PICC",
+          "Punctuation '@' did not delimit reader tokens");
+    expect_rejection([&] { select({"ACR1252Z PICC"}, {}); }, "Uppercase Z acted as a token delimiter");
+    expect_rejection([&] { select({"ACR1252z PICC"}, {}); }, "Lowercase z acted as a token delimiter");
+    expect_rejection([&] { select({"ACR12529 PICC"}, {}); }, "Digit 9 acted as a token delimiter");
+    expect_rejection([&] { select({"ACR12520 PICC"}, {}); }, "Digit 0 acted as a token delimiter");
+    check(select({"ACS ACR1252U [SAM] [PICC]"}, {}) == "ACS ACR1252U [SAM] [PICC]",
+          "Slot parsing did not start at the final opening bracket");
+    check(select({"ACS ACR1252U SAM [other] [PICC]"}, {}) == "ACS ACR1252U SAM [other] [PICC]",
+          "Slot parsing did not end at the final closing bracket");
+    check(select({"ACS ACR1252U Dual PICC-SAM Reader [PICC]"}, {}) == "ACS ACR1252U Dual PICC-SAM Reader [PICC]",
+          "Slot parsing dropped the first character inside brackets");
+
+    // Distinct missing-reader diagnostics for explicit vs automatic selection.
+    expect_rejection_message([&] { select({windows}, "Missing Reader"); },
+                             "Requested contactless reader is unavailable.",
+                             "Missing explicit reader produced wrong diagnostic");
+    expect_rejection_message([&] { select({}, {}); },
+                             "No ACR1252 contactless reader found.",
+                             "Missing automatic reader produced wrong diagnostic");
 }
 
 void test_observed_reader_names()
@@ -87,6 +134,16 @@ void test_uid_response()
     for (const auto& response : invalid) {
         expect_rejection([&] { pyloros::uid_length(response); }, "Invalid Get UID reply accepted");
     }
+    expect_rejection_message([] { pyloros::uid_length(std::array<std::uint8_t, 1>{0x90}); },
+                             "Get UID response is missing its status word.",
+                             "Truncated status word produced wrong diagnostic");
+    expect_rejection_message([] { pyloros::uid_length(std::array<std::uint8_t, 2>{0x90, 0x00}); },
+                             "Reader returned an unsupported UID length.",
+                             "Empty successful Get UID reply was misdiagnosed");
+    expect_rejection_message(
+        [] { pyloros::uid_length(std::array<std::uint8_t, 7>{0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0x90, 0x00}); },
+        "Reader returned an unsupported UID length.",
+        "Five-byte UID payload was accepted");
 }
 
 } // namespace
