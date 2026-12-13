@@ -136,8 +136,10 @@ transaction counter even though the reader sends no authorization request
 to a payment network.
 
 At enrollment, export the card public key as a PEM file and give the client
-a trusted copy. The demo verifies the issuer and card certificate signatures
-with known CA keys. It accepts archived certificates for the physical demo.
+a trusted copy. The command writes PEM to standard output and reports the RSA
+key size on standard error. The demo verifies the issuer and card certificate
+signatures with known CA keys and requires RSA moduli of at least 1024 bits.
+It accepts archived certificates for the physical demo.
 
 ```sh
 ./build/pylorosctl emv export-key > card-public.pem
@@ -168,5 +170,6 @@ and [Visa index 09](https://docs.worldpay.com/assets/pdf/EMVNetworkKeys_Producti
 
 ## Roadmap
 
-Remote access to a shared reader and verification of hardware-generated
-challenge responses on each client are planned milestones.
+[Remote reader access](https://github.com/mateusz-klatt/pyloros/issues/14)
+will define authenticated host identities, request deadlines and single-use
+challenge handling before EMV is used with PAM.
