@@ -65,6 +65,30 @@ Service or reader failures must fail the configured reader factor. Operational
 diagnostics report the outcome without account names, card values or proof
 data.
 
+## Production Linux C++20 supervisor (`pylorosctl serve-deadline`)
+
+On Linux, the `pyloros_deadline` library (`src/deadline_supervisor.{hpp,cpp}`) and
+the `pylorosctl serve-deadline` command (`src/deadline_cli.{hpp,cpp}`) implement
+the same bounded `SOCK_SEQPACKET` + `SO_PEERCRED` protocol in C++20:
+
+- Validates framed UTF-8 JSON requests (`<= 512` bytes), caller credentials
+  (`struct ucred` with unsigned `uid_t`/`gid_t`, rejecting `pid <= 0` and
+  invalid IDs), and delegated caller policies (`--delegate-uid <uid>[:<users>]`)
+  before touching any reader state.
+- Runs a single-slot non-blocking `poll()` event loop with bounded pending
+  handshakes and immediate `POLLRDHUP` client-disconnect detection.
+- Executes each cryptographic verification attempt in an isolated forked child
+  process (`PosixProcessWorker`), running multi-token fresh card presentation
+  (`PilotReader` + `pyloros_token`, zero legacy UID fallback) and terminating
+  hung workers with `SIGKILL` followed by recovery-probe quarantine.
+
+Validate options offline or start the supervisor in a private runtime directory:
+
+```sh
+pylorosctl serve-deadline --socket /run/pyloros/reader.sock --timeout-ms 15000 --check-config
+sudo pylorosctl serve-deadline --socket /run/pyloros/reader.sock --timeout-ms 15000
+```
+
 ## Run the evaluation
 
 The prototype uses Python's standard library on Linux. Run its simulated

@@ -6,6 +6,7 @@
 #include "pyloros/pcsc.hpp"
 #ifdef __linux__
 #include "bindings.hpp"
+#include "deadline_cli.hpp"
 #include "pyloros/piv.hpp"
 #include "pyloros/token.hpp"
 #endif
@@ -153,33 +154,55 @@ int enroll_key_command(std::span<const std::string_view> args, std::ostream& out
 }
 #endif
 
+std::optional<int> dispatch_subcommand(std::span<const std::string_view> args,
+                                       std::ostream& out,
+                                       std::ostream& err)
+{
+    if (args.empty()) {
+        return std::nullopt;
+    }
+    const auto cmd = args.front();
+    const auto rest = args.subspan(1);
+    if (cmd == "emv") {
+        return run_emv_cli(rest, out, err);
+    }
+    if (cmd == "piv") {
+        return run_piv_cli(rest, out, err);
+    }
+    if (cmd == "serve-proxy") {
+        return run_proxy_cli(rest, out, err);
+    }
+#ifdef __linux__
+    if (cmd == "serve-deadline") {
+        return run_deadline_cli(rest, out, err);
+    }
+    if (cmd == "enroll-piv") {
+        return enroll_piv_command(rest, out, err);
+    }
+    if (cmd == "enroll-key") {
+        return enroll_key_command(rest, out, err);
+    }
+#endif
+    return std::nullopt;
+}
+
 } // namespace
 
 int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
 {
     if (args.size() == 1 && args.front() == "--help") {
-        out << usage << proxy_usage << piv_usage << emv_usage;
+        out << usage << proxy_usage
+#ifdef __linux__
+            << deadline_usage
+#endif
+            << piv_usage << emv_usage;
         return 0;
     }
 
     try {
-        if (!args.empty() && args.front() == "emv") {
-            return run_emv_cli(args.subspan(1), out, err);
+        if (const auto status = dispatch_subcommand(args, out, err)) {
+            return *status;
         }
-        if (!args.empty() && args.front() == "piv") {
-            return run_piv_cli(args.subspan(1), out, err);
-        }
-        if (!args.empty() && args.front() == "serve-proxy") {
-            return run_proxy_cli(args.subspan(1), out, err);
-        }
-#ifdef __linux__
-        if (!args.empty() && args.front() == "enroll-piv") {
-            return enroll_piv_command(args.subspan(1), out, err);
-        }
-        if (!args.empty() && args.front() == "enroll-key") {
-            return enroll_key_command(args.subspan(1), out, err);
-        }
-#endif
         if (args.size() == 1 && args.front() == "readers") {
             const auto readers = list_readers();
             if (readers.empty()) {
