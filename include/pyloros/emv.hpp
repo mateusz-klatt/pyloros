@@ -22,6 +22,8 @@ struct RsaPublicKey {
     bool operator==(const RsaPublicKey&) const = default;
 };
 
+int rsa_key_bits(const RsaPublicKey& key);
+
 using AuthorityLookup = std::function<RsaPublicKey(Profile, std::span<const std::uint8_t>)>;
 
 struct RsaCertificate {
