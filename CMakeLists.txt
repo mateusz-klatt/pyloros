@@ -49,9 +49,18 @@ else()
     target_link_libraries(pyloros_pcsc PRIVATE PkgConfig::PCSC)
 endif()
 
+find_package(Threads REQUIRED)
 add_library(pyloros_pilot_reader STATIC src/pilot_reader.cpp)
 target_include_directories(pyloros_pilot_reader PUBLIC include)
 target_link_libraries(pyloros_pilot_reader PUBLIC pyloros_presentation pyloros_pcsc pyloros_token)
+
+add_library(pyloros_remote_transport STATIC src/remote_transport.cpp)
+target_include_directories(pyloros_remote_transport PUBLIC include)
+target_link_libraries(pyloros_remote_transport PUBLIC pyloros_remote_reader pyloros_pilot_reader
+                                               PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+if(WIN32)
+    target_link_libraries(pyloros_remote_transport PRIVATE ws2_32)
+endif()
 
 add_executable(pylorosctl src/main.cpp src/cli.cpp src/emv_cli.cpp)
 target_link_libraries(pylorosctl PRIVATE pyloros_diagnostics pyloros_pcsc pyloros_emv OpenSSL::Crypto)
@@ -108,10 +117,16 @@ if(BUILD_TESTING)
     target_link_libraries(remote_config_test PRIVATE pyloros_remote_config OpenSSL::Crypto)
     add_test(NAME remote_config COMMAND remote_config_test)
 
-    find_package(Threads REQUIRED)
     add_executable(pilot_reader_test tests/pilot_reader_test.cpp)
     target_link_libraries(pilot_reader_test PRIVATE pyloros_pilot_reader OpenSSL::Crypto Threads::Threads)
     add_test(NAME pilot_reader COMMAND pilot_reader_test)
+
+    add_executable(remote_transport_test tests/remote_transport_test.cpp)
+    target_link_libraries(remote_transport_test PRIVATE pyloros_remote_transport OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+    if(WIN32)
+        target_link_libraries(remote_transport_test PRIVATE ws2_32)
+    endif()
+    add_test(NAME remote_transport_mtls COMMAND remote_transport_test)
 
     add_executable(cli_test tests/cli_test.cpp src/cli.cpp src/emv_cli.cpp)
     target_include_directories(cli_test PRIVATE src)
