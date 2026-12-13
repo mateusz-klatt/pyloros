@@ -52,11 +52,13 @@ accepts only the pilot's challenge/signature format.
 
 Allow one operation per physical reader and return a busy result for a
 concurrent request. Keep the reservation until the underlying operation
-finishes or its worker is confirmed stopped. Reject malformed or oversized
-requests before reserving the reader, and cap the number of open connections
-and their handshake and request lifetimes. The client deadline includes
-connect, handshake, request and response. Track cancellation and worker
-cleanup in [#13](https://github.com/mateusz-klatt/pyloros/issues/13).
+finishes or its worker is confirmed stopped and the reader backend is
+confirmed available again. Reject malformed or oversized requests before
+reserving the reader, and cap the number of open connections and their
+handshake and request lifetimes. The client deadline includes connect,
+handshake, request and response. Track cancellation and worker cleanup in
+[#13](https://github.com/mateusz-klatt/pyloros/issues/13) and
+[pcsc-deadline.md](pcsc-deadline.md).
 
 For the hardware pilot, require a presentation observed after the request
 reserves the reader. If a card is already present, wait for removal followed
