@@ -288,16 +288,7 @@ std::string encode_request(const Request& request)
     require(valid_attempt_id(request.attempt_id), "Invalid attempt identifier");
     require(pyloros::detail::valid_account_name(request.account), "Invalid account name");
     require(request.deadline_ms <= max_deadline_ms, "Invalid deadline budget");
-    std::string out;
-    out.reserve(160);
-    out += "{\"attempt_id\":\"";
-    out += request.attempt_id;
-    out += "\",\"account\":\"";
-    out += request.account;
-    out += "\",\"deadline_ms\":";
-    out += std::to_string(request.deadline_ms);
-    out += '}';
-    return out;
+    return "{\"attempt_id\":\"" + request.attempt_id + "\",\"account\":\"" + request.account + "\",\"deadline_ms\":" + std::to_string(request.deadline_ms) + "}";
 }
 
 Request decode_request(std::string_view raw)
@@ -331,16 +322,8 @@ Request decode_request(std::string_view raw)
 
 std::string encode_reply(const Reply& reply)
 {
-    std::string out;
-    out.reserve(160);
-    out += "{\"attempt_id\":\"";
-    out += reply.attempt_id;
-    out += "\",\"account\":\"";
-    out += reply.account;
-    out += "\",\"result\":\"";
-    out += outcome_name(reply.outcome);
-    out += "\"}";
-    return out;
+    const auto result = std::string(outcome_name(reply.outcome));
+    return "{\"attempt_id\":\"" + reply.attempt_id + "\",\"account\":\"" + reply.account + "\",\"result\":\"" + result + "\"}";
 }
 
 Outcome decode_reply(std::string_view raw, std::string_view expected_attempt_id,
