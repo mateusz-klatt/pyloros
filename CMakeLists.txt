@@ -80,7 +80,7 @@ if(BUILD_TESTING)
     endif()
 
     if(TARGET pam_pyloros)
-        add_library(pam_test_module SHARED src/pam.cpp tests/pam_fake.cpp)
+        add_library(pam_test_module SHARED src/pam.cpp src/account_name.cpp tests/pam_fake.cpp)
         target_include_directories(pam_test_module PRIVATE src "${PAM_INCLUDE_DIR}")
         target_link_libraries(pam_test_module PRIVATE pyloros_diagnostics "${PAM_LIBRARY}")
         target_link_options(pam_test_module PRIVATE "LINKER:--wrap=pam_get_user" "LINKER:--wrap=pam_syslog")
