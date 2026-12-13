@@ -1,0 +1,67 @@
+# Bounded reader operations from Linux PAM
+
+The current PAM module enumerates readers and reads the card in the caller's
+process. A deadline must cover reader enumeration, connection, card exchange,
+disconnect and context release. The pcsc-lite cancellation API covers a
+card-state wait on the same context. The rest of the operation needs a separate
+process if PAM is to return while PC/SC is still blocked.
+[pcsc-lite API](https://pcsclite.apdu.fr/api/group__API.html)
+
+## Supervised operation
+
+The prototype uses a private Unix-domain sequenced-packet socket. Opening a
+connection requests the one simulated operation. Its reply is a single byte
+representing success, unavailable reader, deadline expiry, busy or service
+failure. The client uses one monotonic deadline for connecting and receiving
+the result. Only success can satisfy a reader check. The eventual PAM client
+also has to verify that the result applies to its account and current attempt.
+
+The supervisor owns one worker slot and rejects overlapping operations as
+busy. It starts a worker process from service configuration and enforces a
+separate operation deadline. On expiry it replies to the client, signals the
+worker and retains the slot until a nonblocking poll reaps the worker. A new
+client can time out independently of that cleanup. The prototype's worker
+simulates the entire reader backend.
+
+When using real PC/SC, the service may still be executing a driver call after
+the worker exits. The pilot needs a separate recovery criterion. Keep a timed
+out reader unavailable until recovery has been confirmed, and supervise the
+worker and service together so a replacement service cannot reuse an old
+worker's slot. The pcsc-lite daemon runs the transmit call before replying to
+its client. [pcsc-lite daemon](https://github.com/LudovicRousseau/PCSC/blob/master/src/winscard_svc.c)
+
+## Linux PAM compatibility
+
+A production endpoint depends on an always-available local service and a PAM
+host that can access its socket. Service credentials must authorize which local
+account a caller can verify, including when a privileged PAM host acts for
+another user. Check the socket and binding-store policy in
+[#18](https://github.com/mateusz-klatt/pyloros/issues/18) and the reader
+presentation policy in [#17](https://github.com/mateusz-klatt/pyloros/issues/17).
+Exercise the pilot against a private PAM stack before choosing a default.
+Test privileged login and sudo, and evaluate each intended unprivileged PAM
+host with its actual credentials. Service or reader failures must fail the
+configured reader factor. Operational diagnostics can report the outcome
+without account names, card values or proof data.
+
+## Run the evaluation
+
+The prototype uses Python's standard library on Linux. Run its simulated
+tests without a card or a PAM configuration change.
+
+```sh
+python3 -B examples/pcsc-deadline/test_reader_deadline.py -v
+```
+
+For a two-process trial, create a private directory with `mktemp -d` and
+substitute its absolute path for `PRIVATE_DIR`. Start the supervisor in one
+terminal and send a request from another.
+
+```sh
+python3 -B examples/pcsc-deadline/reader_deadline.py serve PRIVATE_DIR/reader.sock delayed
+python3 -B examples/pcsc-deadline/reader_deadline.py request PRIVATE_DIR/reader.sock
+```
+
+The client reports `deadline` and returns status 1. Start the server with
+`ok`, `disappeared` or `crash` to try the other worker outcomes. Stop the
+supervisor with Ctrl+C.
