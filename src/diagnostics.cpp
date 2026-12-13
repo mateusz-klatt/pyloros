@@ -23,9 +23,7 @@ std::string words(std::string_view name)
 
 bool matches_reader(std::string_view name, bool explicit_name)
 {
-    const auto model = words(name);
-    if (!explicit_name && model.find(" acr1252 ") == std::string::npos
-                       && model.find(" acr1252u ") == std::string::npos) {
+    if (!explicit_name && !is_acr1252_reader(name)) {
         return false;
     }
 
@@ -35,13 +33,19 @@ bool matches_reader(std::string_view name, bool explicit_name)
     const auto close = name.rfind(']');
     const auto slot = open < close && close != std::string_view::npos
                         ? words(name.substr(open + 1, close - open - 1))
-                        : model;
+                        : words(name);
     return slot.find(" sam ") == std::string::npos
         && (slot.find(" picc ") != std::string::npos
             || slot.find(" contactless ") != std::string::npos);
 }
 
 } // namespace
+
+bool is_acr1252_reader(std::string_view name)
+{
+    const auto model = words(name);
+    return model.find(" acr1252 ") != std::string::npos || model.find(" acr1252u ") != std::string::npos;
+}
 
 std::string select_reader(const std::vector<std::string>& readers,
                           const std::optional<std::string>& requested)

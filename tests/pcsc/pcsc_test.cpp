@@ -230,6 +230,21 @@ void test_read()
     check(service.transmit_capacity == 258, "Unexpected capacity for 258-byte raw response");
     check(full == service.reply, "Full 258-byte raw PC/SC response was not returned intact");
     check_resources(1, 1, 1);
+
+    service = {};
+    const auto inspected = pyloros::read_uid_response(std::string(reader),
+        [](std::span<const std::uint8_t> uid, const pyloros::ApduExchange& exchange) {
+            check(std::ranges::equal(uid, response), "Inspector received the wrong UID response");
+            check(service.connected == 1 && service.disconnected == 0 && service.transmitted == 1,
+                  "Inspector must use the live shared connection after Get UID");
+            constexpr std::array<std::uint8_t, 5> get_picc_data{0xff, 0xca, 0x00, 0x02, 0x00};
+            service.expected_command.assign(get_picc_data.begin(), get_picc_data.end());
+            service.reply = {0x6a, 0x81};
+            service.response_report = static_cast<Word>(service.reply.size());
+            check(exchange(get_picc_data) == service.reply, "Inspector received the wrong PICC data");
+        });
+    check(std::ranges::equal(inspected, response), "Inspection changed the Get UID response");
+    check_resources(1, 1, 2);
 }
 
 void test_with_card()

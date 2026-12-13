@@ -113,6 +113,9 @@ void validate_reader(const std::string& reader)
 std::vector<std::uint8_t> transmit(Card& card, const SCARD_IO_REQUEST* pci,
                                    std::span<const std::uint8_t> command, const char* operation)
 {
+    if (command.size() > 261) {
+        throw std::invalid_argument("APDU exceeds short command length");
+    }
     std::array<std::uint8_t, 258> response{};
     PcscWord length = static_cast<PcscWord>(response.size());
     check_status(SCardTransmit(card.handle, pci, command.data(), static_cast<PcscWord>(command.size()),
@@ -157,11 +160,23 @@ std::vector<std::string> list_readers()
 
 std::vector<std::uint8_t> read_uid_response(const std::string& reader)
 {
+    return read_uid_response(reader, {});
+}
+
+std::vector<std::uint8_t> read_uid_response(const std::string& reader, const UidInspection& inspect)
+{
     validate_reader(reader);
     Context context;
     Card card(context.handle, reader, SCARD_SHARE_SHARED);
     constexpr std::array<std::uint8_t, 5> get_uid{0xff, 0xca, 0x00, 0x00, 0x00};
-    return transmit(card, protocol_request(card.protocol), get_uid, "Reading the card UID");
+    const auto* pci = protocol_request(card.protocol);
+    auto response = transmit(card, pci, get_uid, "Reading the card UID");
+    if (inspect) {
+        inspect(response, [&card, pci](std::span<const std::uint8_t> command) {
+            return transmit(card, pci, command, "Reading PICC data");
+        });
+    }
+    return response;
 }
 
 void with_card(const std::string& reader, const std::function<void(const ApduExchange&)>& use)
@@ -171,9 +186,6 @@ void with_card(const std::string& reader, const std::function<void(const ApduExc
     Card card(context.handle, reader, SCARD_SHARE_EXCLUSIVE);
     const auto* pci = protocol_request(card.protocol);
     use([&card, pci](std::span<const std::uint8_t> command) {
-        if (command.size() > 261) {
-            throw std::invalid_argument("APDU exceeds short command length");
-        }
         return transmit(card, pci, command, "Exchanging an APDU with the card");
     });
 }

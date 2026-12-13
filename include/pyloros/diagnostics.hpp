@@ -5,9 +5,12 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace pyloros {
+
+bool is_acr1252_reader(std::string_view name);
 
 std::string select_reader(const std::vector<std::string>& readers,
                           const std::optional<std::string>& requested);
