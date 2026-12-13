@@ -18,6 +18,14 @@ constexpr std::array<std::uint8_t, 14> ppse{
     '2', 'P', 'A', 'Y', '.', 'S', 'Y', 'S', '.', 'D', 'D', 'F', '0', '1'};
 
 // Mastercard M/Chip Payment System Public Keys.
+constexpr std::string_view mastercard_05 =
+    "B8048ABC30C90D976336543E3FD7091C8FE4800DF820ED55E7E94813ED00555B"
+    "573FECA3D84AF6131A651D66CFF4284FB13B635EDD0EE40176D8BF04B7FD1C7B"
+    "ACF9AC7327DFAA8AA72D10DB3B8E70B2DDD811CB4196525EA386ACC33C0D9D45"
+    "75916469C4E4F53E8E1C912CC618CB22DDE7C3568E90022E6BBA770202E4522A"
+    "2DD623D180E215BD1D1507FE3DC90CA310D27B3EFCCD8F83DE3052CAD1E48938"
+    "C68D095AAC91B5F37E28BB49EC7ED597";
+
 constexpr std::string_view mastercard_06 =
     "CB26FC830B43785B2BCE37C81ED334622F9622F4C89AAE641046B2353433883F"
     "307FB7C974162DA72F7A4EC75D9D657336865B8D3023D3D645667625C9A07A6B"
@@ -79,8 +87,12 @@ RsaPublicKey demo_authority(Profile profile, View index)
     RsaPublicKey key;
     require(index.size() == 1, "Missing EMV card CA key identifier");
     if (profile == Profile::mastercard_cda) {
-        require(index.front() == 0x06, "Unsupported Mastercard CA key index");
-        key.modulus = unhex(mastercard_06);
+        if (index.front() == 0x05) {
+            key.modulus = unhex(mastercard_05);
+        } else {
+            require(index.front() == 0x06, "Unsupported Mastercard CA key index");
+            key.modulus = unhex(mastercard_06);
+        }
     } else if (index.front() == 0x08) {
         key.modulus = unhex(visa_08);
     } else {
@@ -198,12 +210,20 @@ const Bytes& field(const Fields& fields, unsigned tag)
 Bytes exchange_apdu(const Exchange& exchange, View command, std::string_view name)
 {
     auto response = exchange(command);
-    require(response.size() >= 2, "Truncated APDU response");
-    const auto status = View(response).last(2);
-    constexpr std::array<std::uint8_t, 2> success{0x90, 0};
-    require(std::ranges::equal(status, success), std::string(name) + " failed");
-    response.resize(response.size() - 2);
-    return response;
+    Bytes combined;
+    for (int chunk = 0; chunk < 4; ++chunk) {
+        require(response.size() >= 2, "Truncated APDU response");
+        const auto sw1 = response[response.size() - 2];
+        const auto sw2 = response[response.size() - 1];
+        append(combined, View(response).first(response.size() - 2));
+        if (sw1 == 0x90 && sw2 == 0x00) {
+            return combined;
+        }
+        require(sw1 == 0x61, std::string(name) + " failed");
+        const std::array<std::uint8_t, 5> get_response{0x00, 0xc0, 0x00, 0x00, sw2};
+        response = exchange(get_response);
+    }
+    throw std::runtime_error("Too many EMV GET RESPONSE chunks");
 }
 
 Bytes send_data(const Exchange& exchange, std::array<std::uint8_t, 4> instruction,
@@ -445,8 +465,13 @@ std::uint8_t require_arqc(const Fields& fields, Profile profile)
     return cid;
 }
 
-Proof mastercard_proof(const Exchange& exchange, const Challenge& challenge, const Session& session,
-                         const RsaPublicKey& key)
+struct MastercardResult {
+    Proof proof;
+    Bytes transaction;
+    std::uint8_t cid;
+};
+
+MastercardResult collect_mastercard(const Exchange& exchange, const Session& session)
 {
     auto terminal = session.terminal;
     terminal[0x9f35] = {0x22};
@@ -472,19 +497,35 @@ Proof mastercard_proof(const Exchange& exchange, const Challenge& challenge, con
             fields.insert_or_assign(item.tag, Bytes(item.value.begin(), item.value.end()));
         }
     }
+    require(!signature.empty(), "Mastercard returned no CDA signature");
     const auto cid = require_arqc(fields, session.profile);
     require(field(fields, 0x9f36).size() == 2, "Missing CDA transaction counter");
-    const Proof proof{Profile::mastercard_cda, std::move(signature), {}};
-    verify_cda(key, challenge, proof, transaction, cid);
-    return proof;
+    return {Proof{Profile::mastercard_cda, std::move(signature), {}}, std::move(transaction), cid};
+}
+
+Proof collect_visa(const Session& session)
+{
+    require_arqc(session.fields, session.profile);
+    const auto& signature = field(session.fields, 0x9f4b);
+    const auto& card_data = field(session.fields, 0x9f69);
+    require(!signature.empty(), "Visa returned no fDDA signature");
+    require(!card_data.empty(), "Visa returned no fDDA card authentication data");
+    return {Profile::visa_fdda, signature, card_data};
 }
 
 } // namespace
 
+ExtractedKey extract_key(const Exchange& exchange, const Challenge& challenge,
+                         const AuthorityLookup& lookup)
+{
+    const auto session = start(exchange, challenge);
+    return {session.profile, card_key(session, lookup)};
+}
+
 RsaPublicKey extract_public_key(const Exchange& exchange, const Challenge& challenge,
                               const AuthorityLookup& lookup)
 {
-    return card_key(start(exchange, challenge), lookup);
+    return extract_key(exchange, challenge, lookup).public_key;
 }
 
 Proof request_proof(const Exchange& exchange, const Challenge& challenge,
@@ -493,12 +534,22 @@ Proof request_proof(const Exchange& exchange, const Challenge& challenge,
     const auto session = start(exchange, challenge);
     const auto key = card_key(session, lookup);
     if (session.profile == Profile::mastercard_cda) {
-        return mastercard_proof(exchange, challenge, session, key);
+        const auto result = collect_mastercard(exchange, session);
+        verify_cda(key, challenge, result.proof, result.transaction, result.cid);
+        return result.proof;
     }
-    require_arqc(session.fields, session.profile);
-    const Proof proof{session.profile, field(session.fields, 0x9f4b), field(session.fields, 0x9f69)};
+    const auto proof = collect_visa(session);
     verify_challenge(key, challenge, proof);
     return proof;
+}
+
+Proof collect_proof(const Exchange& exchange, const Challenge& challenge)
+{
+    const auto session = start(exchange, challenge);
+    if (session.profile == Profile::mastercard_cda) {
+        return collect_mastercard(exchange, session).proof;
+    }
+    return collect_visa(session);
 }
 
 } // namespace pyloros::emv
