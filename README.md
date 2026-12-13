@@ -115,8 +115,12 @@ sudo /usr/local/bin/pylorosctl enroll-key "$(id -un)" emv-visa-fdda visa.pem --a
 sudo pamtester pyloros-test "$(id -un)" authenticate
 ```
 
-Place the token or card on the reader before live enrollment and before
-authentication. Enrollment creates one private file per account under
+Place the token or card on the reader before live enrollment. For local
+cryptographic PAM authentication (`pam_pyloros.so [reader=...] [timeout_ms=15000]`),
+`pam_pyloros.so` uses `PilotReader` to require a fresh card presentation within
+the configured deadline (`100..60000` ms, default `15000` ms): if a card is
+already resting on the reader when authentication starts, remove it and present
+it again. Enrollment creates one private file per account under
 `/etc/security/pyloros` (`root:root`, `0600`) and refuses to replace an
 existing binding unless `--add` is passed to append another cryptographic key
 to an existing key binding. Removing that account's binding file revokes all
@@ -128,12 +132,13 @@ digit or underscore.
 
 An account can enroll up to 16 public keys across `piv-p256`,
 `emv-mastercard-cda` (such as a Walletmor implant or Mastercard card), and
-`emv-visa-fdda` (Visa card as a poor-man's HSM). On each PAM attempt,
-`pam_pyloros.so` generates a fresh 32-byte random challenge, auto-detects the
-presented token in one exclusive PC/SC session (trying PIV first, then EMV
-Mastercard CDA / Visa fDDA without needing scheme CA keys on the reader), and
-verifies the returned signature locally against every enrolled public key for
-that account.
+`emv-visa-fdda` (Visa card as a poor-man's HSM). On each local PAM attempt,
+`pam_pyloros.so` generates a fresh 32-byte random challenge, waits for one fresh
+card presentation on the selected PC/SC reader via `PilotReader` (bounded by
+`timeout_ms`, default `15000` ms), auto-detects the presented token in one
+exclusive PC/SC session (trying PIV first, then EMV Mastercard CDA / Visa fDDA
+without needing scheme CA keys on the reader), and verifies the returned
+signature locally against every enrolled public key for that account.
 
 - **Message formats:**
   - **PIV P-256 (`piv-p256`):** prepends the 30-byte versioned domain-separation

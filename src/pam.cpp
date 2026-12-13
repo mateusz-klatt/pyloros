@@ -1,6 +1,7 @@
 #include "bindings.hpp"
 #include "pyloros/diagnostics.hpp"
 #include "pyloros/pcsc.hpp"
+#include "pyloros/pilot_reader.hpp"
 #include "pyloros/piv.hpp"
 #include "pyloros/remote_config.hpp"
 #include "pyloros/remote_reader.hpp"
@@ -11,46 +12,91 @@
 #include <security/pam_modules.h>
 #include <syslog.h>
 
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
 
+constexpr std::chrono::milliseconds min_local_timeout{100};
+constexpr std::chrono::milliseconds max_local_timeout{60000};
+constexpr std::chrono::milliseconds default_local_timeout{15000};
+
 struct ModuleOptions {
     std::optional<std::string> reader;
     std::optional<std::string> remote_config_path;
+    std::chrono::milliseconds local_timeout{default_local_timeout};
 };
+
+void require_option(bool condition, const char* message)
+{
+    if (!condition) {
+        throw std::invalid_argument(message);
+    }
+}
+
+std::chrono::milliseconds parse_local_timeout(std::string_view value)
+{
+    std::int64_t ms = 0;
+    const auto* const begin = value.data();
+    const auto* const end = begin + value.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, ms);
+    require_option(ec == std::errc{}, "Invalid timeout_ms PAM option");
+    require_option(ptr == end, "Invalid timeout_ms PAM option");
+    require_option(ms >= min_local_timeout.count(), "PAM timeout_ms below minimum");
+    require_option(ms <= max_local_timeout.count(), "PAM timeout_ms exceeds maximum");
+    return std::chrono::milliseconds(ms);
+}
 
 ModuleOptions parse_module_options(int argc, const char** argv)
 {
     if (argc == 0) {
         return {};
     }
-    if (argc != 1 || argv == nullptr || argv[0] == nullptr) {
-        throw std::invalid_argument("Invalid PAM module arguments");
-    }
-    const std::string_view argument(argv[0]);
-    constexpr std::string_view reader_prefix = "reader=";
-    if (argument.starts_with(reader_prefix)) {
-        const auto value = argument.substr(reader_prefix.size());
-        if (value.empty()) {
-            throw std::invalid_argument("Expected a nonempty reader option");
+    require_option(argc > 0, "Invalid PAM module argument count");
+    require_option(argc <= 2, "Too many PAM module arguments");
+    require_option(argv != nullptr, "Missing PAM module argument vector");
+
+    ModuleOptions options;
+    bool has_timeout = false;
+    for (int i = 0; i < argc; ++i) {
+        require_option(argv[i] != nullptr, "Null PAM module argument");
+        const std::string_view argument(argv[i]);
+        constexpr std::string_view reader_prefix = "reader=";
+        constexpr std::string_view remote_prefix = "remote=";
+        constexpr std::string_view timeout_prefix = "timeout_ms=";
+        if (argument.starts_with(reader_prefix)) {
+            const auto value = argument.substr(reader_prefix.size());
+            require_option(!value.empty(), "Expected a nonempty reader option");
+            require_option(!options.reader.has_value(), "Duplicate reader PAM option");
+            options.reader = std::string(value);
+        } else if (argument.starts_with(remote_prefix)) {
+            const auto value = argument.substr(remote_prefix.size());
+            require_option(!value.empty(), "Expected an absolute remote configuration path");
+            require_option(value.front() == '/', "Expected an absolute remote configuration path");
+            require_option(!options.remote_config_path.has_value(), "Duplicate remote PAM option");
+            options.remote_config_path = std::string(value);
+        } else if (argument.starts_with(timeout_prefix)) {
+            require_option(!has_timeout, "Duplicate timeout_ms PAM option");
+            options.local_timeout = parse_local_timeout(argument.substr(timeout_prefix.size()));
+            has_timeout = true;
+        } else {
+            throw std::invalid_argument("Unknown PAM module option");
         }
-        return {std::string(value), std::nullopt};
     }
-    constexpr std::string_view remote_prefix = "remote=";
-    if (argument.starts_with(remote_prefix)) {
-        const auto value = argument.substr(remote_prefix.size());
-        if (value.empty() || value.front() != '/') {
-            throw std::invalid_argument("Expected an absolute remote configuration path");
-        }
-        return {std::nullopt, std::string(value)};
+    if (options.remote_config_path.has_value()) {
+        require_option(!options.reader.has_value(), "Cannot combine remote and reader PAM options");
+        require_option(!has_timeout, "Cannot combine remote and timeout_ms PAM options");
     }
-    throw std::invalid_argument("Expected a reader or remote PAM option");
+    return options;
 }
 
 void validate_enrolled_keys(std::span<const pyloros::token::EnrolledKey> keys)
@@ -100,17 +146,28 @@ int authenticate_remote_keys(std::string_view user,
 
 int authenticate_local_keys(std::span<const pyloros::token::EnrolledKey> keys,
                             const std::optional<std::string>& requested_reader,
+                            std::chrono::milliseconds timeout,
                             const char*& failure_message)
 {
     failure_message = "Cannot read a card using the configured PC/SC readers";
-    const auto reader = pyloros::select_reader(pyloros::list_readers(), requested_reader);
+    const auto reader_name = pyloros::select_reader(pyloros::list_readers(), requested_reader);
     const auto challenge = pyloros::piv::generate_challenge();
-    pyloros::token::Proof proof;
-    pyloros::with_card(reader, [&](const pyloros::ApduExchange& exchange) {
-        proof = pyloros::token::sign_challenge(exchange, challenge);
-    });
+
+    pyloros::pilot_reader::Dependencies deps;
+    deps.poll_slice = std::min(timeout, pyloros::pilot_reader::default_poll_slice);
+    pyloros::pilot_reader::PilotReader pilot(reader_name, std::move(deps));
+
+    pyloros::pilot_reader::SignRequest request;
+    request.request_id = "pam-local";
+    request.challenge = challenge;
+    request.deadline = std::chrono::steady_clock::now() + timeout;
+
+    const auto result = pilot.sign_fresh_presentation(request);
+    if (result.outcome != pyloros::presentation::Outcome::signed_ok) {
+        throw std::runtime_error("Local token presentation or signing failed");
+    }
     failure_message = "Cannot verify the Pyloros token signature";
-    if (!pyloros::token::verify_any_key(keys, challenge, proof)) {
+    if (!pyloros::token::verify_any_key(keys, challenge, *result.proof)) {
         throw std::runtime_error("Token signature verification failed");
     }
     return PAM_SUCCESS;
@@ -146,7 +203,7 @@ extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int, int argc, const char
         }
         if (binding.kind == pyloros::BindingKind::keys) {
             validate_enrolled_keys(binding.keys);
-            return authenticate_local_keys(binding.keys, options.reader, failure_message);
+            return authenticate_local_keys(binding.keys, options.reader, options.local_timeout, failure_message);
         }
         failure_message = "Cannot read a card using the configured PC/SC readers";
         const auto reader = pyloros::select_reader(pyloros::list_readers(), options.reader);

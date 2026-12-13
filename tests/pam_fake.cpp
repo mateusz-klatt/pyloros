@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 extern "C" int __real_pam_get_user(pam_handle_t*, const char**, const char*);
@@ -33,6 +35,7 @@ std::array<char, 256> log_message{};
 unsigned list_readers_calls = 0;
 unsigned uid_read_calls = 0;
 unsigned uid_match_calls = 0;
+unsigned with_card_calls = 0;
 std::array<std::uint8_t, 32> last_piv_digest{};
 
 std::string key_to_pem(EVP_PKEY* key)
@@ -198,6 +201,13 @@ unsigned take_pam_test_uid_calls()
     return calls;
 }
 
+unsigned take_pam_test_with_card_calls()
+{
+    const unsigned calls = with_card_calls;
+    with_card_calls = 0;
+    return calls;
+}
+
 std::array<std::uint8_t, 32> take_pam_test_piv_digest()
 {
     const auto digest = last_piv_digest;
@@ -328,6 +338,7 @@ std::vector<std::uint8_t> read_uid_response(const std::string& reader)
 
 void with_card(const std::string& reader, const std::function<void(const ApduExchange&)>& use)
 {
+    ++with_card_calls;
     const auto mode = scenario();
     if (reader != reader_name || mode == "no-card") {
         throw std::runtime_error("Test token unavailable");
@@ -425,9 +436,51 @@ void with_card(const std::string& reader, const std::function<void(const ApduExc
     });
 }
 
-void watch_reader_status(const std::string&, const std::function<void(const ReaderStatusPoll&)>&)
+void watch_reader_status(const std::string& reader, const std::function<void(const ReaderStatusPoll&)>& use)
 {
-    throw std::runtime_error("Unexpected watch_reader_status call in PAM fake");
+    const auto mode = scenario();
+    if (reader != reader_name || mode == "local-watch-error") {
+        throw std::runtime_error("Test reader status watch unavailable");
+    }
+
+    std::vector<ReaderObservation> events;
+    if (mode == "local-reader-unavailable") {
+        events = {{ReaderCardState::unavailable, false}};
+    } else if (mode == "local-already-seated") {
+        events = {{ReaderCardState::present_usable, false}};
+    } else if (mode == "local-timeout-empty") {
+        events = {{ReaderCardState::empty, false}};
+    } else if (mode == "local-remove-and-retap") {
+        events = {{ReaderCardState::present_usable, false},
+                  {ReaderCardState::empty, false},
+                  {ReaderCardState::present_usable, false}};
+    } else if (mode == "local-mute-then-retap") {
+        events = {{ReaderCardState::empty, false},
+                  {ReaderCardState::present_mute, false},
+                  {ReaderCardState::empty, false},
+                  {ReaderCardState::present_usable, false}};
+    } else if (mode == "local-mute-stuck") {
+        events = {{ReaderCardState::empty, false},
+                  {ReaderCardState::present_mute, false},
+                  {ReaderCardState::present_usable, false}};
+    } else if (mode == "local-disappear-while-waiting") {
+        events = {{ReaderCardState::empty, false},
+                  {ReaderCardState::unavailable, false}};
+    } else {
+        events = {{ReaderCardState::empty, false},
+                  {ReaderCardState::present_usable, false}};
+    }
+
+    std::size_t index = 0;
+    use([&](std::chrono::milliseconds timeout) -> ReaderObservation {
+        if (index < events.size()) {
+            return events[index++];
+        }
+        if (timeout > std::chrono::milliseconds::zero()) {
+            std::this_thread::sleep_for(std::min(timeout, std::chrono::milliseconds(25)));
+        }
+        return {ReaderCardState::unchanged, true};
+    });
 }
 
 AccountBinding load_binding(std::string_view user)

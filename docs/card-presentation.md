@@ -84,7 +84,10 @@ exclusive card access (`with_card`), and unified multi-token signing
 (`pyloros::token::sign_challenge` for PIV P-256, Mastercard CDA / Walletmor,
 and Visa fDDA) under CTest (`pilot_reader`) using injectable clocks, reader
 watchers, card sessions, and backend-recovery probes without touching physical
-readers.
+readers. Both the stateless HTTPS mTLS reader proxy (`RemoteReaderServer` /
+`pylorosctl serve-proxy`) and local cryptographic PAM authentication
+(`pam_pyloros.so [reader=...] [timeout_ms=15000]`) use `PilotReader` to enforce
+fresh card presentation within a bounded deadline.
 
 The standalone Python simulator also runs without a physical reader, card, or
 PAM configuration change and exercises the same scenarios:
