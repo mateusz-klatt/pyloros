@@ -52,7 +52,7 @@ int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostr
         if (!args.empty() && args[0] == "uid") {
             args = args.subspan(1);
 #ifdef __linux__
-        } else if (args.size() >= 2 && args[0] == "enroll") {
+        } else if (args.size() >= 2 && args[0] == "enroll" && !args[1].starts_with('-')) {
             if (!detail::valid_account_name(args[1])) {
                 err << "pylorosctl: Invalid account name. Use 1 to 32 ASCII letters, digits, "
                        "underscores, dots or hyphens. Start with a letter, digit or underscore.\n";

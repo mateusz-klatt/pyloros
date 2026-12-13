@@ -58,7 +58,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite-dev libpam0g-dev libpam-modules libssl-dev ninja-build gcovr clang llvm libclang-rt-dev
+          sudo apt-get install -y --no-install-recommends libpcsclite-dev libpam0g-dev libpam-modules libssl-dev ninja-build gcovr clang llvm libclang-rt-dev python3-cryptography
+
+      - name: Test the loopback HTTP prototype
+        if: runner.os == 'Linux'
+        run: /usr/bin/python3 -B examples/loopback/test_loopback.py
 
       - name: Install Windows dependencies
         if: runner.os == 'Windows'
@@ -70,6 +74,11 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-gcovr
             mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-compiler-rt mingw-w64-ucrt-x86_64-llvm-tools
             mingw-w64-ucrt-x86_64-lld mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-python-cryptography
+
+      - name: Test the loopback HTTP prototype on Windows
+        if: runner.os == 'Windows'
+        run: /ucrt64/bin/python -B examples/loopback/test_loopback.py
 
       - name: Install macOS OpenSSL
         if: runner.os == 'macOS'
