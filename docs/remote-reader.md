@@ -4,8 +4,10 @@ The pilot connects a second Linux host to a shared reader over HTTPS with
 mutual TLS. The client verifies a signature against a locally enrolled public
 key, then returns the result to a private Linux-PAM service. The loopback
 prototype in [#11](https://github.com/mateusz-klatt/pyloros/issues/11) exercises
-the exchange with a simulated signer. The hardware pilot requires the NFC PIV
-check in [#12](https://github.com/mateusz-klatt/pyloros/issues/12).
+the exchange with a simulated Ed25519 signer, a 32-byte challenge and a
+five-second verification window. The hardware pilot requires the NFC PIV
+check in [#12](https://github.com/mateusz-klatt/pyloros/issues/12), which also
+determines the signature algorithm for the dedicated token.
 
 ## Host enrollment
 
@@ -26,13 +28,13 @@ check in [#12](https://github.com/mateusz-klatt/pyloros/issues/12).
 
 ## Proof verification
 
-Each PAM attempt creates a cryptographically random challenge of at least
-32 bytes with a short deadline measured by the client's monotonic clock. The
+Each PAM attempt creates a cryptographically random 32-byte challenge
+with a deadline measured by the client's monotonic clock. The
 client keeps the expected reader server, target local account, enrolled
 public key and challenge in the pending attempt. The signer constructs a
 versioned, Pyloros-specific authentication message from the challenge and
-signs that message. Carry forward the signed encoding and verifier from the
-loopback prototype.
+signs that message. Carry forward the loopback prototype's framing and
+client-side verification rules, using the enrolled token's signature profile.
 
 The client uses the public key for the target local account and verifies the
 signature against the original challenge and format version after checking
