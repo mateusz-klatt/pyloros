@@ -45,6 +45,11 @@ struct Proof {
     Bytes card_authentication_data;
 };
 
+struct ExtractedKey {
+    Profile profile;
+    RsaPublicKey public_key;
+};
+
 // Recover and check the signatures of an archived RSA certificate chain for
 // the demo. This does not evaluate certificate expiration or revocation.
 RsaPublicKey recover_card_key(const RsaPublicKey& authority, const CertificateChain& chain);
@@ -65,7 +70,13 @@ void verify_cda(const RsaPublicKey& key, const Challenge& challenge, const Proof
 RsaPublicKey demo_authority(Profile profile, std::span<const std::uint8_t> index);
 RsaPublicKey extract_public_key(const Exchange& exchange, const Challenge& challenge,
                               const AuthorityLookup& lookup = demo_authority);
+ExtractedKey extract_key(const Exchange& exchange, const Challenge& challenge,
+                         const AuthorityLookup& lookup = demo_authority);
 Proof request_proof(const Exchange& exchange, const Challenge& challenge,
                     const AuthorityLookup& lookup = demo_authority);
+// Collect a Mastercard CDA or Visa fDDA proof without performing CA chain
+// verification on the reader. The caller must verify the returned proof
+// against a locally enrolled ICC public key with verify_challenge().
+Proof collect_proof(const Exchange& exchange, const Challenge& challenge);
 
 } // namespace pyloros::emv

@@ -282,9 +282,73 @@ void test_published_capk_checksums()
               "CAPK checksum computation failed");
         check(std::ranges::equal(digest, hex(published)), "CAPK differs from its published checksum");
     };
+    check_checksum(Profile::mastercard_cda, "A000000004", 0x05, "EBFA0D5D06D8CE702DA3EAE890701D45E274C845");
     check_checksum(Profile::mastercard_cda, "A000000004", 0x06, "F910A1504D5FFB793D94F3B500765E1ABCAD72D9");
     check_checksum(Profile::visa_fdda, "A000000003", 0x08, "20D213126955DE205ADC2FD2822BD22DE21CF9A8");
     check_checksum(Profile::visa_fdda, "A000000003", 0x09, "1FF80A40173F52D7D27E0F26A146A1C8CCB29046");
+}
+
+void test_get_response_and_collect_proof()
+{
+    const auto nonce = challenge();
+
+    // CA-free proof collection works for both Mastercard CDA and Visa fDDA without any CA key.
+    for (const auto profile : {Profile::mastercard_cda, Profile::visa_fdda}) {
+        Chip chip{replies(profile), {}};
+        const auto evidence = collect_proof(std::ref(chip), nonce);
+        check(evidence.profile == profile && evidence.signature == proof(profile).signature
+                  && evidence.card_authentication_data == proof(profile).card_authentication_data,
+              "CA-free EMV proof collection returned unexpected data");
+        verify_challenge(icc_key(), nonce, evidence);
+    }
+
+    // Multi-chunk 61 xx GET RESPONSE reassembly succeeds and issues 00 C0 00 00 sw2.
+    {
+        auto parts = replies(Profile::mastercard_cda);
+        auto full_cda = parts.back();
+        full_cda.resize(full_cda.size() - 2);
+        const std::size_t split = full_cda.size() / 2;
+        Bytes first_chunk(full_cda.begin(), full_cda.begin() + static_cast<std::ptrdiff_t>(split));
+        const auto remaining = static_cast<std::uint8_t>(full_cda.size() - split);
+        first_chunk.push_back(0x61);
+        first_chunk.push_back(remaining);
+        Bytes second_chunk(full_cda.begin() + static_cast<std::ptrdiff_t>(split), full_cda.end());
+        second_chunk.push_back(0x90);
+        second_chunk.push_back(0x00);
+        parts.back() = std::move(first_chunk);
+        parts.push_back(std::move(second_chunk));
+
+        Chip chip{std::move(parts), {}};
+        const auto evidence = collect_proof(std::ref(chip), nonce);
+        check(evidence.signature == proof(Profile::mastercard_cda).signature,
+              "61 xx GET RESPONSE reassembly altered CDA signature");
+        const Bytes expected_get_resp{0x00, 0xc0, 0x00, 0x00, remaining};
+        check(chip.commands.back() == expected_get_resp, "Unexpected GET RESPONSE APDU");
+    }
+
+    // Excessive 61 xx chaining (>4 chunks) and non-00 SW2 with SW1=90 must fail closed.
+    {
+        Chip loop{{{0x61, 0x01}, {0x61, 0x01}, {0x61, 0x01}, {0x61, 0x01}, {0x90, 0x00}}, {}};
+        rejected([&] { static_cast<void>(collect_proof(std::ref(loop), nonce)); }, "Too many EMV GET RESPONSE");
+        Chip bad_sw2{{{0x90, 0x01}}, {}};
+        rejected([&] { static_cast<void>(collect_proof(std::ref(bad_sw2), nonce)); }, "SELECT failed");
+    }
+
+    // Missing Mastercard 9F4B and missing Visa 9F4B / 9F69 must be rejected by collect_proof.
+    {
+        Chip mc_no_sig{replies(Profile::mastercard_cda), {}};
+        mc_no_sig.returns.back() = ok(tlv("77", hex(emv_vectors::cda_response_without_sdad)));
+        rejected([&] { static_cast<void>(collect_proof(std::ref(mc_no_sig), nonce)); }, "no CDA signature");
+
+        Chip visa_no_sig{replies(Profile::visa_fdda), {}};
+        visa_no_sig.returns.back() = ok(tlv("70", tlv("9F69", proof(Profile::visa_fdda).card_authentication_data)));
+        rejected([&] { static_cast<void>(collect_proof(std::ref(visa_no_sig), nonce)); }, "no fDDA signature");
+
+        Chip visa_no_data{replies(Profile::visa_fdda), {}};
+        visa_no_data.returns.back() = ok(tlv("70", tlv("9F4B", proof(Profile::visa_fdda).signature)));
+        rejected([&] { static_cast<void>(collect_proof(std::ref(visa_no_data), nonce)); },
+                 "no fDDA card authentication data");
+    }
 }
 
 void test_card_protocol()
@@ -293,6 +357,7 @@ void test_card_protocol()
     test_dol_limits_and_rrp();
     test_visa_cryptogram_type();
     test_published_capk_checksums();
+    test_get_response_and_collect_proof();
     const auto nonce = challenge();
     for (const auto profile : {Profile::mastercard_cda, Profile::visa_fdda}) {
         Chip chip{replies(profile), {}};
@@ -367,12 +432,13 @@ void test_card_protocol()
                                          tlv("9F4A", {0x82})})));
     rejected([&] { extract_public_key(std::ref(error), nonce, synthetic_ca); }, "certificate signature mismatch");
 
-    check(demo_authority(Profile::mastercard_cda, hex("06")).modulus.size() == 248, "Mastercard CAPK");
+    check(demo_authority(Profile::mastercard_cda, hex("05")).modulus.size() == 176, "Mastercard 05 CAPK");
+    check(demo_authority(Profile::mastercard_cda, hex("06")).modulus.size() == 248, "Mastercard 06 CAPK");
     check(demo_authority(Profile::visa_fdda, hex("08")).modulus.size() == 176, "Archived Visa CAPK");
     check(demo_authority(Profile::visa_fdda, hex("09")).modulus.size() == 248, "Visa CAPK");
     rejected([] { demo_authority(Profile::visa_fdda, {}); }, "key identifier");
     rejected([] { demo_authority(Profile::visa_fdda, hex("10")); }, "Unsupported Visa");
-    rejected([] { demo_authority(Profile::mastercard_cda, hex("05")); }, "Unsupported Mastercard");
+    rejected([] { demo_authority(Profile::mastercard_cda, hex("07")); }, "Unsupported Mastercard");
 }
 
 } // namespace

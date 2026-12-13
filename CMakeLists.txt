@@ -24,6 +24,10 @@ add_library(pyloros_piv STATIC src/piv.cpp)
 target_include_directories(pyloros_piv PUBLIC include)
 target_link_libraries(pyloros_piv PRIVATE OpenSSL::Crypto)
 
+add_library(pyloros_token STATIC src/token.cpp)
+target_include_directories(pyloros_token PUBLIC include)
+target_link_libraries(pyloros_token PUBLIC pyloros_piv pyloros_emv PRIVATE OpenSSL::Crypto)
+
 add_library(pyloros_remote_reader STATIC src/remote_reader.cpp)
 target_include_directories(pyloros_remote_reader PUBLIC include)
 target_link_libraries(pyloros_remote_reader PUBLIC pyloros_piv PRIVATE OpenSSL::SSL OpenSSL::Crypto)
@@ -82,6 +86,10 @@ if(BUILD_TESTING)
     add_executable(piv_test tests/piv_test.cpp)
     target_link_libraries(piv_test PRIVATE pyloros_piv OpenSSL::Crypto)
     add_test(NAME piv_crypto COMMAND piv_test)
+
+    add_executable(token_test tests/token_test.cpp)
+    target_link_libraries(token_test PRIVATE pyloros_token OpenSSL::Crypto)
+    add_test(NAME token_crypto COMMAND token_test)
 
     add_executable(remote_reader_test tests/remote_reader_test.cpp)
     target_link_libraries(remote_reader_test PRIVATE pyloros_remote_reader pyloros_piv OpenSSL::SSL OpenSSL::Crypto)
