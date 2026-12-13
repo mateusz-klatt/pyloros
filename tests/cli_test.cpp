@@ -1,5 +1,6 @@
 #include "cli.hpp"
 #include "emv_cli.hpp"
+#include "proxy_cli.hpp"
 #include "emv_fixture.hpp"
 #include "emv_vectors.hpp"
 #include "pyloros/pcsc.hpp"
@@ -37,6 +38,7 @@ bool disconnected{};
 using pyloros::emv::Profile;
 Profile card_profile = Profile::mastercard_cda;
 unsigned int emv_sessions{};
+unsigned int proxy_calls{};
 #ifdef __linux__
 unsigned int enrollments{};
 unsigned int piv_enrollments{};
@@ -60,7 +62,7 @@ struct Result {
 
 Result run(std::initializer_list<std::string_view> args)
 {
-    enumerations = reads = emv_sessions = 0;
+    enumerations = reads = emv_sessions = proxy_calls = 0;
 #ifdef __linux__
     enrollments = piv_enrollments = key_enrollments = piv_sessions = enrollment_sessions = picc_data_reads = 0;
 #endif
@@ -489,6 +491,17 @@ void test_piv_enrollment()
 // Link the command handler against a simulated PC/SC backend.
 namespace pyloros {
 
+int run_proxy_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
+{
+    ++proxy_calls;
+    if (args.empty()) {
+        err << "Usage:\n" << proxy_usage;
+        return 2;
+    }
+    out << "proxy-stub:" << args.front() << '\n';
+    return 0;
+}
+
 std::vector<std::string> list_readers()
 {
     ++enumerations;
@@ -634,6 +647,15 @@ int main()
         disconnected = true;
         require(run({"uid"}).status == 1 && reads == 1, "Disconnected reader");
         test_emv();
+        const auto help = run({"--help"});
+        require(help.status == 0 && help.out.find("serve-proxy") != std::string::npos && help.err.empty(),
+                "--help output missing serve-proxy usage");
+        const auto proxy_bad = run({"serve-proxy"});
+        require(proxy_bad.status == 2 && proxy_calls == 1 && proxy_bad.err.starts_with("Usage:\n"),
+                "serve-proxy dispatch did not forward empty args");
+        const auto proxy_ok = run({"serve-proxy", "--check-config"});
+        require(proxy_ok.status == 0 && proxy_calls == 1 && proxy_ok.out == "proxy-stub:--check-config\n",
+                "serve-proxy dispatch did not forward arguments");
 #ifdef __linux__
         test_piv_enrollment();
 #endif
