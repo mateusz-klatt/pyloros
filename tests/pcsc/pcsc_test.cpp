@@ -138,9 +138,29 @@ void test_list()
     expect_error(list_readers, "Oversized PC/SC reader list");
     service.fill_report = 4;
     expect_error(list_readers, "Malformed PC/SC reader list");
+    // A non-empty PC/SC multi-string truncated right after a single NUL lacks its list terminator.
+    service.fill_report = 5;
+    expect_error(list_readers, "Malformed PC/SC reader list");
     service.fill_report = 0;
     check(list_readers().empty(), "Reader data returned beyond the final reported length");
-    check_resources(3, 0, 0);
+    check_resources(4, 0, 0);
+
+    // Reader list size above the 64 KiB cap must fail before allocating or issuing the fill call.
+    service = {};
+    service.size_report = 65537;
+    expect_error(list_readers, "Oversized PC/SC reader list");
+    check(service.size_queries == 1 && service.list_fill_calls == 0,
+          "Oversized reader list size query proceeded to the fill call");
+    check_resources(1, 0, 0);
+
+    // Exact 64 KiB boundary must still be accepted.
+    service = {};
+    service.size_report = 65536;
+    check(list_readers() == std::vector<std::string>{"PICC", "SAM"},
+          "Exact 64 KiB reader list size was rejected");
+    check(service.size_queries == 1 && service.list_fill_calls == 1,
+          "Exact 64 KiB reader list did not complete the fill call");
+    check_resources(1, 0, 0);
 
     // An initial successful zero-size query must return immediately without a second call.
     service = {};
@@ -286,6 +306,25 @@ void test_with_card()
               "Exchanges must share a live card connection");
     });
     check_resources(1, 1, 2);
+
+    service = {};
+    service.expected_sharing = SCARD_SHARE_EXCLUSIVE;
+    expect_error([&] {
+        pyloros::with_card(name, [](const pyloros::ApduExchange& exchange) {
+            exchange({});
+        });
+    }, "APDU is shorter than the 4-byte command header");
+    check_resources(1, 1, 0);
+
+    service = {};
+    service.expected_sharing = SCARD_SHARE_EXCLUSIVE;
+    expect_error([&] {
+        pyloros::with_card(name, [](const pyloros::ApduExchange& exchange) {
+            const std::array<std::uint8_t, 3> undersized{0xfa, 0x01, 0x02};
+            exchange(undersized);
+        });
+    }, "APDU is shorter than the 4-byte command header");
+    check_resources(1, 1, 0);
 
     service = {};
     service.expected_sharing = SCARD_SHARE_EXCLUSIVE;
