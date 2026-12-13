@@ -181,6 +181,37 @@ technology data. If a reader lacks this feature, use a test card with a known
 stable UID. [ACS reader API, §5.2.2.2](https://www.acs.com.hk/download-manual/7131/API-ACR1252U-CN-1.16.pdf#page=25)
 [NXP UID guidance, §2.1.1](https://www.nxp.com/docs/en/application-note/AN10927.pdf#page=5)
 
+### Remote `sudo` / PAM over HTTPS mTLS proxy (`remote=`)
+
+On a remote Linux host that has no local NFC reader, enroll one or more
+cryptographic public keys offline (`--offline`, `--add`) in
+`/etc/security/pyloros/<user>` and configure `pam_pyloros.so` to request signed
+proofs from a stateless HTTPS mTLS reader proxy:
+
+```ini
+# /etc/security/pyloros/remote.conf (root:root, mode 0600)
+connect_host = reader.home.internal
+port = 8443
+server_dns_name = reader.home.internal
+host_header = reader.home.internal:8443
+ca_cert = /etc/security/pyloros/ca.pem
+client_cert = /etc/security/pyloros/client.pem
+client_key = /etc/security/pyloros/client.key
+timeout_ms = 5000
+```
+
+```text
+auth required /usr/local/lib/pyloros/pam_pyloros.so remote=/etc/security/pyloros/remote.conf
+auth required pam_unix.so
+```
+
+Remote mode requires an absolute config path (`remote=/...`), rejects legacy UID
+bindings (cryptographic keys only), enforces TLS 1.3 with private CA and exact
+RFC 9525 DNS SAN matching without wildcards, and verifies each returned proof
+(`piv-p256`, `emv-mastercard-cda`, or `emv-visa-fdda`) locally against the
+target account's enrolled public keys. The remote reader proxy holds no account
+bindings or private token keys. See [Remote reader pilot](docs/remote-reader.md).
+
 ### Reader selection and PAM logging
 
 With one ACR1252 contactless slot, leave reader selection on automatic.

@@ -78,7 +78,9 @@ if(PYLOROS_BUILD_PAM)
     add_library(pam_pyloros MODULE src/pam.cpp)
     set_target_properties(pam_pyloros PROPERTIES PREFIX "")
     target_include_directories(pam_pyloros PRIVATE "${PAM_INCLUDE_DIR}")
-    target_link_libraries(pam_pyloros PRIVATE pyloros_diagnostics pyloros_pcsc pyloros_bindings pyloros_token "${PAM_LIBRARY}")
+    target_link_libraries(pam_pyloros PRIVATE
+        pyloros_diagnostics pyloros_pcsc pyloros_bindings pyloros_token
+        pyloros_remote_config pyloros_remote_transport "${PAM_LIBRARY}")
     target_link_options(pam_pyloros PRIVATE
         "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/pam_pyloros.map")
     set_property(TARGET pam_pyloros APPEND PROPERTY LINK_DEPENDS
@@ -156,11 +158,14 @@ if(BUILD_TESTING)
     if(TARGET pam_pyloros)
         add_library(pam_test_module SHARED src/pam.cpp src/account_name.cpp tests/pam_fake.cpp)
         target_include_directories(pam_test_module PRIVATE src "${PAM_INCLUDE_DIR}")
-        target_link_libraries(pam_test_module PRIVATE pyloros_diagnostics pyloros_token OpenSSL::Crypto "${PAM_LIBRARY}")
+        target_link_libraries(pam_test_module PRIVATE
+            pyloros_diagnostics pyloros_token pyloros_remote_config pyloros_remote_transport
+            OpenSSL::Crypto "${PAM_LIBRARY}")
         target_link_options(pam_test_module PRIVATE "LINKER:--wrap=pam_get_user" "LINKER:--wrap=pam_syslog")
         add_executable(pam_test tests/pam_test.cpp)
         target_include_directories(pam_test PRIVATE "${PAM_INCLUDE_DIR}")
-        target_link_libraries(pam_test PRIVATE pam_test_module "${PAM_LIBRARY}")
+        target_link_libraries(pam_test PRIVATE pam_test_module pyloros_remote_transport
+            OpenSSL::SSL OpenSSL::Crypto Threads::Threads "${PAM_LIBRARY}")
         add_test(NAME isolated_pam_stack COMMAND pam_test $<TARGET_FILE:pam_test_module>)
         add_test(NAME pam_module_exports COMMAND "${CMAKE_COMMAND}"
             "-DMODULE=$<TARGET_FILE:pam_pyloros>"

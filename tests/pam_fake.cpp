@@ -205,6 +205,66 @@ std::array<std::uint8_t, 32> take_pam_test_piv_digest()
     return digest;
 }
 
+pyloros::ApduExchange make_pam_test_remote_exchange(std::string_view mode)
+{
+    const auto select_cmd = pyloros::piv::build_select_command();
+    if (mode == "emv-mc-valid" || mode == "emv-mc-wrong-key") {
+        const auto base = emv_fixture::replies(pyloros::emv::Profile::mastercard_cda);
+        auto step = std::make_shared<std::size_t>(0);
+        const bool wrong = (mode == "emv-mc-wrong-key");
+        return [select_cmd, base, step, wrong](std::span<const std::uint8_t> command) -> std::vector<std::uint8_t> {
+            if (std::ranges::equal(command, select_cmd)) {
+                return {0x6a, 0x82};
+            }
+            if (*step < base.size() - 1) {
+                return base[(*step)++];
+            }
+            const auto un = command.subspan(command.size() - 5, 4);
+            const auto& signer = wrong ? token_keys().emv_other : token_keys().mc_enrolled;
+            std::vector<std::uint8_t> dyn{0x04, 0x11, 0x22, 0x33, 0x44, 0x80};
+            dyn.insert(dyn.end(), 28, 0x55);
+            const auto sig = signer.sign_dynamic(0x05, dyn, {un.begin(), un.end()});
+            return emv_fixture::ok(emv_fixture::tlv(
+                "77", emv_fixture::join({emv_fixture::hex(emv_vectors::cda_response_without_sdad),
+                                         emv_fixture::tlv("9F4B", sig)})));
+        };
+    }
+    if (mode == "emv-visa-valid" || mode == "emv-visa-wrong-key") {
+        const auto base = emv_fixture::replies(pyloros::emv::Profile::visa_fdda);
+        auto step = std::make_shared<std::size_t>(0);
+        auto captured_un = std::make_shared<std::array<std::uint8_t, 4>>();
+        const bool wrong = (mode == "emv-visa-wrong-key");
+        return [select_cmd, base, step, captured_un, wrong](std::span<const std::uint8_t> command) -> std::vector<std::uint8_t> {
+            if (std::ranges::equal(command, select_cmd)) {
+                return {0x6a, 0x82};
+            }
+            if (*step == 2) {
+                std::ranges::copy(command.subspan(command.size() - 5, 4), captured_un->begin());
+            }
+            if (*step < base.size() - 1) {
+                return base[(*step)++];
+            }
+            const auto& signer = wrong ? token_keys().emv_other : token_keys().visa_enrolled;
+            const std::vector<std::uint8_t> card_auth{0x01, 0x02, 0x03, 0x04, 0x05};
+            std::vector<std::uint8_t> ctx(captured_un->begin(), captured_un->end());
+            ctx.insert(ctx.end(), {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x85});
+            ctx.insert(ctx.end(), card_auth.begin(), card_auth.end());
+            const auto sig = signer.sign_dynamic(0x95, {0x04, 0xaa, 0xbb, 0xcc, 0xdd}, ctx);
+            return emv_fixture::ok(emv_fixture::tlv(
+                "70", emv_fixture::join({emv_fixture::tlv("9F4B", sig),
+                                         emv_fixture::tlv("9F69", card_auth)})));
+        };
+    }
+    const bool wrong = (mode == "piv-wrong-key");
+    return [select_cmd, wrong](std::span<const std::uint8_t> command) -> std::vector<std::uint8_t> {
+        if (std::ranges::equal(command, select_cmd)) {
+            return {0x61, 0x00, 0x90, 0x00};
+        }
+        auto* const signer = wrong ? token_keys().piv_other.get() : token_keys().piv_enrolled.get();
+        return wrap_piv_signature(sign_piv_digest(signer, command.subspan(11, 32)));
+    };
+}
+
 extern "C" int __wrap_pam_get_user(pam_handle_t* handle, const char** user, const char* prompt)
 {
     const char* mode = std::getenv("PYLOROS_PAM_TEST_CASE");
@@ -363,6 +423,11 @@ void with_card(const std::string& reader, const std::function<void(const ApduExc
         }
         return wrap_piv_signature(signature);
     });
+}
+
+void watch_reader_status(const std::string&, const std::function<void(const ReaderStatusPoll&)>&)
+{
+    throw std::runtime_error("Unexpected watch_reader_status call in PAM fake");
 }
 
 AccountBinding load_binding(std::string_view user)
