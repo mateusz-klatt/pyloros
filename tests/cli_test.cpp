@@ -86,7 +86,7 @@ struct TestFiles {
     }
 };
 
-std::string card_command(std::initializer_list<std::string_view> args)
+std::string card_command(std::initializer_list<std::string_view> args, std::string_view expected_err = {})
 {
     const pyloros::emv::AuthorityLookup lookup = [](Profile profile, std::span<const std::uint8_t> index) {
         require(profile == card_profile && index.size() == 1 && index.front() == 0x7f,
@@ -95,7 +95,7 @@ std::string card_command(std::initializer_list<std::string_view> args)
     };
     std::ostringstream out, err;
     emv_sessions = 0;
-    require(pyloros::run_emv_cli(args, out, err, lookup) == 0 && err.str().empty() && emv_sessions == 1,
+    require(pyloros::run_emv_cli(args, out, err, lookup) == 0 && err.str() == expected_err && emv_sessions == 1,
             "Card command did not complete in one simulated session");
     return out.str();
 }
@@ -138,7 +138,7 @@ void test_emv()
     available = {sam, picc};
     for (const auto profile : {Profile::mastercard_cda, Profile::visa_fdda}) {
         card_profile = profile;
-        const auto key = card_command({"export-key", "--reader", picc});
+        const auto key = card_command({"export-key", "--reader", picc}, "EMV card key: 1536 bits RSA.\n");
         require(key == pyloros::emv::write_public_key(emv_fixture::icc_key()), "Wrong exported ICC public key");
         files.write("public.pem", key);
         const auto proof = card_command({"prove", emv_vectors::nonce});

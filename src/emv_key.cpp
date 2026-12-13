@@ -1,4 +1,5 @@
 #include "pyloros/emv.hpp"
+#include "emv_demo_parameters.hpp"
 #include "emv_legacy_digest.hpp"
 
 #include <openssl/bn.h>
@@ -35,6 +36,11 @@ OpenSslPtr<BIGNUM, BN_free> to_number(View bytes)
     return {number, BN_free};
 }
 
+void require_modulus_size(int bits)
+{
+    require(bits >= 1024, "EMV RSA modulus must be at least 1024 bits");
+}
+
 Bytes to_bytes(const BIGNUM* number)
 {
     std::array<std::uint8_t, 256> buffer{};
@@ -59,9 +65,10 @@ void append(Bytes& to, View from)
 
 Bytes recover_rsa(View signature, const RsaPublicKey& key, std::uint8_t format)
 {
-    require(signature.size() == key.modulus.size(), "Unexpected RSA signature length");
-    require(signature.size() >= 64, "EMV RSA signature is too short");
     const auto modulus = to_number(key.modulus);
+    require_modulus_size(BN_num_bits(modulus.get()));
+    require(signature.size() == static_cast<std::size_t>(BN_num_bytes(modulus.get())),
+            "Unexpected RSA signature length");
     const auto exponent = to_number(key.exponent);
     const auto signed_number = to_number(signature);
     constexpr std::array<unsigned long, 2> emv_exponents{3, 65537};
@@ -108,7 +115,9 @@ RsaPublicKey recover_certificate(View recovered, const RsaCertificate& certifica
 
     Bytes modulus(key_field.begin(), key_field.begin() + static_cast<std::ptrdiff_t>(prefix_size));
     append(modulus, certificate.remainder);
-    return {std::move(modulus), certificate.exponent};
+    RsaPublicKey key{std::move(modulus), certificate.exponent};
+    require_modulus_size(rsa_key_bits(key));
+    return key;
 }
 
 std::string digits(View number)
@@ -129,6 +138,7 @@ std::string digits(View number)
 OpenSslPtr<EVP_PKEY, EVP_PKEY_free> make_pkey(const RsaPublicKey& key)
 {
     const auto modulus = to_number(key.modulus);
+    require_modulus_size(BN_num_bits(modulus.get()));
     const auto exponent = to_number(key.exponent);
     OpenSslPtr<OSSL_PARAM_BLD, OSSL_PARAM_BLD_free> builder(OSSL_PARAM_BLD_new(), OSSL_PARAM_BLD_free);
     require(builder != nullptr, "Could not allocate RSA parameters");
@@ -151,7 +161,6 @@ OpenSslPtr<EVP_PKEY, EVP_PKEY_free> make_pkey(const RsaPublicKey& key)
 
 Bytes verify_dynamic(const RsaPublicKey& key, const Challenge& challenge, const Proof& proof)
 {
-    constexpr std::array<std::uint8_t, 8> zero_pln{0, 0, 0, 0, 0, 0, 0x09, 0x85};
     Bytes context(challenge.begin(), challenge.end());
     std::uint8_t format = 0x05;
     if (proof.profile == Profile::visa_fdda) {
@@ -160,7 +169,8 @@ Bytes verify_dynamic(const RsaPublicKey& key, const Challenge& challenge, const 
         require(card_data.size() >= 5, "Visa fDDA context is too short");
         require(card_data.size() <= 16, "Visa fDDA context is too long");
         require(card_data.front() == 1, "Unsupported Visa fDDA version");
-        append(context, zero_pln);
+        append(context, detail::demo_amount);
+        append(context, detail::demo_currency);
         append(context, card_data);
     } else {
         require(proof.card_authentication_data.empty(), "Unexpected Mastercard CDA context");
@@ -199,6 +209,11 @@ CdaData cda_data(View dynamic)
 }
 
 } // namespace
+
+int rsa_key_bits(const RsaPublicKey& key)
+{
+    return BN_num_bits(to_number(key.modulus).get());
+}
 
 RsaPublicKey recover_card_key(const RsaPublicKey& authority, const CertificateChain& chain)
 {
@@ -242,6 +257,7 @@ RsaPublicKey read_public_key(std::string_view pem)
     const auto modulus_status = EVP_PKEY_get_bn_param(key.get(), OSSL_PKEY_PARAM_RSA_N, &modulus);
     OpenSslPtr<BIGNUM, BN_free> n(modulus, BN_free);
     require(modulus_status == 1, "Invalid public key modulus");
+    require_modulus_size(BN_num_bits(n.get()));
     const auto exponent_status = EVP_PKEY_get_bn_param(key.get(), OSSL_PKEY_PARAM_RSA_E, &exponent);
     OpenSslPtr<BIGNUM, BN_free> e(exponent, BN_free);
     require(exponent_status == 1, "Invalid public key exponent");

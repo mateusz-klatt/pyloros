@@ -171,7 +171,9 @@ int run_emv_cli(std::span<const std::string_view> args, std::ostream& out, std::
         if (prove) {
             out << format_proof(emv::request_proof(exchange, challenge, lookup)) << '\n';
         } else {
-            out << emv::write_public_key(emv::extract_public_key(exchange, challenge, lookup));
+            const auto key = emv::extract_public_key(exchange, challenge, lookup);
+            out << emv::write_public_key(key);
+            err << "EMV card key: " << emv::rsa_key_bits(key) << " bits RSA.\n";
         }
     });
     require(static_cast<bool>(out), "Could not write the EMV result");
