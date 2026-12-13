@@ -2,6 +2,7 @@
 #include "pyloros/diagnostics.hpp"
 #include "pyloros/pcsc.hpp"
 #include "pyloros/piv.hpp"
+#include "pyloros/token.hpp"
 
 #include <security/pam_ext.h>
 #include <security/pam_modules.h>
@@ -31,6 +32,16 @@ std::optional<std::string> reader_argument(int argc, const char** argv)
     return std::string(argument.substr(prefix.size()));
 }
 
+void validate_enrolled_keys(std::span<const pyloros::token::EnrolledKey> keys)
+{
+    if (keys.empty()) {
+        throw std::runtime_error("Account binding contains no enrolled keys");
+    }
+    for (const auto& entry : keys) {
+        static_cast<void>(pyloros::token::write_public_key_pem(entry));
+    }
+}
+
 } // namespace
 
 extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int, int argc, const char** argv)
@@ -51,17 +62,19 @@ extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int, int argc, const char
         if (binding.kind == pyloros::BindingKind::none) {
             return PAM_AUTH_ERR;
         }
-        if (binding.kind == pyloros::BindingKind::piv_p256) {
-            const auto public_key = pyloros::piv::read_public_key_bytes(binding.piv_public_key);
+        if (binding.kind == pyloros::BindingKind::keys) {
+            validate_enrolled_keys(binding.keys);
             failure_message = "Cannot read a card using the configured PC/SC readers";
             const auto reader = pyloros::select_reader(pyloros::list_readers(), requested);
             const auto challenge = pyloros::piv::generate_challenge();
-            pyloros::piv::Bytes signature;
+            pyloros::token::Proof proof;
             pyloros::with_card(reader, [&](const pyloros::ApduExchange& exchange) {
-                signature = pyloros::piv::sign_challenge(exchange, challenge);
+                proof = pyloros::token::sign_challenge(exchange, challenge);
             });
-            failure_message = "Cannot verify the Pyloros PIV signature";
-            pyloros::piv::verify_signature(public_key, challenge, signature);
+            failure_message = "Cannot verify the Pyloros token signature";
+            if (!pyloros::token::verify_any_key(binding.keys, challenge, proof)) {
+                throw std::runtime_error("Token signature verification failed");
+            }
             return PAM_SUCCESS;
         }
         failure_message = "Cannot read a card using the configured PC/SC readers";

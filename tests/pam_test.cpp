@@ -106,47 +106,64 @@ void test_piv_stack(const fs::path& directory, const std::string& auth, const st
                     std::string_view reader_failure, std::string_view binding_failure)
 {
     constexpr auto piv_user = "piv-user";
-    constexpr auto piv_verify_failure = "Cannot verify the Pyloros PIV signature";
+    constexpr auto multi_user = "multi-user";
+    constexpr auto token_verify_failure = "Cannot verify the Pyloros token signature";
 
-    const auto check_piv = [&](const char* label, const char* scenario, const char* user,
-                               const std::string& stack, int expected, std::string_view expected_log = {},
-                               int flags = 0, int expected_list_calls = -1) {
+    const auto check_token = [&](const char* label, const char* scenario, const char* user,
+                                 const std::string& stack, int expected, std::string_view expected_log = {},
+                                 int flags = 0, int expected_list_calls = -1) {
         take_pam_test_uid_calls();
         check(directory, label, scenario, user, stack, expected, expected_log, flags, expected_list_calls);
         if (take_pam_test_uid_calls() != 0) {
-            throw std::runtime_error(std::string(label) + " fell back to UID lookup for a PIV account");
+            throw std::runtime_error(std::string(label) + " fell back to UID lookup for a cryptographic account");
         }
     };
 
-    check_piv("PIV valid signature (attempt 1)", "piv-valid", piv_user, required, PAM_SUCCESS);
+    check_token("PIV valid signature (attempt 1)", "piv-valid", piv_user, required, PAM_SUCCESS);
     const auto first_digest = take_pam_test_piv_digest();
-    check_piv("PIV valid signature (attempt 2)", "piv-valid", piv_user, required, PAM_SUCCESS);
+    check_token("PIV valid signature (attempt 2)", "piv-valid", piv_user, required, PAM_SUCCESS);
     const auto second_digest = take_pam_test_piv_digest();
     if (first_digest == second_digest) {
         throw std::runtime_error("Consecutive PIV PAM authentications reused the same challenge digest");
     }
 
     const std::string both_accepted = required + "auth required pam_permit.so\n";
-    check_piv("PIV + second factor accepted", "piv-valid", piv_user, both_accepted, PAM_SUCCESS);
-    check_piv("PIV + second factor denied", "piv-valid", piv_user,
-              required + "auth required pam_deny.so\n", PAM_AUTH_ERR);
-    check_piv("PIV explicit escaped reader", "multiple-readers", piv_user,
-              auth + " [reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC\\] 00 00]\n", PAM_SUCCESS);
+    check_token("PIV + second factor accepted", "piv-valid", piv_user, both_accepted, PAM_SUCCESS);
+    check_token("PIV + second factor denied", "piv-valid", piv_user,
+                required + "auth required pam_deny.so\n", PAM_AUTH_ERR);
+    check_token("PIV explicit escaped reader", "multiple-readers", piv_user,
+                auth + " [reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC\\] 00 00]\n", PAM_SUCCESS);
+
+    // Multi-key account: Walletmor Mastercard CDA, YubiKey PIV, and backup Visa fDDA all work interchangeably!
+    check_token("Multi-key account with Mastercard CDA (Walletmor)", "emv-mc-valid", multi_user,
+                both_accepted, PAM_SUCCESS);
+    check_token("Multi-key account with YubiKey PIV", "piv-valid", multi_user, both_accepted, PAM_SUCCESS);
+    check_token("Multi-key account with Visa fDDA", "emv-visa-valid", multi_user, both_accepted, PAM_SUCCESS);
+    check_token("Multi-key account rejects wrong Mastercard", "emv-mc-wrong-key", multi_user,
+                both_accepted, PAM_AUTH_ERR, token_verify_failure);
+    check_token("Multi-key account rejects tampered Mastercard", "emv-mc-tampered", multi_user,
+                both_accepted, PAM_AUTH_ERR, token_verify_failure);
+    check_token("Multi-key account rejects wrong Visa", "emv-visa-wrong-key", multi_user,
+                both_accepted, PAM_AUTH_ERR, token_verify_failure);
+    check_token("PIV-only account rejects Mastercard CDA", "emv-mc-valid", piv_user,
+                both_accepted, PAM_AUTH_ERR, token_verify_failure);
 
     for (const char* scenario : {"piv-altered-sig", "piv-wrong-key", "piv-different-challenge",
                                  "piv-missing-context"}) {
-        check_piv(scenario, scenario, piv_user, both_accepted, PAM_AUTH_ERR, piv_verify_failure);
+        check_token(scenario, scenario, piv_user, both_accepted, PAM_AUTH_ERR, token_verify_failure);
     }
     for (const char* scenario : {"piv-uid-only", "piv-empty-slot", "piv-pin-required",
                                  "piv-malformed", "piv-removed", "no-card", "no-reader"}) {
-        check_piv(scenario, scenario, piv_user, both_accepted, PAM_AUTH_ERR, reader_failure);
+        check_token(scenario, scenario, piv_user, both_accepted, PAM_AUTH_ERR, reader_failure);
     }
-    check_piv("PIV silent service verification failure", "piv-altered-sig", piv_user, required,
-              PAM_AUTH_ERR, piv_verify_failure, PAM_SILENT | PAM_DISALLOW_NULL_AUTHTOK);
-    check_piv("PIV corrupt stored key", "piv-valid", "piv-corrupt-key", required,
-              PAM_AUTH_ERR, binding_failure, 0, 0);
-    check_piv("PIV binding store error", "binding-error", piv_user, required,
-              PAM_AUTH_ERR, binding_failure, 0, 0);
+    check_token("PIV silent service verification failure", "piv-altered-sig", piv_user, required,
+                PAM_AUTH_ERR, token_verify_failure, PAM_SILENT | PAM_DISALLOW_NULL_AUTHTOK);
+    check_token("Empty cryptographic key list", "piv-valid", "piv-empty-keys", required,
+                PAM_AUTH_ERR, binding_failure, 0, 0);
+    check_token("PIV corrupt stored key", "piv-valid", "piv-corrupt-key", required,
+                PAM_AUTH_ERR, binding_failure, 0, 0);
+    check_token("PIV binding store error", "binding-error", piv_user, required,
+                PAM_AUTH_ERR, binding_failure, 0, 0);
 }
 
 void test_direct_entry_points_with_handle(const fs::path& directory, const char* enrolled,

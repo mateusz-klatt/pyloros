@@ -5,6 +5,7 @@
 #ifdef __linux__
 #include "bindings.hpp"
 #include "pyloros/piv.hpp"
+#include "pyloros/token.hpp"
 #endif
 
 #include <algorithm>
@@ -27,6 +28,7 @@ constexpr std::string_view usage =
 #ifdef __linux__
     "       pylorosctl enroll <user> [--reader <exact PC/SC name>]\n"
     "       pylorosctl enroll-piv <user> <public-key.pem> [--reader <exact PC/SC name>]\n"
+    "       pylorosctl enroll-key <user> <piv-p256|emv-mastercard-cda|emv-visa-fdda> <public-key.pem> [--add] [--offline | --reader <exact PC/SC name>]\n"
 #endif
     "       pylorosctl --help\n";
 
@@ -52,17 +54,17 @@ void reject_random_uid(std::span<const std::uint8_t> response, const ApduExchang
     }
 }
 
-std::string read_piv_public_key_file(std::string_view filename)
+std::string read_public_key_file(std::string_view filename)
 {
     constexpr std::size_t limit = 4096;
     std::ifstream input(std::filesystem::path(filename), std::ios::binary);
     if (!input.is_open()) {
-        throw std::runtime_error("Could not open the PIV public key file");
+        throw std::runtime_error("Could not open the public key file");
     }
     std::array<char, limit + 1> buffer{};
     input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
     if (!input.eof()) {
-        throw std::runtime_error("Could not read the PIV public key file or it exceeds 4096 bytes");
+        throw std::runtime_error("Could not read the public key file or it exceeds 4096 bytes");
     }
     return {buffer.data(), static_cast<std::size_t>(input.gcount())};
 }
@@ -89,7 +91,7 @@ int enroll_piv_command(std::span<const std::string_view> args, std::ostream& out
         return 2;
     }
 
-    const auto public_key = piv::read_public_key_pem(read_piv_public_key_file(key_file));
+    const auto public_key = piv::read_public_key_pem(read_public_key_file(key_file));
     const auto reader = select_reader(list_readers(), requested);
     const auto challenge = piv::generate_challenge();
     with_card(reader, [&](const ApduExchange& exchange) {
@@ -97,6 +99,54 @@ int enroll_piv_command(std::span<const std::string_view> args, std::ostream& out
     });
     enroll_piv_binding(user, public_key);
     out << "PIV key enrolled.\n";
+    return 0;
+}
+
+int enroll_key_command(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
+{
+    if (args.size() < 3 || args[0].starts_with('-') || args[1].starts_with('-')
+        || args[2].empty() || args[2].starts_with('-')) {
+        err << usage;
+        return 2;
+    }
+    if (!detail::valid_account_name(args[0])) {
+        err << account_name_error;
+        return 2;
+    }
+    const auto user = args[0];
+    const auto kind_text = args[1];
+    const auto key_file = args[2];
+    args = args.subspan(3);
+
+    bool add_to_existing = false;
+    bool offline = false;
+    std::optional<std::string> requested;
+    if (!args.empty() && args[0] == "--add") {
+        add_to_existing = true;
+        args = args.subspan(1);
+    }
+    if (args.size() == 1 && args[0] == "--offline") {
+        offline = true;
+    } else if (args.size() == 2 && args[0] == "--reader" && !args[1].empty()) {
+        requested = args[1];
+    } else if (!args.empty()) {
+        err << usage;
+        return 2;
+    }
+
+    const auto kind = token::parse_kind(kind_text);
+    const auto enrolled = token::parse_public_key_pem(kind, read_public_key_file(key_file));
+    if (!offline) {
+        const auto reader = select_reader(list_readers(), requested);
+        const auto challenge = piv::generate_challenge();
+        token::Proof proof;
+        with_card(reader, [&](const ApduExchange& exchange) {
+            proof = token::sign_challenge(exchange, challenge);
+        });
+        token::verify_proof(enrolled, challenge, proof);
+    }
+    enroll_key_binding(user, enrolled, add_to_existing);
+    out << "Key enrolled (" << token::kind_name(kind) << ").\n";
     return 0;
 }
 #endif
@@ -117,6 +167,9 @@ int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostr
 #ifdef __linux__
         if (!args.empty() && args.front() == "enroll-piv") {
             return enroll_piv_command(args.subspan(1), out, err);
+        }
+        if (!args.empty() && args.front() == "enroll-key") {
+            return enroll_key_command(args.subspan(1), out, err);
         }
 #endif
         if (args.size() == 1 && args.front() == "readers") {

@@ -2,11 +2,13 @@
 
 Pyloros is a C++ project for NFC authentication on Linux. Its CLI,
 `pylorosctl`, checks an ACS ACR1252U contactless reader on Linux, Windows or macOS.
-The experimental Linux-PAM module checks a card against the binding for a
-local account — either a legacy card UID or a PIV ECDSA P-256 challenge
-signature from slot `9E`. The example PAM service requires both the enrolled
-token and the account password. A card UID can be copied; use a PIV token
-binding for cryptographic authentication.
+The experimental Linux-PAM module verifies a contactless token against the
+binding for a local account — supporting cryptographic challenge signatures
+from **Mastercard CDA** (including Walletmor), **Visa qVSDC fDDA v1**, and
+**PIV ECDSA P-256** (slot `9E`) interchangeably on the same account, as well
+as legacy card UID bindings. The example PAM service requires both the
+enrolled token and the account password. A card UID can be copied; use
+cryptographic token bindings for authentication.
 
 ## Build and test
 
@@ -99,42 +101,65 @@ sudo apt install pamtester pcscd libccid
 sudo cmake --install build
 sudo install -d -o root -g root -m 0700 /etc/security/pyloros
 sudo install -o root -g root -m 0644 examples/pam.d/pyloros-test /etc/pam.d/pyloros-test
-# Enroll a PIV ECDSA P-256 key in slot 9E (recommended; export the PEM with your PIV tool first):
-sudo /usr/local/bin/pylorosctl enroll-piv "$(id -un)" piv-9e-public.pem
-# Or enroll a legacy UID test card:
+# 1. Extract public keys from your tokens:
+#    Walletmor / Mastercard or Visa:  pylorosctl emv export-key > card.pem
+#    YubiKey PIV slot 9E:             ykman piv keys export 9e yubikey.pem
+# 2. Enroll one or more cryptographic keys on the account (live proof on local reader,
+#    or pass --offline on a remote sudo host that has no local NFC reader):
+sudo /usr/local/bin/pylorosctl enroll-key "$(id -un)" emv-mastercard-cda card.pem
+sudo /usr/local/bin/pylorosctl enroll-key "$(id -un)" piv-p256 yubikey.pem --add
+sudo /usr/local/bin/pylorosctl enroll-key "$(id -un)" emv-visa-fdda visa.pem --add
+# Legacy single-PIV or legacy UID enrollment remain supported:
+# sudo /usr/local/bin/pylorosctl enroll-piv "$(id -un)" yubikey.pem
 # sudo /usr/local/bin/pylorosctl enroll "$(id -un)"
 sudo pamtester pyloros-test "$(id -un)" authenticate
 ```
 
-Place the token or card on the reader before enrollment and before
-authentication. Each operation reads it once. Enrollment creates one private
-binary file per account under `/etc/security/pyloros` and refuses to replace
-an existing binding. Removing that account's binding file revokes the token.
-Supported account names are up to 32 ASCII letters, digits, underscores, dots
-or hyphens and must start with a letter, digit or underscore.
+Place the token or card on the reader before live enrollment and before
+authentication. Enrollment creates one private file per account under
+`/etc/security/pyloros` (`root:root`, `0600`) and refuses to replace an
+existing binding unless `--add` is passed to append another cryptographic key
+to an existing key binding. Removing that account's binding file revokes all
+enrolled tokens for the account. Supported account names are up to 32 ASCII
+letters, digits, underscores, dots or hyphens and must start with a letter,
+digit or underscore.
 
-### PIV challenge authentication (`enroll-piv`)
+### Multi-token cryptographic authentication (`enroll-key`, `enroll-piv`)
 
-Key generation on the token remains with the administrator's PIV tools. Export
-the ECDSA P-256 SubjectPublicKeyInfo PEM for slot `9E` (Card Authentication)
-and pass it to `pylorosctl enroll-piv <user> <public-key.pem>`. Before saving
-the binding, `pylorosctl` sends a fresh challenge to the token and verifies
-the returned signature with OpenSSL.
+An account can enroll up to 16 public keys across `piv-p256`,
+`emv-mastercard-cda` (such as a Walletmor implant or Mastercard card), and
+`emv-visa-fdda` (Visa card as a poor-man's HSM). On each PAM attempt,
+`pam_pyloros.so` generates a fresh 32-byte random challenge, auto-detects the
+presented token in one exclusive PC/SC session (trying PIV first, then EMV
+Mastercard CDA / Visa fDDA without needing scheme CA keys on the reader), and
+verifies the returned signature locally against every enrolled public key for
+that account.
 
-- **Message format:** each authentication attempt generates a fresh 32-byte
-  random challenge using OpenSSL's CSPRNG, prepends the 30-byte versioned
-  domain-separation prefix `"Pyloros PIV authentication v1\0"` (62 bytes total),
-  hashes the message with SHA-256, and requests an ECDSA P-256 (`0x11`)
-  signature from PIV slot `9E` using short APDUs. Each challenge is used once.
+- **Message formats:**
+  - **PIV P-256 (`piv-p256`):** prepends the 30-byte versioned domain-separation
+    prefix `"Pyloros PIV authentication v1\0"` to the fresh 32-byte random
+    challenge (62 bytes total), hashes with SHA-256, and requests an ECDSA P-256
+    (`0x11`) signature from PIV slot `9E` using short APDUs.
+  - **EMV Mastercard CDA (`emv-mastercard-cda`) and Visa fDDA (`emv-visa-fdda`):**
+    deterministically derives the 4-byte EMV Unpredictable Number from the fresh
+    32-byte challenge (`SHA-256("Pyloros EMV authentication v1\0" || challenge)[0..4]`)
+    and verifies the chip's RSA dynamic signature offline against the enrolled
+    ICC public key. Because EMV chips mandate a 32-bit challenge and RSA/SHA-1,
+    always pair EMV tokens with single-use short deadlines and the account
+    password as a second factor.
   See [Dedicated NFC PIV token verification](docs/piv-verification.md) and
   [Remote reader pilot](docs/remote-reader.md).
-- **Binding format and UID-to-PIV migration:** UID bindings store raw 4-, 7-
-  or 10-byte UIDs. PIV bindings store a 77-byte record consisting of the
-  12-byte magic header `"PYLOROSPIV1\0"` followed by the 65-byte uncompressed
-  SEC1 P-256 public key (`0x04 || X || Y`). A PIV-bound account never falls
-  back to UID comparison. To move an account from a UID binding to a PIV
-  binding, remove the existing `/etc/security/pyloros/<user>` file (PAM fails
-  closed while no binding exists) and run `pylorosctl enroll-piv`.
+- **Binding formats and UID migration:** legacy UID bindings store raw 4-, 7-
+  or 10-byte UIDs. Single-PIV bindings created by `enroll-piv` store a 77-byte
+  `"PYLOROSPIV1\0"` + 65-byte uncompressed SEC1 P-256 record. Multi-key bindings
+  created by `enroll-key` store a `PYLOROSKEYS1` text record listing up to 16
+  canonical `piv-p256`, `emv-mastercard-cda`, and `emv-visa-fdda` public keys.
+  `--add` atomically upgrades an existing 77-byte `PYLOROSPIV1` file to
+  `PYLOROSKEYS1` and refuses to overwrite a legacy UID binding. Cryptographic
+  accounts never fall back to UID comparison. To move an account from a UID
+  binding to cryptographic keys, remove `/etc/security/pyloros/<user>` (PAM
+  fails closed while no binding exists) and run `pylorosctl enroll-key` or
+  `pylorosctl enroll-piv`.
 - **Slot `9E` possession model:** slot `9E` with PIN policy `never` proves
   physical possession of the token within reader range without a PIN prompt.
   Keep the account password (`auth required pam_unix.so`) as the second factor
@@ -174,7 +199,7 @@ The two `required` entries in `pyloros-test` make authentication fail if
 either check fails. See the [Linux-PAM configuration manual](https://man7.org/linux/man-pages/man5/pam.conf.5.html).
 
 The module sends operational warnings to the system log for invalid options,
-failed card reads, binding store errors and PIV signature verification
+failed card reads, binding store errors and token signature verification
 failures. These warnings are static strings that omit account names, public
 keys, challenges, signatures and card identifiers, and remain available to
 administrators even when a PAM service such as `sudo` requests silent operation.
@@ -214,7 +239,8 @@ The exported proof omits card account records and the CDA transaction input.
 Use each challenge once. The 32-bit challenge and legacy EMV RSA profiles
 are for demonstration. These RSA formats specify SHA-1 for verification. The
 Sonar exception for that operation applies only to the EMV digest source file.
-The PAM prototype uses the PIV or legacy UID bindings described above.
+The PAM prototype uses the multi-token (`enroll-key` / `enroll-piv`) or legacy
+UID bindings described above.
 
 The bundled roots cover [Mastercard M/Chip index 06](https://www.mastercard.us/content/dam/mccom/en-us/issuers/Documents/mchip-payment-system-public-keys-12042018.pdf#page=2),
 [archived Visa index 08](https://www.eftlabs.com/knowledge-base/list-of-ca-public-keys),

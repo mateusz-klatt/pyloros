@@ -1,7 +1,10 @@
 #include "bindings.hpp"
+#include "emv_fixture.hpp"
 #include "pyloros/pcsc.hpp"
 #include "pyloros/piv.hpp"
+#include "pyloros/token.hpp"
 
+#include <openssl/bn.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <security/pam_modules.h>
@@ -32,34 +35,100 @@ unsigned uid_read_calls = 0;
 unsigned uid_match_calls = 0;
 std::array<std::uint8_t, 32> last_piv_digest{};
 
-struct PivTestKeys {
-    PkeyPtr enrolled{nullptr, &EVP_PKEY_free};
-    PkeyPtr other{nullptr, &EVP_PKEY_free};
-    pyloros::piv::P256PublicKey enrolled_public{};
+std::string key_to_pem(EVP_PKEY* key)
+{
+    BioPtr bio(BIO_new(BIO_s_mem()), &BIO_free);
+    if (!bio || PEM_write_bio_PUBKEY(bio.get(), key) != 1) {
+        std::abort();
+    }
+    const char* data = nullptr;
+    const auto size = BIO_get_mem_data(bio.get(), &data);
+    if (size <= 0) {
+        std::abort();
+    }
+    return {data, static_cast<std::size_t>(size)};
+}
 
-    PivTestKeys()
+struct SyntheticRsaToken {
+    PkeyPtr key{nullptr, &EVP_PKEY_free};
+    pyloros::emv::RsaPublicKey public_key;
+
+    SyntheticRsaToken()
     {
-        enrolled.reset(EVP_EC_gen("P-256"));
-        other.reset(EVP_EC_gen("P-256"));
-        if (!enrolled || !other) {
+        key.reset(EVP_RSA_gen(1024));
+        if (!key) {
             std::abort();
         }
-        BioPtr bio(BIO_new(BIO_s_mem()), &BIO_free);
-        if (!bio || PEM_write_bio_PUBKEY(bio.get(), enrolled.get()) != 1) {
-            std::abort();
+        public_key = pyloros::emv::read_public_key(key_to_pem(key.get()));
+    }
+
+    std::vector<std::uint8_t> sign_dynamic(std::uint8_t format,
+                                           const std::vector<std::uint8_t>& dyn,
+                                           const std::vector<std::uint8_t>& ctx_tail) const
+    {
+        const std::size_t mod_len = public_key.modulus.size();
+        const std::size_t pad_body = mod_len - 21;
+        std::vector<std::uint8_t> block(mod_len, 0xbb);
+        block[0] = 0x6a;
+        block[1] = format;
+        block[2] = 0x01;
+        block[3] = static_cast<std::uint8_t>(dyn.size());
+        std::ranges::copy(dyn, block.begin() + 4);
+        std::vector<std::uint8_t> to_hash(block.begin() + 1, block.begin() + static_cast<std::ptrdiff_t>(pad_body));
+        to_hash.insert(to_hash.end(), ctx_tail.begin(), ctx_tail.end());
+        std::array<std::uint8_t, 20> sha1{};
+        if (EVP_Q_digest(nullptr, "SHA1", nullptr, to_hash.data(), to_hash.size(), sha1.data(), nullptr) != 1) {
+            throw std::runtime_error("SHA-1 failed");
         }
-        const char* data = nullptr;
-        const auto size = BIO_get_mem_data(bio.get(), &data);
-        if (size <= 0) {
-            std::abort();
+        std::ranges::copy(sha1, block.begin() + static_cast<std::ptrdiff_t>(pad_body));
+        block.back() = 0xbc;
+
+        BIGNUM* raw_n = nullptr;
+        BIGNUM* raw_d = nullptr;
+        if (EVP_PKEY_get_bn_param(key.get(), "n", &raw_n) != 1
+            || EVP_PKEY_get_bn_param(key.get(), "d", &raw_d) != 1) {
+            throw std::runtime_error("Missing RSA private parameters");
         }
-        enrolled_public = pyloros::piv::read_public_key_pem({data, static_cast<std::size_t>(size)});
+        std::unique_ptr<BIGNUM, decltype(&BN_free)> n(raw_n, &BN_free);
+        std::unique_ptr<BIGNUM, decltype(&BN_free)> d(raw_d, &BN_free);
+        std::unique_ptr<BIGNUM, decltype(&BN_free)> m(
+            BN_bin2bn(block.data(), static_cast<int>(block.size()), nullptr), &BN_free);
+        std::unique_ptr<BIGNUM, decltype(&BN_free)> sig_bn(BN_new(), &BN_free);
+        std::unique_ptr<BN_CTX, decltype(&BN_CTX_free)> ctx(BN_CTX_new(), &BN_CTX_free);
+        if (!m || !sig_bn || !ctx || BN_mod_exp(sig_bn.get(), m.get(), d.get(), n.get(), ctx.get()) != 1) {
+            throw std::runtime_error("Raw RSA sign failed");
+        }
+        std::vector<std::uint8_t> sig(mod_len);
+        if (BN_bn2binpad(sig_bn.get(), sig.data(), static_cast<int>(sig.size()))
+            != static_cast<int>(sig.size())) {
+            throw std::runtime_error("Raw RSA padding failed");
+        }
+        return sig;
     }
 };
 
-const PivTestKeys& piv_keys()
+struct TestTokenKeys {
+    PkeyPtr piv_enrolled{nullptr, &EVP_PKEY_free};
+    PkeyPtr piv_other{nullptr, &EVP_PKEY_free};
+    pyloros::piv::P256PublicKey piv_enrolled_public{};
+    SyntheticRsaToken mc_enrolled;
+    SyntheticRsaToken visa_enrolled;
+    SyntheticRsaToken emv_other;
+
+    TestTokenKeys()
+    {
+        piv_enrolled.reset(EVP_EC_gen("P-256"));
+        piv_other.reset(EVP_EC_gen("P-256"));
+        if (!piv_enrolled || !piv_other) {
+            std::abort();
+        }
+        piv_enrolled_public = pyloros::piv::read_public_key_pem(key_to_pem(piv_enrolled.get()));
+    }
+};
+
+const TestTokenKeys& token_keys()
 {
-    static const PivTestKeys keys;
+    static const TestTokenKeys keys;
     return keys;
 }
 
@@ -201,17 +270,61 @@ void with_card(const std::string& reader, const std::function<void(const ApduExc
 {
     const auto mode = scenario();
     if (reader != reader_name || mode == "no-card") {
-        throw std::runtime_error("Test PIV token unavailable");
+        throw std::runtime_error("Test token unavailable");
     }
     const auto select_cmd = piv::build_select_command();
+    const bool is_mc = (mode == "emv-mc-valid" || mode == "emv-mc-wrong-key" || mode == "emv-mc-tampered");
+    const bool is_visa = (mode == "emv-visa-valid" || mode == "emv-visa-wrong-key");
+    if (is_mc || is_visa) {
+        const auto base = emv_fixture::replies(is_mc ? emv::Profile::mastercard_cda : emv::Profile::visa_fdda);
+        std::size_t step = 0;
+        std::array<std::uint8_t, 4> captured_un{};
+        use([&](std::span<const std::uint8_t> command) -> std::vector<std::uint8_t> {
+            if (std::ranges::equal(command, select_cmd)) {
+                return {0x6a, 0x82}; // Not a PIV token -> triggers EMV auto-detection!
+            }
+            if (is_visa && step == 2) {
+                std::ranges::copy(command.subspan(command.size() - 5, 4), captured_un.begin());
+            }
+            if (step < base.size() - 1) {
+                return base[step++];
+            }
+            if (is_mc) {
+                const auto un = command.subspan(command.size() - 5, 4);
+                const auto& signer = (mode == "emv-mc-wrong-key") ? token_keys().emv_other
+                                                                  : token_keys().mc_enrolled;
+                std::vector<std::uint8_t> dyn{0x04, 0x11, 0x22, 0x33, 0x44, 0x80};
+                dyn.insert(dyn.end(), 28, 0x55);
+                auto sig = signer.sign_dynamic(0x05, dyn, {un.begin(), un.end()});
+                if (mode == "emv-mc-tampered") {
+                    sig.back() ^= 0x01;
+                }
+                return emv_fixture::ok(emv_fixture::tlv(
+                    "77", emv_fixture::join({emv_fixture::hex(emv_vectors::cda_response_without_sdad),
+                                             emv_fixture::tlv("9F4B", sig)})));
+            }
+            const auto& signer = (mode == "emv-visa-wrong-key") ? token_keys().emv_other
+                                                                : token_keys().visa_enrolled;
+            const std::vector<std::uint8_t> card_auth{0x01, 0x02, 0x03, 0x04, 0x05};
+            std::vector<std::uint8_t> ctx(captured_un.begin(), captured_un.end());
+            ctx.insert(ctx.end(), {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x85});
+            ctx.insert(ctx.end(), card_auth.begin(), card_auth.end());
+            const auto sig = signer.sign_dynamic(0x95, {0x04, 0xaa, 0xbb, 0xcc, 0xdd}, ctx);
+            return emv_fixture::ok(emv_fixture::tlv(
+                "70", emv_fixture::join({emv_fixture::tlv("9F4B", sig),
+                                         emv_fixture::tlv("9F69", card_auth)})));
+        });
+        return;
+    }
+
     bool selected = false;
     use([&](std::span<const std::uint8_t> command) -> std::vector<std::uint8_t> {
+        if (mode == "piv-uid-only") {
+            return {0x6a, 0x82}; // Rejects both SELECT PIV and SELECT PPSE.
+        }
         if (!selected) {
             if (!std::ranges::equal(command, select_cmd)) {
                 throw std::runtime_error("Expected PIV SELECT as first APDU");
-            }
-            if (mode == "piv-uid-only") {
-                return {0x6a, 0x82};
             }
             selected = true;
             return {0x61, 0x00, 0x90, 0x00};
@@ -236,14 +349,14 @@ void with_card(const std::string& reader, const std::function<void(const ApduExc
         if (mode == "piv-different-challenge") {
             digest.front() ^= 0x01;
         } else if (mode == "piv-missing-context") {
-            // Sign a digest that omits the Pyloros context prefix.
             std::array<std::uint8_t, 32> raw{};
             unsigned int length = 0;
             if (EVP_Digest(raw.data(), raw.size(), digest.data(), &length, EVP_sha256(), nullptr) != 1) {
                 throw std::runtime_error("Failed to compute raw digest");
             }
         }
-        auto* const signer = (mode == "piv-wrong-key") ? piv_keys().other.get() : piv_keys().enrolled.get();
+        auto* const signer = (mode == "piv-wrong-key") ? token_keys().piv_other.get()
+                                                       : token_keys().piv_enrolled.get();
         auto signature = sign_piv_digest(signer, digest);
         if (mode == "piv-altered-sig") {
             signature.back() ^= 0x01;
@@ -261,12 +374,22 @@ AccountBinding load_binding(std::string_view user)
         return {BindingKind::uid, {}};
     }
     if (user == "piv-user") {
-        return {BindingKind::piv_p256, piv_keys().enrolled_public};
+        return {BindingKind::keys,
+                {token::EnrolledKey{token::Kind::piv_p256, token_keys().piv_enrolled_public}}};
+    }
+    if (user == "multi-user") {
+        return {BindingKind::keys,
+                {token::EnrolledKey{token::Kind::emv_mastercard_cda, token_keys().mc_enrolled.public_key},
+                 token::EnrolledKey{token::Kind::piv_p256, token_keys().piv_enrolled_public},
+                 token::EnrolledKey{token::Kind::emv_visa_fdda, token_keys().visa_enrolled.public_key}}};
+    }
+    if (user == "piv-empty-keys") {
+        return {BindingKind::keys, {}};
     }
     if (user == "piv-corrupt-key") {
-        AccountBinding corrupt{BindingKind::piv_p256, {}};
-        corrupt.piv_public_key[0] = 0x04;
-        return corrupt;
+        piv::P256PublicKey corrupt{};
+        corrupt[0] = 0x04;
+        return {BindingKind::keys, {token::EnrolledKey{token::Kind::piv_p256, corrupt}}};
     }
     return {};
 }
