@@ -17,6 +17,10 @@ add_library(pyloros_emv STATIC src/emv_key.cpp src/emv_card.cpp src/emv_legacy_d
 target_include_directories(pyloros_emv PUBLIC include)
 target_link_libraries(pyloros_emv PRIVATE OpenSSL::Crypto)
 
+add_library(pyloros_piv STATIC src/piv.cpp)
+target_include_directories(pyloros_piv PUBLIC include)
+target_link_libraries(pyloros_piv PRIVATE OpenSSL::Crypto)
+
 add_library(pyloros_pcsc STATIC src/pcsc.cpp)
 target_include_directories(pyloros_pcsc PUBLIC include)
 if(WIN32)
@@ -63,6 +67,10 @@ if(BUILD_TESTING)
     add_executable(emv_test tests/emv_test.cpp)
     target_link_libraries(emv_test PRIVATE pyloros_emv OpenSSL::Crypto)
     add_test(NAME emv_crypto COMMAND emv_test)
+
+    add_executable(piv_test tests/piv_test.cpp)
+    target_link_libraries(piv_test PRIVATE pyloros_piv OpenSSL::Crypto)
+    add_test(NAME piv_crypto COMMAND piv_test)
 
     add_executable(cli_test tests/cli_test.cpp src/cli.cpp src/emv_cli.cpp)
     target_include_directories(cli_test PRIVATE src)
