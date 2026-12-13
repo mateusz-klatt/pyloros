@@ -24,13 +24,16 @@ public key.
    observation. A present card that is mute or otherwise unusable cannot start
    signing. Wait for another empty observation before accepting a new
    presentation if the first present observation was unusable.
-4. Sign at most once using the current request and the card on the reserved
-   reader. If that operation fails, end the request. A later request acquires
-   a new reservation and takes its own starting observation.
+4. Check that the request is still active immediately before signing. If its
+   deadline expired or its client disconnected, end the attempt. Otherwise
+   sign at most once. A failed operation ends the request. A later request
+   acquires a new reservation and takes its own starting observation.
 5. The same operation deadline applies to observation and signing. At expiry,
-   discard any late result. Retain the reader reservation until the underlying
-   operation finishes or its worker is confirmed stopped. See the
-   [worker deadline issue](https://github.com/mateusz-klatt/pyloros/issues/13).
+   discard any late result. Keep the reader unavailable until the worker has
+   finished or has been stopped and the reader is confirmed available again.
+   A daemon or driver call can still be active after the PC/SC client process
+   exits. See the [worker deadline issue](https://github.com/mateusz-klatt/pyloros/issues/13)
+   and the [pcsc-lite daemon transmit path](https://github.com/LudovicRousseau/PCSC/blob/master/src/winscard_svc.c#L3320-L3405).
 
 On Linux, use the initial PC/SC state to establish the baseline and subsequent
 state notifications to observe changes. A changed flag alone cannot establish
@@ -56,7 +59,9 @@ Record calls to the simulated signer and the reservation owner.
 | A second request arrives while the first is waiting or signing | Second request returns busy. Only the owner can use subsequent observations. |
 | First request completes and the card remains in place when the next request reserves the reader | The next request waits for removal and a fresh presentation. |
 | Card is removed after presentation and signing fails | The current request fails without a second signing attempt. |
-| Deadline expires while signing continues | Client receives a timeout. Any later result is discarded and the reader stays reserved until cleanup. |
+| Client disconnects or its attempt expires before presentation | A later presentation starts zero signing calls. There is no new owner until cleanup completes. |
+| Deadline expires while signing continues | Client receives a timeout. Discard any late result and retain the reservation. |
+| Worker exits after a timeout but the reader backend is still busy | Keep the reader unavailable until backend recovery is confirmed. |
 
 These cases cover the dedicated-token hardware pilot in
 [the remote reader contract](https://github.com/mateusz-klatt/pyloros/pull/26).
