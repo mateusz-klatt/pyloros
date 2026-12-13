@@ -1,0 +1,993 @@
+#include "emv_fixture.hpp"
+#include "pyloros/remote_transport.hpp"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+#include <openssl/bio.h>
+#include <openssl/bn.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace std::chrono_literals;
+using pyloros::ApduExchange;
+using pyloros::ReaderCardState;
+using pyloros::ReaderObservation;
+using pyloros::ReaderStatusPoll;
+using pyloros::emv::Profile;
+using pyloros::pilot_reader::Dependencies;
+using pyloros::pilot_reader::PilotReader;
+using pyloros::pilot_reader::SignResult;
+using pyloros::presentation::Outcome;
+using pyloros::remote_reader::ClientAllowlist;
+using pyloros::remote_reader::Fingerprint;
+using pyloros::remote_reader::PendingAttempt;
+using pyloros::remote_reader::TlsCredentials;
+using pyloros::remote_transport::ChallengeHandler;
+using pyloros::remote_transport::ClientEndpoint;
+using pyloros::remote_transport::ProxyResponse;
+using pyloros::remote_transport::RemoteReaderServer;
+using pyloros::remote_transport::ServerConfig;
+using pyloros::token::Bytes;
+using pyloros::token::Challenge;
+using pyloros::token::EnrolledKey;
+using pyloros::token::Kind;
+using pyloros::token::Proof;
+
+constexpr std::string_view kReader = "ACS ACR1252 Dual Reader PICC 00 00";
+constexpr const char* kLoopback = "127.0.0.1";
+
+template<typename T, auto Free>
+using OpenSslPtr = std::unique_ptr<T, decltype(Free)>;
+
+#ifdef _WIN32
+using TestSocket = SOCKET;
+constexpr TestSocket kInvalidSocket = INVALID_SOCKET;
+void close_test_socket(TestSocket fd) noexcept
+{
+    if (fd != kInvalidSocket) {
+        ::closesocket(fd);
+    }
+}
+#else
+using TestSocket = int;
+constexpr TestSocket kInvalidSocket = -1;
+void close_test_socket(TestSocket fd) noexcept
+{
+    if (fd != kInvalidSocket) {
+        ::close(fd);
+    }
+}
+#endif
+
+void check(bool condition, const char* message)
+{
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+template<typename Operation>
+void expect_throws(Operation operation, std::string_view expected_substr, const char* message)
+{
+    try {
+        operation();
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).find(expected_substr) != std::string_view::npos) {
+            return;
+        }
+        throw std::runtime_error(std::string(message) + " (got: " + error.what() + ")");
+    }
+    throw std::runtime_error(message);
+}
+
+OpenSslPtr<EVP_PKEY, EVP_PKEY_free> generate_p256_key()
+{
+    OpenSslPtr<EVP_PKEY, EVP_PKEY_free> key(EVP_EC_gen("prime256v1"), EVP_PKEY_free);
+    check(key != nullptr, "Failed to generate P-256 key");
+    return key;
+}
+
+std::string write_pubkey_pem(EVP_PKEY* key)
+{
+    OpenSslPtr<BIO, BIO_free> bio(BIO_new(BIO_s_mem()), BIO_free);
+    check(bio != nullptr && PEM_write_bio_PUBKEY(bio.get(), key) == 1, "Failed to serialize pubkey PEM");
+    const char* data = nullptr;
+    const auto size = BIO_get_mem_data(bio.get(), &data);
+    check(size > 0, "Empty pubkey PEM");
+    return {data, static_cast<std::size_t>(size)};
+}
+
+std::string write_private_key_pem(EVP_PKEY* key)
+{
+    OpenSslPtr<BIO, BIO_free> bio(BIO_new(BIO_s_mem()), BIO_free);
+    check(bio != nullptr && PEM_write_bio_PrivateKey(bio.get(), key, nullptr, nullptr, 0, nullptr, nullptr) == 1,
+          "Failed to serialize private key PEM");
+    const char* data = nullptr;
+    const auto size = BIO_get_mem_data(bio.get(), &data);
+    check(size > 0, "Empty private key PEM");
+    return {data, static_cast<std::size_t>(size)};
+}
+
+std::string write_cert_pem(X509* cert)
+{
+    OpenSslPtr<BIO, BIO_free> bio(BIO_new(BIO_s_mem()), BIO_free);
+    check(bio != nullptr && PEM_write_bio_X509(bio.get(), cert) == 1, "Failed to serialize cert PEM");
+    const char* data = nullptr;
+    const auto size = BIO_get_mem_data(bio.get(), &data);
+    check(size > 0, "Empty cert PEM");
+    return {data, static_cast<std::size_t>(size)};
+}
+
+void add_x509_ext(X509* issuer, X509* subject, int nid, const char* value)
+{
+    X509V3_CTX ctx;
+    X509V3_set_ctx_nodb(&ctx);
+    X509V3_set_ctx(&ctx, issuer, subject, nullptr, nullptr, 0);
+    OpenSslPtr<X509_EXTENSION, X509_EXTENSION_free> ext(
+        X509V3_EXT_conf_nid(nullptr, &ctx, nid, value), X509_EXTENSION_free);
+    check(ext != nullptr && X509_add_ext(subject, ext.get(), -1) == 1, "Failed to add X.509 extension");
+}
+
+struct TestCa {
+    OpenSslPtr<EVP_PKEY, EVP_PKEY_free> key;
+    OpenSslPtr<X509, X509_free> cert;
+    std::string cert_pem;
+    long next_serial = 2;
+};
+
+TestCa make_test_ca(const char* cn)
+{
+    auto key = generate_p256_key();
+    OpenSslPtr<X509, X509_free> cert(X509_new(), X509_free);
+    check(cert != nullptr && X509_set_version(cert.get(), 2) == 1
+              && ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1) == 1
+              && X509_gmtime_adj(X509_getm_notBefore(cert.get()), -3600) != nullptr
+              && X509_gmtime_adj(X509_getm_notAfter(cert.get()), 86400) != nullptr
+              && X509_set_pubkey(cert.get(), key.get()) == 1,
+          "Failed to initialize CA certificate");
+    OpenSslPtr<X509_NAME, X509_NAME_free> name(X509_NAME_new(), X509_NAME_free);
+    check(name != nullptr
+              && X509_NAME_add_entry_by_txt(
+                     name.get(), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(cn), -1, -1, 0) == 1
+              && X509_set_subject_name(cert.get(), name.get()) == 1
+              && X509_set_issuer_name(cert.get(), name.get()) == 1,
+          "Failed to configure CA subject");
+    add_x509_ext(cert.get(), cert.get(), NID_basic_constraints, "critical,CA:TRUE,pathlen:0");
+    add_x509_ext(cert.get(), cert.get(), NID_key_usage, "critical,keyCertSign,cRLSign");
+    add_x509_ext(cert.get(), cert.get(), NID_subject_key_identifier, "hash");
+    check(X509_sign(cert.get(), key.get(), EVP_sha256()) > 0, "Failed to sign CA certificate");
+    std::string pem = write_cert_pem(cert.get());
+    return TestCa{std::move(key), std::move(cert), std::move(pem)};
+}
+
+struct IssuedCert {
+    std::string cert_pem;
+    std::string key_pem;
+    Fingerprint fingerprint{};
+};
+
+IssuedCert issue_leaf_cert(TestCa& ca,
+                           const char* cn,
+                           const char* dns_san,
+                           const char* eku,
+                           long not_before = -3600,
+                           long not_after = 3600)
+{
+    auto key = generate_p256_key();
+    OpenSslPtr<X509, X509_free> cert(X509_new(), X509_free);
+    check(cert != nullptr && X509_set_version(cert.get(), 2) == 1
+              && ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), ca.next_serial++) == 1
+              && X509_gmtime_adj(X509_getm_notBefore(cert.get()), not_before) != nullptr
+              && X509_gmtime_adj(X509_getm_notAfter(cert.get()), not_after) != nullptr
+              && X509_set_pubkey(cert.get(), key.get()) == 1,
+          "Failed to initialize leaf certificate");
+    OpenSslPtr<X509_NAME, X509_NAME_free> subject(X509_NAME_new(), X509_NAME_free);
+    check(subject != nullptr
+              && X509_NAME_add_entry_by_txt(
+                     subject.get(), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(cn), -1, -1, 0) == 1
+              && X509_set_subject_name(cert.get(), subject.get()) == 1
+              && X509_set_issuer_name(cert.get(), X509_get_subject_name(ca.cert.get())) == 1,
+          "Failed to configure leaf subject/issuer");
+    add_x509_ext(ca.cert.get(), cert.get(), NID_basic_constraints, "critical,CA:FALSE");
+    add_x509_ext(ca.cert.get(), cert.get(), NID_key_usage, "critical,digitalSignature");
+    add_x509_ext(ca.cert.get(), cert.get(), NID_ext_key_usage, eku);
+    if (dns_san != nullptr) {
+        const std::string san = std::string("DNS:") + dns_san;
+        add_x509_ext(ca.cert.get(), cert.get(), NID_subject_alt_name, san.c_str());
+    }
+    add_x509_ext(ca.cert.get(), cert.get(), NID_authority_key_identifier, "keyid:always");
+    check(X509_sign(cert.get(), ca.key.get(), EVP_sha256()) > 0, "Failed to sign leaf certificate");
+    IssuedCert out;
+    out.cert_pem = write_cert_pem(cert.get());
+    out.key_pem = write_private_key_pem(key.get());
+    out.fingerprint = pyloros::remote_reader::certificate_sha256_pem(out.cert_pem);
+    return out;
+}
+
+Bytes sign_p256_digest(EVP_PKEY* key, std::span<const std::uint8_t> digest)
+{
+    OpenSslPtr<EVP_PKEY_CTX, EVP_PKEY_CTX_free> ctx(EVP_PKEY_CTX_new(key, nullptr), EVP_PKEY_CTX_free);
+    check(ctx != nullptr && EVP_PKEY_sign_init(ctx.get()) == 1
+              && EVP_PKEY_CTX_set_signature_md(ctx.get(), EVP_sha256()) == 1,
+          "Failed to init P-256 signer");
+    std::size_t len = 0;
+    check(EVP_PKEY_sign(ctx.get(), nullptr, &len, digest.data(), digest.size()) == 1, "Failed to size P-256 sig");
+    Bytes sig(len);
+    check(EVP_PKEY_sign(ctx.get(), sig.data(), &len, digest.data(), digest.size()) == 1, "Failed to sign P-256");
+    sig.resize(len);
+    return sig;
+}
+
+ApduExchange make_piv_exchange(EVP_PKEY* key)
+{
+    const auto select_piv = pyloros::piv::build_select_command();
+    return [key, select_piv](std::span<const std::uint8_t> cmd) -> Bytes {
+        if (std::ranges::equal(cmd, select_piv)) {
+            return {0x61, 0x00, 0x90, 0x00};
+        }
+        const auto sig = sign_p256_digest(key, cmd.subspan(11, 32));
+        Bytes reply{0x7c, static_cast<std::uint8_t>(sig.size() + 2), 0x82, static_cast<std::uint8_t>(sig.size())};
+        reply.insert(reply.end(), sig.begin(), sig.end());
+        reply.push_back(0x90);
+        reply.push_back(0x00);
+        return reply;
+    };
+}
+
+class SyntheticEmvCard {
+public:
+    SyntheticEmvCard() : rsa_key_(EVP_RSA_gen(1024), EVP_PKEY_free)
+    {
+        check(rsa_key_ != nullptr, "Failed to generate synthetic RSA key");
+        public_key_ = pyloros::emv::read_public_key(write_pubkey_pem(rsa_key_.get()));
+    }
+
+    [[nodiscard]] const pyloros::emv::RsaPublicKey& public_key() const noexcept { return public_key_; }
+
+    [[nodiscard]] ApduExchange make_mastercard_exchange(const Challenge& challenge) const
+    {
+        const auto un = pyloros::token::derive_emv_challenge(challenge);
+        Bytes dyn{0x04, 0x11, 0x22, 0x33, 0x44, 0x80};
+        dyn.insert(dyn.end(), 28, 0x55);
+        const auto sig = build_sig(0x05, dyn, Bytes(un.begin(), un.end()));
+        auto replies = emv_fixture::replies(Profile::mastercard_cda);
+        replies.back() = emv_fixture::ok(emv_fixture::tlv(
+            "77", emv_fixture::join({emv_fixture::hex(emv_vectors::cda_response_without_sdad),
+                                     emv_fixture::tlv("9F4B", sig)})));
+        return make_emv_exchange(std::move(replies));
+    }
+
+    [[nodiscard]] ApduExchange make_visa_exchange(const Challenge& challenge) const
+    {
+        const auto un = pyloros::token::derive_emv_challenge(challenge);
+        const Bytes card_auth_data{0x01, 0x02, 0x03, 0x04, 0x05};
+        Bytes context(un.begin(), un.end());
+        context.insert(context.end(), {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x85});
+        context.insert(context.end(), card_auth_data.begin(), card_auth_data.end());
+        const auto sig = build_sig(0x95, {0x04, 0xaa, 0xbb, 0xcc, 0xdd}, context);
+        auto replies = emv_fixture::replies(Profile::visa_fdda);
+        replies.back() = emv_fixture::ok(emv_fixture::tlv(
+            "70", emv_fixture::join({emv_fixture::tlv("9F4B", sig),
+                                     emv_fixture::tlv("9F69", card_auth_data)})));
+        return make_emv_exchange(std::move(replies));
+    }
+
+private:
+    static ApduExchange make_emv_exchange(std::vector<Bytes> replies)
+    {
+        const auto select_piv = pyloros::piv::build_select_command();
+        auto index = std::make_shared<std::size_t>(0);
+        return [select_piv, replies = std::move(replies), index](std::span<const std::uint8_t> cmd) -> Bytes {
+            if (std::ranges::equal(cmd, select_piv)) {
+                return {0x6a, 0x82};
+            }
+            check(*index < replies.size(), "Unexpected extra EMV APDU");
+            return replies[(*index)++];
+        };
+    }
+
+    Bytes build_sig(std::uint8_t format, const Bytes& dynamic_data, const Bytes& context_tail) const
+    {
+        const std::size_t mod_len = public_key_.modulus.size();
+        const std::size_t pad_body_len = mod_len - 21;
+        Bytes block(mod_len, 0xbb);
+        block[0] = 0x6a;
+        block[1] = format;
+        block[2] = 0x01;
+        block[3] = static_cast<std::uint8_t>(dynamic_data.size());
+        std::ranges::copy(dynamic_data, block.begin() + 4);
+        Bytes to_hash(block.begin() + 1, block.begin() + static_cast<std::ptrdiff_t>(pad_body_len));
+        to_hash.insert(to_hash.end(), context_tail.begin(), context_tail.end());
+        std::array<std::uint8_t, 20> sha1{};
+        check(EVP_Q_digest(nullptr, "SHA1", nullptr, to_hash.data(), to_hash.size(), sha1.data(), nullptr) == 1,
+              "SHA-1 failed");
+        std::ranges::copy(sha1, block.begin() + static_cast<std::ptrdiff_t>(pad_body_len));
+        block.back() = 0xbc;
+
+        BIGNUM* raw_n = nullptr;
+        BIGNUM* raw_d = nullptr;
+        check(EVP_PKEY_get_bn_param(rsa_key_.get(), "n", &raw_n) == 1
+                  && EVP_PKEY_get_bn_param(rsa_key_.get(), "d", &raw_d) == 1,
+              "Missing RSA params");
+        OpenSslPtr<BIGNUM, BN_free> n(raw_n, BN_free);
+        OpenSslPtr<BIGNUM, BN_free> d(raw_d, BN_free);
+        OpenSslPtr<BIGNUM, BN_free> m(BN_bin2bn(block.data(), static_cast<int>(block.size()), nullptr), BN_free);
+        OpenSslPtr<BIGNUM, BN_free> sig_bn(BN_new(), BN_free);
+        OpenSslPtr<BN_CTX, BN_CTX_free> ctx(BN_CTX_new(), BN_CTX_free);
+        check(m != nullptr && sig_bn != nullptr && ctx != nullptr
+                  && BN_mod_exp(sig_bn.get(), m.get(), d.get(), n.get(), ctx.get()) == 1,
+              "Raw RSA sign failed");
+        Bytes sig(mod_len);
+        check(BN_bn2binpad(sig_bn.get(), sig.data(), static_cast<int>(sig.size()))
+                  == static_cast<int>(sig.size()),
+              "Raw RSA serialization failed");
+        return sig;
+    }
+
+    OpenSslPtr<EVP_PKEY, EVP_PKEY_free> rsa_key_;
+    pyloros::emv::RsaPublicKey public_key_;
+};
+
+// Raw TLS 1.3 helper client for exercising TCP fragmentation, whitespace OWS, and malformed HTTP requests.
+std::string raw_mtls_exchange(std::uint16_t port,
+                              const TlsCredentials& creds,
+                              const std::vector<std::string>& chunks)
+{
+    OpenSslPtr<SSL_CTX, SSL_CTX_free> ctx(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    check(ctx != nullptr && SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION) == 1,
+          "Failed to create raw test SSL_CTX");
+    OpenSslPtr<BIO, BIO_free> ca_bio(BIO_new_mem_buf(creds.ca_pem.data(), static_cast<int>(creds.ca_pem.size())), BIO_free);
+    OpenSslPtr<X509, X509_free> ca_cert(PEM_read_bio_X509(ca_bio.get(), nullptr, nullptr, nullptr), X509_free);
+    OpenSslPtr<X509_STORE, X509_STORE_free> store(X509_STORE_new(), X509_STORE_free);
+    check(X509_STORE_add_cert(store.get(), ca_cert.get()) == 1, "Failed to add raw test CA");
+    SSL_CTX_set_cert_store(ctx.get(), store.release());
+
+    OpenSslPtr<BIO, BIO_free> cert_bio(BIO_new_mem_buf(creds.cert_pem.data(), static_cast<int>(creds.cert_pem.size())), BIO_free);
+    OpenSslPtr<X509, X509_free> leaf(PEM_read_bio_X509(cert_bio.get(), nullptr, nullptr, nullptr), X509_free);
+    OpenSslPtr<BIO, BIO_free> key_bio(BIO_new_mem_buf(creds.key_pem.data(), static_cast<int>(creds.key_pem.size())), BIO_free);
+    OpenSslPtr<EVP_PKEY, EVP_PKEY_free> key(PEM_read_bio_PrivateKey(key_bio.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
+    check(SSL_CTX_use_certificate(ctx.get(), leaf.get()) == 1 && SSL_CTX_use_PrivateKey(ctx.get(), key.get()) == 1,
+          "Failed to load raw test client credentials");
+
+    TestSocket fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    check(fd != kInvalidSocket, "Failed to open raw test socket");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    check(::inet_pton(AF_INET, kLoopback, &addr.sin_addr) == 1, "inet_pton failed");
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), static_cast<int>(sizeof(addr))) != 0) {
+        close_test_socket(fd);
+        return "";
+    }
+
+    OpenSslPtr<SSL, SSL_free> ssl(SSL_new(ctx.get()), SSL_free);
+    check(ssl != nullptr && SSL_set_fd(ssl.get(), static_cast<int>(fd)) == 1, "Failed to bind raw SSL");
+    if (SSL_connect(ssl.get()) != 1) {
+        close_test_socket(fd);
+        return "";
+    }
+
+    for (std::size_t i = 0; i < chunks.size(); ++i) {
+        if (!chunks[i].empty()) {
+            const int rc = SSL_write(ssl.get(), chunks[i].data(), static_cast<int>(chunks[i].size()));
+            if (rc <= 0) {
+                close_test_socket(fd);
+                return "";
+            }
+        }
+        if (i + 1 < chunks.size()) {
+            std::this_thread::sleep_for(15ms);
+        }
+    }
+
+    std::string response;
+    std::array<char, 1024> buf{};
+    for (;;) {
+        const int rd = SSL_read(ssl.get(), buf.data(), static_cast<int>(buf.size()));
+        if (rd <= 0) {
+            break;
+        }
+        response.append(buf.data(), static_cast<std::size_t>(rd));
+    }
+    static_cast<void>(SSL_shutdown(ssl.get()));
+    close_test_socket(fd);
+    return response;
+}
+
+void test_pilot_result_mapping()
+{
+    const Proof sample{Kind::piv_p256, Bytes(64, 0x30), {}};
+    const auto ok = pyloros::remote_transport::response_from_pilot_result({"1", Outcome::signed_ok, sample, 1});
+    check(ok.http_status == 200 && ok.proof.has_value(), "signed_ok should map to 200");
+
+    const auto ok_no_proof = pyloros::remote_transport::response_from_pilot_result({"2", Outcome::signed_ok, std::nullopt, 1});
+    check(ok_no_proof.http_status == 400 && !ok_no_proof.proof.has_value(), "signed_ok without proof should map to 400");
+
+    check(pyloros::remote_transport::response_from_pilot_result({"3", Outcome::busy, std::nullopt, 0}).http_status == 409,
+          "busy should map to 409");
+    check(pyloros::remote_transport::response_from_pilot_result({"4", Outcome::deadline, std::nullopt, 0}).http_status == 504,
+          "deadline should map to 504");
+    check(pyloros::remote_transport::response_from_pilot_result({"5", Outcome::unavailable, std::nullopt, 0}).http_status == 503,
+          "unavailable should map to 503");
+    check(pyloros::remote_transport::response_from_pilot_result({"6", Outcome::signing_failed, std::nullopt, 1}).http_status == 502,
+          "signing_failed should map to 502");
+    check(pyloros::remote_transport::response_from_pilot_result({"7", Outcome::disconnected, std::nullopt, 0}).http_status == 400,
+          "disconnected should map to 400");
+}
+
+void test_end_to_end_multi_token_pilot_over_mtls_tcp()
+{
+    auto ca = make_test_ca("Pyloros Transport CA");
+    const auto server_cert = issue_leaf_cert(ca, "reader", "reader.home.internal", "serverAuth");
+    const auto client_cert = issue_leaf_cert(ca, "client-1", "client-1.home.internal", "clientAuth");
+    const auto client_cert_v2 = issue_leaf_cert(ca, "client-1-v2", "client-1.home.internal", "clientAuth");
+    const auto unenrolled_cert = issue_leaf_cert(ca, "client-2", "client-2.home.internal", "clientAuth");
+
+    const TlsCredentials server_creds{ca.cert_pem, server_cert.cert_pem, server_cert.key_pem};
+    const TlsCredentials client_creds{ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+    const TlsCredentials client_v2_creds{ca.cert_pem, client_cert_v2.cert_pem, client_cert_v2.key_pem};
+    const TlsCredentials unenrolled_creds{ca.cert_pem, unenrolled_cert.cert_pem, unenrolled_cert.key_pem};
+
+    ClientAllowlist allowlist;
+    allowlist.enroll(client_cert.fingerprint, "workstation-1");
+
+    // Multi-key account: YubiKey PIV + Walletmor Mastercard CDA + Old Visa fDDA.
+    const auto yubikey_evp = generate_p256_key();
+    const SyntheticEmvCard walletmor_mc;
+    const SyntheticEmvCard old_visa;
+    const SyntheticEmvCard rogue_mc;
+
+    const std::vector<EnrolledKey> account_keys{
+        pyloros::token::parse_public_key_pem(Kind::piv_p256, write_pubkey_pem(yubikey_evp.get())),
+        pyloros::token::parse_public_key_pem(Kind::emv_mastercard_cda,
+                                             pyloros::emv::write_public_key(walletmor_mc.public_key())),
+        pyloros::token::parse_public_key_pem(Kind::emv_visa_fdda,
+                                             pyloros::emv::write_public_key(old_visa.public_key())),
+    };
+
+    std::mutex sim_mutex;
+    std::condition_variable sim_cv;
+    std::deque<ReaderObservation> events;
+    ApduExchange active_card;
+    bool block_on_wait = false;
+    bool in_wait = false;
+    bool release_wait = false;
+    bool fail_card_session = false;
+
+    Dependencies deps;
+    deps.poll_slice = 50ms;
+    deps.watch_status = [&](const std::string&,
+                            const std::function<void(const ReaderStatusPoll&)>& observe) {
+        observe([&](std::chrono::milliseconds timeout) -> ReaderObservation {
+            std::unique_lock lock(sim_mutex);
+            if (timeout > 0ms && block_on_wait) {
+                in_wait = true;
+                sim_cv.notify_all();
+                sim_cv.wait(lock, [&] { return release_wait; });
+            }
+            if (events.empty()) {
+                return {ReaderCardState::unchanged, true};
+            }
+            const auto next = events.front();
+            events.pop_front();
+            return next;
+        });
+    };
+    deps.with_card_session = [&](const std::string&,
+                                 const std::function<void(const ApduExchange&)>& use) {
+        ApduExchange card_copy;
+        bool should_fail = false;
+        {
+            std::scoped_lock lock(sim_mutex);
+            card_copy = active_card;
+            should_fail = fail_card_session;
+        }
+        if (should_fail) {
+            throw std::runtime_error("Card removed mid-APDU");
+        }
+        use(card_copy);
+    };
+
+    PilotReader pilot(std::string(kReader), std::move(deps));
+
+    ServerConfig server_cfg;
+    server_cfg.listen_host = kLoopback;
+    server_cfg.listen_port = 0;
+    server_cfg.expected_host_header = "reader.home.internal:8443";
+    server_cfg.credentials = server_creds;
+    server_cfg.max_connections = 4;
+    server_cfg.accept_poll_interval = 20ms;
+
+    RemoteReaderServer server(server_cfg, allowlist, pyloros::remote_transport::make_pilot_handler(pilot));
+    check(server.bound_port() != 0, "Expected ephemeral bound port");
+    check(server.expected_host_header() == "reader.home.internal:8443", "Expected host header mismatch");
+    check(!server.is_running(), "Server must not report running before start()");
+    server.start();
+    server.start(); // Idempotent double start.
+    check(server.is_running(), "Server must report running after start()");
+
+    const ClientEndpoint endpoint{
+        kLoopback,
+        server.bound_port(),
+        "reader.home.internal",
+        "reader.home.internal:8443",
+        client_creds,
+    };
+
+    // 1. YubiKey PIV P-256 fresh tap over real TCP mTLS 1.3.
+    {
+        const auto challenge = pyloros::piv::generate_challenge();
+        {
+            std::scoped_lock lock(sim_mutex);
+            events = {{ReaderCardState::empty, false}, {ReaderCardState::present_usable, false}};
+            active_card = make_piv_exchange(yubikey_evp.get());
+        }
+        PendingAttempt attempt("reader.home.internal", "mateusz", account_keys, challenge, 5s);
+        const auto res = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
+        check(res.verified && res.http_status == 200 && res.token_kind == Kind::piv_p256,
+              "Remote YubiKey PIV fresh tap failed");
+    }
+
+    // 2. Walletmor / Mastercard CDA fresh tap (seated -> empty -> present_usable) over real TCP mTLS 1.3.
+    {
+        const auto challenge = pyloros::piv::generate_challenge();
+        {
+            std::scoped_lock lock(sim_mutex);
+            events = {
+                {ReaderCardState::present_usable, false},
+                {ReaderCardState::empty, false},
+                {ReaderCardState::present_usable, false},
+            };
+            active_card = walletmor_mc.make_mastercard_exchange(challenge);
+        }
+        PendingAttempt attempt("reader.home.internal", "mateusz", account_keys, challenge, 5s);
+        const auto res = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
+        check(res.verified && res.http_status == 200 && res.token_kind == Kind::emv_mastercard_cda,
+              "Remote Walletmor Mastercard CDA fresh tap failed");
+    }
+
+    // 3. Old Visa qVSDC fDDA v1 fresh tap over real TCP mTLS 1.3 (transports tag 9F69).
+    {
+        const auto challenge = pyloros::piv::generate_challenge();
+        {
+            std::scoped_lock lock(sim_mutex);
+            events = {{ReaderCardState::empty, false}, {ReaderCardState::present_usable, false}};
+            active_card = old_visa.make_visa_exchange(challenge);
+        }
+        PendingAttempt attempt("reader.home.internal", "mateusz", account_keys, challenge, 5s);
+        const auto res = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
+        check(res.verified && res.http_status == 200 && res.token_kind == Kind::emv_visa_fdda,
+              "Remote Visa fDDA fresh tap failed");
+    }
+
+    // 4. Unenrolled rogue Mastercard -> HTTP 200 but local verification fails and consumes attempt.
+    {
+        const auto challenge = pyloros::piv::generate_challenge();
+        {
+            std::scoped_lock lock(sim_mutex);
+            events = {{ReaderCardState::empty, false}, {ReaderCardState::present_usable, false}};
+            active_card = rogue_mc.make_mastercard_exchange(challenge);
+        }
+        PendingAttempt attempt("reader.home.internal", "mateusz", account_keys, challenge, 5s);
+        const auto res = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
+        check(!res.verified && res.http_status == 200 && res.token_kind == Kind::emv_mastercard_cda,
+              "Rogue card must fail client-side verification");
+        check(!attempt.verify(Proof{Kind::piv_p256, Bytes(64, 0x30), {}}, "reader.home.internal"),
+              "Failed attempt must remain consumed");
+    }
+
+    // 5. Concurrent second request while PilotReader is waiting -> HTTP 409 Conflict immediately!
+    {
+        const auto ch1 = pyloros::piv::generate_challenge();
+        const auto ch2 = pyloros::piv::generate_challenge();
+        {
+            std::scoped_lock lock(sim_mutex);
+            events = {{ReaderCardState::empty, false}, {ReaderCardState::present_usable, false}};
+            active_card = walletmor_mc.make_mastercard_exchange(ch1);
+            block_on_wait = true;
+            in_wait = false;
+            release_wait = false;
+        }
+        PendingAttempt attempt1("reader.home.internal", "mateusz", account_keys, ch1, 5s);
+        pyloros::remote_reader::ExchangeResult res1;
+        std::thread t1([&] { res1 = pyloros::remote_transport::request_remote_proof(endpoint, attempt1); });
+        {
+            std::unique_lock lock(sim_mutex);
+            sim_cv.wait(lock, [&] { return in_wait; });
+        }
+
+        PendingAttempt attempt2("reader.home.internal", "mateusz", account_keys, ch2, 5s);
+        const auto res2 = pyloros::remote_transport::request_remote_proof(endpoint, attempt2);
+        check(!res2.verified && res2.http_status == 409 && !res2.token_kind.has_value(),
+              "Concurrent request must receive 409 Conflict");
+
+        {
+            std::scoped_lock lock(sim_mutex);
+            block_on_wait = false;
+            release_wait = true;
+        }
+        sim_cv.notify_all();
+        t1.join();
+        check(res1.verified && res1.http_status == 200 && res1.token_kind == Kind::emv_mastercard_cda,
+              "First owner request must still succeed after second got 409");
+    }
+
+    // 6. Reader unavailable -> 503; Card removed mid-signing -> 502.
+    {
+        {
+            std::scoped_lock lock(sim_mutex);
+            events = {{ReaderCardState::unavailable, false}};
+        }
+        PendingAttempt attempt("reader.home.internal", "mateusz", account_keys, pyloros::piv::generate_challenge(), 5s);
+        const auto res = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
+        check(!res.verified && res.http_status == 503, "Unavailable reader must return 503");
+    }
+    {
+        {
+            std::scoped_lock lock(sim_mutex);
+            events = {{ReaderCardState::empty, false}, {ReaderCardState::present_usable, false}};
+            fail_card_session = true;
+        }
+        PendingAttempt attempt("reader.home.internal", "mateusz", account_keys, pyloros::piv::generate_challenge(), 5s);
+        const auto res = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
+        check(!res.verified && res.http_status == 502, "Card APDU error must return 502");
+        {
+            std::scoped_lock lock(sim_mutex);
+            fail_card_session = false;
+        }
+    }
+
+    // 7. Unenrolled client certificate -> 403 Forbidden; certificate rotation works cleanly.
+    {
+        ClientEndpoint unenrolled_ep = endpoint;
+        unenrolled_ep.credentials = unenrolled_creds;
+        PendingAttempt attempt("reader.home.internal", "mateusz", account_keys, pyloros::piv::generate_challenge(), 5s);
+        const auto res = pyloros::remote_transport::request_remote_proof(unenrolled_ep, attempt);
+        check(!res.verified && res.http_status == 403, "Unenrolled client must receive 403");
+    }
+    check(allowlist.rotate(client_cert.fingerprint, client_cert_v2.fingerprint, "workstation-1"),
+          "Certificate rotation failed");
+    {
+        PendingAttempt old_attempt("reader.home.internal", "mateusz", account_keys, pyloros::piv::generate_challenge(), 5s);
+        const auto old_res = pyloros::remote_transport::request_remote_proof(endpoint, old_attempt);
+        check(!old_res.verified && old_res.http_status == 403, "Rotated-out client must receive 403");
+
+        ClientEndpoint v2_ep = endpoint;
+        v2_ep.credentials = client_v2_creds;
+        const auto ch = pyloros::piv::generate_challenge();
+        {
+            std::scoped_lock lock(sim_mutex);
+            events = {{ReaderCardState::empty, false}, {ReaderCardState::present_usable, false}};
+            active_card = make_piv_exchange(yubikey_evp.get());
+        }
+        PendingAttempt v2_attempt("reader.home.internal", "mateusz", account_keys, ch, 5s);
+        const auto v2_res = pyloros::remote_transport::request_remote_proof(v2_ep, v2_attempt);
+        check(v2_res.verified && v2_res.http_status == 200, "Rotated-in client must succeed");
+    }
+
+    server.stop();
+    check(!server.is_running(), "Server must report stopped after stop()");
+    server.stop(); // Idempotent double stop.
+}
+
+void test_security_framing_validation_and_connection_cap()
+{
+    auto ca = make_test_ca("Pyloros Sec CA");
+    auto other_ca = make_test_ca("Rogue CA");
+    const auto server_cert = issue_leaf_cert(ca, "reader", "reader.home.internal", "serverAuth");
+    const auto wildcard_cert = issue_leaf_cert(ca, "reader-wc", "*.home.internal", "serverAuth");
+    const auto client_cert = issue_leaf_cert(ca, "client-1", "client-1.home.internal", "clientAuth");
+    const auto rogue_client_cert = issue_leaf_cert(other_ca, "rogue", "rogue.home.internal", "clientAuth");
+
+    const TlsCredentials server_creds{ca.cert_pem, server_cert.cert_pem, server_cert.key_pem};
+    const TlsCredentials wildcard_creds{ca.cert_pem, wildcard_cert.cert_pem, wildcard_cert.key_pem};
+    const TlsCredentials client_creds{ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+    const TlsCredentials rogue_client_creds{ca.cert_pem, rogue_client_cert.cert_pem, rogue_client_cert.key_pem};
+
+    const auto token_key = generate_p256_key();
+    const auto enrolled = pyloros::token::parse_public_key_pem(Kind::piv_p256, write_pubkey_pem(token_key.get()));
+    const std::vector<EnrolledKey> keys{enrolled};
+
+    ClientAllowlist allowlist;
+    allowlist.enroll(client_cert.fingerprint, "workstation-sec");
+
+    // Validation checks on ServerConfig and ClientEndpoint (also covers all branches of is_clean_header_token).
+    const ChallengeHandler dummy_handler = [](const Challenge&, std::string_view, pyloros::presentation::TimePoint) {
+        return ProxyResponse{503, "Unavailable", std::nullopt};
+    };
+    {
+        ServerConfig bad;
+        bad.credentials = server_creds;
+        expect_throws([&] { RemoteReaderServer s(bad, allowlist, dummy_handler); }, "listen host", "Empty listen host accepted");
+        bad.listen_host = "bad host";
+        expect_throws([&] { RemoteReaderServer s(bad, allowlist, dummy_handler); }, "listen host", "Space in listen host accepted");
+        bad.listen_host = "bad\x7fhost";
+        expect_throws([&] { RemoteReaderServer s(bad, allowlist, dummy_handler); }, "listen host", "DEL in listen host accepted");
+        bad.listen_host = kLoopback;
+        expect_throws([&] { RemoteReaderServer s(bad, allowlist, {}); }, "Challenge handler", "Null handler accepted");
+        bad.max_connections = 0;
+        expect_throws([&] { RemoteReaderServer s(bad, allowlist, dummy_handler); }, "Max connections", "Zero max_connections accepted");
+        bad.max_connections = pyloros::remote_transport::max_allowed_connections + 1;
+        expect_throws([&] { RemoteReaderServer s(bad, allowlist, dummy_handler); }, "Max connections", "Oversized max_connections accepted");
+        bad.max_connections = 1;
+        bad.handshake_timeout = 0ms;
+        expect_throws([&] { RemoteReaderServer s(bad, allowlist, dummy_handler); }, "Handshake timeout", "Zero handshake_timeout accepted");
+        bad.handshake_timeout = 1000ms;
+        bad.request_timeout = 0ms;
+        expect_throws([&] { RemoteReaderServer s(bad, allowlist, dummy_handler); }, "Request timeout", "Zero request_timeout accepted");
+        bad.request_timeout = 2000ms;
+        bad.accept_poll_interval = 0ms;
+        expect_throws([&] { RemoteReaderServer s(bad, allowlist, dummy_handler); }, "Accept poll interval", "Zero accept_poll_interval accepted");
+        bad.accept_poll_interval = 1001ms;
+        expect_throws([&] { RemoteReaderServer s(bad, allowlist, dummy_handler); }, "Accept poll interval", "Oversized accept_poll_interval accepted");
+        bad.accept_poll_interval = 20ms;
+        bad.expected_host_header = "bad host";
+        expect_throws([&] { RemoteReaderServer s(bad, allowlist, dummy_handler); }, "expected Host", "Bad expected_host_header accepted");
+    }
+
+    // Server with default expected_host_header (listen_host:bound_port) and max_connections = 1.
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    bool hold_request = false;
+    bool handler_entered = false;
+    bool release_handler = false;
+    bool throw_in_handler = false;
+
+    ServerConfig cfg;
+    cfg.listen_host = kLoopback;
+    cfg.listen_port = 0;
+    cfg.credentials = server_creds;
+    cfg.max_connections = 1;
+    cfg.handshake_timeout = 1500ms;
+    cfg.request_timeout = 3000ms;
+    cfg.accept_poll_interval = 20ms;
+
+    std::uint16_t closed_port = 0;
+    {
+    RemoteReaderServer server(cfg, allowlist,
+                              [&](const Challenge& ch, std::string_view host, pyloros::presentation::TimePoint) -> ProxyResponse {
+                                  check(host == "workstation-sec", "Unexpected authorized host");
+                                  {
+                                      std::unique_lock lock(gate_mutex);
+                                      if (hold_request) {
+                                          handler_entered = true;
+                                          gate_cv.notify_all();
+                                          gate_cv.wait(lock, [&] { return release_handler; });
+                                      }
+                                      if (throw_in_handler) {
+                                          throw std::runtime_error("Simulated handler exception");
+                                      }
+                                  }
+                                  const auto ex = make_piv_exchange(token_key.get());
+                                  return {200, "OK", pyloros::token::sign_challenge(ex, ch)};
+                              });
+    server.start();
+    const auto default_host_hdr = std::string(kLoopback) + ":" + std::to_string(server.bound_port());
+    check(server.expected_host_header() == default_host_hdr, "Default expected Host header mismatch");
+
+    // Duplicate bind on same loopback port fails cleanly on POSIX and Windows (SO_EXCLUSIVEADDRUSE).
+    {
+        ServerConfig dup_cfg = cfg;
+        dup_cfg.listen_port = server.bound_port();
+        expect_throws([&] { RemoteReaderServer dup(dup_cfg, allowlist, dummy_handler); },
+                      "Could not bind", "Duplicate port bind succeeded");
+    }
+
+    // 1. Default ClientEndpoint::host_header + mismatched Host -> 400 Bad Request.
+    {
+        ClientEndpoint ep{kLoopback, server.bound_port(), "reader.home.internal", "", client_creds};
+        PendingAttempt attempt("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5s);
+        // Empty host_header defaults to "reader.home.internal:<port>" which mismatches server's "127.0.0.1:<port>" -> 400!
+        const auto res = pyloros::remote_transport::request_remote_proof(ep, attempt);
+        check(!res.verified && res.http_status == 400, "Mismatched Host header must return 400");
+    }
+
+    // 2. Handler throws -> 500 Internal Server Error.
+    {
+        {
+            std::scoped_lock lock(gate_mutex);
+            throw_in_handler = true;
+        }
+        ClientEndpoint ep{kLoopback, server.bound_port(), "reader.home.internal", default_host_hdr, client_creds};
+        PendingAttempt attempt("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5s);
+        const auto res = pyloros::remote_transport::request_remote_proof(ep, attempt);
+        check(!res.verified && res.http_status == 500, "Throwing handler must return 500");
+        {
+            std::scoped_lock lock(gate_mutex);
+            throw_in_handler = false;
+        }
+    }
+
+    // 3. Untrusted client CA fails TLS 1.3 handshake and aborts attempt.
+    {
+        ClientEndpoint rogue_ep{kLoopback, server.bound_port(), "reader.home.internal", default_host_hdr, rogue_client_creds};
+        PendingAttempt attempt("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5s);
+        expect_throws([&] { static_cast<void>(pyloros::remote_transport::request_remote_proof(rogue_ep, attempt)); },
+                      "mTLS", "Untrusted client CA handshake succeeded");
+    }
+
+    // 4. Wrong server DNS SAN fails client TLS verification.
+    {
+        ClientEndpoint wrong_dns{kLoopback, server.bound_port(), "other.home.internal", default_host_hdr, client_creds};
+        PendingAttempt attempt("other.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5s);
+        expect_throws([&] { static_cast<void>(pyloros::remote_transport::request_remote_proof(wrong_dns, attempt)); },
+                      "mTLS client handshake failed", "Wrong server DNS SAN accepted");
+    }
+
+    // 5. Wildcard server cert rejected under RFC 9525 NO_WILDCARDS.
+    {
+        ServerConfig wc_cfg = cfg;
+        wc_cfg.credentials = wildcard_creds;
+        RemoteReaderServer wc_server(wc_cfg, allowlist, dummy_handler);
+        wc_server.start();
+        ClientEndpoint ep{kLoopback, wc_server.bound_port(), "reader.home.internal", wc_server.expected_host_header(), client_creds};
+        PendingAttempt attempt("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5s);
+        expect_throws([&] { static_cast<void>(pyloros::remote_transport::request_remote_proof(ep, attempt)); },
+                      "mTLS client handshake failed", "Wildcard server cert accepted");
+        wc_server.stop();
+    }
+
+    // 6. Connection cap (max_connections = 1): 2nd connection closed while 1st holds worker slot.
+    {
+        {
+            std::scoped_lock lock(gate_mutex);
+            hold_request = true;
+            handler_entered = false;
+            release_handler = false;
+        }
+        ClientEndpoint ep{kLoopback, server.bound_port(), "reader.home.internal", default_host_hdr, client_creds};
+        PendingAttempt a1("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5s);
+        pyloros::remote_reader::ExchangeResult r1;
+        std::thread t1([&] { r1 = pyloros::remote_transport::request_remote_proof(ep, a1); });
+        {
+            std::unique_lock lock(gate_mutex);
+            gate_cv.wait(lock, [&] { return handler_entered; });
+        }
+
+        // 2nd connection hits workers.size() >= max_connections and is immediately closed by server.
+        PendingAttempt a2("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 2s);
+        expect_throws([&] { static_cast<void>(pyloros::remote_transport::request_remote_proof(ep, a2)); },
+                      "mTLS", "Connection beyond max_connections was not closed");
+
+        {
+            std::scoped_lock lock(gate_mutex);
+            hold_request = false;
+            release_handler = true;
+        }
+        gate_cv.notify_all();
+        t1.join();
+        check(r1.verified && r1.http_status == 200, "First request did not succeed after connection cap test");
+    }
+
+    // 7. Raw TLS client tests covering TCP fragmentation, OWS (space + tab + empty), missing/invalid Content-Length,
+    //    header without colon, no headers, and oversized Content-Length.
+    {
+        const std::string body(32, 'A');
+        // Fragmented across 3 writes with mixed space/tab OWS around Content-Length -> 200 OK!
+        const auto frag_resp = raw_mtls_exchange(
+            server.bound_port(), client_creds,
+            {
+                "POST /v1/pyloros/",
+                "challenge HTTP/1.1\r\nHost: " + default_host_hdr
+                    + "\r\nContent-Type: application/octet-stream\r\ncontent-length:\t32 \r\nConnection: close\r\n\r\n",
+                body,
+            });
+        check(frag_resp.starts_with("HTTP/1.1 200 OK\r\n"), "Fragmented valid request failed");
+
+        // Tab trailing OWS + non-colon line -> 400 Bad Request.
+        const auto tab_resp = raw_mtls_exchange(
+            server.bound_port(), client_creds,
+            {"POST /v1/pyloros/challenge HTTP/1.1\r\nNoColonLine\r\nContent-Length: 32\t\r\n\r\n" + body});
+        check(tab_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"), "Malformed colon-less request did not return 400");
+
+        // Empty Content-Length value (exercises trim_ows emptying value on both loops) -> 400.
+        const auto empty_cl = raw_mtls_exchange(
+            server.bound_port(), client_creds,
+            {"POST /v1/pyloros/challenge HTTP/1.1\r\nContent-Length:  \t\r\n\r\n"});
+        check(empty_cl.starts_with("HTTP/1.1 400 Bad Request\r\n"), "Empty Content-Length did not return 400");
+
+        // Trailing chars in Content-Length -> 400.
+        const auto trailing_cl = raw_mtls_exchange(
+            server.bound_port(), client_creds,
+            {"POST /v1/pyloros/challenge HTTP/1.1\r\nContent-Length: 32x\r\n\r\n"});
+        check(trailing_cl.starts_with("HTTP/1.1 400 Bad Request\r\n"), "Trailing Content-Length did not return 400");
+
+        // Oversized Content-Length > max_http_message_size -> 400.
+        const auto huge_cl = raw_mtls_exchange(
+            server.bound_port(), client_creds,
+            {"POST /v1/pyloros/challenge HTTP/1.1\r\nContent-Length: 99999\r\n\r\n"});
+        check(huge_cl.starts_with("HTTP/1.1 400 Bad Request\r\n"), "Huge Content-Length did not return 400");
+
+        // Missing Content-Length + no headers at all -> 400.
+        const auto no_hdrs = raw_mtls_exchange(
+            server.bound_port(), client_creds,
+            {"POST /v1/pyloros/challenge HTTP/1.1\r\n\r\n"});
+        check(no_hdrs.starts_with("HTTP/1.1 400 Bad Request\r\n"), "Headerless request did not return 400");
+
+        // Valid-sized Content-Length whose header+body exceeds max_http_message_size -> closed cleanly by server!
+        const auto over_buf = raw_mtls_exchange(
+            server.bound_port(), client_creds,
+            {"POST /v1/pyloros/challenge HTTP/1.1\r\nContent-Length: 4096\r\n\r\n"});
+        check(over_buf.empty(), "Oversized header+body message should be dropped cleanly");
+    }
+
+    closed_port = server.bound_port();
+    server.stop();
+    }
+
+    // 8. ClientEndpoint validation, connect failure on closed port, and already-expired attempt.
+    {
+        PendingAttempt a("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5s);
+        ClientEndpoint bad{"", closed_port, "reader.home.internal", "", client_creds};
+        expect_throws([&] { static_cast<void>(pyloros::remote_transport::request_remote_proof(bad, a)); },
+                      "connect host", "Empty connect_host accepted");
+    }
+    {
+        PendingAttempt a("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5s);
+        ClientEndpoint bad{kLoopback, 0, "reader.home.internal", "", client_creds};
+        expect_throws([&] { static_cast<void>(pyloros::remote_transport::request_remote_proof(bad, a)); },
+                      "non-zero", "Zero client port accepted");
+    }
+    {
+        PendingAttempt a("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5s);
+        ClientEndpoint closed_ep{kLoopback, closed_port, "reader.home.internal", "", client_creds};
+        expect_throws([&] { static_cast<void>(pyloros::remote_transport::request_remote_proof(closed_ep, a)); },
+                      "Could not connect", "Connect to stopped server succeeded");
+        check(!a.verify(Proof{Kind::piv_p256, Bytes(64, 0x30), {}}, "reader.home.internal"),
+              "Failed connect must abort attempt");
+    }
+    {
+        const auto past = std::chrono::steady_clock::now() - 10s;
+        PendingAttempt expired("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 1s,
+                               [past] { return past; });
+        ClientEndpoint ep{kLoopback, closed_port, "reader.home.internal", "", client_creds};
+        expect_throws([&] { static_cast<void>(pyloros::remote_transport::request_remote_proof(ep, expired)); },
+                      "timed out", "Expired attempt should fail timeout");
+    }
+}
+
+} // namespace
+
+int main()
+{
+    test_pilot_result_mapping();
+    test_end_to_end_multi_token_pilot_over_mtls_tcp();
+    test_security_framing_validation_and_connection_cap();
+    std::cout << "Remote transport mTLS tests passed.\n";
+    return 0;
+}

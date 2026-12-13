@@ -1,4 +1,5 @@
 #include "pyloros/remote_reader.hpp"
+#include "remote_tls_internal.hpp"
 
 #include <openssl/bio.h>
 #include <openssl/evp.h>
@@ -44,39 +45,6 @@ char ascii_lower(char ch) noexcept
         return static_cast<char>(ch + ('a' - 'A'));
     }
     return ch;
-}
-
-std::string to_lower_ascii(std::string_view input)
-{
-    std::string out(input);
-    for (char& ch : out) {
-        ch = ascii_lower(ch);
-    }
-    return out;
-}
-
-std::string_view trim_ows(std::string_view value) noexcept
-{
-    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
-        value.remove_prefix(1);
-    }
-    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
-        value.remove_suffix(1);
-    }
-    return value;
-}
-
-bool is_clean_header_token(std::string_view value) noexcept
-{
-    if (value.empty()) {
-        return false;
-    }
-    for (unsigned char ch : value) {
-        if (ch <= 0x20 || ch >= 0x7f) {
-            return false;
-        }
-    }
-    return true;
 }
 
 bool is_clean_reason_phrase(std::string_view value) noexcept
@@ -212,8 +180,8 @@ ParsedHttp split_http_message(View raw)
         const auto colon = line.find(':');
         require(colon != std::string_view::npos, "Malformed HTTP header line");
         require(colon > 0, "Empty HTTP header name");
-        const auto name = to_lower_ascii(line.substr(0, colon));
-        const auto value = std::string(trim_ows(line.substr(colon + 1)));
+        const auto name = detail::to_lower_ascii(line.substr(0, colon));
+        const auto value = std::string(detail::trim_ows(line.substr(colon + 1)));
         require(parsed.headers.emplace(name, value).second, "Duplicate HTTP header");
         if (next == std::string_view::npos) {
             break;
@@ -260,38 +228,6 @@ Fingerprint certificate_sha256(const X509* cert)
     require(X509_digest(cert, EVP_sha256(), digest.data(), &length) == 1, "Could not hash peer certificate");
     require(length == digest.size(), "Unexpected peer certificate digest length");
     return digest;
-}
-
-OpenSslPtr<SSL_CTX, SSL_CTX_free> create_mtls_context(const TlsCredentials& creds, bool is_server)
-{
-    const SSL_METHOD* method = is_server ? TLS_server_method() : TLS_client_method();
-    OpenSslPtr<SSL_CTX, SSL_CTX_free> ctx(SSL_CTX_new(method), SSL_CTX_free);
-    require(ctx != nullptr, "Could not allocate OpenSSL TLS context");
-
-    require(SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION) == 1, "Could not set TLS 1.3 minimum");
-    require(SSL_CTX_set_max_proto_version(ctx.get(), TLS1_3_VERSION) == 1, "Could not set TLS 1.3 maximum");
-    SSL_CTX_set_options(ctx.get(), SSL_OP_NO_TICKET);
-    require(SSL_CTX_set_num_tickets(ctx.get(), 0) == 1, "Could not disable TLS 1.3 session tickets");
-    SSL_CTX_set_session_cache_mode(ctx.get(), SSL_SESS_CACHE_OFF);
-    require(SSL_CTX_set_max_early_data(ctx.get(), 0) == 1, "Could not disable TLS 1.3 early data");
-
-    const int verify_mode = is_server ? (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT) : SSL_VERIFY_PEER;
-    SSL_CTX_set_verify(ctx.get(), verify_mode, nullptr);
-    const int purpose = is_server ? X509_PURPOSE_SSL_CLIENT : X509_PURPOSE_SSL_SERVER;
-    require(SSL_CTX_set_purpose(ctx.get(), purpose) == 1, "Could not set X.509 verification purpose");
-
-    const auto ca_cert = read_cert_pem(creds.ca_pem);
-    OpenSslPtr<X509_STORE, X509_STORE_free> store(X509_STORE_new(), X509_STORE_free);
-    require(store != nullptr, "Could not allocate private X.509 trust store");
-    require(X509_STORE_add_cert(store.get(), ca_cert.get()) == 1, "Could not add private trust anchor");
-    SSL_CTX_set_cert_store(ctx.get(), store.release());
-
-    const auto host_cert = read_cert_pem(creds.cert_pem);
-    const auto host_key = read_private_key_pem(creds.key_pem);
-    require(SSL_CTX_use_certificate(ctx.get(), host_cert.get()) == 1, "Could not load host certificate");
-    require(SSL_CTX_use_PrivateKey(ctx.get(), host_key.get()) == 1, "Could not load host private key");
-    require(SSL_CTX_check_private_key(ctx.get()) == 1, "Host certificate and private key mismatch");
-    return ctx;
 }
 
 bool handshake_step(SSL* ssl, bool is_server)
@@ -347,6 +283,52 @@ piv::Bytes transfer_tls_message(SSL* writer, View outbound, SSL* reader, bool cl
     }
 }
 
+ParsedHttp parse_ok_octet_response(View raw)
+{
+    auto http = split_http_message(raw);
+    require(detail::parse_http_status_code(http.start_line) == 200, "Remote reader returned non-200 status");
+    require(require_header(http, "content-type") == content_type, "Unexpected response Content-Type");
+    require(!http.headers.contains("transfer-encoding"), "Response Transfer-Encoding is not permitted");
+    return http;
+}
+
+} // namespace
+
+namespace detail {
+
+std::string to_lower_ascii(std::string_view input)
+{
+    std::string out(input);
+    for (char& ch : out) {
+        ch = ascii_lower(ch);
+    }
+    return out;
+}
+
+std::string_view trim_ows(std::string_view value) noexcept
+{
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
+        value.remove_suffix(1);
+    }
+    return value;
+}
+
+bool is_clean_header_token(std::string_view value) noexcept
+{
+    if (value.empty()) {
+        return false;
+    }
+    for (unsigned char ch : value) {
+        if (ch <= 0x20 || ch >= 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int parse_http_status_code(std::string_view status_line)
 {
     require(status_line.starts_with("HTTP/1.1 "), "Unexpected HTTP response version");
@@ -359,16 +341,62 @@ int parse_http_status_code(std::string_view status_line)
     return code;
 }
 
-ParsedHttp parse_ok_octet_response(View raw)
+SslCtxPtr create_mtls_context(const TlsCredentials& creds, bool is_server)
 {
-    auto http = split_http_message(raw);
-    require(parse_http_status_code(http.start_line) == 200, "Remote reader returned non-200 status");
-    require(require_header(http, "content-type") == content_type, "Unexpected response Content-Type");
-    require(!http.headers.contains("transfer-encoding"), "Response Transfer-Encoding is not permitted");
-    return http;
+    const SSL_METHOD* method = is_server ? TLS_server_method() : TLS_client_method();
+    SslCtxPtr ctx(SSL_CTX_new(method), &SSL_CTX_free);
+    require(ctx != nullptr, "Could not allocate OpenSSL TLS context");
+
+    require(SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION) == 1, "Could not set TLS 1.3 minimum");
+    require(SSL_CTX_set_max_proto_version(ctx.get(), TLS1_3_VERSION) == 1, "Could not set TLS 1.3 maximum");
+    SSL_CTX_set_options(ctx.get(), SSL_OP_NO_TICKET);
+    require(SSL_CTX_set_num_tickets(ctx.get(), 0) == 1, "Could not disable TLS 1.3 session tickets");
+    SSL_CTX_set_session_cache_mode(ctx.get(), SSL_SESS_CACHE_OFF);
+    require(SSL_CTX_set_max_early_data(ctx.get(), 0) == 1, "Could not disable TLS 1.3 early data");
+
+    const int verify_mode = is_server ? (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT) : SSL_VERIFY_PEER;
+    SSL_CTX_set_verify(ctx.get(), verify_mode, nullptr);
+    const int purpose = is_server ? X509_PURPOSE_SSL_CLIENT : X509_PURPOSE_SSL_SERVER;
+    require(SSL_CTX_set_purpose(ctx.get(), purpose) == 1, "Could not set X.509 verification purpose");
+
+    const auto ca_cert = read_cert_pem(creds.ca_pem);
+    OpenSslPtr<X509_STORE, X509_STORE_free> store(X509_STORE_new(), X509_STORE_free);
+    require(store != nullptr, "Could not allocate private X.509 trust store");
+    require(X509_STORE_add_cert(store.get(), ca_cert.get()) == 1, "Could not add private trust anchor");
+    SSL_CTX_set_cert_store(ctx.get(), store.release());
+
+    const auto host_cert = read_cert_pem(creds.cert_pem);
+    const auto host_key = read_private_key_pem(creds.key_pem);
+    require(SSL_CTX_use_certificate(ctx.get(), host_cert.get()) == 1, "Could not load host certificate");
+    require(SSL_CTX_use_PrivateKey(ctx.get(), host_key.get()) == 1, "Could not load host private key");
+    require(SSL_CTX_check_private_key(ctx.get()) == 1, "Host certificate and private key mismatch");
+    return ctx;
 }
 
-} // namespace
+void configure_client_hostname_check(SSL* client_ssl, std::string_view server_dns_name)
+{
+    const std::string sni(server_dns_name);
+    require(SSL_set_tlsext_host_name(client_ssl, sni.c_str()) == 1, "Could not set TLS SNI");
+    X509_VERIFY_PARAM* verify_param = SSL_get0_param(client_ssl);
+    require(verify_param != nullptr, "Could not access OpenSSL verification parameters");
+    X509_VERIFY_PARAM_set_hostflags(verify_param, X509_CHECK_FLAG_NO_WILDCARDS);
+#if OPENSSL_VERSION_NUMBER >= 0x40000000L
+    require(X509_VERIFY_PARAM_set1_host(verify_param, sni.c_str(), sni.size()) == 1,
+            "Could not configure DNS SAN hostname check");
+#else
+    require(SSL_set1_host(client_ssl, sni.c_str()) == 1,
+            "Could not configure DNS SAN hostname check");
+#endif
+}
+
+Fingerprint peer_certificate_sha256(SSL* server_ssl)
+{
+    OpenSslPtr<X509, X509_free> peer_cert(SSL_get1_peer_certificate(server_ssl), X509_free);
+    require(peer_cert != nullptr, "Missing authenticated client certificate");
+    return certificate_sha256(peer_cert.get());
+}
+
+} // namespace detail
 
 Fingerprint certificate_sha256_pem(std::string_view cert_pem)
 {
@@ -392,7 +420,7 @@ Fingerprint parse_fingerprint_hex(std::string_view hex)
 
 piv::Bytes format_challenge_request(std::string_view host_header, const piv::Challenge& challenge)
 {
-    require(is_clean_header_token(host_header), "Invalid Host header");
+    require(detail::is_clean_header_token(host_header), "Invalid Host header");
     std::string header = "POST ";
     header += challenge_path;
     header += " HTTP/1.1\r\nHost: ";
@@ -575,7 +603,7 @@ PendingAttempt::PendingAttempt(std::string expected_server_dns,
       challenge_(challenge),
       clock_(std::move(clock))
 {
-    require(is_clean_header_token(expected_server_dns_), "Invalid expected server DNS name");
+    require(detail::is_clean_header_token(expected_server_dns_), "Invalid expected server DNS name");
     require(!target_account_.empty(), "Target account must not be empty");
     require(!enrolled_keys_.empty(), "At least one enrolled key is required");
     require(enrolled_keys_.size() <= max_enrolled_keys, "Too many enrolled keys");
@@ -648,29 +676,18 @@ ExchangeResult exchange_proof_over_mtls_pair(const TlsCredentials& client_creden
                                              const ProofSigner& signer,
                                              PendingAttempt& attempt)
 {
-    require(is_clean_header_token(server_dns_name), "Invalid server DNS name");
+    require(detail::is_clean_header_token(server_dns_name), "Invalid server DNS name");
     require(static_cast<bool>(signer), "Signer callback must be provided");
 
-    const auto client_ctx = create_mtls_context(client_credentials, false);
-    const auto server_ctx = create_mtls_context(server_credentials, true);
+    const auto client_ctx = detail::create_mtls_context(client_credentials, false);
+    const auto server_ctx = detail::create_mtls_context(server_credentials, true);
 
     OpenSslPtr<SSL, SSL_free> client_ssl(SSL_new(client_ctx.get()), SSL_free);
     OpenSslPtr<SSL, SSL_free> server_ssl(SSL_new(server_ctx.get()), SSL_free);
     require(client_ssl != nullptr, "Could not allocate OpenSSL client SSL session");
     require(server_ssl != nullptr, "Could not allocate OpenSSL server SSL session");
 
-    const std::string sni(server_dns_name);
-    require(SSL_set_tlsext_host_name(client_ssl.get(), sni.c_str()) == 1, "Could not set TLS SNI");
-    X509_VERIFY_PARAM* verify_param = SSL_get0_param(client_ssl.get());
-    require(verify_param != nullptr, "Could not access OpenSSL verification parameters");
-    X509_VERIFY_PARAM_set_hostflags(verify_param, X509_CHECK_FLAG_NO_WILDCARDS);
-#if OPENSSL_VERSION_NUMBER >= 0x40000000L
-    require(X509_VERIFY_PARAM_set1_host(verify_param, sni.c_str(), sni.size()) == 1,
-            "Could not configure DNS SAN hostname check");
-#else
-    require(SSL_set1_host(client_ssl.get(), sni.c_str()) == 1,
-            "Could not configure DNS SAN hostname check");
-#endif
+    detail::configure_client_hostname_check(client_ssl.get(), server_dns_name);
 
     BIO* client_bio = nullptr;
     BIO* server_bio = nullptr;
@@ -684,9 +701,7 @@ ExchangeResult exchange_proof_over_mtls_pair(const TlsCredentials& client_creden
     const auto request_bytes = format_challenge_request(host_header, attempt.challenge());
     const auto server_request = transfer_tls_message(client_ssl.get(), request_bytes, server_ssl.get(), false);
 
-    OpenSslPtr<X509, X509_free> peer_cert(SSL_get1_peer_certificate(server_ssl.get()), X509_free);
-    require(peer_cert != nullptr, "Missing authenticated client certificate");
-    const auto client_fp = certificate_sha256(peer_cert.get());
+    const auto client_fp = detail::peer_certificate_sha256(server_ssl.get());
     ExchangeResult result;
     piv::Bytes server_response;
     if (const auto authorized_host = allowlist.lookup(client_fp); !authorized_host.has_value()) {
