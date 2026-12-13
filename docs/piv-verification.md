@@ -72,6 +72,49 @@ and Stage C over NFC on the ACS ACR1252U (`PICC` slot) under `pcsc-lite`.
 | `PIV-10` | USB / NFC | Invoke `GENERAL AUTHENTICATE` on a PIN-protected slot without prior `VERIFY` | Card returns `69 82`; operation fails cleanly without incrementing failure state silently. |
 | `PIV-11` | USB / NFC | Inspect operational logs and command output from both success and failure runs | Outcomes are recorded without PINs, challenges, signatures, or raw card records. |
 
+## Recorded hardware results (2026-12-13)
+
+Initial USB and NFC hardware verification ran against a dedicated test key
+generated on a YubiKey 5C NFC with no serial numbers, UIDs, CHUIDs,
+challenges, or signatures recorded.
+
+- **Token**: YubiKey 5C NFC, firmware `5.4.3`, PIV enabled on USB and NFC;
+  slot `9E` (`CARD_AUTH`), ECDSA P-256 (`0x11`), `PIN policy: NEVER`,
+  `Touch policy: NEVER`.
+- **Reader and Linux stack (NFC)**: ACS ACR1252U (`072f:223b`,
+  `bcdDevice 1.11`), slot
+  `ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC] 00 00`, protocol `T=1`,
+  `pcscd 2.4.1-1`, `libccid 1.7.1-1`.
+- **Framing and APDU sizes**: 30-byte context prefix
+  `Pyloros PIV authentication v1\0` followed by a fresh 32-byte random
+  challenge, hashed with SHA-256. `SELECT` PIV AID was 17 bytes (`21` bytes
+  returned, `90 00`); `GENERAL AUTHENTICATE` was 44 bytes (`76–78` bytes
+  returned containing a `70–72` byte DER signature in `7C`/`82`, `90 00`).
+  Both transports fit short APDUs with zero command chaining and zero
+  `61 xx` `GET RESPONSE` exchanges.
+- **Observed latency**: `GENERAL AUTHENTICATE` took `70.0 ms` over USB
+  (Windows WinSCard) and averaged `101.4 ms` (`101.2–101.9 ms`; full
+  connect-to-disconnect exchange `112.0–203.6 ms`, median `115.1 ms`) over NFC
+  on the ACR1252U across consecutive fresh-challenge sessions with independent
+  OpenSSL `dgst -sha256 -verify` validation against the USB-exported public
+  key.
+- **Matrix status**:
+  - **Pass**: `PIV-01` (USB), `PIV-02` (NFC via ACR1252U; 5/5 and 10/10
+    consecutive fresh challenges verified while seated on the pad), `PIV-04`
+    (domain separation on USB and NFC), `PIV-05` (tampered signature on USB
+    and NFC), `PIV-06` (wrong challenge on USB and NFC), `PIV-07` (wrong
+    public key on USB and NFC), `PIV-11` (log and output hygiene).
+  - **Not run**: `PIV-03` (physical remove-and-re-present taps — consecutive
+    NFC runs kept the key seated on the pad), `PIV-08` (non-PIV card),
+    `PIV-09` (mid-exchange removal / mute card), `PIV-10` (PIN-protected slot
+    without `VERIFY`).
+- **Deployment advisory**: YubiKey 5 firmware prior to `5.7.0` is affected by
+  EUCLEAK (CVE-2024-45678,
+  [Yubico Security Advisory YSA-2024-03](https://www.yubico.com/support/security-advisories/ysa-2024-03/)).
+  This firmware `5.4.3` token is suitable for protocol and NFC compatibility
+  testing only, not as a deployment recommendation; production ECDSA tokens
+  should use unaffected firmware (`5.7.0` or later).
+
 ## Evidence required to close #12
 
 Record the following in [#12](https://github.com/mateusz-klatt/pyloros/issues/12)
