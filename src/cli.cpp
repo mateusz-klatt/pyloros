@@ -1,5 +1,6 @@
 #include "cli.hpp"
 #include "emv_cli.hpp"
+#include "piv_cli.hpp"
 #include "proxy_cli.hpp"
 #include "pyloros/diagnostics.hpp"
 #include "pyloros/pcsc.hpp"
@@ -157,13 +158,16 @@ int enroll_key_command(std::span<const std::string_view> args, std::ostream& out
 int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
 {
     if (args.size() == 1 && args.front() == "--help") {
-        out << usage << proxy_usage << emv_usage;
+        out << usage << proxy_usage << piv_usage << emv_usage;
         return 0;
     }
 
     try {
         if (!args.empty() && args.front() == "emv") {
             return run_emv_cli(args.subspan(1), out, err);
+        }
+        if (!args.empty() && args.front() == "piv") {
+            return run_piv_cli(args.subspan(1), out, err);
         }
         if (!args.empty() && args.front() == "serve-proxy") {
             return run_proxy_cli(args.subspan(1), out, err);

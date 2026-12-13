@@ -1,5 +1,6 @@
 #include "cli.hpp"
 #include "emv_cli.hpp"
+#include "piv_cli.hpp"
 #include "proxy_cli.hpp"
 #include "emv_fixture.hpp"
 #include "emv_vectors.hpp"
@@ -38,6 +39,7 @@ bool disconnected{};
 using pyloros::emv::Profile;
 Profile card_profile = Profile::mastercard_cda;
 unsigned int emv_sessions{};
+unsigned int piv_cli_calls{};
 unsigned int proxy_calls{};
 #ifdef __linux__
 unsigned int enrollments{};
@@ -62,7 +64,7 @@ struct Result {
 
 Result run(std::initializer_list<std::string_view> args)
 {
-    enumerations = reads = emv_sessions = proxy_calls = 0;
+    enumerations = reads = emv_sessions = piv_cli_calls = proxy_calls = 0;
 #ifdef __linux__
     enrollments = piv_enrollments = key_enrollments = piv_sessions = enrollment_sessions = picc_data_reads = 0;
 #endif
@@ -491,6 +493,17 @@ void test_piv_enrollment()
 // Link the command handler against a simulated PC/SC backend.
 namespace pyloros {
 
+int run_piv_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
+{
+    ++piv_cli_calls;
+    if (args.empty()) {
+        err << "Usage:\n" << piv_usage;
+        return 2;
+    }
+    out << "piv-stub:" << args.front() << '\n';
+    return 0;
+}
+
 int run_proxy_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
 {
     ++proxy_calls;
@@ -648,8 +661,15 @@ int main()
         require(run({"uid"}).status == 1 && reads == 1, "Disconnected reader");
         test_emv();
         const auto help = run({"--help"});
-        require(help.status == 0 && help.out.find("serve-proxy") != std::string::npos && help.err.empty(),
-                "--help output missing serve-proxy usage");
+        require(help.status == 0 && help.out.find("serve-proxy") != std::string::npos
+                    && help.out.find("piv export-key") != std::string::npos && help.err.empty(),
+                "--help output missing serve-proxy or piv usage");
+        const auto piv_bad = run({"piv"});
+        require(piv_bad.status == 2 && piv_cli_calls == 1 && piv_bad.err.starts_with("Usage:\n"),
+                "piv dispatch did not forward empty args");
+        const auto piv_ok = run({"piv", "export-key"});
+        require(piv_ok.status == 0 && piv_cli_calls == 1 && piv_ok.out == "piv-stub:export-key\n",
+                "piv dispatch did not forward arguments");
         const auto proxy_bad = run({"serve-proxy"});
         require(proxy_bad.status == 2 && proxy_calls == 1 && proxy_bad.err.starts_with("Usage:\n"),
                 "serve-proxy dispatch did not forward empty args");

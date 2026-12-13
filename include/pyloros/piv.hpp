@@ -41,9 +41,25 @@ std::array<std::uint8_t, message_size> authentication_message(const Challenge& c
 Bytes build_select_command();
 Bytes build_authenticate_command(const Challenge& challenge);
 
+// Build read-only APDUs for reading slot 9E's X.509 Card Authentication
+// certificate (NIST SP 800-73-4 GET DATA 5FC101) and Yubico PIV GET METADATA
+// (00 F7 00 9E 00) fallback for bare keys without a stored certificate.
+Bytes build_get_card_auth_cert_command();
+Bytes build_get_slot_metadata_command();
+
 // Strictly parse a PIV GENERAL AUTHENTICATE response (data || SW1 SW2) and
 // return the unwrapped ASN.1 DER ECDSA P-256 signature bytes.
 Bytes parse_authenticate_response(std::span<const std::uint8_t> response);
+
+// Extract a validated P-256 public key from a reassembled slot 9E GET DATA
+// (5FC101) payload or Yubico GET METADATA (00 F7 00 9E 00) payload.
+P256PublicKey parse_card_auth_cert_response(std::span<const std::uint8_t> payload);
+P256PublicKey parse_slot_metadata_response(std::span<const std::uint8_t> payload);
+
+// Read-only export of slot 9E's ECDSA P-256 public key within one active card
+// exchange: selects PIV, reads standard 5FC101 X.509 certificate, and falls
+// back to read-only Yubico GET METADATA when 5FC101 returns 6A 82.
+P256PublicKey export_public_key(const Exchange& exchange);
 
 // Run SELECT PIV and GENERAL AUTHENTICATE (P-256, slot 9E) within one active
 // card exchange and return the validated DER signature bytes.
