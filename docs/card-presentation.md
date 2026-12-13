@@ -1,0 +1,70 @@
+# Card presentation for the hardware pilot
+
+Each hardware pilot request requires one fresh card presentation on its
+reserved reader. Begin observing that reader after acquiring its reservation.
+The first valid observation sets the starting state. A card already on the
+reader must be removed and presented again. If the reader starts empty,
+the next observed presentation is sufficient to start one signing operation.
+
+A presentation establishes that the reader observed a card arrive during
+this request. Any requirement for a particular person to approve the request
+needs a separate mechanism. Authentication succeeds only after the client
+verifies the resulting signature against its pending challenge and enrolled
+public key.
+
+## Request lifecycle
+
+1. Validate the request, reject expired or already-disconnected requests, and
+   acquire the reservation for the selected reader. If a request already owns
+   that reader, return busy immediately.
+2. Take a fresh observation. If the reader reports a card present, wait for
+   an explicit empty observation. If the reader reports empty, start waiting
+   for a presentation. Reader disappearance or an unavailable reader ends
+   the request.
+3. Accept the first usable present observation after the explicit empty
+   observation. A present card that is mute or otherwise unusable cannot start
+   signing. Wait for another empty observation before accepting a new
+   presentation if the first present observation was unusable.
+4. Check that the request is still active immediately before signing. If its
+   deadline expired or its client disconnected, end the attempt. Otherwise
+   sign at most once. A failed operation ends the request. A later request
+   acquires a new reservation and takes its own starting observation.
+5. The same operation deadline applies to observation and signing. At expiry,
+   discard any late result. Keep the reader unavailable until the worker has
+   finished or has been stopped and the reader is confirmed available again.
+   A daemon or driver call can still be active after the PC/SC client process
+   exits. See [bounded reader operations](pcsc-deadline.md),
+   the [worker deadline issue](https://github.com/mateusz-klatt/pyloros/issues/13),
+   and the [pcsc-lite daemon transmit path](https://github.com/LudovicRousseau/PCSC/blob/master/src/winscard_svc.c#L3320-L3405).
+
+On Linux, use the initial PC/SC state to establish the baseline and subsequent
+state notifications to observe changes. A changed flag alone cannot establish
+a presentation because PC/SC also reports other state changes. The pilot
+requires an observed empty state followed by a usable present state. See the
+[pcsc-lite state API](https://pcsclite.apdu.fr/api/group__API.html).
+
+## Acceptance cases with a simulated reader
+
+Use a fake monotonic clock and reader observations ordered by request.
+Record calls to the simulated signer and the reservation owner.
+
+| Scenario | Expected result |
+| --- | --- |
+| Empty at reservation, then usable card present before deadline | One signing call for this request. |
+| Card present at reservation and remains present | Deadline expires with zero signing calls. |
+| Card present at reservation, then empty, then usable card present | One signing call after the second presentation. |
+| Card present with repeated state-change notifications and no observed empty state | Zero signing calls. |
+| Empty, then present but mute, then usable without an intervening empty observation | Zero signing calls. |
+| Empty, then present but mute, then empty and usable card present | One signing call after the new presentation. |
+| Presentation arrives at the deadline | Deadline expires with zero signing calls. |
+| Reader disappears while waiting and returns under the same name | Current request fails. The next request takes a fresh baseline. |
+| A second request arrives while the first is waiting or signing | Second request returns busy. Only the owner can use subsequent observations. |
+| First request completes and the card remains in place when the next request reserves the reader | The next request waits for removal and a fresh presentation. |
+| Card is removed after presentation and signing fails | The current request fails without a second signing attempt. |
+| Client disconnects or its attempt expires before presentation | A later presentation starts zero signing calls. There is no new owner until cleanup completes. |
+| Deadline expires while signing continues | Client receives a timeout. Discard any late result and retain the reservation. |
+| Worker exits after a timeout but the reader backend is still busy | Keep the reader unavailable until backend recovery is confirmed. |
+
+These cases cover the dedicated-token hardware pilot in
+[the remote reader contract](remote-reader.md)
+([#14](https://github.com/mateusz-klatt/pyloros/issues/14)).
