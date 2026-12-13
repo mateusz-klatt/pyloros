@@ -1,0 +1,154 @@
+#pragma once
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <sys/types.h>
+
+namespace pyloros::deadline {
+
+inline constexpr std::size_t max_packet_bytes = 512;
+inline constexpr std::size_t max_attempt_id_length = 64;
+inline constexpr std::int64_t max_deadline_ms = 60'000;
+inline constexpr std::size_t max_pending_handshakes = 8;
+inline constexpr int worker_exit_unavailable = 10;
+
+enum class Outcome {
+    ok,
+    unavailable,
+    deadline,
+    busy,
+    unauthorized,
+    service_error,
+};
+
+struct PeerCredentials {
+    pid_t pid{0};
+    uid_t uid{static_cast<uid_t>(-1)};
+    gid_t gid{static_cast<gid_t>(-1)};
+};
+
+struct Request {
+    std::string attempt_id;
+    std::string account;
+    std::int64_t deadline_ms{};
+};
+
+struct Reply {
+    std::string attempt_id;
+    std::string account;
+    Outcome outcome{Outcome::service_error};
+};
+
+// Map dedicated non-root service UIDs to allowed target accounts.
+// std::nullopt allows any valid account name; an explicit set limits access to those accounts.
+struct CallerPolicy {
+    std::map<uid_t, std::optional<std::set<std::string>>> delegated_callers;
+    std::function<std::optional<std::string>(uid_t)> resolve_uid;
+};
+
+enum class WorkerStatus {
+    running,
+    ok,
+    unavailable,
+    service_error,
+};
+
+class Worker {
+public:
+    Worker() = default;
+    virtual ~Worker() = default;
+    Worker(const Worker&) = delete;
+    Worker& operator=(const Worker&) = delete;
+    Worker(Worker&&) = delete;
+    Worker& operator=(Worker&&) = delete;
+    virtual WorkerStatus poll() = 0;
+    virtual void stop() = 0;
+};
+
+// Non-blocking POSIX process handle for an isolated reader worker.
+class PosixProcessWorker final : public Worker {
+public:
+    explicit PosixProcessWorker(pid_t pid);
+    ~PosixProcessWorker() override;
+    PosixProcessWorker(const PosixProcessWorker&) = delete;
+    PosixProcessWorker& operator=(const PosixProcessWorker&) = delete;
+    PosixProcessWorker(PosixProcessWorker&&) = delete;
+    PosixProcessWorker& operator=(PosixProcessWorker&&) = delete;
+
+    WorkerStatus poll() override;
+    void stop() override;
+
+private:
+    pid_t pid_{-1};
+    bool reaped_{false};
+    WorkerStatus status_{WorkerStatus::running};
+};
+
+using Clock = std::function<std::chrono::steady_clock::time_point()>;
+using WorkerFactory = std::function<std::unique_ptr<Worker>(const Request&)>;
+using RecoveryProbe = std::function<bool()>;
+
+struct SupervisorConfig {
+    std::string socket_path;
+    CallerPolicy policy;
+    WorkerFactory start_worker;
+    RecoveryProbe recovery_probe;
+    std::chrono::milliseconds operation_timeout{500};
+    std::chrono::milliseconds request_read_timeout{50};
+    Clock clock;
+};
+
+std::string_view outcome_name(Outcome outcome);
+std::optional<Outcome> parse_outcome(std::string_view text);
+bool valid_attempt_id(std::string_view attempt_id);
+
+std::string encode_request(const Request& request);
+Request decode_request(std::string_view raw);
+std::string encode_reply(const Reply& reply);
+Outcome decode_reply(std::string_view raw, std::string_view expected_attempt_id,
+                     std::string_view expected_account);
+
+std::optional<std::string> resolve_system_uid(uid_t uid);
+PeerCredentials read_peer_credentials(int socket_fd);
+bool authorize_caller(const PeerCredentials& peer, std::string_view account,
+                      const CallerPolicy& policy);
+
+// Bounded Linux SOCK_SEQPACKET client enforcing one monotonic deadline across
+// connect, send, receive, and attempt_id/account correlation.
+Outcome request_operation(std::string_view socket_path, const Request& request,
+                          std::chrono::milliseconds client_timeout,
+                          Clock clock = {});
+
+// Single-slot non-blocking poll() supervisor for isolated Linux reader workers.
+class Supervisor {
+public:
+    explicit Supervisor(SupervisorConfig config);
+    ~Supervisor();
+    Supervisor(const Supervisor&) = delete;
+    Supervisor& operator=(const Supervisor&) = delete;
+    Supervisor(Supervisor&&) = delete;
+    Supervisor& operator=(Supervisor&&) = delete;
+
+    void step(std::chrono::milliseconds poll_timeout);
+    bool busy() const;
+    bool quarantined() const;
+    int listen_fd() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+namespace detail {
+std::optional<std::string> resolve_system_uid_with_buffer(uid_t uid, std::size_t buffer_size);
+} // namespace detail
+
+} // namespace pyloros::deadline
