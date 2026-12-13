@@ -74,6 +74,11 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-gcovr
             mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-compiler-rt mingw-w64-ucrt-x86_64-llvm-tools
             mingw-w64-ucrt-x86_64-lld mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-python-cryptography
+
+      - name: Test the loopback HTTP prototype on Windows
+        if: runner.os == 'Windows'
+        run: /ucrt64/bin/python -B examples/loopback/test_loopback.py
 
       - name: Install macOS OpenSSL
         if: runner.os == 'macOS'

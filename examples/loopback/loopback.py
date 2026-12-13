@@ -2,6 +2,7 @@
 
 import http.client
 import secrets
+import socket
 import threading
 import time
 from contextlib import contextmanager
@@ -53,6 +54,25 @@ def serve_simulated_signer(private_key):
 
         def log_message(self, format, *args):
             pass
+
+        def send_error(self, code, message=None, explain=None):
+            super().send_error(code, message, explain)
+            # Deliver the error before closing a socket with unread request bytes.
+            deadline = time.monotonic() + 0.2
+            remaining = 4096
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+                while remaining:
+                    timeout = deadline - time.monotonic()
+                    if timeout <= 0:
+                        return
+                    self.connection.settimeout(timeout)
+                    data = self.connection.recv(remaining)
+                    if not data:
+                        return
+                    remaining -= len(data)
+            except OSError:
+                pass
 
         def do_POST(self):
             if self.path != PATH:
