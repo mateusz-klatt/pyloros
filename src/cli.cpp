@@ -6,6 +6,8 @@
 #include "bindings.hpp"
 #endif
 
+#include <algorithm>
+#include <array>
 #include <exception>
 #include <optional>
 #include <ostream>
@@ -21,6 +23,25 @@ constexpr std::string_view usage =
     "       pylorosctl enroll <user> [--reader <exact PC/SC name>]\n"
 #endif
     "       pylorosctl --help\n";
+
+#ifdef __linux__
+void reject_random_uid(std::span<const std::uint8_t> response, const ApduExchange& exchange)
+{
+    const auto uid = response.first(uid_length(response));
+    if (uid.size() != 4 || uid.front() != 0x08) {
+        return;
+    }
+
+    // ACR1252U firmware 110.0+ returns ATQA, UID and SAK for Type A.
+    // Type B returns a 12-byte ATQB instead. Older readers may reject the command.
+    constexpr std::array<std::uint8_t, 5> get_picc_data{0xff, 0xca, 0x00, 0x02, 0x00};
+    const auto data = exchange(get_picc_data);
+    if (data.size() == 9 && data[7] == 0x90 && data[8] == 0x00
+        && std::equal(uid.begin(), uid.end(), data.begin() + 2)) {
+        throw std::runtime_error("This Type A card uses a random UID. Enroll a card with a stable UID.");
+    }
+}
+#endif
 
 } // namespace
 
@@ -75,15 +96,17 @@ int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostr
         }
 
         const auto reader = select_reader(list_readers(), requested);
-        const auto response = read_uid_response(reader);
-        const auto length = uid_length(response);
 #ifdef __linux__
         if (user) {
-            enroll_binding(*user, std::span(response).first(length));
+            const auto response = is_acr1252_reader(reader) ? read_uid_response(reader, reject_random_uid)
+                                                           : read_uid_response(reader);
+            enroll_binding(*user, std::span(response).first(uid_length(response)));
             out << "Card enrolled.\n";
             return 0;
         }
 #endif
+        const auto response = read_uid_response(reader);
+        const auto length = uid_length(response);
         out << "UID read successfully (" << length << " bytes).\n";
         return 0;
     } catch (const std::exception& e) {

@@ -8,6 +8,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -20,6 +21,7 @@ namespace {
 
 const std::string picc = "ACS ACR1252 1S CL Reader PICC 0";
 const std::string sam = "ACS ACR1252 1S CL Reader SAM 0";
+const std::string compatible = "Test Contactless Reader 0";
 std::vector<std::string> available;
 std::vector<std::uint8_t> response;
 unsigned int enumerations{};
@@ -30,7 +32,10 @@ Profile card_profile = Profile::mastercard_cda;
 unsigned int emv_sessions{};
 #ifdef __linux__
 unsigned int enrollments{};
+unsigned int enrollment_sessions{};
+unsigned int picc_data_reads{};
 bool already_enrolled{};
+std::vector<std::uint8_t> picc_data;
 #endif
 
 struct Result {
@@ -43,7 +48,7 @@ Result run(std::initializer_list<std::string_view> args)
 {
     enumerations = reads = emv_sessions = 0;
 #ifdef __linux__
-    enrollments = 0;
+    enrollments = enrollment_sessions = picc_data_reads = 0;
 #endif
     std::ostringstream out;
     std::ostringstream err;
@@ -159,6 +164,48 @@ void test_emv()
     rejected(emv_vectors::nonce);
 }
 
+#ifdef __linux__
+void test_random_uid_enrollment()
+{
+    response = {0x08, 0x11, 0x22, 0x33, 0x90, 0x00};
+    picc_data = {0x04, 0x00, 0x08, 0x11, 0x22, 0x33, 0x20, 0x90, 0x00};
+    const auto rejected = run({"enroll", "test-user"});
+    require(rejected.status == 1 && rejected.out.empty()
+            && rejected.err == "pylorosctl: This Type A card uses a random UID. Enroll a card with a stable UID.\n"
+            && enrollment_sessions == 1 && reads == 1 && picc_data_reads == 1 && enrollments == 0,
+            "Confirmed random identifier must be rejected before enrollment");
+
+    const auto uid = run({"uid"});
+    require(uid.status == 0 && uid.out == "UID read successfully (4 bytes).\n"
+            && reads == 1 && picc_data_reads == 0, "UID diagnostics must remain independent of enrollment");
+
+    available.push_back(compatible);
+    const auto explicit_reader = run({"enroll", "test-user", "--reader", compatible});
+    require(explicit_reader.status == 0 && enrollment_sessions == 0 && picc_data_reads == 0 && enrollments == 1,
+            "Explicit compatible readers must not receive the ACS-specific command");
+    available.pop_back();
+
+    const std::vector<std::vector<std::uint8_t>> unconfirmed{
+        {0x50, 0x08, 0x11, 0x22, 0x33, 0, 0, 0, 0, 0, 0, 0, 0x90, 0x00}, // Type B ATQB
+        {0x6a, 0x81}, // firmware lacks the command
+        {0x04, 0x00, 0x08, 0x11, 0x22, 0x33, 0x20, 0x6a, 0x00},
+        {0x04, 0x00, 0x08, 0x11, 0x22, 0x33, 0x20, 0x90, 0x01},
+        {0x04, 0x00, 0x08, 0xff, 0x22, 0x33, 0x20, 0x90, 0x00}, // different identifier
+    };
+    for (const auto& reply : unconfirmed) {
+        picc_data = reply;
+        const auto accepted = run({"enroll", "test-user"});
+        require(accepted.status == 0 && enrollment_sessions == 1 && reads == 1
+                && picc_data_reads == 1 && enrollments == 1,
+                "Unconfirmed random identifier must preserve the existing enrollment behavior");
+    }
+
+    response = {0x08, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x90, 0x00};
+    require(run({"enroll", "test-user"}).status == 0 && picc_data_reads == 0 && enrollments == 1,
+            "Seven-byte UID must not be interpreted as a random four-byte UID");
+}
+#endif
+
 } // namespace
 
 // Link the command handler against a simulated PC/SC backend.
@@ -173,7 +220,7 @@ std::vector<std::string> list_readers()
 std::vector<std::uint8_t> read_uid_response(const std::string& reader)
 {
     ++reads;
-    if (reader != picc) {
+    if (reader != picc && reader != compatible) {
         throw std::logic_error("Unexpected reader");
     }
     if (disconnected) {
@@ -181,6 +228,23 @@ std::vector<std::uint8_t> read_uid_response(const std::string& reader)
     }
     return response;
 }
+
+#ifdef __linux__
+std::vector<std::uint8_t> read_uid_response(const std::string& reader, const UidInspection& inspect)
+{
+    require(reader == picc, "Only the ACS reader supports enrollment inspection");
+    ++enrollment_sessions;
+    const auto uid = read_uid_response(reader);
+    inspect(uid, [](std::span<const std::uint8_t> command) {
+        constexpr std::array<std::uint8_t, 5> get_picc_data{0xff, 0xca, 0x00, 0x02, 0x00};
+        require(reads == 1 && picc_data_reads == 0 && std::ranges::equal(command, get_picc_data),
+                "Expected at most one Get PICC Data in the same card session");
+        ++picc_data_reads;
+        return picc_data;
+    });
+    return uid;
+}
+#endif
 
 void with_card(const std::string& reader, const std::function<void(const ApduExchange&)>& use)
 {
@@ -229,7 +293,7 @@ int main()
 #ifdef __linux__
         const auto enrollment = run({"enroll", "test-user", "--reader", picc});
         require(enrollment.status == 0 && enrollment.out == "Card enrolled.\n"
-                && reads == 1 && enrollments == 1, "Single enrollment");
+                && reads == 1 && picc_data_reads == 0 && enrollments == 1, "Single enrollment");
         expect_usage_error({"enroll"});
         expect_usage_error({"enroll", "--reader", picc});
         expect_usage_error({"enroll", "-x"});
@@ -244,6 +308,7 @@ int main()
                     && enumerations == 0 && reads == 0 && enrollments == 0,
                     "Invalid account name must be reported before accessing the reader");
         }
+        test_random_uid_enrollment();
         already_enrolled = true;
         const auto conflict = run({"enroll", "test-user"});
         require(conflict.status == 1 && conflict.out.empty() && conflict.err == "pylorosctl: Binding already exists\n"
