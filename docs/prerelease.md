@@ -48,13 +48,16 @@ extracted binary (`--help` and `emv challenge`):
   `/System/Library/` or `/usr/lib/`.
 - **Windows (`windows_amd64`)**: configure Visual Studio 2022 (`x64`, Release)
   with static OpenSSL and static MSVC runtime (`-DOPENSSL_USE_STATIC_LIBS=ON`,
-  `-DOPENSSL_MSVC_STATIC_RT=ON`, `-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`)
-  and verify execution from the extracted ZIP with a sanitized `PATH` limited
-  to Windows system directories so missing OpenSSL or CRT DLLs fail immediately.
-- **Linux (`linux_amd64`)**: configure with `-DPYLOROS_BUILD_PAM=OFF` for the
-  CLI archive. `libpcsclite.so.1` remains dynamically linked to match the host
-  `pcscd` daemon; OpenSSL is statically linked when available (`libcrypto.a`)
-  and `ldd` checks that no unresolved or build-tree libraries remain.
+  `-DOPENSSL_MSVC_STATIC_RT=ON`, `-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`).
+  Verification parses the PE32+ import table to reject dynamic OpenSSL or
+  VC++/UCRT runtime DLL imports (`libcrypto*`, `vcruntime*`, `msvcp*`,
+  `ucrtbase*`) and executes the extracted binary with a sanitized `PATH`
+  limited to Windows system directories.
+- **Linux (`linux_amd64`)**: configure with `-DPYLOROS_BUILD_PAM=OFF` and
+  `-DOPENSSL_USE_STATIC_LIBS=ON` for the CLI archive. `libpcsclite.so.1`
+  remains dynamically linked to match the host `pcscd` daemon; `ldd`
+  verification rejects dynamic `libcrypto`/`libssl` dependencies as well as
+  unresolved or non-system library paths.
 
 ## Prerequisites before adding the publishing workflow
 

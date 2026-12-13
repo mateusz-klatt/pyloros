@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tarfile
@@ -22,6 +23,17 @@ VERSION_PATTERN = re.compile(
     r"project\s*\(\s*pyloros\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)\b"
 )
 HEX_CHALLENGE_PATTERN = re.compile(r"^[0-9a-f]{8}$")
+DISALLOWED_WINDOWS_IMPORT_PREFIXES = (
+    "libcrypto",
+    "libssl",
+    "vcruntime",
+    "msvcp",
+    "ucrtbase",
+    "api-ms-win-crt-",
+    "concrt",
+    "vcomp",
+)
+DISALLOWED_LINUX_LIBRARY_PREFIXES = ("libcrypto", "libssl")
 
 
 def read_cmake_version(repo_root: Path) -> str:
@@ -184,6 +196,92 @@ def _extract_verified(
                 os.chmod(target, member.mode & 0o777)
 
 
+def parse_pe_imports(data: bytes) -> list[str]:
+    """Return imported DLL names from a PE32/PE32+ binary."""
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise ValueError("Invalid Windows PE header (missing MZ signature)")
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if e_lfanew + 24 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        raise ValueError("Invalid Windows PE signature")
+    coff = e_lfanew + 4
+    _, num_sections, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", data, coff)
+    opt = coff + 20
+    if opt + opt_size > len(data) or opt_size < 112:
+        raise ValueError("Truncated Windows PE optional header")
+    magic = struct.unpack_from("<H", data, opt)[0]
+    if magic == 0x20B:  # PE32+
+        dd_count_off, dd_off = opt + 108, opt + 112
+    elif magic == 0x10B:  # PE32
+        dd_count_off, dd_off = opt + 92, opt + 96
+    else:
+        raise ValueError(f"Unsupported Windows PE optional header magic: 0x{magic:x}")
+    num_rva = struct.unpack_from("<I", data, dd_count_off)[0]
+    if num_rva < 2 or dd_off + 16 > opt + opt_size:
+        raise ValueError("Windows PE binary has no import data directory")
+    import_rva, import_size = struct.unpack_from("<II", data, dd_off + 8)
+    if import_rva == 0 or import_size == 0:
+        raise ValueError("Windows PE import directory is empty")
+
+    sections: list[tuple[int, int, int, int]] = []
+    sec_table = opt + opt_size
+    if sec_table + num_sections * 40 > len(data):
+        raise ValueError("Truncated Windows PE section table")
+    for idx in range(num_sections):
+        sec_off = sec_table + idx * 40
+        vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, sec_off + 8)
+        sections.append((vaddr, vsize, rsize, rptr))
+
+    def rva_to_offset(rva: int) -> int:
+        for vaddr, vsize, rsize, rptr in sections:
+            span = max(vsize, rsize)
+            if vaddr <= rva < vaddr + span:
+                delta = rva - vaddr
+                if delta < rsize and rptr + delta < len(data):
+                    return rptr + delta
+        raise ValueError(f"Unmapped Windows PE RVA 0x{rva:x}")
+
+    pos = rva_to_offset(import_rva)
+    imports: list[str] = []
+    while pos + 20 <= len(data):
+        orig_first, ts, fwd, name_rva, first_thunk = struct.unpack_from("<5I", data, pos)
+        if orig_first == 0 and ts == 0 and fwd == 0 and name_rva == 0 and first_thunk == 0:
+            break
+        name_off = rva_to_offset(name_rva)
+        end = data.find(b"\x00", name_off)
+        if end < 0:
+            raise ValueError("Unterminated DLL name in Windows PE import table")
+        imports.append(data[name_off:end].decode("ascii"))
+        pos += 20
+    if not imports:
+        raise ValueError("Windows PE import table listed zero DLLs")
+    return imports
+
+
+def check_pe_import_policy(imports: list[str]) -> list[str]:
+    for dll in imports:
+        lower = dll.lower()
+        if any(lower.startswith(prefix) for prefix in DISALLOWED_WINDOWS_IMPORT_PREFIXES):
+            raise ValueError(f"Disallowed dynamic Windows runtime/OpenSSL import: {dll}")
+    return imports
+
+
+def check_linux_ldd_output(output: str) -> list[str]:
+    libs = [line.strip() for line in output.splitlines() if line.strip()]
+    for line in libs:
+        if "not found" in line:
+            raise ValueError(f"Unresolved Linux shared library dependency: {line}")
+        soname = line.split("=>", maxsplit=1)[0].strip().split(" ", maxsplit=1)[0]
+        if any(soname.startswith(prefix) for prefix in DISALLOWED_LINUX_LIBRARY_PREFIXES):
+            raise ValueError(f"Disallowed dynamic Linux OpenSSL dependency: {line}")
+        if "=>" in line:
+            resolved = line.split("=>", maxsplit=1)[1].strip().split(" ", maxsplit=1)[0]
+            if resolved and not (
+                resolved.startswith("/lib") or resolved.startswith("/usr/lib")
+            ):
+                raise ValueError(f"Unexpected Linux library path: {line}")
+    return libs
+
+
 def check_dynamic_links(binary: Path, target_os: str) -> list[str]:
     if target_os == "darwin":
         result = subprocess.run(
@@ -209,17 +307,10 @@ def check_dynamic_links(binary: Path, target_os: str) -> list[str]:
             capture_output=True,
             text=True,
         )
-        libs = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-        for line in libs:
-            if "not found" in line:
-                raise ValueError(f"Unresolved Linux shared library dependency: {line}")
-            if "=>" in line:
-                resolved = line.split("=>", maxsplit=1)[1].strip().split(" ", maxsplit=1)[0]
-                if resolved and not (
-                    resolved.startswith("/lib") or resolved.startswith("/usr/lib")
-                ):
-                    raise ValueError(f"Unexpected Linux library path: {line}")
-        return libs
+        return check_linux_ldd_output(result.stdout)
+
+    if target_os == "windows":
+        return check_pe_import_policy(parse_pe_imports(binary.read_bytes()))
 
     return []
 

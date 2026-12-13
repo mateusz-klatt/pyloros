@@ -2,16 +2,56 @@
 
 import hashlib
 from pathlib import Path
+import struct
 import tarfile
 import tempfile
 import unittest
 import zipfile
 
 from stage_prerelease import (
+    check_linux_ldd_output,
+    check_pe_import_policy,
+    parse_pe_imports,
     read_cmake_version,
     stage_archive,
     verify_archive,
 )
+
+
+def make_synthetic_pe64(dll_names: list[str]) -> bytes:
+    """Build a minimal valid PE32+ image with one .rdata import section."""
+    e_lfanew = 0x80
+    opt_size = 240  # Standard PE32+ optional header with 16 data directories
+    section_rva = 0x1000
+    section_raw = 0x200
+
+    # Build import descriptor array + NUL-terminated ASCII DLL names inside .rdata.
+    desc_bytes_len = (len(dll_names) + 1) * 20
+    name_offset = desc_bytes_len
+    descriptors = bytearray()
+    names_blob = bytearray()
+    for name in dll_names:
+        name_rva = section_rva + name_offset + len(names_blob)
+        descriptors.extend(struct.pack("<5I", 0, 0, 0, name_rva, 1))
+        names_blob.extend(name.encode("ascii") + b"\x00")
+    descriptors.extend(b"\x00" * 20)
+    rdata = bytes(descriptors + names_blob)
+
+    image = bytearray(section_raw + len(rdata))
+    image[0:2] = b"MZ"
+    struct.pack_into("<I", image, 0x3C, e_lfanew)
+    image[e_lfanew : e_lfanew + 4] = b"PE\x00\x00"
+    coff = e_lfanew + 4
+    struct.pack_into("<HHIIIHH", image, coff, 0x8664, 1, 0, 0, 0, opt_size, 0x22)
+    opt = coff + 20
+    struct.pack_into("<H", image, opt, 0x20B)  # PE32+
+    struct.pack_into("<I", image, opt + 108, 16)  # NumberOfRvaAndSizes
+    struct.pack_into("<II", image, opt + 112 + 8, section_rva, desc_bytes_len)  # Import table
+    sec = opt + opt_size
+    image[sec : sec + 8] = b".rdata\x00\x00"
+    struct.pack_into("<IIII", image, sec + 8, len(rdata), section_rva, len(rdata), section_raw)
+    image[section_raw : section_raw + len(rdata)] = rdata
+    return bytes(image)
 
 
 def make_fake_repo(root: Path, version: str = "0.2.0") -> None:
@@ -111,6 +151,30 @@ class StagePrereleaseTest(unittest.TestCase):
             zsum.write_text(f"{zdigest}  {zpath.name}\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Unsafe archive member"):
                 verify_archive(zpath, zsum, "0.2.0", "windows", "amd64")
+
+    def test_pe_import_parser_accepts_static_windows_binary_and_rejects_dynamic_runtime(self):
+        static_pe = make_synthetic_pe64(["KERNEL32.dll", "WinSCard.dll", "CRYPT32.dll", "WS2_32.dll"])
+        imports = parse_pe_imports(static_pe)
+        self.assertEqual(imports, ["KERNEL32.dll", "WinSCard.dll", "CRYPT32.dll", "WS2_32.dll"])
+        self.assertEqual(check_pe_import_policy(imports), imports)
+
+        for forbidden in ("VCRUNTIME140.dll", "MSVCP140.dll", "ucrtbase.dll", "libcrypto-3-x64.dll"):
+            with self.subTest(dll=forbidden):
+                bad_pe = make_synthetic_pe64(["KERNEL32.dll", forbidden])
+                with self.assertRaisesRegex(ValueError, "Disallowed dynamic Windows"):
+                    check_pe_import_policy(parse_pe_imports(bad_pe))
+
+    def test_linux_ldd_policy_rejects_dynamic_libcrypto(self):
+        good = (
+            "\tlinux-vdso.so.1 (0x00007fff)\n"
+            "\tlibpcsclite.so.1 => /lib/x86_64-linux-gnu/libpcsclite.so.1 (0x00007f00)\n"
+            "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f01)\n"
+        )
+        self.assertEqual(len(check_linux_ldd_output(good)), 3)
+
+        bad_crypto = good + "\tlibcrypto.so.3 => /lib/x86_64-linux-gnu/libcrypto.so.3 (0x00007f02)\n"
+        with self.assertRaisesRegex(ValueError, "Disallowed dynamic Linux OpenSSL"):
+            check_linux_ldd_output(bad_crypto)
 
 
 if __name__ == "__main__":
