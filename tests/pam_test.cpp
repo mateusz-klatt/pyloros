@@ -170,6 +170,11 @@ int main(int argc, char** argv)
         check(directory, "different user", "present", "another-user", required, PAM_AUTH_ERR);
         check(directory, "username prompt rejected", "present", nullptr, required, PAM_AUTH_ERR, {}, 0, 0);
         check(directory, "empty username", "present", "", required, PAM_AUTH_ERR, {}, 0, 0);
+        const std::string oversized_user(33, 'a');
+        for (const char* invalid_user : {"../root", ".hidden", "-opt", "two words", oversized_user.c_str()}) {
+            check(directory, "invalid username syntax", "service-stopped", invalid_user, required, PAM_AUTH_ERR,
+                  {}, 0, 0);
+        }
         check(directory, "PAM returned success without a username", "missing-user-on-success",
               enrolled, required, PAM_AUTH_ERR, {}, 0, 0);
         check(directory, "PAM returned error with a username", "user-error-with-name",
