@@ -86,8 +86,11 @@ by default. [pcsc-lite polkit policy](https://github.com/LudovicRousseau/PCSC/bl
 
 The automated PAM tests run with `ctest`. For a manual trial on a Linux host
 with a local reader, use a test card and a local Unix account that has a
-password. The following commands install a dedicated `pyloros-test` service
-using the default CMake prefix of `/usr/local`.
+password. Run the PAM test host with root access to the binding store. The
+enrolled account can be an ordinary user. See the [PAM binding-store access model](docs/pam-binding-access.md).
+
+The following commands install a dedicated `pyloros-test` service using the
+default CMake prefix of `/usr/local`.
 
 ```sh
 sudo apt install pamtester pcscd libccid
@@ -104,9 +107,6 @@ per account under `/etc/security/pyloros` and refuses to replace an existing
 binding. Removing that account's binding file revokes the card. Supported
 account names are up to 32 ASCII letters, digits, underscores, dots or hyphens
 and must start with a letter, digit or underscore.
-
-Run the PAM test host with root access to the binding store. The enrolled
-account can be an ordinary user. See the [PAM binding-store access model](docs/pam-binding-access.md).
 
 With one ACR1252 contactless slot, leave reader selection on automatic.
 PC/SC can change the numeric suffixes when you reconnect the device.
