@@ -1,5 +1,6 @@
 #include "bindings.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdarg>
@@ -16,15 +17,28 @@
 namespace {
 
 enum class Fault {
-    none, inspect, wrong_pending_group, create, sync, permissions,
+    none, open_store_denied, inspect, wrong_pending_group, create, sync, permissions,
     read_error, read_interrupt, short_read, eof,
     write_error, write_interrupt, short_write, stalled_write,
 };
 
+struct OpenRecord {
+    int fd = -1;
+    int fd_flags = -1;
+    mode_t create_mode = 0;
+    bool is_create = false;
+};
+
 thread_local Fault next = Fault::none;
 thread_local unsigned int skip_calls = 0;
-thread_local size_t short_read_limit = 1;
+thread_local size_t short_io_limit = 1;
 thread_local std::vector<size_t>* recorded_read_sizes = nullptr;
+thread_local std::vector<size_t>* recorded_write_sizes = nullptr;
+thread_local std::vector<int>* recorded_closes = nullptr;
+thread_local std::vector<OpenRecord>* recorded_store_opens = nullptr;
+thread_local std::vector<OpenRecord>* recorded_openats = nullptr;
+thread_local std::vector<mode_t>* recorded_fsync_types = nullptr;
+thread_local unsigned int fstat_calls = 0;
 thread_local const char* mapped_system_directory = nullptr;
 thread_local bool override_stat_ids = false;
 thread_local uid_t fake_stat_uid = 0;
@@ -34,12 +48,14 @@ thread_local int last_linkat_flags = -1;
 thread_local const char* require_nonblock_open_name = nullptr;
 thread_local bool saw_guarded_openat = false;
 thread_local bool guarded_openat_had_nonblock = false;
+thread_local bool release_fd0_on_lookup_openat = false;
+thread_local bool release_fd0_on_create_openat = false;
 
 void inject(Fault fault, unsigned int skip = 0, size_t limit = 1)
 {
     next = fault;
     skip_calls = skip;
-    short_read_limit = limit;
+    short_io_limit = limit;
 }
 
 bool triggered(Fault fault)
@@ -66,7 +82,7 @@ ssize_t simulate_read(size_t count, Read real_read)
     if (triggered(Fault::read_error)) return fail_with(EIO);
     if (triggered(Fault::read_interrupt)) return fail_with(EINTR);
     if (triggered(Fault::eof)) return 0;
-    if (triggered(Fault::short_read) && count > short_read_limit) count = short_read_limit;
+    if (triggered(Fault::short_read) && count > short_io_limit) count = short_io_limit;
     return real_read(count);
 }
 
@@ -116,6 +132,7 @@ int __real_openat(int dir, const char* name, int flags, ...);
 int __real_fsync(int fd);
 int __real_fchmod(int fd, mode_t mode);
 int __real_linkat(int olddirfd, const char* oldpath, int newdirfd, const char* newpath, int flags);
+int __real_close(int fd);
 ssize_t __real_read(int fd, void* buffer, size_t count);
 #ifdef __GLIBC__
 ssize_t __real___read_chk(int fd, void* buffer, size_t count, size_t capacity);
@@ -124,6 +141,7 @@ ssize_t __real_write(int fd, const void* buffer, size_t count);
 
 int __wrap_fstat(int fd, struct stat* status)
 {
+    ++fstat_calls;
     if (triggered(Fault::inspect)) return fail_with(EIO);
     const auto result = __real_fstat(fd, status);
     if (result == 0 && mapped_system_directory) {
@@ -141,20 +159,29 @@ int __wrap_fstat(int fd, struct stat* status)
 
 int __wrap_open(const char* name, int flags, ...)
 {
+    if (triggered(Fault::open_store_denied)) return fail_with(EACCES);
+    int fd = -1;
     if (mapped_system_directory) {
         // Never open a host path while exercising production entry points.
         if (std::string_view{name} != "/etc/security/pyloros") return fail_with(EACCES);
         if ((flags & (O_DIRECTORY | O_NOFOLLOW)) != (O_DIRECTORY | O_NOFOLLOW)) return fail_with(EINVAL);
-        return __real_open(mapped_system_directory, flags);
-    }
-    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
+        fd = __real_open(mapped_system_directory, flags);
+    } else if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
         va_list args;
         va_start(args, flags);
         const auto mode = va_arg(args, mode_t);
         va_end(args);
-        return __real_open(name, flags, mode);
+        fd = __real_open(name, flags, mode);
+    } else {
+        fd = __real_open(name, flags);
     }
-    return __real_open(name, flags);
+    if (recorded_store_opens) {
+        const int saved_errno = errno;
+        const int fd_flags = fd >= 0 ? ::fcntl(fd, F_GETFD) : -1;
+        recorded_store_opens->push_back(OpenRecord{fd, fd_flags, 0, false});
+        errno = saved_errno;
+    }
+    return fd;
 }
 
 int __wrap_openat(int dir, const char* name, int flags, ...)
@@ -166,18 +193,50 @@ int __wrap_openat(int dir, const char* name, int flags, ...)
         va_start(args, flags);
         const auto mode = va_arg(args, mode_t);
         va_end(args);
-        return __real_openat(dir, name, flags, mode);
+        if (release_fd0_on_create_openat) {
+            release_fd0_on_create_openat = false;
+            __real_close(STDIN_FILENO);
+            errno = EIO;
+        }
+        const int fd = __real_openat(dir, name, flags, mode);
+        if (recorded_openats) {
+            const int saved_errno = errno;
+            const int fd_flags = fd >= 0 ? ::fcntl(fd, F_GETFD) : -1;
+            recorded_openats->push_back(OpenRecord{fd, fd_flags, mode, true});
+            errno = saved_errno;
+        }
+        return fd;
     }
     if (require_nonblock_open_name && std::string_view{name} == require_nonblock_open_name) {
         saw_guarded_openat = true;
         guarded_openat_had_nonblock = (flags & O_NONBLOCK) != 0;
         if (!guarded_openat_had_nonblock) return fail_with(EINVAL);
     }
-    return __real_openat(dir, name, flags);
+    if (release_fd0_on_lookup_openat) {
+        release_fd0_on_lookup_openat = false;
+        __real_close(STDIN_FILENO);
+        errno = EIO;
+    }
+    const int fd = __real_openat(dir, name, flags);
+    if (recorded_openats) {
+        const int saved_errno = errno;
+        const int fd_flags = fd >= 0 ? ::fcntl(fd, F_GETFD) : -1;
+        recorded_openats->push_back(OpenRecord{fd, fd_flags, 0, false});
+        errno = saved_errno;
+    }
+    return fd;
 }
 
 int __wrap_fsync(int fd)
 {
+    if (recorded_fsync_types) {
+        const int saved_errno = errno;
+        struct stat status{};
+        if (__real_fstat(fd, &status) == 0) {
+            recorded_fsync_types->push_back(status.st_mode & S_IFMT);
+        }
+        errno = saved_errno;
+    }
     if (triggered(Fault::sync)) return fail_with(EIO);
     return __real_fsync(fd);
 }
@@ -195,6 +254,12 @@ int __wrap_linkat(int olddirfd, const char* oldpath, int newdirfd, const char* n
     return __real_linkat(olddirfd, oldpath, newdirfd, newpath, flags);
 }
 
+int __wrap_close(int fd)
+{
+    if (recorded_closes) recorded_closes->push_back(fd);
+    return __real_close(fd);
+}
+
 ssize_t __wrap_read(int fd, void* buffer, size_t count)
 {
     return simulate_read(count, [&](size_t n) { return __real_read(fd, buffer, n); });
@@ -210,10 +275,14 @@ ssize_t __wrap___read_chk(int fd, void* buffer, size_t count, size_t capacity)
 
 ssize_t __wrap_write(int fd, const void* buffer, size_t count)
 {
+    if (recorded_write_sizes) recorded_write_sizes->push_back(count);
     if (triggered(Fault::write_error)) return fail_with(ENOSPC);
     if (triggered(Fault::write_interrupt)) return fail_with(EINTR);
-    if (triggered(Fault::stalled_write)) return 0;
-    if (triggered(Fault::short_write)) count = 1;
+    if (triggered(Fault::stalled_write)) {
+        errno = EIO;
+        return 0;
+    }
+    if (triggered(Fault::short_write) && count > short_io_limit) count = short_io_limit;
     return __real_write(fd, buffer, count);
 }
 
@@ -248,7 +317,11 @@ void test_binding_io(const pyloros::detail::BindingDirectory& store)
     bool failed = false;
     try {
         enroll();
-    } catch (const std::runtime_error&) {
+    } catch (const std::system_error&) {
+        throw std::runtime_error("Zero-byte write was handled as a failed syscall");
+    } catch (const std::runtime_error& error) {
+        require(std::string_view(error.what()) == "Incomplete UID binding write.",
+                "Zero-byte write produced an unexpected error message");
         failed = true;
     }
     require(failed && next == Fault::none, "Enrollment accepted a zero-byte write");
@@ -388,5 +461,235 @@ void test_binding_io(const pyloros::detail::BindingDirectory& store)
                                     "FIFO binding was not rejected as unsafe storage");
         require(saw_guarded_openat, "FIFO match did not invoke openat");
         require(guarded_openat_had_nonblock, "Binding match openat omitted O_NONBLOCK");
+    }
+
+    struct FdActivityRecorder {
+        std::vector<OpenRecord> store_opens;
+        std::vector<OpenRecord> openats;
+        std::vector<int> closes;
+        FdActivityRecorder()
+        {
+            store_opens.reserve(16);
+            openats.reserve(16);
+            closes.reserve(16);
+            recorded_store_opens = &store_opens;
+            recorded_openats = &openats;
+            recorded_closes = &closes;
+        }
+        ~FdActivityRecorder()
+        {
+            recorded_store_opens = nullptr;
+            recorded_openats = nullptr;
+            recorded_closes = nullptr;
+        }
+    };
+
+    const auto count_closes = [](const std::vector<int>& closes, int fd) {
+        return std::count(closes.begin(), closes.end(), fd);
+    };
+
+    // Non-ENOENT store-open failure must throw EACCES immediately without calling fstat.
+    fstat_calls = 0;
+    inject(Fault::open_store_denied);
+    expect_errno([&] { matches_binding(store, "four-byte-tail", uid4); }, EACCES);
+    require(fstat_calls == 0, "Failed store open proceeded to fstat");
+
+    // Failed binding lookup must close only the valid store descriptor, never fd -1.
+    {
+        FdActivityRecorder activity;
+        require(!matches_binding(store, "absent-close-check", uid4),
+                "Nonexistent account matched during close hygiene check");
+        require(activity.store_opens.size() == 1 && activity.store_opens[0].fd >= 0,
+                "Missing account lookup did not open store directory");
+        require((activity.store_opens[0].fd_flags & FD_CLOEXEC) != 0,
+                "Store directory was opened without O_CLOEXEC");
+        require(activity.openats.size() == 1 && activity.openats[0].fd < 0,
+                "Missing account lookup did not see failed openat");
+        require(activity.closes.size() == 1 && activity.closes[0] == activity.store_opens[0].fd,
+                "Missing account lookup closed unexpected descriptors");
+        require(std::all_of(activity.closes.begin(), activity.closes.end(),
+                            [](int fd) { return fd >= 0; }),
+                "Binding lookup called close on a negative descriptor");
+    }
+
+    // Successful lookup must open store and binding with O_CLOEXEC and close both once.
+    {
+        FdActivityRecorder activity;
+        require(matches_binding(store, "four-byte-tail", uid4),
+                "Valid binding failed during descriptor hygiene check");
+        require(activity.store_opens.size() == 1 && activity.store_opens[0].fd >= 0,
+                "Match did not open store directory");
+        require(activity.openats.size() == 1 && activity.openats[0].fd >= 0,
+                "Match did not open binding file");
+        require((activity.store_opens[0].fd_flags & FD_CLOEXEC) != 0,
+                "Store directory was opened without O_CLOEXEC");
+        require((activity.openats[0].fd_flags & FD_CLOEXEC) != 0,
+                "Binding file was opened without O_CLOEXEC");
+        require(activity.closes.size() == 2
+                    && count_closes(activity.closes, activity.store_opens[0].fd) == 1
+                    && count_closes(activity.closes, activity.openats[0].fd) == 1,
+                "Match did not close both acquired descriptors exactly once");
+    }
+
+    // Enrollment must create the pending file with mode 0600 and O_CLOEXEC,
+    // sync the regular file before syncing the directory, and close both fds.
+    {
+        struct FsyncRecorder {
+            std::vector<mode_t> types;
+            FsyncRecorder()
+            {
+                types.reserve(8);
+                recorded_fsync_types = &types;
+            }
+            ~FsyncRecorder() { recorded_fsync_types = nullptr; }
+        };
+        FdActivityRecorder activity;
+        FsyncRecorder fsyncs;
+        enroll_binding(store, "durability-check", uid4);
+        require(activity.store_opens.size() == 1 && activity.store_opens[0].fd >= 0,
+                "Enrollment did not open store directory");
+        require((activity.store_opens[0].fd_flags & FD_CLOEXEC) != 0,
+                "Enrollment store directory was opened without O_CLOEXEC");
+        require(activity.openats.size() == 1 && activity.openats[0].is_create
+                    && activity.openats[0].fd >= 0,
+                "Enrollment did not create pending binding file");
+        require(activity.openats[0].create_mode == 0600,
+                "Pending binding file was not created with mode 0600");
+        require((activity.openats[0].fd_flags & FD_CLOEXEC) != 0,
+                "Pending binding file was created without O_CLOEXEC");
+        require(fsyncs.types.size() == 2 && fsyncs.types[0] == S_IFREG && fsyncs.types[1] == S_IFDIR,
+                "Enrollment did not fsync the regular file followed by the store directory");
+        require(activity.closes.size() == 2
+                    && count_closes(activity.closes, activity.store_opens[0].fd) == 1
+                    && count_closes(activity.closes, activity.openats[0].fd) == 1,
+                "Enrollment did not close both acquired descriptors exactly once");
+    }
+
+    // After a 3-byte partial write of a 4-byte UID, enrollment must write the final byte.
+    {
+        struct WriteRecorder {
+            std::vector<size_t> sizes;
+            WriteRecorder()
+            {
+                sizes.reserve(8);
+                recorded_write_sizes = &sizes;
+            }
+            ~WriteRecorder() { recorded_write_sizes = nullptr; }
+        };
+        WriteRecorder writes;
+        inject(Fault::short_write, 0, 3);
+        enroll_binding(store, "write-final-byte", uid4);
+        require(next == Fault::none, "Three-byte short write fault was not reached");
+        require(writes.sizes.size() >= 2 && writes.sizes[0] == 4 && writes.sizes[1] == 1,
+                "Enrollment did not write the single remaining byte after a partial write");
+        require(matches_binding(store, "write-final-byte", uid4),
+                "Enrollment after partial write did not publish all four bytes");
+    }
+
+    // Descriptor 0 is a valid POSIX file descriptor across store open, lookup openat,
+    // pending creation openat, and Fd destruction.
+    {
+        struct FdZeroGuard {
+            int saved_stdin = -1;
+            FdZeroGuard()
+            {
+                if (::fcntl(STDIN_FILENO, F_GETFD) >= 0) {
+                    saved_stdin = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+                    require(saved_stdin >= 0, "Failed to save standard input descriptor");
+                }
+            }
+            void occupy() const
+            {
+                if (::fcntl(STDIN_FILENO, F_GETFD) < 0) {
+                    const int devnull = __real_open("/dev/null", O_RDONLY | O_CLOEXEC);
+                    require(devnull == STDIN_FILENO, "Failed to occupy descriptor 0");
+                }
+            }
+            void release() const
+            {
+                if (::fcntl(STDIN_FILENO, F_GETFD) >= 0) {
+                    __real_close(STDIN_FILENO);
+                }
+            }
+            ~FdZeroGuard()
+            {
+                release_fd0_on_lookup_openat = false;
+                release_fd0_on_create_openat = false;
+                release();
+                if (saved_stdin >= 0) {
+                    ::dup2(saved_stdin, STDIN_FILENO);
+                    __real_close(saved_stdin);
+                }
+            }
+        };
+
+        FdZeroGuard fd0;
+
+        // Match with store directory opened as fd 0 (and verify fd 0 is closed afterwards).
+        {
+            fd0.release();
+            FdActivityRecorder activity;
+            errno = EIO;
+            require(matches_binding(store, "four-byte-tail", uid4),
+                    "Match failed when store directory opened as descriptor 0");
+            require(activity.store_opens.size() == 1 && activity.store_opens[0].fd == 0,
+                    "Store directory did not open on descriptor 0 during match");
+            require(count_closes(activity.closes, 0) == 1,
+                    "Match did not close store descriptor 0");
+            require(::fcntl(STDIN_FILENO, F_GETFD) < 0 && errno == EBADF,
+                    "Store descriptor 0 leaked after match");
+        }
+
+        // Match with binding file opened as fd 0.
+        {
+            fd0.occupy();
+            FdActivityRecorder activity;
+            release_fd0_on_lookup_openat = true;
+            require(matches_binding(store, "four-byte-tail", uid4),
+                    "Match failed when binding file opened as descriptor 0");
+            require(!release_fd0_on_lookup_openat, "Lookup openat fd 0 release did not trigger");
+            require(activity.openats.size() == 1 && activity.openats[0].fd == 0,
+                    "Binding file did not open on descriptor 0");
+            require(count_closes(activity.closes, 0) == 1,
+                    "Match did not close binding descriptor 0");
+            require(::fcntl(STDIN_FILENO, F_GETFD) < 0 && errno == EBADF,
+                    "Binding descriptor 0 leaked after match");
+        }
+
+        // Enrollment with store directory opened as fd 0.
+        {
+            fd0.release();
+            FdActivityRecorder activity;
+            errno = EIO;
+            enroll_binding(store, "enroll-dir-fd0", uid4);
+            require(activity.store_opens.size() == 1 && activity.store_opens[0].fd == 0,
+                    "Enrollment store directory did not open on descriptor 0");
+            require(count_closes(activity.closes, 0) == 1,
+                    "Enrollment did not close store descriptor 0");
+            require(::fcntl(STDIN_FILENO, F_GETFD) < 0 && errno == EBADF,
+                    "Enrollment store descriptor 0 leaked");
+            fd0.occupy();
+            require(matches_binding(store, "enroll-dir-fd0", uid4),
+                    "Enrollment with store descriptor 0 did not install the binding");
+        }
+
+        // Enrollment with pending binding file created as fd 0.
+        {
+            fd0.occupy();
+            FdActivityRecorder activity;
+            release_fd0_on_create_openat = true;
+            enroll_binding(store, "enroll-pending-fd0", uid4);
+            require(!release_fd0_on_create_openat, "Pending openat fd 0 release did not trigger");
+            require(activity.openats.size() == 1 && activity.openats[0].is_create
+                        && activity.openats[0].fd == 0,
+                    "Pending binding file did not open on descriptor 0");
+            require(count_closes(activity.closes, 0) == 1,
+                    "Enrollment did not close pending descriptor 0");
+            require(::fcntl(STDIN_FILENO, F_GETFD) < 0 && errno == EBADF,
+                    "Pending descriptor 0 leaked after enrollment");
+            fd0.occupy();
+            require(matches_binding(store, "enroll-pending-fd0", uid4),
+                    "Enrollment with pending descriptor 0 did not install the binding");
+        }
     }
 }
