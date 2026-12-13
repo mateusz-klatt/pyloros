@@ -1,5 +1,6 @@
 #include "bindings.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -9,25 +10,35 @@
 #include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
+#include <utility>
 
 namespace pyloros {
 namespace {
 
 constexpr detail::BindingDirectory system_store{"/etc/security/pyloros", 0, 0};
+constexpr std::array<std::uint8_t, 12> piv_binding_magic{
+    'P', 'Y', 'L', 'O', 'R', 'O', 'S', 'P', 'I', 'V', '1', '\0',
+};
+constexpr std::size_t piv_public_key_size = 65;
+constexpr std::size_t piv_binding_size = piv_binding_magic.size() + piv_public_key_size;
+constexpr std::uint8_t uncompressed_point_tag = 0x04;
 
 class Fd {
+    int value_;
+
 public:
-    explicit Fd(int descriptor) : value(descriptor) {}
+    explicit Fd(int descriptor) : value_(descriptor) {}
     ~Fd()
     {
-        if (value >= 0) {
-            ::close(value);
+        if (value_ >= 0) {
+            ::close(value_);
         }
     }
     Fd(const Fd&) = delete;
     Fd& operator=(const Fd&) = delete;
 
-    const int value;
+    int get() const { return value_; }
+    int release() { return std::exchange(value_, -1); }
 };
 
 [[noreturn]] void io_error(const char* operation)
@@ -35,9 +46,20 @@ public:
     throw std::system_error(errno, std::generic_category(), operation);
 }
 
+bool is_uid_size(std::size_t size)
+{
+    return size == 4 || size == 7 || size == 10;
+}
+
 bool valid_input(std::string_view user, std::span<const std::uint8_t> uid)
 {
-    return (uid.size() == 4 || uid.size() == 7 || uid.size() == 10)
+    return is_uid_size(uid.size()) && detail::valid_account_name(user);
+}
+
+bool valid_piv_input(std::string_view user, std::span<const std::uint8_t> public_key)
+{
+    return public_key.size() == piv_public_key_size
+        && public_key[0] == uncompressed_point_tag
         && detail::valid_account_name(user);
 }
 
@@ -59,6 +81,49 @@ int open_store(const detail::BindingDirectory& store)
     return ::open(store.path, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
 }
 
+int open_verified_binding(const detail::BindingDirectory& store, std::string_view user,
+                          struct stat& status)
+{
+    const Fd dir{open_store(store)};
+    if (dir.get() < 0) {
+        if (errno == ENOENT) {
+            return -1;
+        }
+        io_error("Open UID binding directory");
+    }
+    verify(dir.get(), store, S_IFDIR | 0700);
+    const std::string name(user);
+    Fd file{::openat(dir.get(), name.c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | O_NOFOLLOW)};
+    if (file.get() < 0) {
+        if (errno == ENOENT) {
+            return -1;
+        }
+        io_error("Open UID binding");
+    }
+    status = verify(file.get(), store, S_IFREG | 0600);
+    return file.release();
+}
+
+std::size_t read_exact_or_overflow(int fd, std::span<std::uint8_t> buffer, std::size_t expected)
+{
+    std::size_t done = 0;
+    while (done <= expected) {
+        const auto want = done < expected ? expected - done : std::size_t{1};
+        const auto count = ::read(fd, buffer.data() + done, want);
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            io_error("Read UID binding");
+        }
+        if (count == 0) {
+            break;
+        }
+        done += static_cast<std::size_t>(count);
+    }
+    return done;
+}
+
 // Keep incomplete writes under a name that cannot be an account. linkat
 // publishes the completed inode only if the destination does not exist.
 class PendingBinding {
@@ -76,7 +141,7 @@ public:
         }
     }
 
-    int fd() const { return file_.value; }
+    int fd() const { return file_.get(); }
 
     void publish(const std::string& user)
     {
@@ -113,6 +178,35 @@ private:
     }
 };
 
+void write_binding_payload(const detail::BindingDirectory& store, std::string_view user,
+                           std::span<const std::uint8_t> payload)
+{
+    const Fd dir{open_store(store)};
+    if (dir.get() < 0) {
+        io_error("Open UID binding directory");
+    }
+    verify(dir.get(), store, S_IFDIR | 0700);
+    PendingBinding pending(dir.get());
+    if (::fchmod(pending.fd(), 0600) < 0) {
+        io_error("Set UID binding permissions");
+    }
+    verify(pending.fd(), store, S_IFREG | 0600);
+    while (!payload.empty()) {
+        const auto count = ::write(pending.fd(), payload.data(), payload.size());
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            io_error("Write UID binding");
+        }
+        if (count == 0) {
+            throw std::runtime_error("Incomplete UID binding write.");
+        }
+        payload = payload.subspan(static_cast<std::size_t>(count));
+    }
+    pending.publish(std::string(user));
+}
+
 } // namespace
 
 bool detail::matches_binding(const BindingDirectory& store, std::string_view user,
@@ -121,23 +215,11 @@ bool detail::matches_binding(const BindingDirectory& store, std::string_view use
     if (!valid_input(user, uid)) {
         return false;
     }
-    const Fd dir{open_store(store)};
-    if (dir.value < 0) {
-        if (errno == ENOENT) {
-            return false;
-        }
-        io_error("Open UID binding directory");
+    struct stat status{};
+    const Fd file{open_verified_binding(store, user, status)};
+    if (file.get() < 0) {
+        return false;
     }
-    verify(dir.value, store, S_IFDIR | 0700);
-    const std::string name(user);
-    const Fd file{::openat(dir.value, name.c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | O_NOFOLLOW)};
-    if (file.value < 0) {
-        if (errno == ENOENT) {
-            return false;
-        }
-        io_error("Open UID binding");
-    }
-    const auto status = verify(file.value, store, S_IFREG | 0600);
     if (status.st_size != static_cast<off_t>(uid.size())) {
         return false;
     }
@@ -154,21 +236,7 @@ bool detail::matches_binding(const BindingDirectory& store, std::string_view use
         Wipe(const Wipe&) = delete;
         Wipe& operator=(const Wipe&) = delete;
     } const wipe{data};
-    std::size_t done = 0;
-    while (done <= uid.size()) {
-        const auto want = done < uid.size() ? uid.size() - done : std::size_t{1};
-        const auto count = ::read(file.value, data.data() + done, want);
-        if (count < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            io_error("Read UID binding");
-        }
-        if (count == 0) {
-            break;
-        }
-        done += static_cast<std::size_t>(count);
-    }
+    const auto done = read_exact_or_overflow(file.get(), data, uid.size());
     std::uint8_t diff = done == uid.size() ? 0U : 1U;
     for (std::size_t index = 0; index < uid.size(); ++index) {
         diff |= static_cast<std::uint8_t>(data[index] ^ uid[index]);
@@ -182,30 +250,48 @@ void detail::enroll_binding(const BindingDirectory& store, std::string_view user
     if (!valid_input(user, uid)) {
         throw std::invalid_argument("Invalid account name or UID length for enrollment.");
     }
-    const Fd dir{open_store(store)};
-    if (dir.value < 0) {
-        io_error("Open UID binding directory");
+    write_binding_payload(store, user, uid);
+}
+
+AccountBinding detail::load_binding(const BindingDirectory& store, std::string_view user)
+{
+    if (!detail::valid_account_name(user)) {
+        return {};
     }
-    verify(dir.value, store, S_IFDIR | 0700);
-    PendingBinding pending(dir.value);
-    if (::fchmod(pending.fd(), 0600) < 0) {
-        io_error("Set UID binding permissions");
+    struct stat status{};
+    const Fd file{open_verified_binding(store, user, status)};
+    if (file.get() < 0) {
+        return {};
     }
-    verify(pending.fd(), store, S_IFREG | 0600);
-    while (!uid.empty()) {
-        const auto count = ::write(pending.fd(), uid.data(), uid.size());
-        if (count < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            io_error("Write UID binding");
-        }
-        if (count == 0) {
-            throw std::runtime_error("Incomplete UID binding write.");
-        }
-        uid = uid.subspan(static_cast<std::size_t>(count));
+    if (status.st_size == 4 || status.st_size == 7 || status.st_size == 10) {
+        return {BindingKind::uid, {}};
     }
-    pending.publish(std::string(user));
+    if (status.st_size != static_cast<off_t>(piv_binding_size)) {
+        throw std::runtime_error("Unsupported account binding format.");
+    }
+    std::array<std::uint8_t, piv_binding_size + 1> data{};
+    const auto done = read_exact_or_overflow(file.get(), data, piv_binding_size);
+    if (done != piv_binding_size
+        || !std::ranges::equal(std::span(data).first(piv_binding_magic.size()), piv_binding_magic)
+        || data[piv_binding_magic.size()] != uncompressed_point_tag) {
+        throw std::runtime_error("Invalid PIV account binding.");
+    }
+    AccountBinding binding{BindingKind::piv_p256, {}};
+    std::ranges::copy(std::span(data).subspan(piv_binding_magic.size(), piv_public_key_size),
+                      binding.piv_public_key.begin());
+    return binding;
+}
+
+void detail::enroll_piv_binding(const BindingDirectory& store, std::string_view user,
+                                std::span<const std::uint8_t> public_key)
+{
+    if (!valid_piv_input(user, public_key)) {
+        throw std::invalid_argument("Invalid account name or PIV public key for enrollment.");
+    }
+    std::array<std::uint8_t, piv_binding_size> record{};
+    std::ranges::copy(piv_binding_magic, record.begin());
+    std::ranges::copy(public_key, record.begin() + static_cast<std::ptrdiff_t>(piv_binding_magic.size()));
+    write_binding_payload(store, user, record);
 }
 
 bool matches_binding(std::string_view user, std::span<const std::uint8_t> uid)
@@ -216,6 +302,16 @@ bool matches_binding(std::string_view user, std::span<const std::uint8_t> uid)
 void enroll_binding(std::string_view user, std::span<const std::uint8_t> uid)
 {
     detail::enroll_binding(system_store, user, uid);
+}
+
+AccountBinding load_binding(std::string_view user)
+{
+    return detail::load_binding(system_store, user);
+}
+
+void enroll_piv_binding(std::string_view user, std::span<const std::uint8_t> public_key)
+{
+    detail::enroll_piv_binding(system_store, user, public_key);
 }
 
 } // namespace pyloros

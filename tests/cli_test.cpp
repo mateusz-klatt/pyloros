@@ -5,12 +5,17 @@
 #include "pyloros/pcsc.hpp"
 #ifdef __linux__
 #include "bindings.hpp"
+#include "pyloros/piv.hpp"
+#include <memory>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 #endif
 
 #include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <iostream>
 #include <random>
@@ -32,10 +37,14 @@ Profile card_profile = Profile::mastercard_cda;
 unsigned int emv_sessions{};
 #ifdef __linux__
 unsigned int enrollments{};
+unsigned int piv_enrollments{};
+unsigned int piv_sessions{};
 unsigned int enrollment_sessions{};
 unsigned int picc_data_reads{};
 bool already_enrolled{};
 std::vector<std::uint8_t> picc_data;
+pyloros::piv::P256PublicKey expected_piv_key{};
+std::function<std::vector<std::uint8_t>(std::span<const std::uint8_t>)> piv_responder;
 #endif
 
 struct Result {
@@ -48,7 +57,7 @@ Result run(std::initializer_list<std::string_view> args)
 {
     enumerations = reads = emv_sessions = 0;
 #ifdef __linux__
-    enrollments = enrollment_sessions = picc_data_reads = 0;
+    enrollments = piv_enrollments = piv_sessions = enrollment_sessions = picc_data_reads = 0;
 #endif
     std::ostringstream out;
     std::ostringstream err;
@@ -112,6 +121,8 @@ void test_emv()
             && help.out.find("       pylorosctl uid [--reader <exact PC/SC name>]\n") != std::string::npos
 #ifdef __linux__
             && help.out.find("       pylorosctl enroll <user> [--reader <exact PC/SC name>]\n") != std::string::npos
+            && help.out.find("       pylorosctl enroll-piv <user> <public-key.pem> [--reader <exact PC/SC name>]\n")
+                != std::string::npos
 #endif
             && help.out.ends_with(pyloros::emv_usage) && enumerations == 0,
             "Help must list the CLI and EMV commands on stdout without opening a reader");
@@ -210,6 +221,152 @@ void test_random_uid_enrollment()
     require(run({"enroll", "test-user"}).status == 0 && picc_data_reads == 0 && enrollments == 1,
             "Seven-byte UID must not be interpreted as a random four-byte UID");
 }
+
+void test_piv_enrollment()
+{
+    using PkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+    using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
+    using CtxPtr = std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)>;
+
+    const auto make_key = [] {
+        PkeyPtr key(EVP_EC_gen("P-256"), &EVP_PKEY_free);
+        require(key != nullptr, "Failed to generate test P-256 key");
+        return key;
+    };
+    const auto to_pem = [](EVP_PKEY* key) {
+        BioPtr bio(BIO_new(BIO_s_mem()), &BIO_free);
+        require(bio != nullptr && PEM_write_bio_PUBKEY(bio.get(), key) == 1, "Failed to serialize P-256 PEM");
+        const char* data = nullptr;
+        const auto size = BIO_get_mem_data(bio.get(), &data);
+        require(size > 0, "Empty P-256 PEM");
+        return std::string(data, static_cast<std::size_t>(size));
+    };
+    const auto sign_digest = [](EVP_PKEY* key, std::span<const std::uint8_t> digest) {
+        CtxPtr ctx(EVP_PKEY_CTX_new(key, nullptr), &EVP_PKEY_CTX_free);
+        require(ctx != nullptr && EVP_PKEY_sign_init(ctx.get()) == 1
+                && EVP_PKEY_CTX_set_signature_md(ctx.get(), EVP_sha256()) == 1,
+                "Failed to initialize test P-256 signer");
+        std::size_t len = 0;
+        require(EVP_PKEY_sign(ctx.get(), nullptr, &len, digest.data(), digest.size()) == 1,
+                "Failed to measure test P-256 signature");
+        std::vector<std::uint8_t> sig(len);
+        require(EVP_PKEY_sign(ctx.get(), sig.data(), &len, digest.data(), digest.size()) == 1,
+                "Failed to sign test PIV digest");
+        sig.resize(len);
+        return sig;
+    };
+    const auto wrap_sig = [](std::span<const std::uint8_t> sig) {
+        std::vector<std::uint8_t> reply{
+            0x7c, static_cast<std::uint8_t>(sig.size() + 2), 0x82, static_cast<std::uint8_t>(sig.size())};
+        reply.insert(reply.end(), sig.begin(), sig.end());
+        reply.push_back(0x90);
+        reply.push_back(0x00);
+        return reply;
+    };
+
+    const auto key_a = make_key();
+    const auto key_b = make_key();
+    const auto pem_a = to_pem(key_a.get());
+    expected_piv_key = pyloros::piv::read_public_key_pem(pem_a);
+
+    const TestFiles files;
+    files.write("piv.pem", pem_a);
+    files.write("oversized.pem", std::string(4097, 'a'));
+    files.write("bad.pem", "not a pem\n");
+    const auto key_path = (files.directory / "piv.pem").string();
+    const auto missing_path = (files.directory / "missing.pem").string();
+    const auto oversized_path = (files.directory / "oversized.pem").string();
+    const auto bad_path = (files.directory / "bad.pem").string();
+
+    expect_usage_error({"enroll-piv"});
+    expect_usage_error({"enroll-piv", "test-user"});
+    expect_usage_error({"enroll-piv", "-x", key_path});
+    expect_usage_error({"enroll-piv", "test-user", ""});
+    expect_usage_error({"enroll-piv", "test-user", "--reader", picc});
+    expect_usage_error({"enroll-piv", "test-user", key_path, "--reader"});
+    expect_usage_error({"enroll-piv", "test-user", key_path, "--reader", ""});
+    expect_usage_error({"enroll-piv", "test-user", key_path, "--unknown", picc});
+    expect_usage_error({"enroll-piv", "test-user", key_path, "extra"});
+
+    constexpr std::string_view account_error =
+        "pylorosctl: Invalid account name. Use 1 to 32 ASCII letters, digits, "
+        "underscores, dots or hyphens. Start with a letter, digit or underscore.\n";
+    const auto bad_user = run({"enroll-piv", ".hidden", key_path});
+    require(bad_user.status == 2 && bad_user.out.empty() && bad_user.err == account_error
+            && enumerations == 0 && piv_sessions == 0 && piv_enrollments == 0,
+            "Invalid PIV account name must fail before reading key or accessing reader");
+
+    for (const auto& invalid_file : {missing_path, oversized_path, bad_path}) {
+        const auto bad_file = run({"enroll-piv", "test-user", invalid_file});
+        require(bad_file.status == 1 && bad_file.out.empty() && !bad_file.err.empty()
+                && enumerations == 0 && piv_sessions == 0 && piv_enrollments == 0,
+                "Invalid PIV key file must fail before accessing reader");
+    }
+
+    struct ResponderGuard {
+        ResponderGuard() { already_enrolled = false; }
+        ~ResponderGuard()
+        {
+            piv_responder = nullptr;
+            already_enrolled = false;
+        }
+    } const reset_responder;
+
+    const auto select_cmd = pyloros::piv::build_select_command();
+    auto set_signer = [&](EVP_PKEY* signer, bool tamper = false) {
+        piv_responder = [&, signer, tamper](std::span<const std::uint8_t> command) {
+            if (std::ranges::equal(command, select_cmd)) {
+                return std::vector<std::uint8_t>{0x61, 0x00, 0x90, 0x00};
+            }
+            require(command.size() == 44, "Unexpected PIV GENERAL AUTHENTICATE length");
+            auto sig = sign_digest(signer, command.subspan(11, 32));
+            if (tamper) {
+                sig.back() ^= 0x01;
+            }
+            return wrap_sig(sig);
+        };
+    };
+
+    available = {sam, picc};
+    set_signer(key_a.get());
+    const auto enrolled = run({"enroll-piv", "test-user", key_path});
+    require(enrolled.status == 0 && enrolled.out == "PIV key enrolled.\n" && enrolled.err.empty()
+            && piv_sessions == 1 && piv_enrollments == 1,
+            "Valid PIV enrollment failed");
+
+    const auto enrolled_explicit = run({"enroll-piv", "test-user", key_path, "--reader", picc});
+    require(enrolled_explicit.status == 0 && enrolled_explicit.out == "PIV key enrolled.\n"
+            && piv_sessions == 1 && piv_enrollments == 1,
+            "Explicit-reader PIV enrollment failed");
+
+    set_signer(key_b.get());
+    const auto wrong_token = run({"enroll-piv", "test-user", key_path});
+    require(wrong_token.status == 1 && wrong_token.out.empty() && !wrong_token.err.empty()
+            && piv_sessions == 1 && piv_enrollments == 0,
+            "PIV enrollment accepted signature from a different key");
+
+    set_signer(key_a.get(), true);
+    const auto tampered = run({"enroll-piv", "test-user", key_path});
+    require(tampered.status == 1 && tampered.out.empty() && !tampered.err.empty()
+            && piv_sessions == 1 && piv_enrollments == 0,
+            "PIV enrollment accepted a tampered signature");
+
+    piv_responder = [](std::span<const std::uint8_t>) {
+        return std::vector<std::uint8_t>{0x6a, 0x82};
+    };
+    const auto non_piv = run({"enroll-piv", "test-user", key_path});
+    require(non_piv.status == 1 && non_piv.out.empty() && !non_piv.err.empty()
+            && piv_sessions == 1 && piv_enrollments == 0,
+            "PIV enrollment accepted a non-PIV card");
+
+    set_signer(key_a.get());
+    already_enrolled = true;
+    const auto conflict = run({"enroll-piv", "test-user", key_path});
+    require(conflict.status == 1 && conflict.out.empty()
+            && conflict.err == "pylorosctl: Binding already exists\n"
+            && piv_sessions == 1 && piv_enrollments == 1,
+            "Conflicting PIV enrollment must fail without retrying");
+}
 #endif
 
 } // namespace
@@ -254,6 +411,14 @@ std::vector<std::uint8_t> read_uid_response(const std::string& reader, const Uid
 
 void with_card(const std::string& reader, const std::function<void(const ApduExchange&)>& use)
 {
+#ifdef __linux__
+    if (piv_responder) {
+        ++piv_sessions;
+        require(reader == picc, "Unexpected PIV reader");
+        use(piv_responder);
+        return;
+    }
+#endif
     ++emv_sessions;
     require(reader == picc, "Unexpected EMV reader");
     const auto responses = emv_fixture::replies(card_profile);
@@ -267,6 +432,16 @@ void enroll_binding(std::string_view user, std::span<const std::uint8_t> uid)
     ++enrollments;
     require(user == "test-user" && uid.size() == response.size() - 2
             && std::equal(uid.begin(), uid.end(), response.begin()), "Enrollment arguments");
+    if (already_enrolled) {
+        throw std::runtime_error("Binding already exists");
+    }
+}
+
+void enroll_piv_binding(std::string_view user, std::span<const std::uint8_t> public_key)
+{
+    ++piv_enrollments;
+    require(user == "test-user" && std::ranges::equal(public_key, expected_piv_key),
+            "PIV enrollment arguments");
     if (already_enrolled) {
         throw std::runtime_error("Binding already exists");
     }
@@ -332,6 +507,9 @@ int main()
         disconnected = true;
         require(run({"uid"}).status == 1 && reads == 1, "Disconnected reader");
         test_emv();
+#ifdef __linux__
+        test_piv_enrollment();
+#endif
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

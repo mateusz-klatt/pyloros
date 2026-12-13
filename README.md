@@ -3,8 +3,10 @@
 Pyloros is a C++ project for NFC authentication on Linux. Its CLI,
 `pylorosctl`, checks an ACS ACR1252U contactless reader on Linux, Windows or macOS.
 The experimental Linux-PAM module checks a card against the binding for a
-local account. The example PAM service requires both the enrolled card and
-the account password. A card UID can be copied.
+local account — either a legacy card UID or a PIV ECDSA P-256 challenge
+signature from slot `9E`. The example PAM service requires both the enrolled
+token and the account password. A card UID can be copied; use a PIV token
+binding for cryptographic authentication.
 
 ## Build and test
 
@@ -37,8 +39,8 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-CTest exercises reader selection, response validation, command handling and
-EMV signatures using synthetic data. On Linux it also checks binding storage and loads a test build
+CTest exercises reader selection, response validation, command handling,
+EMV signatures and PIV P-256 challenge signing/verification using synthetic data. On Linux it also checks binding storage and loads a test build
 of the module through Linux-PAM (1.4 or newer) using a private service directory
 and simulated card responses. The suite runs as an ordinary user without a
 reader. Use `-DPYLOROS_BUILD_PAM=OFF` for a Linux build without PAM dependencies.
@@ -97,22 +99,64 @@ sudo apt install pamtester pcscd libccid
 sudo cmake --install build
 sudo install -d -o root -g root -m 0700 /etc/security/pyloros
 sudo install -o root -g root -m 0644 examples/pam.d/pyloros-test /etc/pam.d/pyloros-test
-sudo /usr/local/bin/pylorosctl enroll "$(id -un)"
+# Enroll a PIV ECDSA P-256 key in slot 9E (recommended; export the PEM with your PIV tool first):
+sudo /usr/local/bin/pylorosctl enroll-piv "$(id -un)" piv-9e-public.pem
+# Or enroll a legacy UID test card:
+# sudo /usr/local/bin/pylorosctl enroll "$(id -un)"
 sudo pamtester pyloros-test "$(id -un)" authenticate
 ```
 
-Place the card on the reader before enrollment and before authentication.
-Each operation reads it once. Enrollment creates one private binary file
-per account under `/etc/security/pyloros` and refuses to replace an existing
-binding. Removing that account's binding file revokes the card. Supported
-account names are up to 32 ASCII letters, digits, underscores, dots or hyphens
-and must start with a letter, digit or underscore.
+Place the token or card on the reader before enrollment and before
+authentication. Each operation reads it once. Enrollment creates one private
+binary file per account under `/etc/security/pyloros` and refuses to replace
+an existing binding. Removing that account's binding file revokes the token.
+Supported account names are up to 32 ASCII letters, digits, underscores, dots
+or hyphens and must start with a letter, digit or underscore.
+
+### PIV challenge authentication (`enroll-piv`)
+
+Key generation on the token remains with the administrator's PIV tools. Export
+the ECDSA P-256 SubjectPublicKeyInfo PEM for slot `9E` (Card Authentication)
+and pass it to `pylorosctl enroll-piv <user> <public-key.pem>`. Before saving
+the binding, `pylorosctl` sends a fresh challenge to the token and verifies
+the returned signature with OpenSSL.
+
+- **Message format:** each authentication attempt generates a fresh 32-byte
+  random challenge using OpenSSL's CSPRNG, prepends the 30-byte versioned
+  domain-separation prefix `"Pyloros PIV authentication v1\0"` (62 bytes total),
+  hashes the message with SHA-256, and requests an ECDSA P-256 (`0x11`)
+  signature from PIV slot `9E` using short APDUs. Each challenge is used once.
+  See [Dedicated NFC PIV token verification](docs/piv-verification.md) and
+  [Remote reader pilot](docs/remote-reader.md).
+- **Binding format and UID-to-PIV migration:** UID bindings store raw 4-, 7-
+  or 10-byte UIDs. PIV bindings store a 77-byte record consisting of the
+  12-byte magic header `"PYLOROSPIV1\0"` followed by the 65-byte uncompressed
+  SEC1 P-256 public key (`0x04 || X || Y`). A PIV-bound account never falls
+  back to UID comparison. To move an account from a UID binding to a PIV
+  binding, remove the existing `/etc/security/pyloros/<user>` file (PAM fails
+  closed while no binding exists) and run `pylorosctl enroll-piv`.
+- **Slot `9E` possession model:** slot `9E` with PIN policy `never` proves
+  physical possession of the token within reader range without a PIN prompt.
+  Keep the account password (`auth required pam_unix.so`) as the second factor
+  in `examples/pam.d/pyloros-test`. A PIN-protected slot (such as `9A`) will
+  be evaluated separately.
+- **Token firmware guidance:** YubiKey 5 firmware versions before `5.7.0`
+  (including firmware `5.4.3` used for protocol verification in
+  [#12](https://github.com/mateusz-klatt/pyloros/issues/12)) are affected by
+  EUCLEAK (CVE-2024-45678,
+  [YSA-2024-03](https://www.yubico.com/support/security-advisories/ysa-2024-03/)).
+  Use firmware `5.4.3` only for protocol and NFC compatibility testing; use
+  unaffected firmware (`5.7.0` or newer) for deployment.
+
+### Legacy UID enrollment (`enroll`)
 
 Some Type A cards generate a new four-byte UID when powered up. Enrollment
 rejects a confirmed random UID when the ACR1252U firmware supplies card
 technology data. If a reader lacks this feature, use a test card with a known
 stable UID. [ACS reader API, §5.2.2.2](https://www.acs.com.hk/download-manual/7131/API-ACR1252U-CN-1.16.pdf#page=25)
 [NXP UID guidance, §2.1.1](https://www.nxp.com/docs/en/application-note/AN10927.pdf#page=5)
+
+### Reader selection and PAM logging
 
 With one ACR1252 contactless slot, leave reader selection on automatic.
 PC/SC can change the numeric suffixes when you reconnect the device.
@@ -130,7 +174,9 @@ The two `required` entries in `pyloros-test` make authentication fail if
 either check fails. See the [Linux-PAM configuration manual](https://man7.org/linux/man-pages/man5/pam.conf.5.html).
 
 The module sends operational warnings to the system log for invalid options,
-failed card reads and binding store errors. These warnings are available to
+failed card reads, binding store errors and PIV signature verification
+failures. These warnings are static strings that omit account names, public
+keys, challenges, signatures and card identifiers, and remain available to
 administrators even when a PAM service such as `sudo` requests silent operation.
 
 ## Try the EMV challenge demo
@@ -168,7 +214,7 @@ The exported proof omits card account records and the CDA transaction input.
 Use each challenge once. The 32-bit challenge and legacy EMV RSA profiles
 are for demonstration. These RSA formats specify SHA-1 for verification. The
 Sonar exception for that operation applies only to the EMV digest source file.
-The PAM prototype uses the UID binding described above.
+The PAM prototype uses the PIV or legacy UID bindings described above.
 
 The bundled roots cover [Mastercard M/Chip index 06](https://www.mastercard.us/content/dam/mccom/en-us/issuers/Documents/mchip-payment-system-public-keys-12042018.pdf#page=2),
 [archived Visa index 08](https://www.eftlabs.com/knowledge-base/list-of-ca-public-keys),

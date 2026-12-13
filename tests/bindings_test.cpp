@@ -1,5 +1,6 @@
 #include "bindings.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdlib>
@@ -18,8 +19,11 @@ void test_binding_io(const pyloros::detail::BindingDirectory& store);
 namespace {
 
 namespace fs = std::filesystem;
+using pyloros::BindingKind;
 using pyloros::detail::BindingDirectory;
 using pyloros::detail::enroll_binding;
+using pyloros::detail::enroll_piv_binding;
+using pyloros::detail::load_binding;
 using pyloros::detail::matches_binding;
 
 struct TestDirectory {
@@ -147,6 +151,108 @@ void test_storage_metadata_checks(const BindingDirectory& store, const fs::path&
                           "Match accepted a world-readable binding file");
 }
 
+void test_piv_bindings(const BindingDirectory& store, const fs::path& directory)
+{
+    constexpr std::array<std::uint8_t, 4> uid4{0x10, 0x20, 0x30, 0x40};
+    constexpr std::array<std::uint8_t, 7> uid7{0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70};
+    constexpr std::array<std::uint8_t, 10> uid10{0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0};
+    std::array<std::uint8_t, 65> key_a{};
+    key_a[0] = 0x04;
+    for (std::size_t i = 1; i < key_a.size(); ++i) {
+        key_a[i] = static_cast<std::uint8_t>(i);
+    }
+    auto key_b = key_a;
+    key_b.back() ^= 0xff;
+
+    // Production wrappers reject traversal before opening /etc.
+    check(pyloros::load_binding("../root").kind == BindingKind::none,
+          "Traversal loaded a binding through production API");
+    expect_invalid_argument([&] { pyloros::enroll_piv_binding("../root", key_a); },
+                            "Traversal enrolled a PIV binding through production API");
+
+    const auto missing = directory / "missing-piv-dir";
+    const BindingDirectory missing_store{missing.c_str(), store.owner, store.group};
+    check(load_binding(missing_store, "piv-user").kind == BindingKind::none,
+          "Missing directory loaded a binding");
+    check(load_binding(store, "absent-piv-user").kind == BindingKind::none,
+          "Absent account loaded a binding");
+
+    // UID bindings of all valid lengths report BindingKind::uid.
+    enroll_binding(store, "load-uid4", uid4);
+    enroll_binding(store, "load-uid7", uid7);
+    enroll_binding(store, "load-uid10", uid10);
+    check(load_binding(store, "load-uid4").kind == BindingKind::uid, "4-byte UID did not load as UID");
+    check(load_binding(store, "load-uid7").kind == BindingKind::uid, "7-byte UID did not load as UID");
+    check(load_binding(store, "load-uid10").kind == BindingKind::uid, "10-byte UID did not load as UID");
+
+    // Input validation for PIV enrollment.
+    expect_invalid_argument([&] { enroll_piv_binding(store, "short-piv", std::span(key_a).first(64)); },
+                            "Short PIV key was enrolled");
+    auto compressed = key_a;
+    compressed[0] = 0x02;
+    expect_invalid_argument([&] { enroll_piv_binding(store, "compressed-piv", compressed); },
+                            "Compressed PIV key was enrolled");
+    expect_invalid_argument([&] { enroll_piv_binding(store, "../bad-piv", key_a); },
+                            "Invalid account name was enrolled for PIV");
+
+    // PIV enrollment stores a 77-byte record and never matches UID lookups.
+    enroll_piv_binding(store, "piv-user", key_a);
+    check(fs::file_size(directory / "piv-user") == 77, "PIV binding has unexpected file size");
+    const auto loaded = load_binding(store, "piv-user");
+    check(loaded.kind == BindingKind::piv_p256 && std::ranges::equal(loaded.piv_public_key, key_a),
+          "Enrolled PIV public key did not round-trip");
+    check(!matches_binding(store, "piv-user", uid4), "PIV binding matched a UID lookup");
+
+    // Existing bindings are never silently overwritten across UID/PIV types.
+    expect_rejection([&] { enroll_piv_binding(store, "piv-user", key_b); },
+                     "PIV enrollment overwrote an existing PIV binding");
+    expect_rejection([&] { enroll_binding(store, "piv-user", uid4); },
+                     "UID enrollment overwrote an existing PIV binding");
+    expect_rejection([&] { enroll_piv_binding(store, "load-uid4", key_a); },
+                     "PIV enrollment overwrote an existing UID binding");
+
+    // Explicit UID -> PIV migration requires revoking the old UID binding file first.
+    enroll_binding(store, "migrate-user", uid4);
+    check(load_binding(store, "migrate-user").kind == BindingKind::uid,
+          "Pre-migration binding did not load as UID");
+    fs::remove(directory / "migrate-user");
+    check(load_binding(store, "migrate-user").kind == BindingKind::none,
+          "Removed UID binding still loaded");
+    enroll_piv_binding(store, "migrate-user", key_b);
+    const auto migrated = load_binding(store, "migrate-user");
+    check(migrated.kind == BindingKind::piv_p256 && std::ranges::equal(migrated.piv_public_key, key_b),
+          "Migrated PIV binding did not load cleanly");
+    check(!matches_binding(store, "migrate-user", uid4),
+          "Migrated PIV account still matched its revoked UID");
+
+    // Unsupported sizes and corrupted 77-byte PIV records must fail closed.
+    const auto write_raw = [&](const char* name, std::span<const std::uint8_t> bytes) {
+        const auto target = directory / name;
+        std::ofstream out(target, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        fs::permissions(target, fs::perms::owner_read | fs::perms::owner_write);
+    };
+    const std::array<std::uint8_t, 5> bad_size{1, 2, 3, 4, 5};
+    write_raw("bad-size-binding", bad_size);
+    expect_rejection([&] { load_binding(store, "bad-size-binding"); },
+                     "Unsupported binding size loaded without error");
+
+    std::array<std::uint8_t, 77> bad_magic{};
+    bad_magic[12] = 0x04;
+    write_raw("bad-magic-piv", bad_magic);
+    expect_rejection([&] { load_binding(store, "bad-magic-piv"); },
+                     "PIV binding with invalid magic loaded");
+
+    std::array<std::uint8_t, 77> bad_tag{};
+    constexpr std::string_view magic{"PYLOROSPIV1\0", 12};
+    std::ranges::transform(magic, bad_tag.begin(), [](char c) { return static_cast<std::uint8_t>(c); });
+    bad_tag[12] = 0x02;
+    write_raw("bad-tag-piv", bad_tag);
+    expect_rejection([&] { load_binding(store, "bad-tag-piv"); },
+                     "PIV binding with invalid SEC1 point tag loaded");
+}
+
 void test_bindings()
 {
     const TestDirectory temp;
@@ -244,6 +350,7 @@ void test_bindings()
     }
     test_binding_comparison_and_lengths(store, directory);
     test_storage_metadata_checks(store, directory);
+    test_piv_bindings(store, directory);
     test_binding_io(store);
 }
 

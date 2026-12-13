@@ -432,11 +432,29 @@ void test_binding_io(const pyloros::detail::BindingDirectory& store)
 
     // Project the temporary directory as the root-owned system store so this
     // test exercises the public CLI and PAM storage API even when run as a user.
+    std::array<std::uint8_t, 65> piv_key{};
+    piv_key[0] = 0x04;
+    for (std::size_t i = 1; i < piv_key.size(); ++i) {
+        piv_key[i] = static_cast<std::uint8_t>(0xa0 ^ i);
+    }
     mapped_system_directory = store.path;
     pyloros::enroll_binding("public-test", uid);
     require(pyloros::matches_binding("public-test", uid), "Public APIs disagreed on the system store");
+    pyloros::enroll_piv_binding("public-piv-test", piv_key);
+    const auto public_piv = pyloros::load_binding("public-piv-test");
+    require(public_piv.kind == pyloros::BindingKind::piv_p256
+                && std::ranges::equal(public_piv.piv_public_key, piv_key),
+            "Public PIV APIs disagreed on the system store");
     mapped_system_directory = nullptr;
     require(matches_binding(store, "public-test", uid), "Enrollment missed the mapped store");
+    inject(Fault::eof);
+    bool piv_eof_rejected = false;
+    try {
+        static_cast<void>(pyloros::detail::load_binding(store, "public-piv-test"));
+    } catch (const std::runtime_error&) {
+        piv_eof_rejected = true;
+    }
+    require(piv_eof_rejected && next == Fault::none, "Truncated PIV binding read was accepted");
 
     // Undersized binding must be rejected on st_size before attempting read().
     const auto undersized = std::filesystem::path(store.path) / "undersized-read";

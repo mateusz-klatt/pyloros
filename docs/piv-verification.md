@@ -133,6 +133,34 @@ challenges, or signatures recorded.
   testing only, not as a deployment recommendation; production ECDSA tokens
   should use unaffected firmware (`5.7.0` or later).
 
+## Local Linux-PAM integration (#43)
+
+Local PIV authentication reuses the exact framing verified above:
+
+- **Signed message (62 bytes):** 30-byte ASCII context prefix with trailing NUL
+  (`"Pyloros PIV authentication v1\0"`) concatenated with a fresh 32-byte
+  random challenge generated per attempt. The host hashes the 62-byte message
+  with SHA-256 and sends it inside `GENERAL AUTHENTICATE` (`00 87 11 9E 26
+  7C 24 82 00 81 20 <32-byte SHA-256> 00`).
+- **Binding format (77 bytes):** `/etc/security/pyloros/<user>` stores the
+  12-byte versioned magic `"PYLOROSPIV1\0"` followed by the 65-byte canonical
+  uncompressed SEC1 P-256 public key (`0x04 || X || Y`), under the existing
+  `root:root` `0700`/`0600` atomic `linkat` rules. Legacy UID bindings remain
+  raw 4-, 7- or 10-byte files.
+- **No UID fallback and explicit migration:** `pam_pyloros.so` inspects the
+  account's binding type first and never falls back to UID matching for a PIV
+  account. Because enrollment refuses to overwrite an existing binding, moving
+  an account from UID to PIV requires removing the old UID file and running
+  `pylorosctl enroll-piv <user> <public-key.pem>`, which verifies a live
+  signature from the token before publishing the PIV binding.
+- **Possession factor and firmware policy:** slot `9E` (`PIN=never`) proves
+  token possession within contactless range and must remain paired with the
+  account password (`auth required pam_unix.so`) in `examples/pam.d/pyloros-test`.
+  Evaluate a PIN-protected slot (`9A`) separately. Deploy with unaffected
+  firmware (`5.7.0` or later; `5.4.3` is affected by
+  [YSA-2024-03](https://www.yubico.com/support/security-advisories/ysa-2024-03/)
+  and is pilot-only).
+
 ## Evidence required to close #12
 
 Record the following in [#12](https://github.com/mateusz-klatt/pyloros/issues/12)
