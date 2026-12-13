@@ -1,4 +1,5 @@
 #include "bindings.hpp"
+#include "deadline_supervisor.hpp"
 #include "pyloros/diagnostics.hpp"
 #include "pyloros/pcsc.hpp"
 #include "pyloros/pilot_reader.hpp"
@@ -33,6 +34,7 @@ constexpr std::chrono::milliseconds default_local_timeout{15000};
 struct ModuleOptions {
     std::optional<std::string> reader;
     std::optional<std::string> remote_config_path;
+    std::optional<std::string> supervisor_socket_path;
     std::chrono::milliseconds local_timeout{default_local_timeout};
 };
 
@@ -72,6 +74,7 @@ ModuleOptions parse_module_options(int argc, const char** argv)
         const std::string_view argument(argv[i]);
         constexpr std::string_view reader_prefix = "reader=";
         constexpr std::string_view remote_prefix = "remote=";
+        constexpr std::string_view supervisor_prefix = "supervisor=";
         constexpr std::string_view timeout_prefix = "timeout_ms=";
         if (argument.starts_with(reader_prefix)) {
             const auto value = argument.substr(reader_prefix.size());
@@ -84,6 +87,12 @@ ModuleOptions parse_module_options(int argc, const char** argv)
             require_option(value.front() == '/', "Expected an absolute remote configuration path");
             require_option(!options.remote_config_path.has_value(), "Duplicate remote PAM option");
             options.remote_config_path = std::string(value);
+        } else if (argument.starts_with(supervisor_prefix)) {
+            const auto value = argument.substr(supervisor_prefix.size());
+            require_option(!value.empty(), "Expected an absolute supervisor socket path");
+            require_option(value.front() == '/', "Expected an absolute supervisor socket path");
+            require_option(!options.supervisor_socket_path.has_value(), "Duplicate supervisor PAM option");
+            options.supervisor_socket_path = std::string(value);
         } else if (argument.starts_with(timeout_prefix)) {
             require_option(!has_timeout, "Duplicate timeout_ms PAM option");
             options.local_timeout = parse_local_timeout(argument.substr(timeout_prefix.size()));
@@ -94,7 +103,12 @@ ModuleOptions parse_module_options(int argc, const char** argv)
     }
     if (options.remote_config_path.has_value()) {
         require_option(!options.reader.has_value(), "Cannot combine remote and reader PAM options");
+        require_option(!options.supervisor_socket_path.has_value(),
+                       "Cannot combine remote and supervisor PAM options");
         require_option(!has_timeout, "Cannot combine remote and timeout_ms PAM options");
+    }
+    if (options.supervisor_socket_path.has_value()) {
+        require_option(!options.reader.has_value(), "Cannot combine supervisor and reader PAM options");
     }
     return options;
 }
@@ -144,6 +158,54 @@ int authenticate_remote_keys(std::string_view user,
     return PAM_SUCCESS;
 }
 
+void populate_attempt_id(std::string& out)
+{
+    constexpr std::string_view hex = "0123456789abcdef";
+    const auto bytes = pyloros::piv::generate_challenge();
+    out.resize(32);
+    for (std::size_t i = 0; i < 16; ++i) {
+        out[i * 2] = hex[bytes[i] >> 4];
+        out[i * 2 + 1] = hex[bytes[i] & 0x0f];
+    }
+}
+
+const char* supervisor_failure_message(pyloros::deadline::Outcome outcome) noexcept
+{
+    using pyloros::deadline::Outcome;
+    if (outcome == Outcome::deadline) {
+        return "Pyloros reader supervisor deadline expired";
+    }
+    if (outcome == Outcome::busy) {
+        return "Pyloros reader supervisor is busy";
+    }
+    if (outcome == Outcome::unavailable) {
+        return "Pyloros reader supervisor reported reader unavailable";
+    }
+    if (outcome == Outcome::unauthorized) {
+        return "Pyloros reader supervisor rejected caller authorization";
+    }
+    return "Cannot complete authentication with the Pyloros reader supervisor";
+}
+
+int authenticate_supervised(std::string_view user,
+                            const std::string& socket_path,
+                            std::chrono::milliseconds timeout,
+                            const char*& failure_message)
+{
+    failure_message = "Cannot complete authentication with the Pyloros reader supervisor";
+    pyloros::deadline::Request request;
+    populate_attempt_id(request.attempt_id);
+    request.account = std::string(user);
+    request.deadline_ms = timeout.count();
+
+    const auto outcome = pyloros::deadline::request_operation(socket_path, request, timeout);
+    if (outcome == pyloros::deadline::Outcome::ok) {
+        return PAM_SUCCESS;
+    }
+    failure_message = supervisor_failure_message(outcome);
+    throw std::runtime_error("Supervised authentication did not succeed");
+}
+
 int authenticate_local_keys(std::span<const pyloros::token::EnrolledKey> keys,
                             const std::optional<std::string>& requested_reader,
                             std::chrono::milliseconds timeout,
@@ -187,6 +249,10 @@ extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int, int argc, const char
         if (pam_get_user(pamh, &user, nullptr) != PAM_SUCCESS || user == nullptr
             || !pyloros::detail::valid_account_name(user)) {
             return PAM_AUTH_ERR;
+        }
+        if (options.supervisor_socket_path.has_value()) {
+            return authenticate_supervised(user, *options.supervisor_socket_path,
+                                           options.local_timeout, failure_message);
         }
         failure_message = "Cannot verify the Pyloros account binding";
         const auto binding = pyloros::load_binding(user);

@@ -1,3 +1,4 @@
+#include "deadline_supervisor.hpp"
 #include "pyloros/pcsc.hpp"
 #include "pyloros/pilot_reader.hpp"
 #include "pyloros/remote_reader.hpp"
@@ -12,6 +13,7 @@
 #include <security/pam_modules.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -24,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -286,6 +289,22 @@ void test_direct_entry_points_with_handle(const fs::path& directory, const char*
     const char* second_null_arg[] = {"timeout_ms=5000", nullptr};
     if (pam_sm_setcred(handle, PAM_ESTABLISH_CRED, 2, second_null_arg) != PAM_CRED_ERR) {
         throw std::runtime_error("Second null argument was accepted by pam_sm_setcred");
+    }
+    const char* valid_supervisor[] = {"supervisor=/run/pyloros/reader.sock", "timeout_ms=5000"};
+    if (pam_sm_setcred(handle, PAM_ESTABLISH_CRED, 2, valid_supervisor) != PAM_SUCCESS) {
+        throw std::runtime_error("Valid supervisor= + timeout_ms= was rejected by pam_sm_setcred");
+    }
+    const char* bad_supervisor[] = {"supervisor=relative.sock"};
+    if (pam_sm_setcred(handle, PAM_ESTABLISH_CRED, 1, bad_supervisor) != PAM_CRED_ERR) {
+        throw std::runtime_error("Relative supervisor= was accepted by pam_sm_setcred");
+    }
+    const char* supervisor_and_reader[] = {"supervisor=/run/pyloros/reader.sock", "reader=foo"};
+    if (pam_sm_setcred(handle, PAM_ESTABLISH_CRED, 2, supervisor_and_reader) != PAM_CRED_ERR) {
+        throw std::runtime_error("Combined supervisor= and reader= was accepted by pam_sm_setcred");
+    }
+    const char* supervisor_and_remote[] = {"supervisor=/run/pyloros/reader.sock", "remote=/etc/security/pyloros/remote.conf"};
+    if (pam_sm_setcred(handle, PAM_ESTABLISH_CRED, 2, supervisor_and_remote) != PAM_CRED_ERR) {
+        throw std::runtime_error("Combined supervisor= and remote= was accepted by pam_sm_setcred");
     }
 }
 
@@ -590,6 +609,207 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
           remote_required, PAM_AUTH_ERR, remote_contact_failure, 0, 0);
 }
 
+void test_supervised_stack(const fs::path& directory, const std::string& auth,
+                           std::string_view options_failure)
+{
+    using namespace std::chrono_literals;
+    using pyloros::deadline::Outcome;
+    using pyloros::deadline::WorkerStatus;
+
+    constexpr auto deadline_log = "Pyloros reader supervisor deadline expired";
+    constexpr auto busy_log = "Pyloros reader supervisor is busy";
+    constexpr auto unavailable_log = "Pyloros reader supervisor reported reader unavailable";
+    constexpr auto unauthorized_log = "Pyloros reader supervisor rejected caller authorization";
+    constexpr auto service_error_log = "Cannot complete authentication with the Pyloros reader supervisor";
+
+    for (const char* bad_opts : {
+             " supervisor=",
+             " supervisor=relative.sock",
+             " supervisor=/run/a.sock supervisor=/run/b.sock",
+             " supervisor=/run/a.sock reader=foo",
+             " reader=foo supervisor=/run/a.sock",
+             " supervisor=/run/a.sock remote=/etc/a.conf",
+             " remote=/etc/a.conf supervisor=/run/a.sock",
+         }) {
+        check(directory, bad_opts, "binding-error", "self-user", auth + bad_opts + "\n",
+              PAM_AUTH_ERR, options_failure, 0, 0);
+    }
+
+    struct ScriptedWorker final : pyloros::deadline::Worker {
+        WorkerStatus immediate;
+        std::atomic<bool>* release_flag;
+        std::atomic<bool> stopped{false};
+
+        ScriptedWorker(WorkerStatus status, std::atomic<bool>* release)
+            : immediate(status), release_flag(release) {}
+
+        WorkerStatus poll() override
+        {
+            if (stopped.load()) {
+                return WorkerStatus::service_error;
+            }
+            if (release_flag != nullptr) {
+                return release_flag->load() ? WorkerStatus::ok : WorkerStatus::running;
+            }
+            return immediate;
+        }
+
+        void stop() override { stopped.store(true); }
+    };
+
+    std::mutex state_mutex;
+    std::string worker_mode = "ok";
+    pyloros::deadline::Request last_request{};
+    std::atomic<bool> hold_started{false};
+    std::atomic<bool> hold_release{false};
+
+    const auto sock_path = (directory / "reader.sock").string();
+    pyloros::deadline::SupervisorConfig cfg;
+    cfg.socket_path = sock_path;
+    cfg.operation_timeout = 20000ms;
+    cfg.request_read_timeout = 200ms;
+    cfg.policy.resolve_uid = [](uid_t) -> std::optional<std::string> { return std::string("self-user"); };
+    cfg.recovery_probe = [] { return true; };
+    cfg.start_worker = [&](const pyloros::deadline::Request& req) -> std::unique_ptr<pyloros::deadline::Worker> {
+        std::string mode;
+        {
+            std::scoped_lock lock(state_mutex);
+            last_request = req;
+            mode = worker_mode;
+        }
+        if (mode == "ok") {
+            return std::make_unique<ScriptedWorker>(WorkerStatus::ok, nullptr);
+        }
+        if (mode == "unavailable") {
+            return std::make_unique<ScriptedWorker>(WorkerStatus::unavailable, nullptr);
+        }
+        if (mode == "service_error") {
+            return std::make_unique<ScriptedWorker>(WorkerStatus::service_error, nullptr);
+        }
+        if (mode == "hold") {
+            hold_started.store(true);
+            return std::make_unique<ScriptedWorker>(WorkerStatus::running, &hold_release);
+        }
+        return std::make_unique<ScriptedWorker>(WorkerStatus::running, nullptr);
+    };
+
+    pyloros::deadline::Supervisor supervisor(std::move(cfg));
+    std::atomic<bool> running{true};
+    std::thread server_thread([&] {
+        while (running.load()) {
+            supervisor.step(10ms);
+        }
+    });
+    struct ThreadGuard {
+        std::atomic<bool>& running;
+        std::thread& thread;
+        ~ThreadGuard()
+        {
+            running.store(false);
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } guard{running, server_thread};
+
+    const std::string sup_only = auth + " supervisor=" + sock_path + "\n";
+    const std::string sup_both = sup_only + "auth required pam_permit.so\n";
+    const std::string sup_short = auth + " supervisor=" + sock_path + " timeout_ms=100\n";
+    const std::string sup_reversed = auth + " timeout_ms=500 supervisor=" + sock_path + "\n";
+
+    auto check_supervised = [&](const char* label, const char* user, const std::string& stack,
+                                int expected, std::string_view expected_log = {}) {
+        take_pam_test_uid_calls();
+        take_pam_test_with_card_calls();
+        // Use "binding-error" scenario to prove supervised mode never calls local load_binding().
+        check(directory, label, "binding-error", user, stack, expected, expected_log, 0, 0);
+        if (take_pam_test_uid_calls() != 0 || take_pam_test_with_card_calls() != 0) {
+            throw std::runtime_error(std::string(label) + " touched local PC/SC or UID in supervised mode");
+        }
+    };
+
+    // 1. Default timeout + ok outcome (no local binding read or PC/SC calls).
+    check_supervised("Supervised PAM ok (default timeout)", "self-user", sup_both, PAM_SUCCESS);
+    {
+        std::scoped_lock lock(state_mutex);
+        if (last_request.attempt_id.size() != 32 || last_request.account != "self-user"
+            || last_request.deadline_ms != 15000) {
+            throw std::runtime_error("Supervised PAM sent unexpected request parameters");
+        }
+    }
+
+    // 2. Explicit timeout_ms before supervisor= and 2FA requirement.
+    check_supervised("Supervised PAM ok (reversed timeout_ms)", "self-user", sup_reversed, PAM_SUCCESS);
+    {
+        std::scoped_lock lock(state_mutex);
+        if (last_request.deadline_ms != 500) {
+            throw std::runtime_error("Supervised PAM did not forward timeout_ms");
+        }
+    }
+    check_supervised("Supervised PAM second factor denied", "self-user",
+                     sup_only + "auth required pam_deny.so\n", PAM_AUTH_ERR);
+
+    // 3. Unavailable and service_error outcomes.
+    {
+        std::scoped_lock lock(state_mutex);
+        worker_mode = "unavailable";
+    }
+    check_supervised("Supervised PAM unavailable", "self-user", sup_short, PAM_AUTH_ERR, unavailable_log);
+
+    {
+        std::scoped_lock lock(state_mutex);
+        worker_mode = "service_error";
+    }
+    check_supervised("Supervised PAM service_error", "self-user", sup_short, PAM_AUTH_ERR, service_error_log);
+
+    // 4. Deadline expiry kills hanging worker and returns static deadline log.
+    {
+        std::scoped_lock lock(state_mutex);
+        worker_mode = "hang";
+    }
+    check_supervised("Supervised PAM deadline", "self-user", sup_short, PAM_AUTH_ERR, deadline_log);
+
+    // 5. Busy rejection while another operation holds the single worker slot.
+    hold_started.store(false);
+    hold_release.store(false);
+    {
+        std::scoped_lock lock(state_mutex);
+        worker_mode = "hold";
+    }
+    Outcome holder_outcome = Outcome::service_error;
+    std::thread holder([&] {
+        holder_outcome = pyloros::deadline::request_operation(
+            sock_path, {"hold-slot-1", "self-user", 5000}, 5000ms);
+    });
+    const auto wait_busy_until = std::chrono::steady_clock::now() + 2s;
+    while (!hold_started.load() && std::chrono::steady_clock::now() < wait_busy_until) {
+        std::this_thread::sleep_for(5ms);
+    }
+    if (!hold_started.load()) {
+        hold_release.store(true);
+        holder.join();
+        throw std::runtime_error("Supervisor did not enter busy state for overlap check");
+    }
+    check_supervised("Supervised PAM busy", "self-user", sup_short, PAM_AUTH_ERR, busy_log);
+    hold_release.store(true);
+    holder.join();
+    if (holder_outcome != Outcome::ok) {
+        throw std::runtime_error("Background slot holder did not finish cleanly");
+    }
+
+    // 6. Unauthorized caller rejected via SO_PEERCRED before starting worker.
+    {
+        std::scoped_lock lock(state_mutex);
+        worker_mode = "ok";
+    }
+    check_supervised("Supervised PAM unauthorized", "other-user", sup_short, PAM_AUTH_ERR, unauthorized_log);
+
+    // 7. Missing/unreachable supervisor socket fails closed with service_error log.
+    check_supervised("Supervised PAM missing socket", "self-user",
+                     auth + " supervisor=" + (directory / "missing.sock").string() + " timeout_ms=100\n",
+                     PAM_AUTH_ERR, service_error_log);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -678,6 +898,7 @@ int main(int argc, char** argv)
               required + "auth required pam_deny.so\n", PAM_AUTH_ERR);
         test_piv_stack(directory, auth, required, reader_failure, binding_failure);
         test_remote_proxy_stack(directory, auth, options_failure, binding_failure);
+        test_supervised_stack(directory, auth, options_failure);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
