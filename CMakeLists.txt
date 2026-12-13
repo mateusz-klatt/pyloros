@@ -46,6 +46,10 @@ if(PYLOROS_BUILD_PAM)
     set_target_properties(pam_pyloros PROPERTIES PREFIX "")
     target_include_directories(pam_pyloros PRIVATE "${PAM_INCLUDE_DIR}")
     target_link_libraries(pam_pyloros PRIVATE pyloros_diagnostics pyloros_pcsc pyloros_bindings "${PAM_LIBRARY}")
+    target_link_options(pam_pyloros PRIVATE
+        "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/pam_pyloros.map")
+    set_property(TARGET pam_pyloros APPEND PROPERTY LINK_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/pam_pyloros.map")
     install(TARGETS pam_pyloros LIBRARY DESTINATION lib/pyloros)
 endif()
 
@@ -90,5 +94,8 @@ if(BUILD_TESTING)
         target_include_directories(pam_test PRIVATE "${PAM_INCLUDE_DIR}")
         target_link_libraries(pam_test PRIVATE pam_test_module "${PAM_LIBRARY}")
         add_test(NAME isolated_pam_stack COMMAND pam_test $<TARGET_FILE:pam_test_module>)
+        add_test(NAME pam_module_exports COMMAND "${CMAKE_COMMAND}"
+            "-DMODULE=$<TARGET_FILE:pam_pyloros>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/pam_exports.cmake")
     endif()
 endif()
