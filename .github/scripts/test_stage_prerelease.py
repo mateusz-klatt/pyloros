@@ -1,0 +1,181 @@
+"""Unit tests for Pyloros prerelease archive staging and verification."""
+
+import hashlib
+from pathlib import Path
+import struct
+import tarfile
+import tempfile
+import unittest
+import zipfile
+
+from stage_prerelease import (
+    check_linux_ldd_output,
+    check_pe_import_policy,
+    parse_pe_imports,
+    read_cmake_version,
+    stage_archive,
+    verify_archive,
+)
+
+
+def make_synthetic_pe64(dll_names: list[str]) -> bytes:
+    """Build a minimal valid PE32+ image with one .rdata import section."""
+    e_lfanew = 0x80
+    opt_size = 240  # Standard PE32+ optional header with 16 data directories
+    section_rva = 0x1000
+    section_raw = 0x200
+
+    # Build import descriptor array + NUL-terminated ASCII DLL names inside .rdata.
+    desc_bytes_len = (len(dll_names) + 1) * 20
+    name_offset = desc_bytes_len
+    descriptors = bytearray()
+    names_blob = bytearray()
+    for name in dll_names:
+        name_rva = section_rva + name_offset + len(names_blob)
+        descriptors.extend(struct.pack("<5I", 0, 0, 0, name_rva, 1))
+        names_blob.extend(name.encode("ascii") + b"\x00")
+    descriptors.extend(b"\x00" * 20)
+    rdata = bytes(descriptors + names_blob)
+
+    image = bytearray(section_raw + len(rdata))
+    image[0:2] = b"MZ"
+    struct.pack_into("<I", image, 0x3C, e_lfanew)
+    image[e_lfanew : e_lfanew + 4] = b"PE\x00\x00"
+    coff = e_lfanew + 4
+    struct.pack_into("<HHIIIHH", image, coff, 0x8664, 1, 0, 0, 0, opt_size, 0x22)
+    opt = coff + 20
+    struct.pack_into("<H", image, opt, 0x20B)  # PE32+
+    struct.pack_into("<I", image, opt + 108, 16)  # NumberOfRvaAndSizes
+    struct.pack_into("<II", image, opt + 112 + 8, section_rva, desc_bytes_len)  # Import table
+    sec = opt + opt_size
+    image[sec : sec + 8] = b".rdata\x00\x00"
+    struct.pack_into("<IIII", image, sec + 8, len(rdata), section_rva, len(rdata), section_raw)
+    image[section_raw : section_raw + len(rdata)] = rdata
+    return bytes(image)
+
+
+def make_fake_repo(root: Path, version: str = "0.2.0") -> None:
+    (root / "CMakeLists.txt").write_text(
+        f"cmake_minimum_required(VERSION 3.20)\nproject(pyloros VERSION {version} LANGUAGES CXX)\n",
+        encoding="utf-8",
+    )
+    (root / "LICENSE").write_text("Apache License 2.0\n", encoding="utf-8")
+    (root / "NOTICE").write_text("Pyloros\nCopyright 2026 Mateusz Klatt\n", encoding="utf-8")
+    (root / "THIRD_PARTY_NOTICES.md").write_text("OpenSSL Apache-2.0\n", encoding="utf-8")
+
+
+class StagePrereleaseTest(unittest.TestCase):
+    def test_reads_cmake_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fake_repo(root, "0.2.0")
+            self.assertEqual(read_cmake_version(root), "0.2.0")
+
+    def test_stage_and_verify_unix_archive_is_deterministic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            make_fake_repo(root)
+            binary = Path(tmp) / "pylorosctl"
+            binary.write_bytes(b"\x7fELFfake-binary")
+
+            out1 = Path(tmp) / "out1"
+            out2 = Path(tmp) / "out2"
+            a1, c1 = stage_archive(root, binary, "darwin", "arm64", out1, "0.2.0")
+            a2, c2 = stage_archive(root, binary, "darwin", "arm64", out2, "0.2.0")
+
+            self.assertEqual(a1.read_bytes(), a2.read_bytes())
+            self.assertEqual(c1.read_text(encoding="utf-8"), c2.read_text(encoding="utf-8"))
+            verify_archive(a1, c1, "0.2.0", "darwin", "arm64")
+
+    def test_stage_and_verify_windows_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            make_fake_repo(root)
+            binary = Path(tmp) / "pylorosctl.exe"
+            binary.write_bytes(b"MZfake-pe")
+
+            out = Path(tmp) / "out"
+            archive, checksums = stage_archive(root, binary, "windows", "amd64", out, "0.2.0")
+            verify_archive(archive, checksums, "0.2.0", "windows", "amd64")
+
+    def test_verify_rejects_checksum_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            make_fake_repo(root)
+            binary = Path(tmp) / "pylorosctl"
+            binary.write_bytes(b"bin")
+            archive, checksums = stage_archive(root, binary, "linux", "amd64", Path(tmp) / "out")
+            checksums.write_text(f"{'0' * 64}  {archive.name}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
+                verify_archive(archive, checksums, "0.2.0", "linux", "amd64")
+
+    def test_verify_rejects_extra_member_such_as_pam_module(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            make_fake_repo(root)
+            archive = Path(tmp) / "pyloros_0.2.0_linux_amd64.tar.gz"
+            with tarfile.open(archive, "w:gz") as tf:
+                for rel in ("pylorosctl", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "pam_pyloros.so"):
+                    src = Path(tmp) / rel
+                    src.write_text("x", encoding="utf-8")
+                    tf.add(src, arcname=f"pyloros_0.2.0_linux_amd64/{rel}")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            checksums = Path(tmp) / "checksums.txt"
+            checksums.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "members mismatch"):
+                verify_archive(archive, checksums, "0.2.0", "linux", "amd64")
+
+    def test_verify_rejects_symlink_and_path_traversal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "pyloros_0.2.0_linux_amd64.tar.gz"
+            with tarfile.open(archive, "w:gz") as tf:
+                info = tarfile.TarInfo("pyloros_0.2.0_linux_amd64/pylorosctl")
+                info.type = tarfile.SYMTYPE
+                info.linkname = "/bin/sh"
+                tf.addfile(info)
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            checksums = Path(tmp) / "checksums.txt"
+            checksums.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Non-regular"):
+                verify_archive(archive, checksums, "0.2.0", "linux", "amd64")
+
+            zpath = Path(tmp) / "pyloros_0.2.0_windows_amd64.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("../evil.exe", b"x")
+            zdigest = hashlib.sha256(zpath.read_bytes()).hexdigest()
+            zsum = Path(tmp) / "zsum.txt"
+            zsum.write_text(f"{zdigest}  {zpath.name}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Unsafe archive member"):
+                verify_archive(zpath, zsum, "0.2.0", "windows", "amd64")
+
+    def test_pe_import_parser_accepts_static_windows_binary_and_rejects_dynamic_runtime(self):
+        static_pe = make_synthetic_pe64(["KERNEL32.dll", "WinSCard.dll", "CRYPT32.dll", "WS2_32.dll"])
+        imports = parse_pe_imports(static_pe)
+        self.assertEqual(imports, ["KERNEL32.dll", "WinSCard.dll", "CRYPT32.dll", "WS2_32.dll"])
+        self.assertEqual(check_pe_import_policy(imports), imports)
+
+        for forbidden in ("VCRUNTIME140.dll", "MSVCP140.dll", "ucrtbase.dll", "libcrypto-3-x64.dll"):
+            with self.subTest(dll=forbidden):
+                bad_pe = make_synthetic_pe64(["KERNEL32.dll", forbidden])
+                with self.assertRaisesRegex(ValueError, "Disallowed dynamic Windows"):
+                    check_pe_import_policy(parse_pe_imports(bad_pe))
+
+    def test_linux_ldd_policy_rejects_dynamic_libcrypto(self):
+        good = (
+            "\tlinux-vdso.so.1 (0x00007fff)\n"
+            "\tlibpcsclite.so.1 => /lib/x86_64-linux-gnu/libpcsclite.so.1 (0x00007f00)\n"
+            "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f01)\n"
+        )
+        self.assertEqual(len(check_linux_ldd_output(good)), 3)
+
+        bad_crypto = good + "\tlibcrypto.so.3 => /lib/x86_64-linux-gnu/libcrypto.so.3 (0x00007f02)\n"
+        with self.assertRaisesRegex(ValueError, "Disallowed dynamic Linux OpenSSL"):
+            check_linux_ldd_output(bad_crypto)
+
+
+if __name__ == "__main__":
+    unittest.main()
