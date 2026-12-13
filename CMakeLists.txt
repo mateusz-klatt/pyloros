@@ -62,14 +62,15 @@ if(WIN32)
     target_link_libraries(pyloros_remote_transport PRIVATE ws2_32)
 endif()
 
-add_executable(pylorosctl src/main.cpp src/cli.cpp src/emv_cli.cpp)
-target_link_libraries(pylorosctl PRIVATE pyloros_diagnostics pyloros_pcsc pyloros_emv OpenSSL::Crypto)
+add_executable(pylorosctl src/main.cpp src/cli.cpp src/emv_cli.cpp src/proxy_cli.cpp)
+target_link_libraries(pylorosctl PRIVATE pyloros_diagnostics pyloros_remote_config
+                                         pyloros_remote_transport OpenSSL::Crypto)
 install(TARGETS pylorosctl RUNTIME DESTINATION bin)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_library(pyloros_bindings STATIC src/account_name.cpp src/bindings.cpp)
     target_include_directories(pyloros_bindings PUBLIC include)
-    target_link_libraries(pylorosctl PRIVATE pyloros_bindings pyloros_token)
+    target_link_libraries(pylorosctl PRIVATE pyloros_bindings)
 endif()
 
 if(PYLOROS_BUILD_PAM)
@@ -139,6 +140,15 @@ if(BUILD_TESTING)
     target_include_directories(emv_cli_test PRIVATE src)
     target_link_libraries(emv_cli_test PRIVATE pyloros_diagnostics pyloros_emv OpenSSL::Crypto)
     add_test(NAME emv_cli_options COMMAND emv_cli_test)
+
+    add_executable(proxy_cli_test tests/proxy_cli_test.cpp src/proxy_cli.cpp)
+    target_include_directories(proxy_cli_test PRIVATE src)
+    target_link_libraries(proxy_cli_test PRIVATE pyloros_diagnostics pyloros_remote_config
+                                                 pyloros_remote_transport OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+    if(WIN32)
+        target_link_libraries(proxy_cli_test PRIVATE ws2_32)
+    endif()
+    add_test(NAME proxy_cli COMMAND proxy_cli_test)
     add_test(NAME cli_help COMMAND ${CMAKE_COMMAND}
         -DEXECUTABLE=$<TARGET_FILE:pylorosctl>
         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_process.cmake)

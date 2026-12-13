@@ -118,13 +118,49 @@ event. Define any stronger user-presence requirement in
   physical tokens.
 - Check that logs record outcomes without challenges, proofs, PANs or card data.
 
-## Run the simulated mTLS prototype
+## Run the C++20 stateless HTTPS mTLS proxy
 
-The C++20 mTLS 1.3 protocol library (`pyloros_remote_reader` in
-`include/pyloros/remote_reader.hpp` and `src/remote_reader.cpp`) and the
-multi-token signer/verifier (`pyloros_token` in `include/pyloros/token.hpp`
-and `src/token.cpp`) run under CTest (`remote_reader_mtls` and `token_crypto`)
-on Linux, Windows and macOS.
+The C++20 stack provides:
+
+- `pyloros_remote_reader` (`include/pyloros/remote_reader.hpp`, `src/remote_reader.cpp`):
+  TLS 1.3 mTLS framing, RFC 9525 DNS SAN verification, `ClientAllowlist`, and multi-key `PendingAttempt`.
+- `pyloros_remote_config` (`include/pyloros/remote_config.hpp`, `src/remote_config.cpp`):
+  strict bounded parsers for `proxy.conf` and `remote.conf`, PEM loading, and allowlist population.
+- `pyloros_pilot_reader` (`include/pyloros/pilot_reader.hpp`, `src/pilot_reader.cpp`):
+  fresh-presentation coordinator bridging `watch_reader_status`, `with_card`, and multi-token auto-detection (`piv-p256`, `emv-mastercard-cda`, `emv-visa-fdda`).
+- `pyloros_remote_transport` (`include/pyloros/remote_transport.hpp`, `src/remote_transport.cpp`):
+  cross-platform (POSIX + Winsock2) TLS 1.3 TCP client and stateless `RemoteReaderServer`.
+- `pylorosctl serve-proxy --config <proxy.conf> [--reader <exact PC/SC name>] [--check-config]`:
+  runs the stateless HTTPS mTLS proxy on the machine hosting the physical NFC reader.
+
+Example `proxy.conf`:
+
+```ini
+listen_host = 0.0.0.0
+listen_port = 8443
+expected_host_header = reader.home.internal:8443
+# Optional: pin one exact PC/SC reader name (omit to require a single contactless reader)
+# reader = ACS ACR1252 1S CL Reader PICC 0
+ca_cert = /etc/pyloros/ca.pem
+server_cert = /etc/pyloros/server.pem
+server_key = /etc/pyloros/server.key
+allow_client = <64-hex-sha256-of-client-leaf-cert> workstation-a
+max_connections = 8
+handshake_timeout_ms = 5000
+request_timeout_ms = 15000
+poll_slice_ms = 250
+```
+
+Validate configuration offline before starting the service, then run the proxy:
+
+```sh
+pylorosctl serve-proxy --config /etc/pyloros/proxy.conf --check-config
+pylorosctl serve-proxy --config /etc/pyloros/proxy.conf
+```
+
+All C++20 unit and loopback integration tests (`remote_reader_mtls`, `remote_config`, `pilot_reader`, `remote_transport_mtls`, `proxy_cli`, `token_crypto`) run under CTest on Linux, Windows and macOS without touching physical readers or host PAM configuration.
+
+## Run the simulated Python mTLS prototype
 
 The standalone Python mTLS TLS 1.3 prototype also runs with Python 3 and the
 `cryptography` package (`python3-cryptography` on Ubuntu) without touching
