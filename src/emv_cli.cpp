@@ -117,6 +117,93 @@ int emv_help(std::ostream& err)
     return 2;
 }
 
+struct CardOptions {
+    std::optional<std::string> reader;
+    std::optional<std::string> ca_key_path;
+    bool print_kind{false};
+};
+
+bool parse_card_options(std::span<const std::string_view> args, bool allow_print_kind,
+                        CardOptions& options)
+{
+    while (!args.empty()) {
+        const auto flag = args.front();
+        if (flag == "--reader") {
+            if (options.reader.has_value() || args.size() < 2 || args[1].empty()) {
+                return false;
+            }
+            options.reader = std::string(args[1]);
+            args = args.subspan(2);
+        } else if (flag == "--ca-key") {
+            if (options.ca_key_path.has_value() || args.size() < 2 || args[1].empty()) {
+                return false;
+            }
+            options.ca_key_path = std::string(args[1]);
+            args = args.subspan(2);
+        } else if (allow_print_kind && flag == "--print-kind") {
+            if (options.print_kind) {
+                return false;
+            }
+            options.print_kind = true;
+            args = args.subspan(1);
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string_view emv_credential_kind(Profile profile)
+{
+    return profile == Profile::visa_fdda ? "emv-visa-fdda" : "emv-mastercard-cda";
+}
+
+void write_extracted_key(const emv::ExtractedKey& extracted, bool print_kind,
+                         std::ostream& out, std::ostream& err)
+{
+    out << emv::write_public_key(extracted.public_key);
+    err << "EMV card key: " << emv::rsa_key_bits(extracted.public_key) << " bits RSA.\n";
+    if (print_kind) {
+        err << "EMV credential kind: " << emv_credential_kind(extracted.profile) << '\n';
+    }
+}
+
+int run_emv_card_command(bool prove, std::span<const std::string_view> args, std::ostream& out,
+                         std::ostream& err, const emv::AuthorityLookup& lookup)
+{
+    Challenge challenge{};
+    if (prove) {
+        if (args.empty()) {
+            return emv_help(err);
+        }
+        challenge = parse_challenge(args.front());
+        args = args.subspan(1);
+    } else {
+        challenge = random_challenge();
+    }
+
+    CardOptions options;
+    if (!parse_card_options(args, !prove, options)) {
+        return emv_help(err);
+    }
+    emv::AuthorityLookup active_lookup = lookup;
+    if (options.ca_key_path.has_value()) {
+        const auto ca_key = emv::read_public_key(read_input(*options.ca_key_path));
+        active_lookup = [ca_key](Profile, std::span<const std::uint8_t>) { return ca_key; };
+    }
+    const auto reader = select_reader(list_readers(), options.reader);
+    with_card(reader, [&](const ApduExchange& exchange) {
+        if (prove) {
+            out << format_proof(emv::request_proof(exchange, challenge, active_lookup)) << '\n';
+            return;
+        }
+        write_extracted_key(emv::extract_key(exchange, challenge, active_lookup),
+                            options.print_kind, out, err);
+    });
+    require(static_cast<bool>(out), "Could not write the EMV result");
+    return 0;
+}
+
 } // namespace
 
 int run_emv_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err,
@@ -145,39 +232,10 @@ int run_emv_cli(std::span<const std::string_view> args, std::ostream& out, std::
         out << "EMV challenge signature verified.\n";
         return 0;
     }
-
-    Challenge challenge{};
-    const auto prove = command == "prove";
-    if (prove) {
-        if (args.empty()) {
-            return emv_help(err);
-        }
-        challenge = parse_challenge(args.front());
-        args = args.subspan(1);
-    } else if (command != "export-key") {
-        return emv_help(err);
-    } else {
-        challenge = random_challenge();
+    if (command == "prove" || command == "export-key") {
+        return run_emv_card_command(command == "prove", args, out, err, lookup);
     }
-
-    std::optional<std::string> requested;
-    if (args.size() == 2 && args[0] == "--reader" && !args[1].empty()) {
-        requested = args[1];
-    } else if (!args.empty()) {
-        return emv_help(err);
-    }
-    const auto reader = select_reader(list_readers(), requested);
-    with_card(reader, [&](const ApduExchange& exchange) {
-        if (prove) {
-            out << format_proof(emv::request_proof(exchange, challenge, lookup)) << '\n';
-        } else {
-            const auto key = emv::extract_public_key(exchange, challenge, lookup);
-            out << emv::write_public_key(key);
-            err << "EMV card key: " << emv::rsa_key_bits(key) << " bits RSA.\n";
-        }
-    });
-    require(static_cast<bool>(out), "Could not write the EMV result");
-    return 0;
+    return emv_help(err);
 }
 
 } // namespace pyloros

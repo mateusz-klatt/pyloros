@@ -1,52 +1,85 @@
 # Remote reader pilot
 
-The pilot connects a second Linux host to a shared reader over HTTPS with
-mutual TLS. The client verifies a signature against a locally enrolled public
-key, then returns the result to a private Linux-PAM service. The loopback
-prototype in [#11](https://github.com/mateusz-klatt/pyloros/issues/11) exercises
-the exchange with a simulated Ed25519 signer, a 32-byte challenge and a
-five-second verification window. The hardware pilot requires the NFC PIV
-check in [#12](https://github.com/mateusz-klatt/pyloros/issues/12), which also
-determines the signature algorithm for the dedicated token.
+The pilot connects a second Linux host (for example, running `sudo` through
+Linux-PAM) to a shared NFC reader over HTTPS with mutual TLS. The reader
+server acts as a stateless, authenticated proxy between the physical NFC
+reader and the remote verifier: it holds no user bindings and makes no
+authentication decisions. The remote client verifies each returned proof
+locally against the public key(s) enrolled for the target Unix account.
 
 ## Host enrollment
 
 - Configure the reader server's DNS name and a private trust anchor on the
   client. The client validates the certificate chain and matches the configured
-  DNS name to a DNS subject alternative name. [RFC 9525](https://www.rfc-editor.org/rfc/rfc9525.html)
+  DNS name strictly to a DNS subject alternative name without wildcards.
+  [RFC 9525](https://www.rfc-editor.org/rfc/rfc9525.html)
 - Generate a key on each host. Have the administrator issue server and client
-  certificates with their respective extended key usages, distribute the trust
-  anchors out of band and keep each private key on the host that generated it. On the
-  server, authorize only enrolled client certificates using a local allowlist
-  of leaf certificate fingerprints. Replace the allowlist entry during
-  certificate rotation and remove it when decommissioning a client. Close the
-  client's active connections when withdrawing access.
+  certificates with their respective extended key usages (`serverAuth` /
+  `clientAuth`), distribute the trust anchors out of band and keep each private
+  key on the host that generated it. On the server, authorize only enrolled
+  client certificates using a local allowlist of leaf certificate SHA-256
+  fingerprints. Replace the allowlist entry during certificate rotation and
+  remove it when decommissioning a client. Close the client's active
+  connections when withdrawing access.
 - Use a full TLS 1.3 handshake with client authentication for the pilot.
-  Disable session resumption and early data. The reader server terminates TLS
-  and derives the client identity from the authenticated peer certificate.
-  [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446.html)
+  Disable session resumption, session tickets and early data. The reader
+  server terminates TLS and derives the client identity from the authenticated
+  peer certificate. [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446.html)
 
-## Proof verification
+## Proof verification and supported tokens
 
-Each PAM attempt creates a cryptographically random 32-byte challenge
-with a deadline measured by the client's monotonic clock. The
-client keeps the expected reader server, target local account, enrolled
-public key and challenge in the pending attempt. The signer constructs a
-versioned, Pyloros-specific authentication message from the challenge and
-signs that message. Carry forward the loopback prototype's framing and
-client-side verification rules, using the enrolled token's signature profile.
+Each PAM attempt creates a cryptographically random 32-byte challenge with a
+deadline measured by the client's monotonic clock. The client keeps the
+expected reader server, target local account, enrolled public key(s) and
+challenge in the pending attempt.
 
-The client uses the public key for the target local account and verifies the
-signature against the original challenge and format version after checking
-the server identity. It atomically consumes the pending attempt when taking
-its response for verification. A timeout, connection failure or rejected
-response ends the attempt. A later attempt generates a fresh challenge.
-Client certificate authorization controls access to the reader. The bound
-hardware key determines whether the local account can authenticate.
+A local account may enroll one or more cryptographic public keys across all
+supported NFC token profiles so the user can tap any enrolled token
+interchangeably (for example, a Mastercard payment implant such as Walletmor,
+a YubiKey PIV token, or a Visa card used as a hardware signer):
 
-The hardware pilot uses the PIV profile. The four-byte EMV challenge and
-local CDA/fDDA proof format serve the offline demo. The remote proof endpoint
-accepts only the pilot's challenge/signature format.
+- **`piv-p256`** (dedicated PIV token, slot `9E`, ECDSA P-256): signs the
+  SHA-256 digest of the 62-byte versioned message
+  `"Pyloros PIV authentication v1\0" || challenge_32` and returns the raw
+  ASN.1 DER ECDSA signature (`<= 72` bytes).
+- **`emv-mastercard-cda`** (Mastercard CDA, including Walletmor implants):
+  derives a 4-byte EMV Unpredictable Number (`9F37`) deterministically from the
+  32-byte client challenge as
+  `SHA-256("Pyloros EMV authentication v1\0" || challenge_32)[0..4]`, runs a
+  zero-amount CDA `GENERATE AC` without requiring CA keys on the proxy, and
+  returns the raw `9F4B` RSA signature (`128..256` bytes).
+- **`emv-visa-fdda`** (Visa qVSDC fDDA v1): derives the same 4-byte EMV
+  Unpredictable Number from the 32-byte challenge without requiring CA keys on
+  the proxy, and returns the raw `9F4B` RSA signature (`128..256` bytes) plus
+  tag `9F69` Card Authentication Related Data (`5..16` bytes).
+
+On `/v1/pyloros/challenge`, the client posts the 32-byte challenge as
+`application/octet-stream`. The proxy auto-detects the tapped token in one
+card session (`SELECT PIV` first, failing closed on PIV slot errors without
+falling back to EMV; otherwise EMV PPSE -> Mastercard CDA or Visa fDDA) and
+responds with:
+
+- `X-Pyloros-Token-Kind`: `piv-p256`, `emv-mastercard-cda`, or `emv-visa-fdda`.
+- `X-Pyloros-Card-Auth-Data`: lowercase hex bytes of tag `9F69` (present only
+  for `emv-visa-fdda`; rejected for other token kinds).
+- Body (`application/octet-stream`): the raw signature bytes (zero PAN or
+  cardholder records).
+
+The client checks the server identity and verifies the returned proof locally
+with OpenSSL against the target account's enrolled public key(s) matching
+`X-Pyloros-Token-Kind` (never falling back to card UID matching). It
+atomically consumes the pending attempt when taking its response for
+verification. A timeout, connection failure or rejected response ends the
+attempt, and a later attempt generates a fresh challenge. Client certificate
+authorization controls access to the reader; the bound hardware key(s) on the
+client determine whether the local account can authenticate.
+
+EMV payment tokens rely on a 32-bit Unpredictable Number and legacy EMV RSA
+with SHA-1 recovery (`src/emv_legacy_digest.cpp`), and increment their on-card
+transaction counter (`9F36`). Treat EMV tokens as a possession factor paired
+with single-use short-lived challenges and the account password (`pam_unix.so`),
+and prefer `piv-p256` (256-bit challenge, SHA-256, ECDSA P-256 on unaffected
+firmware `>= 5.7.0`) where dedicated hardware tokens are deployed.
 
 ## Reader behavior
 
@@ -71,24 +104,31 @@ event. Define any stronger user-presence requirement in
 ## Acceptance checks
 
 - Use two Linux hosts, a private CA, and a private PAM service with synthetic
-  account bindings. Keep the enrolled verification key on the client and
-  verify the caller's access to it under
+  account bindings. Keep the enrolled verification key(s) on the client and
+  verify the caller's access to them under
   [#18](https://github.com/mateusz-klatt/pyloros/issues/18).
-- Check successful authentication and rejection of an untrusted or
-  unenrolled client, a mismatched server name, an expired certificate,
-  a tampered proof, a wrong key, and a late or duplicate response.
+- Check successful authentication across enrolled `piv-p256`,
+  `emv-mastercard-cda`, and `emv-visa-fdda` tokens, and rejection of an
+  untrusted or unenrolled client, a mismatched or wildcard server name, an
+  expired certificate, a tampered proof, a wrong key or mismatched token kind,
+  and a late or duplicate response.
 - Exercise an already-present card, two overlapping requests, reader
   disappearance, and timeout while the reader worker still holds the device.
-  Use simulated reader states before repeating the successful flow with the
-  dedicated NFC PIV token.
-- Check that logs record outcomes without challenges, proofs or card data.
+  Use simulated reader states before repeating the successful flow with
+  physical tokens.
+- Check that logs record outcomes without challenges, proofs, PANs or card data.
 
 ## Run the simulated mTLS prototype
 
-Run the standalone mTLS TLS 1.3 prototype with Python 3 and the `cryptography`
-package (`python3-cryptography` on Ubuntu). It uses a private ephemeral CA,
-simulated PIV P-256 signing, and simulated reader states without touching
-physical readers or host PAM configuration.
+The C++20 mTLS 1.3 protocol library (`pyloros_remote_reader` in
+`include/pyloros/remote_reader.hpp` and `src/remote_reader.cpp`) and the
+multi-token signer/verifier (`pyloros_token` in `include/pyloros/token.hpp`
+and `src/token.cpp`) run under CTest (`remote_reader_mtls` and `token_crypto`)
+on Linux, Windows and macOS.
+
+The standalone Python mTLS TLS 1.3 prototype also runs with Python 3 and the
+`cryptography` package (`python3-cryptography` on Ubuntu) without touching
+physical readers or host PAM configuration:
 
 ```sh
 python3 -B examples/remote-reader/remote_reader.py

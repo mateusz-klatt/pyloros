@@ -100,6 +100,11 @@ if(BUILD_TESTING)
     target_include_directories(cli_test PRIVATE src)
     target_link_libraries(cli_test PRIVATE pyloros_diagnostics pyloros_emv OpenSSL::Crypto)
     add_test(NAME cli_with_simulated_reader COMMAND cli_test)
+
+    add_executable(emv_cli_test tests/emv_cli_test.cpp src/emv_cli.cpp)
+    target_include_directories(emv_cli_test PRIVATE src)
+    target_link_libraries(emv_cli_test PRIVATE pyloros_diagnostics pyloros_emv OpenSSL::Crypto)
+    add_test(NAME emv_cli_options COMMAND emv_cli_test)
     add_test(NAME cli_help COMMAND ${CMAKE_COMMAND}
         -DEXECUTABLE=$<TARGET_FILE:pylorosctl>
         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_process.cmake)
