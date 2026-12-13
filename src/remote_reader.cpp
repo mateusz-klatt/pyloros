@@ -2,6 +2,7 @@
 
 #include <openssl/bio.h>
 #include <openssl/evp.h>
+#include <openssl/opensslv.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -547,8 +548,13 @@ ExchangeResult exchange_over_mtls_pair(const TlsCredentials& client_credentials,
     X509_VERIFY_PARAM* verify_param = SSL_get0_param(client_ssl.get());
     require(verify_param != nullptr, "Could not access OpenSSL verification parameters");
     X509_VERIFY_PARAM_set_hostflags(verify_param, X509_CHECK_FLAG_NO_WILDCARDS);
+#if OPENSSL_VERSION_NUMBER >= 0x40000000L
     require(X509_VERIFY_PARAM_set1_host(verify_param, sni.c_str(), sni.size()) == 1,
             "Could not configure DNS SAN hostname check");
+#else
+    require(SSL_set1_host(client_ssl.get(), sni.c_str()) == 1,
+            "Could not configure DNS SAN hostname check");
+#endif
 
     BIO* client_bio = nullptr;
     BIO* server_bio = nullptr;
