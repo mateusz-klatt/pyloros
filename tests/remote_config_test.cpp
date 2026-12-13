@@ -1,0 +1,420 @@
+#include "pyloros/remote_config.hpp"
+
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace {
+
+using namespace std::chrono_literals;
+namespace rc = pyloros::remote_config;
+namespace rr = pyloros::remote_reader;
+
+template<typename T, auto Free>
+using OpenSslPtr = std::unique_ptr<T, decltype(Free)>;
+
+void check(bool condition, const char* message)
+{
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+template<typename Operation>
+void expect_rejection(Operation operation, std::string_view expected_fragment, const char* message)
+{
+    try {
+        static_cast<void>(operation());
+    } catch (const std::runtime_error& error) {
+        check(std::string_view(error.what()).find(expected_fragment) != std::string_view::npos,
+              message);
+        return;
+    }
+    throw std::runtime_error(message);
+}
+
+struct TempDir {
+    std::filesystem::path path = std::filesystem::temp_directory_path()
+        / ("pyloros-remote-config-test-" + std::to_string(std::random_device{}()));
+
+    TempDir()
+    {
+        check(std::filesystem::create_directory(path), "Failed to create temporary test directory");
+    }
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+    ~TempDir()
+    {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+
+    std::filesystem::path write(std::string_view name, std::string_view contents) const
+    {
+        const auto file = path / name;
+        std::ofstream out(file, std::ios::binary);
+        out.exceptions(std::ios::failbit | std::ios::badbit);
+        out << contents;
+        out.close();
+        return file;
+    }
+};
+
+std::pair<std::string, std::string> make_self_signed_cert_and_key()
+{
+    OpenSslPtr<EVP_PKEY, EVP_PKEY_free> key(EVP_EC_gen("prime256v1"), EVP_PKEY_free);
+    check(key != nullptr, "Failed to generate test P-256 key");
+    OpenSslPtr<X509, X509_free> cert(X509_new(), X509_free);
+    check(cert != nullptr, "Failed to allocate test X509");
+    check(X509_set_version(cert.get(), 2) == 1, "Failed to set X509 version");
+    check(ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1) == 1, "Failed to set X509 serial");
+    check(X509_gmtime_adj(X509_getm_notBefore(cert.get()), -3600) != nullptr, "Failed to set notBefore");
+    check(X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600) != nullptr, "Failed to set notAfter");
+    check(X509_set_pubkey(cert.get(), key.get()) == 1, "Failed to set public key");
+    check(X509_sign(cert.get(), key.get(), EVP_sha256()) > 0, "Failed to sign test certificate");
+
+    OpenSslPtr<BIO, BIO_free> cert_bio(BIO_new(BIO_s_mem()), BIO_free);
+    check(cert_bio != nullptr && PEM_write_bio_X509(cert_bio.get(), cert.get()) == 1,
+          "Failed to write test certificate PEM");
+    const char* cert_data = nullptr;
+    const auto cert_len = BIO_get_mem_data(cert_bio.get(), &cert_data);
+    check(cert_len > 0, "Empty test certificate PEM");
+
+    OpenSslPtr<BIO, BIO_free> key_bio(BIO_new(BIO_s_mem()), BIO_free);
+    check(key_bio != nullptr
+              && PEM_write_bio_PrivateKey(key_bio.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr) == 1,
+          "Failed to write test private key PEM");
+    const char* key_data = nullptr;
+    const auto key_len = BIO_get_mem_data(key_bio.get(), &key_data);
+    check(key_len > 0, "Empty test private key PEM");
+
+    return {{cert_data, static_cast<std::size_t>(cert_len)},
+            {key_data, static_cast<std::size_t>(key_len)}};
+}
+
+void test_client_config(const TempDir& dir)
+{
+    // Minimal valid client config (CRLF, comments, tabs, default host_header and timeout).
+    const std::string minimal =
+        "# Remote PAM client configuration\r\n"
+        "\r\n"
+        "  connect_host\t=\t192.168.1.50  \r\n"
+        "port = 8443\r\n"
+        "server_dns_name = reader.home.internal\r\n"
+        "ca_cert = /etc/security/pyloros/ca.pem\r\n"
+        "client_cert = /etc/security/pyloros/client.pem\r\n"
+        "client_key = /etc/security/pyloros/client.key";
+    const auto parsed = rc::parse_client_config(minimal);
+    check(parsed.connect_host == "192.168.1.50", "Wrong connect_host");
+    check(parsed.port == 8443, "Wrong port");
+    check(parsed.server_dns_name == "reader.home.internal", "Wrong server_dns_name");
+    check(parsed.host_header == "reader.home.internal:8443", "Wrong default host_header");
+    check(parsed.ca_cert_path == "/etc/security/pyloros/ca.pem", "Wrong ca_cert_path");
+    check(parsed.client_cert_path == "/etc/security/pyloros/client.pem", "Wrong client_cert_path");
+    check(parsed.client_key_path == "/etc/security/pyloros/client.key", "Wrong client_key_path");
+    check(parsed.timeout == rc::default_client_timeout, "Wrong default client timeout");
+
+    // Explicit host_header + custom timeout loaded from file.
+    const auto full_path = dir.write(
+        "remote.conf",
+        "connect_host = reader.home.internal\n"
+        "port = 443\n"
+        "server_dns_name = reader.home.internal\n"
+        "host_header = reader.home.internal\n"
+        "ca_cert = /path/with space/ca.pem\n"
+        "client_cert = /path/client.pem\n"
+        "client_key = /path/client.key\n"
+        "timeout_ms = 7500\n");
+    const auto loaded = rc::load_client_config(full_path);
+    check(loaded.host_header == "reader.home.internal", "Explicit host_header ignored");
+    check(loaded.ca_cert_path == "/path/with space/ca.pem", "Path with space truncated");
+    check(loaded.timeout == 7500ms, "Custom timeout_ms ignored");
+
+    // File loading errors (missing and oversized).
+    expect_rejection([&] { return rc::load_client_config(dir.path / "missing.conf"); },
+                     "Could not open remote client", "Missing client config loaded");
+    const auto huge = dir.write("huge_client.conf", std::string(rc::max_config_size + 1, '#'));
+    expect_rejection([&] { return rc::load_client_config(huge); },
+                     "exceeds maximum size", "Oversized client config file loaded");
+    const auto invalid_client_file = dir.write("bad_client.conf", "unknown_key = 1\n");
+    expect_rejection([&] { return rc::load_client_config(invalid_client_file); },
+                     "Unknown client configuration key", "Invalid client config file loaded");
+    expect_rejection([] { return rc::parse_client_config(std::string(rc::max_config_size + 1, 'a')); },
+                     "exceeds maximum size", "Oversized client config text parsed");
+
+    // General line-grammar rejections.
+    expect_rejection([] { return rc::parse_client_config("connect_host = bad\x01host\n"); },
+                     "control characters", "Low control char accepted");
+    expect_rejection([] { return rc::parse_client_config("connect_host = bad\x7fhost\n"); },
+                     "control characters", "DEL control char accepted");
+    expect_rejection([] { return rc::parse_client_config("no_equals_here\n"); },
+                     "missing '='", "Line without '=' accepted");
+    expect_rejection([] { return rc::parse_client_config(" = value\n"); },
+                     "Invalid configuration key", "Empty key accepted");
+    expect_rejection([] { return rc::parse_client_config("bad key = value\n"); },
+                     "Invalid configuration key", "Key with space accepted");
+    expect_rejection([] { return rc::parse_client_config("connect_host =   \n"); },
+                     "must not be empty", "Empty value accepted");
+
+    // Client key & field validation rejections.
+    expect_rejection([&] { return rc::parse_client_config(minimal + "\nport = 8443\n"); },
+                     "Duplicate configuration key", "Duplicate client key accepted");
+    expect_rejection([] { return rc::parse_client_config("unknown_key = 1\n"); },
+                     "Unknown client configuration key", "Unknown client key accepted");
+    expect_rejection([] { return rc::parse_client_config("connect_host = a b\n"); },
+                     "Invalid connect_host", "Space in connect_host accepted");
+    expect_rejection([] { return rc::parse_client_config("server_dns_name = a\tb\n"); },
+                     "Invalid server_dns_name", "Tab in server_dns_name accepted");
+    expect_rejection([] { return rc::parse_client_config("host_header = a b\n"); },
+                     "Invalid host_header", "Space in host_header accepted");
+    expect_rejection([] { return rc::parse_client_config("port = abc\n"); },
+                     "Invalid TCP port", "Non-numeric port accepted");
+    expect_rejection([] { return rc::parse_client_config("port = 80x\n"); },
+                     "Invalid TCP port", "Trailing junk in port accepted");
+    expect_rejection([] { return rc::parse_client_config("port = 0\n"); },
+                     "out of range", "Port 0 accepted");
+    expect_rejection([] { return rc::parse_client_config("port = 65536\n"); },
+                     "out of range", "Port 65536 accepted");
+    expect_rejection([] { return rc::parse_client_config("timeout_ms = 99\n"); },
+                     "Invalid client timeout_ms", "Too-small timeout accepted");
+    expect_rejection([] { return rc::parse_client_config("timeout_ms = 60001\n"); },
+                     "Invalid client timeout_ms", "Too-large timeout accepted");
+
+    // Required-field omissions.
+    expect_rejection([] { return rc::parse_client_config("port = 8443\n"); },
+                     "Missing required connect_host", "Missing connect_host accepted");
+    expect_rejection([] { return rc::parse_client_config("connect_host = h\n"); },
+                     "Missing required port", "Missing port accepted");
+    expect_rejection([] { return rc::parse_client_config("connect_host = h\nport = 8443\n"); },
+                     "Missing required server_dns_name", "Missing server_dns_name accepted");
+    expect_rejection(
+        [] { return rc::parse_client_config("connect_host = h\nport = 8443\nserver_dns_name = d\n"); },
+        "Missing required ca_cert", "Missing ca_cert accepted");
+    expect_rejection(
+        [] {
+            return rc::parse_client_config(
+                "connect_host = h\nport = 8443\nserver_dns_name = d\nca_cert = c\n");
+        },
+        "Missing required client_cert", "Missing client_cert accepted");
+    expect_rejection(
+        [] {
+            return rc::parse_client_config(
+                "connect_host = h\nport = 8443\nserver_dns_name = d\nca_cert = c\nclient_cert = cc\n");
+        },
+        "Missing required client_key", "Missing client_key accepted");
+}
+
+void test_proxy_config_and_allowlist(const TempDir& dir)
+{
+    const std::string fp1(64, 'a');
+    const std::string fp2(64, 'b');
+    const std::string fp1_upper(64, 'A');
+
+    // Minimal valid proxy config (defaults for listen_host, reader, max_connections, timeouts, poll_slice).
+    const std::string minimal =
+        "listen_port = 8443\n"
+        "expected_host_header = reader.home.internal:8443\n"
+        "ca_cert = /etc/pyloros/ca.pem\n"
+        "server_cert = /etc/pyloros/server.pem\n"
+        "server_key = /etc/pyloros/server.key\n"
+        "allow_client = " + fp1 + " workstation-a\n";
+    const auto parsed = rc::parse_proxy_config(minimal);
+    check(parsed.listen_host == "127.0.0.1", "Wrong default listen_host");
+    check(parsed.listen_port == 8443, "Wrong listen_port");
+    check(!parsed.reader.has_value(), "Default reader should be nullopt");
+    check(parsed.max_connections == rc::default_max_connections, "Wrong default max_connections");
+    check(parsed.handshake_timeout == rc::default_handshake_timeout, "Wrong default handshake_timeout");
+    check(parsed.request_timeout == rc::default_request_timeout, "Wrong default request_timeout");
+    check(parsed.poll_slice == rc::default_poll_slice, "Wrong default poll_slice");
+    check(parsed.allowed_clients.size() == 1 && parsed.allowed_clients[0].host_name == "workstation-a",
+          "Wrong allowed_clients entry");
+
+    // Full proxy config loaded from disk with multiple allow_client entries and optional fields.
+    const auto full_path = dir.write(
+        "proxy.conf",
+        "listen_host = 0.0.0.0\n"
+        "listen_port = 9443\n"
+        "expected_host_header = reader.home.internal:9443\n"
+        "reader = ACS ACR1252 1S CL Reader PICC 0\n"
+        "ca_cert = /etc/pyloros/ca.pem\n"
+        "server_cert = /etc/pyloros/server.pem\n"
+        "server_key = /etc/pyloros/server.key\n"
+        "max_connections = 16\n"
+        "handshake_timeout_ms = 3000\n"
+        "request_timeout_ms = 10000\n"
+        "poll_slice_ms = 100\n"
+        "allow_client = " + fp1 + "\tworkstation-a\n"
+        "allow_client = " + fp2 + "  workstation-b\n");
+    const auto loaded = rc::load_proxy_config(full_path);
+    check(loaded.listen_host == "0.0.0.0" && loaded.listen_port == 9443, "Wrong listen address/port");
+    check(loaded.reader == std::optional<std::string>{"ACS ACR1252 1S CL Reader PICC 0"},
+          "Wrong exact reader name");
+    check(loaded.max_connections == 16 && loaded.handshake_timeout == 3000ms
+              && loaded.request_timeout == 10000ms && loaded.poll_slice == 100ms,
+          "Wrong proxy limits/timeouts");
+    check(loaded.allowed_clients.size() == 2, "Expected 2 allowed clients");
+
+    rr::ClientAllowlist allowlist;
+    rc::populate_client_allowlist(loaded, allowlist);
+    check(allowlist.lookup(rr::parse_fingerprint_hex(fp1)) == std::optional<std::string>{"workstation-a"},
+          "Allowlist missing workstation-a");
+    check(allowlist.lookup(rr::parse_fingerprint_hex(fp2)) == std::optional<std::string>{"workstation-b"},
+          "Allowlist missing workstation-b");
+
+    // populate_client_allowlist rejections (empty list and invalid empty host_name).
+    rc::ProxyConfig empty_clients;
+    expect_rejection(
+        [&] {
+            rr::ClientAllowlist target;
+            rc::populate_client_allowlist(empty_clients, target);
+            return 0;
+        },
+        "At least one allow_client", "Empty allow_client list populated");
+    rc::ProxyConfig bad_host_client;
+    bad_host_client.allowed_clients.push_back({rr::parse_fingerprint_hex(fp1), ""});
+    expect_rejection(
+        [&] {
+            rr::ClientAllowlist target;
+            rc::populate_client_allowlist(bad_host_client, target);
+            return 0;
+        },
+        "must not be empty", "Empty allow_client host enrolled");
+
+    // Proxy file loading & syntax rejections.
+    expect_rejection([&] { return rc::load_proxy_config(dir.path / "missing_proxy.conf"); },
+                     "Could not open remote proxy", "Missing proxy config loaded");
+    const auto huge = dir.write("huge_proxy.conf", std::string(rc::max_config_size + 1, '#'));
+    expect_rejection([&] { return rc::load_proxy_config(huge); },
+                     "exceeds maximum size", "Oversized proxy config loaded");
+    const auto invalid_proxy_file = dir.write("bad_proxy.conf", "unknown_proxy_key = 1\n");
+    expect_rejection([&] { return rc::load_proxy_config(invalid_proxy_file); },
+                     "Unknown proxy configuration key", "Invalid proxy config file loaded");
+
+    expect_rejection([&] { return rc::parse_proxy_config(minimal + "listen_port = 8443\n"); },
+                     "Duplicate configuration key", "Duplicate proxy key accepted");
+    expect_rejection([] { return rc::parse_proxy_config("unknown_proxy_key = 1\n"); },
+                     "Unknown proxy configuration key", "Unknown proxy key accepted");
+    expect_rejection([] { return rc::parse_proxy_config("listen_host = bad host\n"); },
+                     "Invalid listen_host", "Space in listen_host accepted");
+    expect_rejection([] { return rc::parse_proxy_config("expected_host_header = bad host\n"); },
+                     "Invalid expected_host_header", "Space in expected_host_header accepted");
+    expect_rejection([] { return rc::parse_proxy_config("max_connections = 0\n"); },
+                     "max_connections out of range", "max_connections=0 accepted");
+    expect_rejection([] { return rc::parse_proxy_config("max_connections = 65\n"); },
+                     "max_connections out of range", "max_connections=65 accepted");
+    expect_rejection([] { return rc::parse_proxy_config("handshake_timeout_ms = 50\n"); },
+                     "Invalid handshake_timeout_ms", "Low handshake_timeout_ms accepted");
+    expect_rejection([] { return rc::parse_proxy_config("request_timeout_ms = 99999\n"); },
+                     "Invalid request_timeout_ms", "High request_timeout_ms accepted");
+    expect_rejection([] { return rc::parse_proxy_config("poll_slice_ms = 5\n"); },
+                     "Invalid poll_slice_ms", "Low poll_slice_ms accepted");
+    expect_rejection([] { return rc::parse_proxy_config("poll_slice_ms = 5001\n"); },
+                     "Invalid poll_slice_ms", "High poll_slice_ms accepted");
+
+    // allow_client rejections: missing host, space in host, duplicate (case-insensitive), too many.
+    expect_rejection([&] { return rc::parse_proxy_config("allow_client = " + fp1 + "\n"); },
+                     "allow_client requires", "allow_client without host accepted");
+    expect_rejection([&] { return rc::parse_proxy_config("allow_client = " + fp1 + " bad host\n"); },
+                     "Invalid allow_client host", "allow_client with spaces in host accepted");
+    expect_rejection([&] { return rc::parse_proxy_config(minimal + "allow_client = " + fp1_upper + " dup\n"); },
+                     "Duplicate allow_client fingerprint", "Duplicate fingerprint accepted");
+
+    std::string too_many;
+    for (std::size_t i = 0; i <= rc::max_allowed_clients; ++i) {
+        rr::Fingerprint fp{};
+        fp[0] = static_cast<std::uint8_t>(i);
+        too_many += "allow_client = " + rr::fingerprint_hex(fp) + " host-" + std::to_string(i) + "\n";
+    }
+    expect_rejection([&] { return rc::parse_proxy_config(too_many); },
+                     "Too many allow_client", "Over-limit allow_client entries accepted");
+
+    // Required proxy field omissions.
+    expect_rejection([] { return rc::parse_proxy_config("listen_host = 127.0.0.1\n"); },
+                     "Missing required listen_port", "Missing listen_port accepted");
+    expect_rejection([] { return rc::parse_proxy_config("listen_port = 8443\n"); },
+                     "Missing required expected_host_header", "Missing expected_host_header accepted");
+    expect_rejection(
+        [] { return rc::parse_proxy_config("listen_port = 8443\nexpected_host_header = h:8443\n"); },
+        "Missing required ca_cert", "Missing ca_cert accepted");
+    expect_rejection(
+        [] {
+            return rc::parse_proxy_config(
+                "listen_port = 8443\nexpected_host_header = h:8443\nca_cert = c\n");
+        },
+        "Missing required server_cert", "Missing server_cert accepted");
+    expect_rejection(
+        [] {
+            return rc::parse_proxy_config(
+                "listen_port = 8443\nexpected_host_header = h:8443\nca_cert = c\nserver_cert = s\n");
+        },
+        "Missing required server_key", "Missing server_key accepted");
+    expect_rejection(
+        [] {
+            return rc::parse_proxy_config(
+                "listen_port = 8443\nexpected_host_header = h:8443\nca_cert = c\n"
+                "server_cert = s\nserver_key = k\n");
+        },
+        "At least one allow_client", "Missing allow_client accepted");
+}
+
+void test_load_tls_credentials(const TempDir& dir)
+{
+    const auto [cert_pem, key_pem] = make_self_signed_cert_and_key();
+    const auto ca_path = dir.write("ca.pem", cert_pem);
+    const auto leaf_path = dir.write("leaf.pem", cert_pem);
+    const auto key_path = dir.write("leaf.key", key_pem);
+    const auto empty_path = dir.write("empty.pem", "");
+    const auto bad_pem = dir.write("bad.pem", "not a pem\n");
+    const auto huge_pem = dir.write("huge.pem", std::string(rr::max_pem_size + 1, 'A'));
+    const auto missing = dir.path / "nope.pem";
+
+    const auto creds = rc::load_tls_credentials(ca_path, leaf_path, key_path);
+    check(creds.ca_pem == cert_pem && creds.cert_pem == cert_pem && creds.key_pem == key_pem,
+          "Loaded TLS credentials mismatch");
+
+    expect_rejection([&] { return rc::load_tls_credentials(missing, leaf_path, key_path); },
+                     "Could not open CA", "Missing CA PEM loaded");
+    expect_rejection([&] { return rc::load_tls_credentials(huge_pem, leaf_path, key_path); },
+                     "CA certificate PEM file exceeds", "Oversized CA PEM loaded");
+    expect_rejection([&] { return rc::load_tls_credentials(ca_path, missing, key_path); },
+                     "Could not open host certificate", "Missing host cert PEM loaded");
+    expect_rejection([&] { return rc::load_tls_credentials(ca_path, huge_pem, key_path); },
+                     "Host certificate PEM file exceeds", "Oversized host cert PEM loaded");
+    expect_rejection([&] { return rc::load_tls_credentials(ca_path, leaf_path, missing); },
+                     "Could not open host private key", "Missing host key PEM loaded");
+    expect_rejection([&] { return rc::load_tls_credentials(ca_path, leaf_path, huge_pem); },
+                     "Host private key PEM file exceeds", "Oversized host key PEM loaded");
+    expect_rejection([&] { return rc::load_tls_credentials(bad_pem, leaf_path, key_path); },
+                     "parse X.509", "Malformed CA PEM accepted");
+    expect_rejection([&] { return rc::load_tls_credentials(ca_path, bad_pem, key_path); },
+                     "parse X.509", "Malformed host cert PEM accepted");
+    expect_rejection([&] { return rc::load_tls_credentials(ca_path, leaf_path, empty_path); },
+                     "private key PEM file is empty", "Empty host key PEM accepted");
+}
+
+} // namespace
+
+int main()
+{
+    try {
+        const TempDir dir;
+        test_client_config(dir);
+        test_proxy_config_and_allowlist(dir);
+        test_load_tls_credentials(dir);
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

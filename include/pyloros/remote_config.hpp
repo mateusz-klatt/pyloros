@@ -1,0 +1,78 @@
+#pragma once
+
+#include "pyloros/remote_reader.hpp"
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace pyloros::remote_config {
+
+inline constexpr std::size_t max_config_size = 16384;
+inline constexpr std::size_t max_allowed_clients = 64;
+inline constexpr std::size_t default_max_connections = 8;
+inline constexpr std::size_t max_connections_limit = 64;
+inline constexpr std::chrono::milliseconds min_timeout{100};
+inline constexpr std::chrono::milliseconds max_timeout{60000};
+inline constexpr std::chrono::milliseconds default_client_timeout{5000};
+inline constexpr std::chrono::milliseconds default_handshake_timeout{5000};
+inline constexpr std::chrono::milliseconds default_request_timeout{15000};
+inline constexpr std::chrono::milliseconds min_poll_slice{10};
+inline constexpr std::chrono::milliseconds max_poll_slice{5000};
+inline constexpr std::chrono::milliseconds default_poll_slice{250};
+
+struct ClientConfig {
+    std::string connect_host;
+    std::uint16_t port{0};
+    std::string server_dns_name;
+    std::string host_header;
+    std::string ca_cert_path;
+    std::string client_cert_path;
+    std::string client_key_path;
+    std::chrono::milliseconds timeout{default_client_timeout};
+};
+
+struct AllowedClient {
+    remote_reader::Fingerprint fingerprint{};
+    std::string host_name;
+};
+
+struct ProxyConfig {
+    std::string listen_host{"127.0.0.1"};
+    std::uint16_t listen_port{0};
+    std::string expected_host_header;
+    std::optional<std::string> reader;
+    std::string ca_cert_path;
+    std::string server_cert_path;
+    std::string server_key_path;
+    std::vector<AllowedClient> allowed_clients;
+    std::size_t max_connections{default_max_connections};
+    std::chrono::milliseconds handshake_timeout{default_handshake_timeout};
+    std::chrono::milliseconds request_timeout{default_request_timeout};
+    std::chrono::milliseconds poll_slice{default_poll_slice};
+};
+
+// Parse and strictly validate a remote client configuration (for remote PAM/CLI clients).
+[[nodiscard]] ClientConfig parse_client_config(std::string_view text);
+[[nodiscard]] ClientConfig load_client_config(const std::filesystem::path& path);
+
+// Parse and strictly validate a stateless HTTPS mTLS proxy server configuration.
+[[nodiscard]] ProxyConfig parse_proxy_config(std::string_view text);
+[[nodiscard]] ProxyConfig load_proxy_config(const std::filesystem::path& path);
+
+// Read bounded PEM files for CA anchor, leaf certificate and private key, rejecting
+// missing, empty, oversized (> max_pem_size) or malformed X.509 certificate PEMs.
+[[nodiscard]] remote_reader::TlsCredentials load_tls_credentials(
+    const std::filesystem::path& ca_cert_path,
+    const std::filesystem::path& cert_path,
+    const std::filesystem::path& key_path);
+
+// Populate a thread-safe ClientAllowlist from a validated ProxyConfig.
+void populate_client_allowlist(const ProxyConfig& config, remote_reader::ClientAllowlist& allowlist);
+
+} // namespace pyloros::remote_config

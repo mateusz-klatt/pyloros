@@ -32,6 +32,10 @@ add_library(pyloros_remote_reader STATIC src/remote_reader.cpp)
 target_include_directories(pyloros_remote_reader PUBLIC include)
 target_link_libraries(pyloros_remote_reader PUBLIC pyloros_token PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 
+add_library(pyloros_remote_config STATIC src/remote_config.cpp)
+target_include_directories(pyloros_remote_config PUBLIC include)
+target_link_libraries(pyloros_remote_config PUBLIC pyloros_remote_reader)
+
 add_library(pyloros_pcsc STATIC src/pcsc.cpp)
 target_include_directories(pyloros_pcsc PUBLIC include)
 if(WIN32)
@@ -99,6 +103,10 @@ if(BUILD_TESTING)
     add_executable(remote_reader_test tests/remote_reader_test.cpp)
     target_link_libraries(remote_reader_test PRIVATE pyloros_remote_reader OpenSSL::SSL OpenSSL::Crypto)
     add_test(NAME remote_reader_mtls COMMAND remote_reader_test)
+
+    add_executable(remote_config_test tests/remote_config_test.cpp)
+    target_link_libraries(remote_config_test PRIVATE pyloros_remote_config OpenSSL::Crypto)
+    add_test(NAME remote_config COMMAND remote_config_test)
 
     find_package(Threads REQUIRED)
     add_executable(pilot_reader_test tests/pilot_reader_test.cpp)

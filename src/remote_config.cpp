@@ -1,0 +1,341 @@
+#include "pyloros/remote_config.hpp"
+
+#include <charconv>
+#include <fstream>
+#include <functional>
+#include <stdexcept>
+#include <unordered_set>
+#include <utility>
+
+namespace pyloros::remote_config {
+namespace {
+
+void require(bool condition, const char* message)
+{
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+std::string_view trim_spaces(std::string_view text) noexcept
+{
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+bool is_clean_printable(std::string_view text) noexcept
+{
+    for (unsigned char ch : text) {
+        if (ch != '\t' && (ch < 0x20 || ch >= 0x7f)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_clean_token(std::string_view text) noexcept
+{
+    return !text.empty() && text.find_first_of(" \t") == std::string_view::npos;
+}
+
+std::uint64_t parse_decimal(std::string_view text, const char* error_message)
+{
+    std::uint64_t value = 0;
+    const auto* begin = text.data();
+    const auto* end = begin + text.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, value);
+    require(ec == std::errc{}, error_message);
+    require(ptr == end, error_message);
+    return value;
+}
+
+std::uint16_t parse_port(std::string_view text)
+{
+    const auto value = parse_decimal(text, "Invalid TCP port number");
+    require(value >= 1 && value <= 65535, "TCP port number out of range");
+    return static_cast<std::uint16_t>(value);
+}
+
+std::chrono::milliseconds parse_bounded_ms(std::string_view text,
+                                           std::chrono::milliseconds min_value,
+                                           std::chrono::milliseconds max_value,
+                                           const char* error_message)
+{
+    const auto value = parse_decimal(text, error_message);
+    require(value >= static_cast<std::uint64_t>(min_value.count()), error_message);
+    require(value <= static_cast<std::uint64_t>(max_value.count()), error_message);
+    return std::chrono::milliseconds(static_cast<std::int64_t>(value));
+}
+
+std::string read_bounded_file(const std::filesystem::path& path,
+                              std::size_t max_bytes,
+                              const char* open_error,
+                              const char* size_error)
+{
+    std::ifstream input(path, std::ios::binary);
+    require(input.is_open(), open_error);
+    std::string buffer(max_bytes + 1, '\0');
+    input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    require(input.eof(), size_error);
+    buffer.resize(static_cast<std::size_t>(input.gcount()));
+    return buffer;
+}
+
+void for_each_config_entry(std::string_view text,
+                           const std::function<void(std::string_view, std::string_view)>& on_entry)
+{
+    require(text.size() <= max_config_size, "Configuration text exceeds maximum size");
+    std::size_t pos = 0;
+    while (pos <= text.size()) {
+        const auto nl = text.find('\n', pos);
+        auto line = (nl == std::string_view::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        line = trim_spaces(line);
+        if (!line.empty() && line.front() != '#') {
+            require(is_clean_printable(line), "Configuration contains invalid control characters");
+            const auto eq = line.find('=');
+            require(eq != std::string_view::npos, "Configuration line missing '=' separator");
+            const auto key = trim_spaces(line.substr(0, eq));
+            const auto value = trim_spaces(line.substr(eq + 1));
+            require(is_clean_token(key), "Invalid configuration key");
+            require(!value.empty(), "Configuration value must not be empty");
+            on_entry(key, value);
+        }
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+}
+
+void mark_unique_key(std::unordered_set<std::string>& seen, std::string_view key)
+{
+    require(seen.emplace(key).second, "Duplicate configuration key");
+}
+
+void apply_client_entry(std::string_view key,
+                        std::string_view value,
+                        std::unordered_set<std::string>& seen,
+                        ClientConfig& config)
+{
+    mark_unique_key(seen, key);
+    if (key == "connect_host") {
+        require(is_clean_token(value), "Invalid connect_host value");
+        config.connect_host = std::string(value);
+        return;
+    }
+    if (key == "port") {
+        config.port = parse_port(value);
+        return;
+    }
+    if (key == "server_dns_name") {
+        require(is_clean_token(value), "Invalid server_dns_name value");
+        config.server_dns_name = std::string(value);
+        return;
+    }
+    if (key == "host_header") {
+        require(is_clean_token(value), "Invalid host_header value");
+        config.host_header = std::string(value);
+        return;
+    }
+    if (key == "ca_cert") {
+        config.ca_cert_path = std::string(value);
+        return;
+    }
+    if (key == "client_cert") {
+        config.client_cert_path = std::string(value);
+        return;
+    }
+    if (key == "client_key") {
+        config.client_key_path = std::string(value);
+        return;
+    }
+    if (key == "timeout_ms") {
+        config.timeout = parse_bounded_ms(value, min_timeout, max_timeout, "Invalid client timeout_ms");
+        return;
+    }
+    throw std::runtime_error("Unknown client configuration key");
+}
+
+void parse_allow_client_entry(std::string_view value,
+                              std::unordered_set<std::string>& seen_fingerprints,
+                              ProxyConfig& config)
+{
+    require(config.allowed_clients.size() < max_allowed_clients, "Too many allow_client entries");
+    const auto sep = value.find_first_of(" \t");
+    require(sep != std::string_view::npos, "allow_client requires '<sha256_hex> <host_name>'");
+    const auto fp_text = value.substr(0, sep);
+    const auto host_name = trim_spaces(value.substr(sep + 1));
+    require(is_clean_token(host_name), "Invalid allow_client host name");
+    const auto fingerprint = remote_reader::parse_fingerprint_hex(fp_text);
+    const auto canonical = remote_reader::fingerprint_hex(fingerprint);
+    require(seen_fingerprints.emplace(canonical).second, "Duplicate allow_client fingerprint");
+    config.allowed_clients.push_back(AllowedClient{fingerprint, std::string(host_name)});
+}
+
+bool apply_proxy_network_entry(std::string_view key, std::string_view value, ProxyConfig& config)
+{
+    if (key == "listen_host") {
+        require(is_clean_token(value), "Invalid listen_host value");
+        config.listen_host = std::string(value);
+        return true;
+    }
+    if (key == "listen_port") {
+        config.listen_port = parse_port(value);
+        return true;
+    }
+    if (key == "expected_host_header") {
+        require(is_clean_token(value), "Invalid expected_host_header value");
+        config.expected_host_header = std::string(value);
+        return true;
+    }
+    if (key == "reader") {
+        config.reader = std::string(value);
+        return true;
+    }
+    if (key == "max_connections") {
+        const auto limit = parse_decimal(value, "Invalid max_connections");
+        require(limit >= 1 && limit <= max_connections_limit, "max_connections out of range");
+        config.max_connections = static_cast<std::size_t>(limit);
+        return true;
+    }
+    return false;
+}
+
+bool apply_proxy_tls_and_timing_entry(std::string_view key, std::string_view value, ProxyConfig& config)
+{
+    if (key == "ca_cert") {
+        config.ca_cert_path = std::string(value);
+        return true;
+    }
+    if (key == "server_cert") {
+        config.server_cert_path = std::string(value);
+        return true;
+    }
+    if (key == "server_key") {
+        config.server_key_path = std::string(value);
+        return true;
+    }
+    if (key == "handshake_timeout_ms") {
+        config.handshake_timeout =
+            parse_bounded_ms(value, min_timeout, max_timeout, "Invalid handshake_timeout_ms");
+        return true;
+    }
+    if (key == "request_timeout_ms") {
+        config.request_timeout =
+            parse_bounded_ms(value, min_timeout, max_timeout, "Invalid request_timeout_ms");
+        return true;
+    }
+    if (key == "poll_slice_ms") {
+        config.poll_slice =
+            parse_bounded_ms(value, min_poll_slice, max_poll_slice, "Invalid poll_slice_ms");
+        return true;
+    }
+    return false;
+}
+
+void apply_proxy_entry(std::string_view key,
+                       std::string_view value,
+                       std::unordered_set<std::string>& seen_keys,
+                       std::unordered_set<std::string>& seen_fingerprints,
+                       ProxyConfig& config)
+{
+    if (key == "allow_client") {
+        parse_allow_client_entry(value, seen_fingerprints, config);
+        return;
+    }
+    mark_unique_key(seen_keys, key);
+    if (apply_proxy_network_entry(key, value, config) || apply_proxy_tls_and_timing_entry(key, value, config)) {
+        return;
+    }
+    throw std::runtime_error("Unknown proxy configuration key");
+}
+
+} // namespace
+
+ClientConfig parse_client_config(std::string_view text)
+{
+    ClientConfig config;
+    std::unordered_set<std::string> seen;
+    for_each_config_entry(text, [&](std::string_view key, std::string_view value) {
+        apply_client_entry(key, value, seen, config);
+    });
+
+    require(!config.connect_host.empty(), "Missing required connect_host");
+    require(config.port != 0, "Missing required port");
+    require(!config.server_dns_name.empty(), "Missing required server_dns_name");
+    require(!config.ca_cert_path.empty(), "Missing required ca_cert");
+    require(!config.client_cert_path.empty(), "Missing required client_cert");
+    require(!config.client_key_path.empty(), "Missing required client_key");
+    if (config.host_header.empty()) {
+        config.host_header = config.server_dns_name + ":" + std::to_string(config.port);
+    }
+    return config;
+}
+
+ClientConfig load_client_config(const std::filesystem::path& path)
+{
+    const auto text = read_bounded_file(path, max_config_size, "Could not open remote client configuration file", "Remote client configuration file exceeds maximum size");
+    return parse_client_config(text);
+}
+
+ProxyConfig parse_proxy_config(std::string_view text)
+{
+    ProxyConfig config;
+    std::unordered_set<std::string> seen_keys;
+    std::unordered_set<std::string> seen_fingerprints;
+    for_each_config_entry(text, [&](std::string_view key, std::string_view value) {
+        apply_proxy_entry(key, value, seen_keys, seen_fingerprints, config);
+    });
+
+    require(config.listen_port != 0, "Missing required listen_port");
+    require(!config.expected_host_header.empty(), "Missing required expected_host_header");
+    require(!config.ca_cert_path.empty(), "Missing required ca_cert");
+    require(!config.server_cert_path.empty(), "Missing required server_cert");
+    require(!config.server_key_path.empty(), "Missing required server_key");
+    require(!config.allowed_clients.empty(), "At least one allow_client entry is required");
+    return config;
+}
+
+ProxyConfig load_proxy_config(const std::filesystem::path& path)
+{
+    const auto text = read_bounded_file(path, max_config_size, "Could not open remote proxy configuration file", "Remote proxy configuration file exceeds maximum size");
+    return parse_proxy_config(text);
+}
+
+remote_reader::TlsCredentials load_tls_credentials(const std::filesystem::path& ca_cert_path,
+                                                   const std::filesystem::path& cert_path,
+                                                   const std::filesystem::path& key_path)
+{
+    remote_reader::TlsCredentials creds;
+    creds.ca_pem = read_bounded_file(ca_cert_path, remote_reader::max_pem_size,
+                                     "Could not open CA certificate PEM file",
+                                     "CA certificate PEM file exceeds maximum size");
+    creds.cert_pem = read_bounded_file(cert_path, remote_reader::max_pem_size,
+                                       "Could not open host certificate PEM file",
+                                       "Host certificate PEM file exceeds maximum size");
+    creds.key_pem = read_bounded_file(key_path, remote_reader::max_pem_size,
+                                      "Could not open host private key PEM file",
+                                      "Host private key PEM file exceeds maximum size");
+    static_cast<void>(remote_reader::certificate_sha256_pem(creds.ca_pem));
+    static_cast<void>(remote_reader::certificate_sha256_pem(creds.cert_pem));
+    require(!creds.key_pem.empty(), "Host private key PEM file is empty");
+    return creds;
+}
+
+void populate_client_allowlist(const ProxyConfig& config, remote_reader::ClientAllowlist& allowlist)
+{
+    require(!config.allowed_clients.empty(), "At least one allow_client entry is required");
+    for (const auto& client : config.allowed_clients) {
+        allowlist.enroll(client.fingerprint, client.host_name);
+    }
+}
+
+} // namespace pyloros::remote_config
