@@ -18,6 +18,7 @@ namespace {
 
 enum class Fault {
     none, open_store_denied, inspect, wrong_pending_group, create, sync, permissions,
+    unlink_error, fake_short_size,
     read_error, read_interrupt, short_read, eof,
     write_error, write_interrupt, short_write, stalled_write,
 };
@@ -48,6 +49,10 @@ thread_local int last_linkat_flags = -1;
 thread_local const char* require_nonblock_open_name = nullptr;
 thread_local bool saw_guarded_openat = false;
 thread_local bool guarded_openat_had_nonblock = false;
+thread_local bool guarded_openat_had_noctty = false;
+thread_local unsigned int unlinkat_calls = 0;
+thread_local bool fsync_dir_saw_pending = false;
+thread_local const char* fsync_dir_check_path = nullptr;
 thread_local bool release_fd0_on_lookup_openat = false;
 thread_local bool release_fd0_on_create_openat = false;
 
@@ -91,6 +96,16 @@ void require(bool condition, const char* message)
     if (!condition) throw std::runtime_error(message);
 }
 
+bool has_pending_entry(const char* path)
+{
+    for (const auto& entry : std::filesystem::directory_iterator(path)) {
+        if (entry.path().filename().string().starts_with(".enroll-")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 template<typename Operation>
 void expect_errno(Operation operation, int expected)
 {
@@ -122,6 +137,54 @@ void expect_unsafe_storage_error(Operation operation, const char* message)
     throw std::runtime_error(message);
 }
 
+void test_binding_hardening(const pyloros::detail::BindingDirectory& store)
+{
+    using pyloros::detail::enroll_binding;
+    using pyloros::detail::matches_binding;
+    constexpr std::array<std::uint8_t, 4> uid4{0x01, 0x02, 0x03, 0x04};
+
+    // Pending file must be unlinked before directory fsync so power loss cannot leave a duplicate hard link.
+    {
+        struct FsyncPendingGuard {
+            explicit FsyncPendingGuard(const char* path)
+            {
+                fsync_dir_saw_pending = false;
+                fsync_dir_check_path = path;
+            }
+            ~FsyncPendingGuard() { fsync_dir_check_path = nullptr; }
+            FsyncPendingGuard(const FsyncPendingGuard&) = delete;
+            FsyncPendingGuard& operator=(const FsyncPendingGuard&) = delete;
+        } const guard{store.path};
+        unlinkat_calls = 0;
+        enroll_binding(store, "unlink-before-sync", uid4);
+        require(!fsync_dir_saw_pending, "Temporary .enroll file was still present during directory fsync");
+        require(unlinkat_calls == 1, "Successful enrollment invoked unlinkat more than once");
+        require(matches_binding(store, "unlink-before-sync", uid4), "Published binding did not match");
+    }
+
+    // Failure to unlink the pending file during publication must report EIO and clean up via destructor.
+    unlinkat_calls = 0;
+    inject(Fault::unlink_error);
+    expect_errno([&] { enroll_binding(store, "unlink-fault", uid4); }, EIO);
+    require(unlinkat_calls == 2, "Pending binding destructor did not retry unlink after publish failure");
+    require(!has_pending_entry(store.path), "Unlink failure left a temporary file behind");
+
+    // A binding file that grows after fstat must be rejected when EOF is not reached at uid.size().
+    const auto grown = std::filesystem::path(store.path) / "grown-binding";
+    {
+        std::ofstream out(grown, std::ios::binary);
+        for (const auto byte : uid4) {
+            out.put(static_cast<char>(byte));
+        }
+        out.put(static_cast<char>(0x99));
+    }
+    std::filesystem::permissions(
+        grown, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    inject(Fault::fake_short_size);
+    require(!matches_binding(store, "grown-binding", uid4) && next == Fault::none,
+            "Binding file with trailing bytes after fstat matched a shorter UID prefix");
+}
+
 } // namespace
 
 extern "C" {
@@ -132,6 +195,7 @@ int __real_openat(int dir, const char* name, int flags, ...);
 int __real_fsync(int fd);
 int __real_fchmod(int fd, mode_t mode);
 int __real_linkat(int olddirfd, const char* oldpath, int newdirfd, const char* newpath, int flags);
+int __real_unlinkat(int dirfd, const char* pathname, int flags);
 int __real_close(int fd);
 ssize_t __real_read(int fd, void* buffer, size_t count);
 #ifdef __GLIBC__
@@ -153,6 +217,9 @@ int __wrap_fstat(int fd, struct stat* status)
     }
     if (result == 0 && S_ISREG(status->st_mode) && triggered(Fault::wrong_pending_group)) {
         status->st_gid ^= 1U;
+    }
+    if (result == 0 && S_ISREG(status->st_mode) && triggered(Fault::fake_short_size)) {
+        status->st_size = 4;
     }
     return result;
 }
@@ -210,6 +277,7 @@ int __wrap_openat(int dir, const char* name, int flags, ...)
     if (require_nonblock_open_name && std::string_view{name} == require_nonblock_open_name) {
         saw_guarded_openat = true;
         guarded_openat_had_nonblock = (flags & O_NONBLOCK) != 0;
+        guarded_openat_had_noctty = (flags & O_NOCTTY) != 0;
         if (!guarded_openat_had_nonblock) return fail_with(EINVAL);
     }
     if (release_fd0_on_lookup_openat) {
@@ -229,11 +297,16 @@ int __wrap_openat(int dir, const char* name, int flags, ...)
 
 int __wrap_fsync(int fd)
 {
-    if (recorded_fsync_types) {
+    if (recorded_fsync_types || fsync_dir_check_path) {
         const int saved_errno = errno;
         struct stat status{};
         if (__real_fstat(fd, &status) == 0) {
-            recorded_fsync_types->push_back(status.st_mode & S_IFMT);
+            if (recorded_fsync_types) {
+                recorded_fsync_types->push_back(status.st_mode & S_IFMT);
+            }
+            if (fsync_dir_check_path && S_ISDIR(status.st_mode) && has_pending_entry(fsync_dir_check_path)) {
+                fsync_dir_saw_pending = true;
+            }
         }
         errno = saved_errno;
     }
@@ -252,6 +325,13 @@ int __wrap_linkat(int olddirfd, const char* oldpath, int newdirfd, const char* n
     ++linkat_calls;
     last_linkat_flags = flags;
     return __real_linkat(olddirfd, oldpath, newdirfd, newpath, flags);
+}
+
+int __wrap_unlinkat(int dirfd, const char* pathname, int flags)
+{
+    ++unlinkat_calls;
+    if (triggered(Fault::unlink_error)) return fail_with(EIO);
+    return __real_unlinkat(dirfd, pathname, flags);
 }
 
 int __wrap_close(int fd)
@@ -461,6 +541,7 @@ void test_binding_io(const pyloros::detail::BindingDirectory& store)
                                     "FIFO binding was not rejected as unsafe storage");
         require(saw_guarded_openat, "FIFO match did not invoke openat");
         require(guarded_openat_had_nonblock, "Binding match openat omitted O_NONBLOCK");
+        require(guarded_openat_had_noctty, "Binding match openat omitted O_NOCTTY");
     }
 
     struct FdActivityRecorder {
@@ -692,4 +773,6 @@ void test_binding_io(const pyloros::detail::BindingDirectory& store)
                     "Enrollment with pending descriptor 0 did not install the binding");
         }
     }
+
+    test_binding_hardening(store);
 }

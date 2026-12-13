@@ -1,6 +1,5 @@
 #include "bindings.hpp"
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -66,14 +65,20 @@ class PendingBinding {
     int directory_;
     std::string name_;
     Fd file_;
+    bool unlinked_{false};
 
 public:
     explicit PendingBinding(int directory) : directory_(directory), file_(create()) {}
-    ~PendingBinding() { ::unlinkat(directory_, name_.c_str(), 0); }
+    ~PendingBinding()
+    {
+        if (!unlinked_) {
+            ::unlinkat(directory_, name_.c_str(), 0);
+        }
+    }
 
     int fd() const { return file_.value; }
 
-    void publish(const std::string& user) const
+    void publish(const std::string& user)
     {
         if (::fsync(fd()) < 0) {
             io_error("Sync UID binding");
@@ -81,6 +86,10 @@ public:
         if (::linkat(directory_, name_.c_str(), directory_, user.c_str(), 0) < 0) {
             io_error("Install new UID binding");
         }
+        if (::unlinkat(directory_, name_.c_str(), 0) < 0) {
+            io_error("Remove pending UID binding");
+        }
+        unlinked_ = true;
         if (::fsync(directory_) < 0) {
             io_error("Sync UID binding directory");
         }
@@ -121,7 +130,7 @@ bool detail::matches_binding(const BindingDirectory& store, std::string_view use
     }
     verify(dir.value, store, S_IFDIR | 0700);
     const std::string name(user);
-    const Fd file{::openat(dir.value, name.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)};
+    const Fd file{::openat(dir.value, name.c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | O_NOFOLLOW)};
     if (file.value < 0) {
         if (errno == ENOENT) {
             return false;
@@ -132,10 +141,23 @@ bool detail::matches_binding(const BindingDirectory& store, std::string_view use
     if (status.st_size != static_cast<off_t>(uid.size())) {
         return false;
     }
-    std::array<std::uint8_t, 10> data{};
+    std::array<std::uint8_t, 11> data{};
+    struct Wipe {
+        std::array<std::uint8_t, 11>& buffer;
+        explicit Wipe(std::array<std::uint8_t, 11>& target) : buffer(target) {}
+        ~Wipe()
+        {
+            for (auto& byte : buffer) {
+                static_cast<volatile std::uint8_t&>(byte) = 0;
+            }
+        }
+        Wipe(const Wipe&) = delete;
+        Wipe& operator=(const Wipe&) = delete;
+    } const wipe{data};
     std::size_t done = 0;
-    while (done < uid.size()) {
-        const auto count = ::read(file.value, data.data() + done, uid.size() - done);
+    while (done <= uid.size()) {
+        const auto want = done < uid.size() ? uid.size() - done : std::size_t{1};
+        const auto count = ::read(file.value, data.data() + done, want);
         if (count < 0) {
             if (errno == EINTR) {
                 continue;
@@ -143,11 +165,15 @@ bool detail::matches_binding(const BindingDirectory& store, std::string_view use
             io_error("Read UID binding");
         }
         if (count == 0) {
-            return false;
+            break;
         }
         done += static_cast<std::size_t>(count);
     }
-    return std::equal(uid.begin(), uid.end(), data.begin());
+    std::uint8_t diff = done == uid.size() ? 0U : 1U;
+    for (std::size_t index = 0; index < uid.size(); ++index) {
+        diff |= static_cast<std::uint8_t>(data[index] ^ uid[index]);
+    }
+    return diff == 0;
 }
 
 void detail::enroll_binding(const BindingDirectory& store, std::string_view user,
