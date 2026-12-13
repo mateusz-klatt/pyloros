@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <concepts>
 #include <iostream>
 #include <stdexcept>
@@ -31,6 +32,12 @@ static_assert(!std::invocable<decltype(read_uid_call)>);
 
 using Word = decltype(SCARD_IO_REQUEST::dwProtocol);
 using Status = decltype(SCardReleaseContext(SCARDCONTEXT{}));
+#ifdef _WIN32
+using ReaderStateRecord = SCARD_READERSTATEA;
+#else
+using ReaderStateRecord = SCARD_READERSTATE;
+#endif
+using StateWord = decltype(ReaderStateRecord::dwEventState);
 constexpr SCARDCONTEXT context = 27;
 constexpr SCARDHANDLE card = 13;
 constexpr std::string_view reader = "Synthetic PICC reader";
@@ -42,6 +49,7 @@ struct Service {
     Status list_fill_result{};
     Status connect_result{};
     Status transmit_result{};
+    Status status_change_result{};
     Word protocol = SCARD_PROTOCOL_T1;
     Word expected_sharing = SCARD_SHARE_SHARED;
     std::vector<std::uint8_t> expected_command{0xff, 0xca, 0x00, 0x00, 0x00};
@@ -52,8 +60,11 @@ struct Service {
     std::vector<std::uint8_t> reply{response.begin(), response.end()};
     Word response_report = response.size();
     Word transmit_capacity{};
+    StateWord event_state{};
+    StateWord last_current_state{};
+    Word last_status_timeout{};
     unsigned opened{}, released{}, connected{}, disconnected{}, transmitted{}, size_queries{},
-        list_calls{}, list_fill_calls{};
+        list_calls{}, list_fill_calls{}, status_change_calls{};
     bool invalid_call{};
 };
 
@@ -347,6 +358,124 @@ void test_with_card()
     check_resources(1, 0, 0);
 }
 
+void test_watch_reader_status()
+{
+    using namespace std::chrono_literals;
+    using pyloros::ReaderCardState;
+    const std::string name(reader);
+
+    // Invalid reader names and null callbacks must fail before establishing a PC/SC context.
+    service = {};
+    for (const auto& bad : {std::string{}, std::string{"PICC\0SAM", 8}}) {
+        expect_error([&] {
+            pyloros::watch_reader_status(bad, [](const pyloros::ReaderStatusPoll&) {});
+        }, "Invalid PC/SC reader name");
+    }
+    expect_error([&] { pyloros::watch_reader_status(name, {}); }, "Missing PC/SC reader status callback");
+    check_resources(0, 0, 0);
+
+    // Full baseline -> timeout -> empty -> present_usable -> mute -> unpowered -> spurious/bare changed
+    // -> contradictory -> unavailable sequence inside one live PC/SC context.
+    service = {};
+    pyloros::watch_reader_status(name, [](const pyloros::ReaderStatusPoll& poll) {
+        // Out-of-bounds timeouts fail without calling SCardGetStatusChange.
+        expect_error([&] { poll(-1ms); }, "Invalid PC/SC status timeout");
+        expect_error([&] { poll(pyloros::max_reader_status_timeout + 1ms); }, "Invalid PC/SC status timeout");
+        check(service.status_change_calls == 0, "Invalid timeout invoked SCardGetStatusChange");
+
+        // Baseline observation (0 ms timeout, event counter 0x00010000 preserved in tracked state).
+        service.event_state = static_cast<StateWord>(0x00010000U | SCARD_STATE_EMPTY | SCARD_STATE_CHANGED);
+        auto obs = poll(0ms);
+        check(obs.state == ReaderCardState::empty && !obs.timed_out, "Baseline empty state misclassified");
+        check(service.last_current_state == static_cast<StateWord>(SCARD_STATE_UNAWARE)
+              && service.last_status_timeout == 0,
+              "Baseline poll did not use SCARD_STATE_UNAWARE and 0 ms timeout");
+
+        // Timeout preserves tracked state (including event counter without SCARD_STATE_CHANGED).
+        service.status_change_result = static_cast<Status>(SCARD_E_TIMEOUT);
+        obs = poll(250ms);
+        check(obs.state == ReaderCardState::unchanged && obs.timed_out, "Timeout not reported as unchanged+timed_out");
+        check(service.last_current_state == static_cast<StateWord>(0x00010000U | SCARD_STATE_EMPTY)
+              && service.last_status_timeout == 250,
+              "Timeout poll did not carry baseline state and bounded timeout");
+
+        // Usable card arrives at max allowed timeout boundary.
+        service.status_change_result = SCARD_S_SUCCESS;
+        service.event_state = static_cast<StateWord>(0x00020000U | SCARD_STATE_PRESENT | SCARD_STATE_CHANGED);
+        obs = poll(pyloros::max_reader_status_timeout);
+        check(obs.state == ReaderCardState::present_usable && !obs.timed_out,
+              "Present usable state misclassified");
+        check(service.last_current_state == static_cast<StateWord>(0x00010000U | SCARD_STATE_EMPTY)
+              && service.last_status_timeout == static_cast<Word>(pyloros::max_reader_status_timeout.count()),
+              "Poll after timeout lost tracked baseline state");
+
+        // Spurious success without SCARD_STATE_CHANGED after baseline reports unchanged.
+        service.event_state = static_cast<StateWord>(0x00020000U | SCARD_STATE_PRESENT);
+        obs = poll(100ms);
+        check(obs.state == ReaderCardState::unchanged && !obs.timed_out,
+              "Missing SCARD_STATE_CHANGED after baseline was not ignored");
+
+        // Bare SCARD_STATE_CHANGED (with no empty/present/unavailable bit) reports unchanged.
+        service.event_state = static_cast<StateWord>(SCARD_STATE_CHANGED | SCARD_STATE_INUSE);
+        obs = poll(100ms);
+        check(obs.state == ReaderCardState::unchanged && !obs.timed_out,
+              "Bare SCARD_STATE_CHANGED without card state bit was not reported as unchanged");
+
+        // Mute and unpowered present cards both classify as present_mute.
+        for (const StateWord flag : {static_cast<StateWord>(SCARD_STATE_MUTE),
+                                     static_cast<StateWord>(SCARD_STATE_UNPOWERED)}) {
+            service.event_state = static_cast<StateWord>(SCARD_STATE_PRESENT | flag | SCARD_STATE_CHANGED);
+            obs = poll(100ms);
+            check(obs.state == ReaderCardState::present_mute && !obs.timed_out,
+                  "Mute or unpowered card was not classified as present_mute");
+        }
+
+        // Contradictory EMPTY | PRESENT fails closed as unavailable.
+        service.event_state = static_cast<StateWord>(
+            SCARD_STATE_EMPTY | SCARD_STATE_PRESENT | SCARD_STATE_CHANGED);
+        obs = poll(100ms);
+        check(obs.state == ReaderCardState::unavailable && !obs.timed_out,
+              "Contradictory EMPTY|PRESENT flags did not fail closed as unavailable");
+
+        // UNKNOWN, UNAVAILABLE, and IGNORE flags all classify as unavailable.
+        for (const StateWord flag : {static_cast<StateWord>(SCARD_STATE_UNKNOWN),
+                                     static_cast<StateWord>(SCARD_STATE_UNAVAILABLE),
+                                     static_cast<StateWord>(SCARD_STATE_IGNORE)}) {
+            service.event_state = static_cast<StateWord>(flag | SCARD_STATE_CHANGED);
+            obs = poll(100ms);
+            check(obs.state == ReaderCardState::unavailable && !obs.timed_out,
+                  "Unavailable reader flag was not classified as unavailable");
+        }
+
+        // SCARD_E_UNKNOWN_READER and SCARD_E_READER_UNAVAILABLE report unavailable and reset baseline.
+        for (const Status err : {static_cast<Status>(SCARD_E_UNKNOWN_READER),
+                                 static_cast<Status>(SCARD_E_READER_UNAVAILABLE)}) {
+            service.status_change_result = err;
+            obs = poll(50ms);
+            check(obs.state == ReaderCardState::unavailable && !obs.timed_out,
+                  "Unknown/unavailable reader status was not reported as unavailable");
+        }
+        service.status_change_result = SCARD_S_SUCCESS;
+        service.event_state = static_cast<StateWord>(SCARD_STATE_EMPTY | SCARD_STATE_CHANGED);
+        obs = poll(50ms);
+        check(obs.state == ReaderCardState::empty
+              && service.last_current_state == static_cast<StateWord>(SCARD_STATE_UNAWARE),
+              "Baseline did not reset to SCARD_STATE_UNAWARE after reader-unavailable status");
+    });
+    check(service.status_change_calls == 14, "Unexpected number of SCardGetStatusChange calls");
+    check_resources(1, 0, 0);
+
+    // Service-level failure (e.g., SCARD_E_SERVICE_STOPPED) surfaces as a PC/SC diagnostic exception.
+    service = {};
+    service.status_change_result = static_cast<Status>(SCARD_E_SERVICE_STOPPED);
+    expect_error([&] {
+        pyloros::watch_reader_status(name, [](const pyloros::ReaderStatusPoll& poll) {
+            poll(100ms);
+        });
+    }, "Observing the PC/SC reader status");
+    check_resources(1, 0, 0);
+}
+
 } // namespace
 
 extern "C" {
@@ -446,6 +575,26 @@ Status PCSC_CALL SCardTransmit(SCARDHANDLE handle, const SCARD_IO_REQUEST* pci,
     return service.transmit_result;
 }
 
+#ifdef _WIN32
+Status PCSC_CALL SCardGetStatusChangeA(
+#else
+Status PCSC_CALL SCardGetStatusChange(
+#endif
+    SCARDCONTEXT handle, Word timeout, ReaderStateRecord* states, Word count)
+{
+    ++service.status_change_calls;
+    service.invalid_call |= handle != context || states == nullptr || count != 1
+                            || states[0].szReader == nullptr || states[0].szReader != reader;
+    service.last_status_timeout = timeout;
+    if (states != nullptr && count >= 1) {
+        service.last_current_state = states[0].dwCurrentState;
+        if (service.status_change_result == SCARD_S_SUCCESS) {
+            states[0].dwEventState = service.event_state;
+        }
+    }
+    return service.status_change_result;
+}
+
 } // extern "C"
 
 int main()
@@ -454,6 +603,7 @@ int main()
         test_list();
         test_read();
         test_with_card();
+        test_watch_reader_status();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

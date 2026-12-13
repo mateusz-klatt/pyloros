@@ -18,14 +18,19 @@ namespace pyloros {
 namespace {
 
 #ifdef _WIN32
+using ReaderStateRecord = SCARD_READERSTATEA;
 constexpr auto list_names = SCardListReadersA;
 constexpr auto connect_reader = SCardConnectA;
+constexpr auto get_status_change = SCardGetStatusChangeA;
 #else
+using ReaderStateRecord = SCARD_READERSTATE;
 constexpr auto list_names = SCardListReaders;
 constexpr auto connect_reader = SCardConnect;
+constexpr auto get_status_change = SCardGetStatusChange;
 #endif
 
 using PcscWord = decltype(SCARD_IO_REQUEST::dwProtocol);
+using StateWord = decltype(ReaderStateRecord::dwEventState);
 
 using PcscStatus = decltype(SCardReleaseContext(SCARDCONTEXT{}));
 
@@ -132,6 +137,31 @@ std::vector<std::uint8_t> transmit(Card& card, const SCARD_IO_REQUEST* pci,
     return {response.data(), response.data() + length};
 }
 
+ReaderCardState classify_reader_state(StateWord event_state)
+{
+    constexpr StateWord unavailable_mask = static_cast<StateWord>(SCARD_STATE_UNKNOWN)
+        | static_cast<StateWord>(SCARD_STATE_UNAVAILABLE)
+        | static_cast<StateWord>(SCARD_STATE_IGNORE);
+    if ((event_state & unavailable_mask) != 0) {
+        return ReaderCardState::unavailable;
+    }
+    const bool empty = (event_state & static_cast<StateWord>(SCARD_STATE_EMPTY)) != 0;
+    const bool present = (event_state & static_cast<StateWord>(SCARD_STATE_PRESENT)) != 0;
+    if (empty && present) {
+        return ReaderCardState::unavailable;
+    }
+    if (empty) {
+        return ReaderCardState::empty;
+    }
+    if (present) {
+        constexpr StateWord unusable_mask = static_cast<StateWord>(SCARD_STATE_MUTE)
+            | static_cast<StateWord>(SCARD_STATE_UNPOWERED);
+        return (event_state & unusable_mask) != 0 ? ReaderCardState::present_mute
+                                                  : ReaderCardState::present_usable;
+    }
+    return ReaderCardState::unchanged;
+}
+
 } // namespace
 
 std::vector<std::string> list_readers()
@@ -197,6 +227,43 @@ void with_card(const std::string& reader, const std::function<void(const ApduExc
     const auto* pci = protocol_request(card.protocol);
     use([&card, pci](std::span<const std::uint8_t> command) {
         return transmit(card, pci, command, "Exchanging an APDU with the card");
+    });
+}
+
+void watch_reader_status(const std::string& reader,
+                         const std::function<void(const ReaderStatusPoll&)>& observe)
+{
+    validate_reader(reader);
+    if (!observe) {
+        throw std::invalid_argument("Missing PC/SC reader status callback");
+    }
+    Context context;
+    StateWord tracked_state = static_cast<StateWord>(SCARD_STATE_UNAWARE);
+    observe([&context, &reader, &tracked_state](std::chrono::milliseconds timeout) -> ReaderObservation {
+        if (timeout < std::chrono::milliseconds::zero() || timeout > max_reader_status_timeout) {
+            throw std::invalid_argument("Invalid PC/SC status timeout");
+        }
+        ReaderStateRecord record{};
+        record.szReader = reader.c_str();
+        record.dwCurrentState = tracked_state;
+        const auto status = get_status_change(
+            context.handle, static_cast<PcscWord>(timeout.count()), &record, 1);
+        if (status == static_cast<PcscStatus>(SCARD_E_TIMEOUT)) {
+            return {ReaderCardState::unchanged, true};
+        }
+        if (status == static_cast<PcscStatus>(SCARD_E_UNKNOWN_READER)
+            || status == static_cast<PcscStatus>(SCARD_E_READER_UNAVAILABLE)) {
+            tracked_state = static_cast<StateWord>(SCARD_STATE_UNAWARE);
+            return {ReaderCardState::unavailable, false};
+        }
+        check_status(status, "Observing the PC/SC reader status");
+        const auto event = record.dwEventState;
+        const bool had_baseline = tracked_state != static_cast<StateWord>(SCARD_STATE_UNAWARE);
+        tracked_state = event & ~static_cast<StateWord>(SCARD_STATE_CHANGED);
+        if (had_baseline && (event & static_cast<StateWord>(SCARD_STATE_CHANGED)) == 0) {
+            return {ReaderCardState::unchanged, false};
+        }
+        return {classify_reader_state(event), false};
     });
 }
 
