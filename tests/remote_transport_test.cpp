@@ -12,6 +12,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <csignal>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -985,6 +986,12 @@ void test_security_framing_validation_and_connection_cap()
 
 int main()
 {
+#ifndef _WIN32
+    // raw_mtls_exchange uses SSL_set_fd for malformed/truncated framing tests; ignore SIGPIPE
+    // in this test binary so early server disconnect races fail cleanly instead of terminating.
+    // Production sockets in src/remote_transport.cpp already enforce MSG_NOSIGNAL / SO_NOSIGPIPE.
+    static_cast<void>(std::signal(SIGPIPE, SIG_IGN));
+#endif
     test_pilot_result_mapping();
     test_end_to_end_multi_token_pilot_over_mtls_tcp();
     test_security_framing_validation_and_connection_cap();

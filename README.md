@@ -101,9 +101,10 @@ sudo apt install pamtester pcscd libccid
 sudo cmake --install build
 sudo install -d -o root -g root -m 0700 /etc/security/pyloros
 sudo install -o root -g root -m 0644 examples/pam.d/pyloros-test /etc/pam.d/pyloros-test
-# 1. Extract public keys from your tokens:
-#    Walletmor / Mastercard or Visa:  pylorosctl emv export-key > card.pem
-#    YubiKey PIV slot 9E:             ykman piv keys export 9e yubikey.pem
+# 1. Extract public keys from your tokens (read-only; add --print-kind to print the kind on stderr):
+#    Walletmor / Mastercard or Visa:  pylorosctl emv export-key --print-kind > card.pem
+#    YubiKey PIV slot 9E:             pylorosctl piv export-key --print-kind > yubikey.pem
+#                                     (or: ykman piv keys export 9e yubikey.pem)
 # 2. Enroll one or more cryptographic keys on the account (live proof on local reader,
 #    or pass --offline on a remote sudo host that has no local NFC reader):
 sudo /usr/local/bin/pylorosctl enroll-key "$(id -un)" emv-mastercard-cda card.pem
@@ -188,10 +189,21 @@ stable UID. [ACS reader API, §5.2.2.2](https://www.acs.com.hk/download-manual/7
 
 ### Remote `sudo` / PAM over HTTPS mTLS proxy (`remote=`)
 
-On a remote Linux host that has no local NFC reader, enroll one or more
-cryptographic public keys offline (`--offline`, `--add`) in
+On the host attached to the physical NFC reader (Linux, Windows, or macOS),
+export each token's public key (`pylorosctl emv export-key --print-kind` for
+Mastercard CDA / Walletmor or Visa fDDA; `pylorosctl piv export-key --print-kind`
+for PIV slot `9E`), validate `proxy.conf`, and run the stateless HTTPS mTLS
+reader proxy:
+
+```sh
+pylorosctl serve-proxy --config /etc/pyloros/proxy.conf --check-config
+pylorosctl serve-proxy --config /etc/pyloros/proxy.conf
+```
+
+On each remote Linux host that has no local NFC reader, enroll one or more
+exported cryptographic public keys offline (`--offline`, `--add`) in
 `/etc/security/pyloros/<user>` and configure `pam_pyloros.so` to request signed
-proofs from a stateless HTTPS mTLS reader proxy:
+proofs from the proxy:
 
 ```ini
 # /etc/security/pyloros/remote.conf (root:root, mode 0600)
