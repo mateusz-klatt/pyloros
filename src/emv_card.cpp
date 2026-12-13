@@ -75,16 +75,19 @@ Bytes unhex(std::string_view value)
 
 RsaPublicKey demo_authority(Profile profile, View index)
 {
+    RsaPublicKey key;
     require(index.size() == 1, "Missing EMV card CA key identifier");
     if (profile == Profile::mastercard_cda) {
         require(index.front() == 0x06, "Unsupported Mastercard CA key index");
-        return {unhex(mastercard_06), {3}};
+        key.modulus = unhex(mastercard_06);
+    } else if (index.front() == 0x08) {
+        key.modulus = unhex(visa_08);
+    } else {
+        require(index.front() == 0x09, "Unsupported Visa CA key index");
+        key.modulus = unhex(visa_09);
     }
-    if (index.front() == 0x08) {
-        return {unhex(visa_08), {3}};
-    }
-    require(index.front() == 0x09, "Unsupported Visa CA key index");
-    return {unhex(visa_09), {3}};
+    key.exponent = {3};
+    return key;
 }
 
 namespace {
