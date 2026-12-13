@@ -13,7 +13,7 @@ add_library(pyloros_diagnostics STATIC src/diagnostics.cpp)
 target_include_directories(pyloros_diagnostics PUBLIC include)
 
 find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
-add_library(pyloros_emv STATIC src/emv_key.cpp src/emv_card.cpp)
+add_library(pyloros_emv STATIC src/emv_key.cpp src/emv_card.cpp src/emv_legacy_digest.cpp)
 target_include_directories(pyloros_emv PUBLIC include)
 target_link_libraries(pyloros_emv PRIVATE OpenSSL::Crypto)
 

@@ -1,4 +1,5 @@
 #include "pyloros/emv.hpp"
+#include "emv_legacy_digest.hpp"
 
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
@@ -47,9 +48,7 @@ Bytes to_bytes(const BIGNUM* number)
 Digest emv_digest(View data)
 {
     Digest result{};
-    // The EMV Book 2 RSA formats used by the demo specify SHA-1.
-    require(EVP_Digest(data.data(), data.size(), result.data(), nullptr, EVP_sha1(), nullptr) == 1,
-            "Could not calculate the EMV digest");
+    require(detail::legacy_rsa_digest(data, result) == 1, "Could not calculate the EMV digest");
     return result;
 }
 

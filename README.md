@@ -155,7 +155,9 @@ The verifier checks that the card signed its four-byte challenge. The reader
 also checks the original CDA transaction digest before returning the proof.
 The exported proof omits card account records and the CDA transaction input.
 Use each challenge once. The 32-bit challenge and legacy EMV RSA profiles
-are for demonstration. The PAM prototype uses the UID binding described above.
+are for demonstration. These RSA formats specify SHA-1 for verification. The
+Sonar exception for that operation applies only to the EMV digest source file.
+The PAM prototype uses the UID binding described above.
 
 The bundled roots cover [Mastercard M/Chip index 06](https://www.mastercard.us/content/dam/mccom/en-us/issuers/Documents/mchip-payment-system-public-keys-12042018.pdf#page=2),
 [archived Visa index 08](https://www.eftlabs.com/knowledge-base/list-of-ca-public-keys),
