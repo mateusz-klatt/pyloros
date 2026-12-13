@@ -544,8 +544,11 @@ ExchangeResult exchange_over_mtls_pair(const TlsCredentials& client_credentials,
 
     const std::string sni(server_dns_name);
     require(SSL_set_tlsext_host_name(client_ssl.get(), sni.c_str()) == 1, "Could not set TLS SNI");
-    SSL_set_hostflags(client_ssl.get(), X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-    require(SSL_set1_host(client_ssl.get(), sni.c_str()) == 1, "Could not configure DNS SAN hostname check");
+    X509_VERIFY_PARAM* verify_param = SSL_get0_param(client_ssl.get());
+    require(verify_param != nullptr, "Could not access OpenSSL verification parameters");
+    X509_VERIFY_PARAM_set_hostflags(verify_param, X509_CHECK_FLAG_NO_WILDCARDS);
+    require(X509_VERIFY_PARAM_set1_host(verify_param, sni.c_str(), sni.size()) == 1,
+            "Could not configure DNS SAN hostname check");
 
     BIO* client_bio = nullptr;
     BIO* server_bio = nullptr;

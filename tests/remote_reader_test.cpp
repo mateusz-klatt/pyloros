@@ -132,11 +132,13 @@ TestCa make_test_ca(const char* common_name)
     check(X509_gmtime_adj(X509_getm_notAfter(cert.get()), 86400) != nullptr, "Failed to set CA notAfter");
     check(X509_set_pubkey(cert.get(), key.get()) == 1, "Failed to set CA public key");
 
-    X509_NAME* name = X509_get_subject_name(cert.get());
+    OpenSslPtr<X509_NAME, X509_NAME_free> name(X509_NAME_new(), X509_NAME_free);
+    check(name != nullptr, "Failed to allocate CA X509_NAME");
     check(X509_NAME_add_entry_by_txt(
-              name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(common_name), -1, -1, 0) == 1,
+              name.get(), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(common_name), -1, -1, 0) == 1,
           "Failed to set CA CN");
-    check(X509_set_issuer_name(cert.get(), name) == 1, "Failed to set CA issuer");
+    check(X509_set_subject_name(cert.get(), name.get()) == 1, "Failed to set CA subject");
+    check(X509_set_issuer_name(cert.get(), name.get()) == 1, "Failed to set CA issuer");
     add_x509_ext(cert.get(), cert.get(), NID_basic_constraints, "critical,CA:TRUE,pathlen:0");
     add_x509_ext(cert.get(), cert.get(), NID_key_usage, "critical,keyCertSign,cRLSign");
     add_x509_ext(cert.get(), cert.get(), NID_subject_key_identifier, "hash");
@@ -171,10 +173,12 @@ IssuedCert issue_leaf_cert(TestCa& ca,
           "Failed to set leaf notAfter");
     check(X509_set_pubkey(cert.get(), key.get()) == 1, "Failed to set leaf public key");
 
-    X509_NAME* subject = X509_get_subject_name(cert.get());
+    OpenSslPtr<X509_NAME, X509_NAME_free> subject(X509_NAME_new(), X509_NAME_free);
+    check(subject != nullptr, "Failed to allocate leaf X509_NAME");
     check(X509_NAME_add_entry_by_txt(
-              subject, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(common_name), -1, -1, 0) == 1,
+              subject.get(), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(common_name), -1, -1, 0) == 1,
           "Failed to set leaf CN");
+    check(X509_set_subject_name(cert.get(), subject.get()) == 1, "Failed to set leaf subject");
     check(X509_set_issuer_name(cert.get(), X509_get_subject_name(ca.cert.get())) == 1,
           "Failed to set leaf issuer");
     add_x509_ext(ca.cert.get(), cert.get(), NID_basic_constraints, "critical,CA:FALSE");
@@ -551,6 +555,7 @@ void test_mtls_exchange()
     auto other_ca = make_test_ca("Rogue External CA");
 
     const auto server_cert = issue_leaf_cert(ca, "reader", "reader.home.internal", "serverAuth");
+    const auto wildcard_server_cert = issue_leaf_cert(ca, "reader-wc", "*.home.internal", "serverAuth");
     const auto client_cert = issue_leaf_cert(ca, "client-1", "client-1.home.internal", "clientAuth");
     const auto client_cert_v2 = issue_leaf_cert(ca, "client-1-v2", "client-1.home.internal", "clientAuth");
     const auto rogue_client_cert = issue_leaf_cert(other_ca, "rogue", "rogue.home.internal", "clientAuth");
@@ -672,7 +677,7 @@ void test_mtls_exchange()
             "mTLS client handshake failed", "Untrusted server CA accepted");
     }
 
-    // 6. Server DNS SAN mismatch -> client handshake fails.
+    // 6. Server DNS SAN mismatch and wildcard DNS SAN -> client handshake fails.
     {
         PendingAttempt attempt("wrong.home.internal", "alice", enrolled_pub,
                                pyloros::piv::generate_challenge(), 5s, clock);
@@ -683,6 +688,18 @@ void test_mtls_exchange()
                     allowlist, signer, attempt);
             },
             "mTLS client handshake failed", "Mismatched server DNS SAN accepted");
+    }
+    {
+        const TlsCredentials wc_server{ca.cert_pem, wildcard_server_cert.cert_pem, wildcard_server_cert.key_pem};
+        PendingAttempt attempt("reader.home.internal", "alice", enrolled_pub,
+                               pyloros::piv::generate_challenge(), 5s, clock);
+        expect_rejection(
+            [&] {
+                pyloros::remote_reader::exchange_over_mtls_pair(
+                    valid_client, wc_server, "reader.home.internal", "reader.home.internal:8443",
+                    allowlist, signer, attempt);
+            },
+            "mTLS client handshake failed", "Wildcard server DNS SAN accepted");
     }
 
     // 7. Expired server and expired client certificates rejected.
