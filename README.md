@@ -105,6 +105,12 @@ binding. Removing that account's binding file revokes the card. Supported
 account names are up to 32 ASCII letters, digits, underscores, dots or hyphens
 and must start with a letter, digit or underscore.
 
+Some Type A cards generate a new four-byte UID when powered up. Enrollment
+rejects a confirmed random UID when the ACR1252U firmware supplies card
+technology data. If a reader lacks this feature, use a test card with a known
+stable UID. [ACS reader API, §5.2.2.2](https://www.acs.com.hk/download-manual/7131/API-ACR1252U-CN-1.16.pdf#page=25)
+[NXP UID guidance, §2.1.1](https://www.nxp.com/docs/en/application-note/AN10927.pdf#page=5)
+
 With one ACR1252 contactless slot, leave reader selection on automatic.
 PC/SC can change the numeric suffixes when you reconnect the device.
 With multiple readers, pass the current full slot name from `pylorosctl readers` to
