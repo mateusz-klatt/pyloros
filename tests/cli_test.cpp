@@ -108,8 +108,14 @@ std::string card_command(std::initializer_list<std::string_view> args, std::stri
 void test_emv()
 {
     const auto help = run({"--help"});
-    require(help.status == 0 && help.err.empty() && help.out.ends_with(pyloros::emv_usage) && enumerations == 0,
-            "Help must list the EMV commands without opening a reader");
+    require(help.status == 0 && help.err.empty() && help.out.starts_with("Usage:")
+            && help.out.find("       pylorosctl uid [--reader <exact PC/SC name>]\n") != std::string::npos
+#ifdef __linux__
+            && help.out.find("       pylorosctl enroll <user> [--reader <exact PC/SC name>]\n") != std::string::npos
+#endif
+            && help.out.ends_with(pyloros::emv_usage) && enumerations == 0,
+            "Help must list the CLI and EMV commands on stdout without opening a reader");
+    expect_usage_error({"--help", "extra"});
     expect_usage_error({"emv"});
     expect_usage_error({"emv", "unknown"});
     expect_usage_error({"emv", "challenge", "extra"});
@@ -281,6 +287,7 @@ int main()
         require(run({"uid"}).status == 1 && reads == 0, "No readers");
 
         available = {sam, picc};
+        expect_usage_error({"uid", "--reader", picc, "extra"});
         const auto listed = run({"readers"});
         require(listed.status == 0 && listed.out == sam + "\n" + picc + "\n" && reads == 0,
                 "Listing must not read a card");

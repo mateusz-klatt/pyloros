@@ -14,12 +14,20 @@
 
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
 
 namespace {
+
+constexpr auto read_uid_call = [](auto&&... args)
+    -> decltype(pyloros::read_uid_response(static_cast<decltype(args)>(args)...)) {
+    return pyloros::read_uid_response(static_cast<decltype(args)>(args)...);
+};
+static_assert(std::invocable<decltype(read_uid_call), const std::string&>);
+static_assert(!std::invocable<decltype(read_uid_call)>);
 
 using Word = decltype(SCARD_IO_REQUEST::dwProtocol);
 using Status = decltype(SCardReleaseContext(SCARDCONTEXT{}));
@@ -178,6 +186,17 @@ void test_read()
     service = {};
     service.establish_result = static_cast<Status>(SCARD_W_SECURITY_VIOLATION);
     expect_error(read_card, "Check access permissions for the PC/SC service and reader");
+    check_resources(0, 0, 0);
+
+    service = {};
+    service.establish_result = static_cast<Status>(SCARD_E_INVALID_HANDLE);
+    try {
+        read_card();
+        throw std::logic_error("Expected PC/SC failure for SCARD_E_INVALID_HANDLE");
+    } catch (const std::runtime_error& error) {
+        check(std::string_view(error.what()) == "Opening the PC/SC service failed (PC/SC 0x80100003).",
+              "Unexpected hint appended to generic PC/SC error");
+    }
     check_resources(0, 0, 0);
 
     service = {};
