@@ -14,8 +14,9 @@ public key.
 
 ## Request lifecycle
 
-1. Validate the request and acquire the reservation for the selected reader.
-   If a request already owns that reader, return busy immediately.
+1. Validate the request, reject expired or already-disconnected requests, and
+   acquire the reservation for the selected reader. If a request already owns
+   that reader, return busy immediately.
 2. Take a fresh observation. If the reader reports a card present, wait for
    an explicit empty observation. If the reader reports empty, start waiting
    for a presentation. Reader disappearance or an unavailable reader ends
@@ -32,7 +33,8 @@ public key.
    discard any late result. Keep the reader unavailable until the worker has
    finished or has been stopped and the reader is confirmed available again.
    A daemon or driver call can still be active after the PC/SC client process
-   exits. See the [worker deadline issue](https://github.com/mateusz-klatt/pyloros/issues/13)
+   exits. See [bounded reader operations](pcsc-deadline.md),
+   the [worker deadline issue](https://github.com/mateusz-klatt/pyloros/issues/13),
    and the [pcsc-lite daemon transmit path](https://github.com/LudovicRousseau/PCSC/blob/master/src/winscard_svc.c#L3320-L3405).
 
 On Linux, use the initial PC/SC state to establish the baseline and subsequent
@@ -64,4 +66,4 @@ Record calls to the simulated signer and the reservation owner.
 | Worker exits after a timeout but the reader backend is still busy | Keep the reader unavailable until backend recovery is confirmed. |
 
 These cases cover the dedicated-token hardware pilot in
-[the remote reader contract](https://github.com/mateusz-klatt/pyloros/pull/26).
+[the remote reader pilot](https://github.com/mateusz-klatt/pyloros/issues/14).
