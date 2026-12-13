@@ -30,6 +30,7 @@ namespace fs = std::filesystem;
 std::string take_pam_test_log();
 unsigned take_pam_test_list_calls();
 unsigned take_pam_test_uid_calls();
+unsigned take_pam_test_with_card_calls();
 std::array<std::uint8_t, 32> take_pam_test_piv_digest();
 pyloros::ApduExchange make_pam_test_remote_exchange(std::string_view mode);
 
@@ -148,6 +149,43 @@ void test_piv_stack(const fs::path& directory, const std::string& auth, const st
                 required + "auth required pam_deny.so\n", PAM_AUTH_ERR);
     check_token("PIV explicit escaped reader", "multiple-readers", piv_user,
                 auth + " [reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC\\] 00 00]\n", PAM_SUCCESS);
+    check_token("PIV explicit reader and timeout_ms", "multiple-readers", piv_user,
+                auth + " [reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC\\] 00 00] timeout_ms=5000\n",
+                PAM_SUCCESS);
+    check_token("PIV timeout_ms before explicit reader", "multiple-readers", piv_user,
+                auth + " timeout_ms=100 [reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC\\] 00 00]\n",
+                PAM_SUCCESS);
+
+    // Local fresh card presentation (#17) via PilotReader.
+    const auto check_local_presentation = [&](const char* label, const char* scenario, const std::string& stack,
+                                              int expected, std::string_view expected_log,
+                                              unsigned expected_card_calls) {
+        take_pam_test_with_card_calls();
+        check_token(label, scenario, piv_user, stack, expected, expected_log);
+        const unsigned card_calls = take_pam_test_with_card_calls();
+        if (card_calls != expected_card_calls) {
+            throw std::runtime_error(std::string(label) + " invoked with_card "
+                                     + std::to_string(card_calls) + " times, expected "
+                                     + std::to_string(expected_card_calls));
+        }
+    };
+    const std::string short_timeout = auth + " timeout_ms=100\n";
+    check_local_presentation("Local remove-and-retap succeeds", "local-remove-and-retap",
+                             both_accepted, PAM_SUCCESS, {}, 1);
+    check_local_presentation("Local mute-then-retap succeeds", "local-mute-then-retap",
+                             both_accepted, PAM_SUCCESS, {}, 1);
+    check_local_presentation("Local already-seated card times out without signing", "local-already-seated",
+                             short_timeout, PAM_AUTH_ERR, reader_failure, 0);
+    check_local_presentation("Local empty reader times out without signing", "local-timeout-empty",
+                             short_timeout, PAM_AUTH_ERR, reader_failure, 0);
+    check_local_presentation("Local mute card without empty gap times out without signing", "local-mute-stuck",
+                             short_timeout, PAM_AUTH_ERR, reader_failure, 0);
+    check_local_presentation("Local unavailable reader fails without signing", "local-reader-unavailable",
+                             short_timeout, PAM_AUTH_ERR, reader_failure, 0);
+    check_local_presentation("Local reader disappearance fails without signing", "local-disappear-while-waiting",
+                             short_timeout, PAM_AUTH_ERR, reader_failure, 0);
+    check_local_presentation("Local watch error fails without signing", "local-watch-error",
+                             short_timeout, PAM_AUTH_ERR, reader_failure, 0);
 
     // Multi-key account: Walletmor Mastercard CDA, YubiKey PIV, and backup Visa fDDA all work interchangeably!
     check_token("Multi-key account with Mastercard CDA (Walletmor)", "emv-mc-valid", multi_user,
@@ -232,6 +270,22 @@ void test_direct_entry_points_with_handle(const fs::path& directory, const char*
     const char* valid_remote[] = {"remote=/etc/security/pyloros/remote.conf"};
     if (pam_sm_setcred(handle, PAM_ESTABLISH_CRED, 1, valid_remote) != PAM_SUCCESS) {
         throw std::runtime_error("Valid remote= path was rejected by pam_sm_setcred");
+    }
+    const char* valid_timeout[] = {"timeout_ms=5000"};
+    if (pam_sm_setcred(handle, PAM_ESTABLISH_CRED, 1, valid_timeout) != PAM_SUCCESS) {
+        throw std::runtime_error("Valid timeout_ms= was rejected by pam_sm_setcred");
+    }
+    const char* remote_and_timeout[] = {"remote=/etc/security/pyloros/remote.conf", "timeout_ms=5000"};
+    if (pam_sm_setcred(handle, PAM_ESTABLISH_CRED, 2, remote_and_timeout) != PAM_CRED_ERR) {
+        throw std::runtime_error("Combined remote= and timeout_ms= was accepted by pam_sm_setcred");
+    }
+    const char* too_many_args[] = {"reader=a", "timeout_ms=5000", "invalid"};
+    if (pam_sm_setcred(handle, PAM_ESTABLISH_CRED, 3, too_many_args) != PAM_CRED_ERR) {
+        throw std::runtime_error("Three arguments were accepted by pam_sm_setcred");
+    }
+    const char* second_null_arg[] = {"timeout_ms=5000", nullptr};
+    if (pam_sm_setcred(handle, PAM_ESTABLISH_CRED, 2, second_null_arg) != PAM_CRED_ERR) {
+        throw std::runtime_error("Second null argument was accepted by pam_sm_setcred");
     }
 }
 
@@ -598,6 +652,24 @@ int main(int argc, char** argv)
               PAM_AUTH_ERR, options_failure, 0, 0);
         check(directory, "unknown argument", "present", enrolled, auth + " invalid\n",
               PAM_AUTH_ERR, options_failure, 0, 0);
+        for (const char* bad_opts : {
+                 " timeout_ms=",
+                 " timeout_ms=abc",
+                 " timeout_ms=100x",
+                 " timeout_ms=99",
+                 " timeout_ms=60001",
+                 " reader=a reader=b",
+                 " timeout_ms=500 timeout_ms=600",
+                 " remote=/etc/a remote=/etc/b",
+                 " remote=/etc/a reader=b",
+                 " reader=b remote=/etc/a",
+                 " remote=/etc/a timeout_ms=500",
+                 " timeout_ms=500 remote=/etc/a",
+                 " reader=a timeout_ms=500 extra",
+             }) {
+            check(directory, bad_opts, "present", enrolled, auth + bad_opts + "\n",
+                  PAM_AUTH_ERR, options_failure, 0, 0);
+        }
         test_direct_entry_points_with_handle(directory, enrolled, options_failure);
         const std::string both_accepted = required + "auth required pam_permit.so\n";
         check(directory, "both factors accepted", "present", enrolled, both_accepted, PAM_SUCCESS);
