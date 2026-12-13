@@ -7,6 +7,7 @@
 #include "pyloros/pcsc.hpp"
 #ifdef __linux__
 #include "bindings.hpp"
+#include "deadline_cli.hpp"
 #include "pyloros/piv.hpp"
 #include "pyloros/token.hpp"
 #include <memory>
@@ -42,6 +43,7 @@ unsigned int emv_sessions{};
 unsigned int piv_cli_calls{};
 unsigned int proxy_calls{};
 #ifdef __linux__
+unsigned int deadline_calls{};
 unsigned int enrollments{};
 unsigned int piv_enrollments{};
 unsigned int key_enrollments{};
@@ -66,7 +68,7 @@ Result run(std::initializer_list<std::string_view> args)
 {
     enumerations = reads = emv_sessions = piv_cli_calls = proxy_calls = 0;
 #ifdef __linux__
-    enrollments = piv_enrollments = key_enrollments = piv_sessions = enrollment_sessions = picc_data_reads = 0;
+    deadline_calls = enrollments = piv_enrollments = key_enrollments = piv_sessions = enrollment_sessions = picc_data_reads = 0;
 #endif
     std::ostringstream out;
     std::ostringstream err;
@@ -515,6 +517,19 @@ int run_proxy_cli(std::span<const std::string_view> args, std::ostream& out, std
     return 0;
 }
 
+#ifdef __linux__
+int run_deadline_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
+{
+    ++deadline_calls;
+    if (args.empty()) {
+        err << "Usage:\n" << deadline_usage;
+        return 2;
+    }
+    out << "deadline-stub:" << args.front() << '\n';
+    return 0;
+}
+#endif
+
 std::vector<std::string> list_readers()
 {
     ++enumerations;
@@ -677,6 +692,14 @@ int main()
         require(proxy_ok.status == 0 && proxy_calls == 1 && proxy_ok.out == "proxy-stub:--check-config\n",
                 "serve-proxy dispatch did not forward arguments");
 #ifdef __linux__
+        require(help.out.find("serve-deadline") != std::string::npos,
+                "--help output missing serve-deadline usage on Linux");
+        const auto deadline_bad = run({"serve-deadline"});
+        require(deadline_bad.status == 2 && deadline_calls == 1 && deadline_bad.err.starts_with("Usage:\n"),
+                "serve-deadline dispatch did not forward empty args");
+        const auto deadline_ok = run({"serve-deadline", "--check-config"});
+        require(deadline_ok.status == 0 && deadline_calls == 1 && deadline_ok.out == "deadline-stub:--check-config\n",
+                "serve-deadline dispatch did not forward arguments");
         test_piv_enrollment();
 #endif
     } catch (const std::exception& e) {

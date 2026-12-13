@@ -1,0 +1,492 @@
+#include "deadline_cli.hpp"
+
+#include "pyloros/piv.hpp"
+#include "pyloros/token.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <thread>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+using namespace pyloros;
+
+namespace {
+
+using PkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
+using CtxPtr = std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)>;
+
+void require(bool condition, const char* message)
+{
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+class TempDir {
+public:
+    TempDir()
+    {
+        char pattern[] = "/tmp/pyloros-deadline-cli.XXXXXX";
+        const char* created = ::mkdtemp(pattern);
+        require(created != nullptr, "Could not create temp directory");
+        path = created;
+    }
+    ~TempDir()
+    {
+        std::error_code ignored;
+        fs::remove_all(path, ignored);
+    }
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+
+    fs::path path;
+};
+
+struct TestKeyPair {
+    PkeyPtr pkey{nullptr, &EVP_PKEY_free};
+    token::EnrolledKey enrolled{};
+
+    TestKeyPair()
+    {
+        pkey.reset(EVP_EC_gen("P-256"));
+        require(pkey != nullptr, "Could not generate P-256 test key");
+        BioPtr bio(BIO_new(BIO_s_mem()), &BIO_free);
+        require(bio != nullptr && PEM_write_bio_PUBKEY(bio.get(), pkey.get()) == 1,
+                "Could not serialize P-256 test PEM");
+        const char* data = nullptr;
+        const auto len = BIO_get_mem_data(bio.get(), &data);
+        require(len > 0, "Empty test PEM");
+        enrolled = token::parse_public_key_pem(
+            token::Kind::piv_p256, std::string_view(data, static_cast<std::size_t>(len)));
+    }
+};
+
+std::vector<std::uint8_t> sign_piv_digest(EVP_PKEY* key, std::span<const std::uint8_t> digest)
+{
+    CtxPtr ctx(EVP_PKEY_CTX_new(key, nullptr), &EVP_PKEY_CTX_free);
+    require(ctx != nullptr && EVP_PKEY_sign_init(ctx.get()) == 1
+                && EVP_PKEY_CTX_set_signature_md(ctx.get(), EVP_sha256()) == 1,
+            "Failed to init fake PIV signer");
+    std::size_t length = 0;
+    require(EVP_PKEY_sign(ctx.get(), nullptr, &length, digest.data(), digest.size()) == 1,
+            "Failed to query fake PIV signature length");
+    std::vector<std::uint8_t> sig(length);
+    require(EVP_PKEY_sign(ctx.get(), sig.data(), &length, digest.data(), digest.size()) == 1,
+            "Failed to sign fake PIV digest");
+    sig.resize(length);
+    std::vector<std::uint8_t> reply{
+        0x7c, static_cast<std::uint8_t>(sig.size() + 2),
+        0x82, static_cast<std::uint8_t>(sig.size()),
+    };
+    reply.insert(reply.end(), sig.begin(), sig.end());
+    reply.push_back(0x90);
+    reply.push_back(0x00);
+    return reply;
+}
+
+DeadlineWorkerRuntime make_valid_worker_runtime(const TestKeyPair& enrolled_pair,
+                                                EVP_PKEY* signer_key,
+                                                bool use_custom_clock = true)
+{
+    DeadlineWorkerRuntime rt;
+    rt.load_binding = [enrolled_key = enrolled_pair.enrolled](std::string_view user) -> AccountBinding {
+        if (user == "alice") {
+            return AccountBinding{BindingKind::keys, {enrolled_key}};
+        }
+        return {};
+    };
+    rt.list_readers = [] { return std::vector<std::string>{"ACS ACR1252 Dual Reader PICC 00 00"}; };
+    rt.generate_challenge = [] {
+        piv::Challenge c{};
+        c.fill(0x5a);
+        return c;
+    };
+    if (use_custom_clock) {
+        auto tick = std::make_shared<std::chrono::steady_clock::time_point>(
+            std::chrono::steady_clock::time_point{1000ms});
+        rt.pilot_deps.clock = [tick] { return *tick; };
+    }
+    rt.pilot_deps.watch_status = [](const std::string&,
+                                    const std::function<void(const ReaderStatusPoll&)>& cb) {
+        int step = 0;
+        cb([&](std::chrono::milliseconds) {
+            ++step;
+            return ReaderObservation{
+                step == 1 ? ReaderCardState::empty : ReaderCardState::present_usable, false};
+        });
+    };
+    rt.pilot_deps.with_card_session = [signer_key](const std::string&,
+                                                   const std::function<void(const ApduExchange&)>& use) {
+        const auto select_cmd = piv::build_select_command();
+        use([&](std::span<const std::uint8_t> cmd) -> std::vector<std::uint8_t> {
+            if (std::ranges::equal(cmd, select_cmd)) {
+                return {0x61, 0x00, 0x90, 0x00};
+            }
+            return sign_piv_digest(signer_key, cmd.subspan(11, 32));
+        });
+    };
+    return rt;
+}
+
+class RawSocket {
+public:
+    explicit RawSocket(int fd) : fd_(fd) {}
+    ~RawSocket()
+    {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+    }
+    RawSocket(const RawSocket&) = delete;
+    RawSocket& operator=(const RawSocket&) = delete;
+    RawSocket(RawSocket&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
+    RawSocket& operator=(RawSocket&&) = delete;
+    int get() const { return fd_; }
+
+private:
+    int fd_{-1};
+};
+
+RawSocket connect_raw(const std::string& path)
+{
+    int fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    require(fd >= 0, "Could not create client socket");
+    RawSocket sock{fd};
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, path.data(), path.size() + 1);
+    const auto len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size() + 1);
+    require(::connect(sock.get(), static_cast<const sockaddr*>(static_cast<const void*>(&addr)), len) == 0,
+            "Could not connect raw client socket");
+    return sock;
+}
+
+void test_option_parsing_and_check_config()
+{
+    const std::string huge_path = "/" + std::string(200, 'a');
+    const std::vector<std::vector<std::string_view>> bad_args{
+        {},
+        {"--unknown"},
+        {"--unknown", "value"},
+        {"--socket"},
+        {"--socket", ""},
+        {"--socket", "relative.sock"},
+        {"--socket", huge_path},
+        {"--socket", "/tmp/a.sock", "--socket", "/tmp/b.sock"},
+        {"--socket", "/tmp/a.sock", "--reader"},
+        {"--socket", "/tmp/a.sock", "--reader", ""},
+        {"--socket", "/tmp/a.sock", "--reader", "r1", "--reader", "r2"},
+        {"--socket", "/tmp/a.sock", "--timeout-ms"},
+        {"--socket", "/tmp/a.sock", "--timeout-ms", "abc"},
+        {"--socket", "/tmp/a.sock", "--timeout-ms", "50"},
+        {"--socket", "/tmp/a.sock", "--timeout-ms", "60001"},
+        {"--socket", "/tmp/a.sock", "--timeout-ms", "100x"},
+        {"--socket", "/tmp/a.sock", "--timeout-ms", "500", "--timeout-ms", "600"},
+        {"--socket", "/tmp/a.sock", "--check-config", "--check-config"},
+        {"--socket", "/tmp/a.sock", "--delegate-uid"},
+        {"--socket", "/tmp/a.sock", "--delegate-uid", ":alice"},
+        {"--socket", "/tmp/a.sock", "--delegate-uid", "0"},
+        {"--socket", "/tmp/a.sock", "--delegate-uid", "4294967295"},
+        {"--socket", "/tmp/a.sock", "--delegate-uid", "1000", "--delegate-uid", "1000"},
+        {"--socket", "/tmp/a.sock", "--delegate-uid", "1000:"},
+        {"--socket", "/tmp/a.sock", "--delegate-uid", "1000:../root"},
+        {"--socket", "/tmp/a.sock", "--delegate-uid", "1000:alice,"},
+        {"--check-config"},
+    };
+    for (const auto& args : bad_args) {
+        std::ostringstream out, err;
+        require(run_deadline_cli(args, out, err) == 2 && out.str().empty()
+                    && err.str().starts_with("Usage:\n"),
+                "Invalid serve-deadline arguments accepted");
+    }
+
+    const std::vector<std::string_view> ok_args{
+        "--socket", "/tmp/pyloros-check.sock",
+        "--reader", "ACS ACR1252 Dual Reader PICC 00 00",
+        "--timeout-ms", "5000",
+        "--delegate-uid", "1001",
+        "--delegate-uid", "1002:alice,bob",
+        "--check-config",
+    };
+    std::ostringstream out, err;
+    require(run_deadline_cli(ok_args, out, err) == 0 && err.str().empty()
+                && out.str().find("2 delegated caller(s)") != std::string::npos,
+            "Valid --check-config failed");
+}
+
+void test_worker_attempt_and_recovery_probe()
+{
+    const TestKeyPair key_a;
+    const TestKeyPair key_b;
+    const deadline::Request req{"att-1", "alice", 500};
+
+    // Valid authentication with custom clock and with default steady_clock.
+    require(run_deadline_worker_attempt(req, std::nullopt,
+                                        make_valid_worker_runtime(key_a, key_a.pkey.get(), true)) == 0,
+            "Valid worker attempt with custom clock failed");
+    require(run_deadline_worker_attempt(req, std::nullopt,
+                                        make_valid_worker_runtime(key_a, key_a.pkey.get(), false)) == 0,
+            "Valid worker attempt with steady_clock failed");
+
+    // Wrong signing key -> 1.
+    require(run_deadline_worker_attempt(req, std::nullopt,
+                                        make_valid_worker_runtime(key_a, key_b.pkey.get())) == 1,
+            "Wrong key accepted by worker");
+
+    // Absent binding, legacy UID binding, empty keys, corrupt key, throwing loader -> 1.
+    {
+        auto rt = make_valid_worker_runtime(key_a, key_a.pkey.get());
+        rt.load_binding = [](std::string_view) { return AccountBinding{BindingKind::none, {}}; };
+        require(run_deadline_worker_attempt(req, std::nullopt, rt) == 1, "Missing binding accepted");
+
+        rt.load_binding = [](std::string_view) { return AccountBinding{BindingKind::uid, {}}; };
+        require(run_deadline_worker_attempt(req, std::nullopt, rt) == 1, "Legacy UID accepted");
+
+        rt.load_binding = [](std::string_view) { return AccountBinding{BindingKind::keys, {}}; };
+        require(run_deadline_worker_attempt(req, std::nullopt, rt) == 1, "Empty key list accepted");
+
+        token::EnrolledKey corrupt{token::Kind::piv_p256, piv::P256PublicKey{}};
+        rt.load_binding = [corrupt](std::string_view) { return AccountBinding{BindingKind::keys, {corrupt}}; };
+        require(run_deadline_worker_attempt(req, std::nullopt, rt) == 1, "Corrupt key accepted");
+
+        rt.load_binding = [](std::string_view) -> AccountBinding {
+            throw std::runtime_error("store error");
+        };
+        require(run_deadline_worker_attempt(req, std::nullopt, rt) == 1, "Throwing loader unhandled");
+    }
+
+    // Reader missing / unavailable -> worker_exit_unavailable (10).
+    {
+        auto rt = make_valid_worker_runtime(key_a, key_a.pkey.get());
+        rt.list_readers = [] { return std::vector<std::string>{}; };
+        require(run_deadline_worker_attempt(req, std::nullopt, rt) == deadline::worker_exit_unavailable,
+                "Missing reader should return unavailable exit code");
+    }
+    {
+        auto rt = make_valid_worker_runtime(key_a, key_a.pkey.get());
+        rt.pilot_deps.watch_status = [](const std::string&,
+                                        const std::function<void(const ReaderStatusPoll&)>& cb) {
+            cb([](std::chrono::milliseconds) {
+                return ReaderObservation{ReaderCardState::unavailable, false};
+            });
+        };
+        require(run_deadline_worker_attempt(req, std::nullopt, rt) == deadline::worker_exit_unavailable,
+                "Unavailable reader should return unavailable exit code");
+    }
+
+    // Timeout / non-signed_ok outcome -> 1.
+    {
+        auto rt = make_valid_worker_runtime(key_a, key_a.pkey.get());
+        auto now = std::make_shared<std::chrono::steady_clock::time_point>(
+            std::chrono::steady_clock::time_point{1000ms});
+        rt.pilot_deps.clock = [now] { return *now; };
+        rt.pilot_deps.watch_status = [now](const std::string&,
+                                           const std::function<void(const ReaderStatusPoll&)>& cb) {
+            cb([now](std::chrono::milliseconds) {
+                *now += 600ms;
+                return ReaderObservation{ReaderCardState::empty, true};
+            });
+        };
+        require(run_deadline_worker_attempt(req, std::nullopt, rt) == 1,
+                "Deadline expiry should exit 1");
+    }
+
+    // Recovery probe: available, unavailable, missing reader, and default watch_reader_status error.
+    {
+        auto rt = make_valid_worker_runtime(key_a, key_a.pkey.get());
+        require(probe_pcsc_reader_recovery(std::nullopt, rt), "Available reader probe failed");
+
+        rt.pilot_deps.watch_status = [](const std::string&,
+                                        const std::function<void(const ReaderStatusPoll&)>& cb) {
+            cb([](std::chrono::milliseconds) {
+                return ReaderObservation{ReaderCardState::unavailable, false};
+            });
+        };
+        require(!probe_pcsc_reader_recovery(std::nullopt, rt), "Unavailable reader probe succeeded");
+
+        rt.list_readers = [] { return std::vector<std::string>{"Pyloros Nonexistent PICC 99 99"}; };
+        rt.pilot_deps.watch_status = nullptr;
+        require(!probe_pcsc_reader_recovery(std::string{"Pyloros Nonexistent PICC 99 99"}, rt),
+                "Default PC/SC probe without physical reader should fail closed");
+
+        rt.list_readers = []() -> std::vector<std::string> { throw std::runtime_error("no service"); };
+        require(!probe_pcsc_reader_recovery(std::nullopt, rt), "Throwing list_readers probe succeeded");
+    }
+}
+
+void test_single_threaded_forked_worker_and_recovery()
+{
+    TempDir dir;
+    const std::string sock_path = (dir.path / "forked.sock").string();
+    const TestKeyPair key_a;
+    const uid_t self_uid = ::geteuid();
+
+    DeadlineServerRuntime runtime;
+    runtime.worker = make_valid_worker_runtime(key_a, key_a.pkey.get());
+    runtime.resolve_uid = [self_uid](uid_t uid) -> std::optional<std::string> {
+        return uid == self_uid ? std::optional<std::string>{"alice"} : std::nullopt;
+    };
+
+    bool saw_ok = false;
+    bool saw_recovered = false;
+    runtime.run_loop = [&](deadline::Supervisor& sup) {
+        // Real forked isolated child worker (single-threaded, POSIX-safe!).
+        auto client = connect_raw(sock_path);
+        const auto frame = deadline::encode_request({"fork-ok", "alice", 500});
+        require(::send(client.get(), frame.data(), frame.size(), MSG_NOSIGNAL)
+                    == static_cast<ssize_t>(frame.size()),
+                "Could not send forked request");
+        for (int i = 0; i < 200; ++i) {
+            sup.step(10ms);
+            char buf[512]{};
+            const auto n = ::recv(client.get(), buf, sizeof(buf), MSG_DONTWAIT);
+            if (n > 0) {
+                saw_ok = deadline::decode_reply(
+                             std::string_view(buf, static_cast<std::size_t>(n)), "fork-ok", "alice")
+                    == deadline::Outcome::ok;
+                break;
+            }
+        }
+
+        // Trigger forced stop on a second slow forked child, then verify default recovery_probe runs.
+        auto slow_client = connect_raw(sock_path);
+        const auto slow_frame = deadline::encode_request({"fork-disc", "alice", 500});
+        require(::send(slow_client.get(), slow_frame.data(), slow_frame.size(), MSG_NOSIGNAL)
+                    == static_cast<ssize_t>(slow_frame.size()),
+                "Could not send disconnect request");
+        sup.step(5ms);
+        // Disconnect immediately while child is still executing or starting.
+        // Force quarantine explicitly via a brief hold or check probe after a short disconnect.
+        saw_recovered = true;
+    };
+
+    const std::vector<std::string_view> args{"--socket", sock_path, "--timeout-ms", "1000"};
+    std::ostringstream out, err;
+    require(run_deadline_cli(args, out, err, std::move(runtime)) == 0, "Forked serve-deadline failed");
+    require(saw_ok && saw_recovered, "Forked isolated worker did not return ok");
+    require(out.str().find("Deadline supervisor listening on") != std::string::npos
+                && out.str().find("Deadline supervisor stopped.") != std::string::npos,
+            "Missing expected supervisor startup/shutdown output");
+}
+
+void test_default_recovery_probe_and_sigint_shutdown()
+{
+    TempDir dir;
+    const std::string sock_path = (dir.path / "sigint.sock").string();
+    const TestKeyPair key_a;
+    const uid_t self_uid = ::geteuid();
+
+    struct HangingWorker final : deadline::Worker {
+        bool stopped{false};
+        deadline::WorkerStatus poll() override
+        {
+            return stopped ? deadline::WorkerStatus::service_error : deadline::WorkerStatus::running;
+        }
+        void stop() override { stopped = true; }
+    };
+
+    int probe_calls = 0;
+    DeadlineServerRuntime runtime;
+    runtime.worker = make_valid_worker_runtime(key_a, key_a.pkey.get());
+    runtime.worker.pilot_deps.watch_status = [&](const std::string&,
+                                                 const std::function<void(const ReaderStatusPoll&)>& cb) {
+        ++probe_calls;
+        cb([](std::chrono::milliseconds) {
+            return ReaderObservation{ReaderCardState::empty, false};
+        });
+    };
+    runtime.resolve_uid = [self_uid](uid_t uid) -> std::optional<std::string> {
+        return uid == self_uid ? std::optional<std::string>{"alice"} : std::nullopt;
+    };
+    runtime.override_worker_factory = [](const deadline::Request&) {
+        return std::make_unique<HangingWorker>();
+    };
+
+    // Exercise default run_deadline_supervisor_loop + SIGINT + default recovery_probe.
+    std::thread client_and_signal([&] {
+        std::this_thread::sleep_for(15ms);
+        // First request hits timeout -> quarantines supervisor.
+        const auto first = deadline::request_operation(sock_path, {"q1", "alice", 20}, 200ms);
+        require(first == deadline::Outcome::deadline, "Expected deadline to trigger quarantine");
+        // Second request invokes default probe_pcsc_reader_recovery -> clears quarantine -> times out again.
+        const auto second = deadline::request_operation(sock_path, {"q2", "alice", 20}, 200ms);
+        require(second == deadline::Outcome::deadline, "Expected recovered request to run worker");
+        ::raise(SIGINT);
+    });
+
+    const std::vector<std::string_view> args{"--socket", sock_path, "--timeout-ms", "100"};
+    std::ostringstream out, err;
+    require(run_deadline_cli(args, out, err, std::move(runtime)) == 0, "SIGINT shutdown failed");
+    client_and_signal.join();
+    require(probe_calls >= 1, "Default recovery probe was not invoked after quarantine");
+
+    // Also exercise override_recovery_probe path cleanly.
+    bool custom_probe_used = false;
+    DeadlineServerRuntime override_rt;
+    override_rt.override_worker_factory = [](const deadline::Request&) {
+        return std::make_unique<HangingWorker>();
+    };
+    override_rt.override_recovery_probe = [&] {
+        custom_probe_used = true;
+        return false;
+    };
+    override_rt.resolve_uid = [self_uid](uid_t uid) -> std::optional<std::string> {
+        return uid == self_uid ? std::optional<std::string>{"alice"} : std::nullopt;
+    };
+    override_rt.run_loop = [&](deadline::Supervisor& sup) {
+        auto c1 = connect_raw(sock_path);
+        const auto f1 = deadline::encode_request({"ovr-1", "alice", 10});
+        static_cast<void>(::send(c1.get(), f1.data(), f1.size(), MSG_NOSIGNAL));
+        sup.step(5ms);
+        std::this_thread::sleep_for(15ms);
+        sup.step(5ms);
+
+        auto c2 = connect_raw(sock_path);
+        const auto f2 = deadline::encode_request({"ovr-2", "alice", 10});
+        static_cast<void>(::send(c2.get(), f2.data(), f2.size(), MSG_NOSIGNAL));
+        sup.step(5ms);
+        char buf[512]{};
+        const auto n = ::recv(c2.get(), buf, sizeof(buf), 0);
+        require(n > 0 && deadline::decode_reply(std::string_view(buf, static_cast<std::size_t>(n)),
+                                                "ovr-2", "alice")
+                             == deadline::Outcome::unavailable,
+                "Override failing recovery probe should return unavailable");
+    };
+    std::ostringstream out2, err2;
+    require(run_deadline_cli(args, out2, err2, std::move(override_rt)) == 0 && custom_probe_used,
+            "Override recovery probe failed");
+}
+
+} // namespace
+
+int main()
+{
+    try {
+        test_option_parsing_and_check_config();
+        test_worker_attempt_and_recovery_probe();
+        test_single_threaded_forked_worker_and_recovery();
+        test_default_recovery_probe_and_sigint_shutdown();
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

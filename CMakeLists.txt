@@ -75,7 +75,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(pyloros_bindings PUBLIC pyloros_account_name)
     add_library(pyloros_deadline STATIC src/deadline_supervisor.cpp)
     target_link_libraries(pyloros_deadline PRIVATE pyloros_account_name)
-    target_link_libraries(pylorosctl PRIVATE pyloros_bindings)
+    target_sources(pylorosctl PRIVATE src/deadline_cli.cpp)
+    target_link_libraries(pylorosctl PRIVATE pyloros_bindings pyloros_deadline)
 endif()
 
 if(PYLOROS_BUILD_PAM)
@@ -180,6 +181,12 @@ if(BUILD_TESTING)
         target_include_directories(deadline_supervisor_test PRIVATE src)
         target_link_libraries(deadline_supervisor_test PRIVATE pyloros_deadline pyloros_bindings Threads::Threads)
         add_test(NAME deadline_supervisor COMMAND deadline_supervisor_test)
+
+        add_executable(deadline_cli_test tests/deadline_cli_test.cpp src/deadline_cli.cpp)
+        target_include_directories(deadline_cli_test PRIVATE src)
+        target_link_libraries(deadline_cli_test PRIVATE pyloros_deadline pyloros_bindings pyloros_pilot_reader
+                                                        pyloros_diagnostics OpenSSL::Crypto Threads::Threads)
+        add_test(NAME deadline_cli COMMAND deadline_cli_test)
     endif()
 
     if(TARGET pam_pyloros)
