@@ -65,9 +65,9 @@ public:
 
 class Card {
 public:
-    Card(SCARDCONTEXT context, const std::string& reader)
+    Card(SCARDCONTEXT context, const std::string& reader, PcscWord sharing)
     {
-        const auto status = connect_reader(context, reader.c_str(), SCARD_SHARE_SHARED,
+        const auto status = connect_reader(context, reader.c_str(), sharing,
                                            SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1,
                                            &handle, &protocol);
         check_status(status, "Connecting to the card");
@@ -92,6 +92,35 @@ std::vector<std::string> parse_reader_names(std::string_view remaining)
         remaining.remove_prefix(end + 1);
     }
     return readers;
+}
+
+const SCARD_IO_REQUEST* protocol_request(PcscWord protocol)
+{
+    switch (protocol) {
+    case SCARD_PROTOCOL_T0: return SCARD_PCI_T0;
+    case SCARD_PROTOCOL_T1: return SCARD_PCI_T1;
+    default: throw std::runtime_error("Unsupported PC/SC protocol");
+    }
+}
+
+void validate_reader(const std::string& reader)
+{
+    if (reader.empty() || reader.find('\0') != std::string::npos) {
+        throw std::invalid_argument("Invalid PC/SC reader name");
+    }
+}
+
+std::vector<std::uint8_t> transmit(Card& card, const SCARD_IO_REQUEST* pci,
+                                   std::span<const std::uint8_t> command, const char* operation)
+{
+    std::array<std::uint8_t, 258> response{};
+    PcscWord length = static_cast<PcscWord>(response.size());
+    check_status(SCardTransmit(card.handle, pci, command.data(), static_cast<PcscWord>(command.size()),
+                               nullptr, response.data(), &length), operation);
+    if (length > response.size()) {
+        throw std::runtime_error("Oversized PC/SC response");
+    }
+    return {response.data(), response.data() + length};
 }
 
 } // namespace
@@ -128,28 +157,25 @@ std::vector<std::string> list_readers()
 
 std::vector<std::uint8_t> read_uid_response(const std::string& reader)
 {
-    if (reader.empty() || reader.find('\0') != std::string::npos) {
-        throw std::invalid_argument("Invalid PC/SC reader name");
-    }
+    validate_reader(reader);
     Context context;
-    Card card(context.handle, reader);
-    const SCARD_IO_REQUEST* pci = nullptr;
-    switch (card.protocol) {
-    case SCARD_PROTOCOL_T0: pci = SCARD_PCI_T0; break;
-    case SCARD_PROTOCOL_T1: pci = SCARD_PCI_T1; break;
-    default: throw std::runtime_error("Unsupported PC/SC protocol");
-    }
-
+    Card card(context.handle, reader, SCARD_SHARE_SHARED);
     constexpr std::array<std::uint8_t, 5> get_uid{0xff, 0xca, 0x00, 0x00, 0x00};
-    std::array<std::uint8_t, 258> response{};
-    PcscWord length = static_cast<PcscWord>(response.size());
-    check_status(SCardTransmit(card.handle, pci, get_uid.data(), static_cast<PcscWord>(get_uid.size()),
-                               nullptr, response.data(), &length),
-                 "Reading the card UID");
-    if (length > response.size()) {
-        throw std::runtime_error("Oversized PC/SC response");
-    }
-    return {response.data(), response.data() + length};
+    return transmit(card, protocol_request(card.protocol), get_uid, "Reading the card UID");
+}
+
+void with_card(const std::string& reader, const std::function<void(const ApduExchange&)>& use)
+{
+    validate_reader(reader);
+    Context context;
+    Card card(context.handle, reader, SCARD_SHARE_EXCLUSIVE);
+    const auto* pci = protocol_request(card.protocol);
+    use([&card, pci](std::span<const std::uint8_t> command) {
+        if (command.size() > 261) {
+            throw std::invalid_argument("APDU exceeds short command length");
+        }
+        return transmit(card, pci, command, "Exchanging an APDU with the card");
+    });
 }
 
 } // namespace pyloros

@@ -1,12 +1,18 @@
 #include "cli.hpp"
+#include "emv_cli.hpp"
+#include "emv_fixture.hpp"
+#include "emv_vectors.hpp"
 #include "pyloros/pcsc.hpp"
 #ifdef __linux__
 #include "bindings.hpp"
 #endif
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 
@@ -19,6 +25,9 @@ std::vector<std::uint8_t> response;
 unsigned int enumerations{};
 unsigned int reads{};
 bool disconnected{};
+using pyloros::emv::Profile;
+Profile card_profile = Profile::mastercard_cda;
+unsigned int emv_sessions{};
 #ifdef __linux__
 unsigned int enrollments{};
 bool already_enrolled{};
@@ -32,7 +41,7 @@ struct Result {
 
 Result run(std::initializer_list<std::string_view> args)
 {
-    enumerations = reads = 0;
+    enumerations = reads = emv_sessions = 0;
 #ifdef __linux__
     enrollments = 0;
 #endif
@@ -53,7 +62,101 @@ void expect_usage_error(std::initializer_list<std::string_view> args)
 {
     const auto result = run(args);
     require(result.status == 2 && result.out.empty() && result.err.starts_with("Usage:")
-            && enumerations == 0 && reads == 0, "Invalid command must show usage before reader access");
+            && enumerations == 0 && reads == 0 && emv_sessions == 0,
+            "Invalid command must show usage before reader access");
+}
+
+struct TestFiles {
+    std::filesystem::path directory = std::filesystem::temp_directory_path()
+        / ("pyloros-cli-test-" + std::to_string(std::random_device{}()));
+
+    TestFiles() { require(std::filesystem::create_directory(directory), "Cannot create CLI test directory"); }
+    ~TestFiles()
+    {
+        std::error_code error;
+        std::filesystem::remove_all(directory, error);
+    }
+
+    void write(std::string_view name, std::string_view value) const
+    {
+        std::ofstream file(directory / name, std::ios::binary);
+        file.exceptions(std::ios::failbit | std::ios::badbit);
+        file << value;
+        file.close();
+    }
+};
+
+std::string card_command(std::initializer_list<std::string_view> args)
+{
+    const pyloros::emv::AuthorityLookup lookup = [](Profile profile, std::span<const std::uint8_t> index) {
+        require(profile == card_profile && index.size() == 1 && index.front() == 0x7f,
+                "Unexpected test authority lookup");
+        return emv_fixture::ca_key();
+    };
+    std::ostringstream out, err;
+    emv_sessions = 0;
+    require(pyloros::run_emv_cli(args, out, err, lookup) == 0 && err.str().empty() && emv_sessions == 1,
+            "Card command did not complete in one simulated session");
+    return out.str();
+}
+
+void test_emv()
+{
+    const auto help = run({"--help"});
+    require(help.status == 0 && help.err.empty() && help.out.ends_with(pyloros::emv_usage) && enumerations == 0,
+            "Help must list the EMV commands without opening a reader");
+    expect_usage_error({"emv"});
+    expect_usage_error({"emv", "unknown"});
+    expect_usage_error({"emv", "challenge", "extra"});
+    expect_usage_error({"emv", "verify", "key", emv_vectors::nonce});
+    expect_usage_error({"emv", "prove"});
+    expect_usage_error({"emv", "export-key", "--reader"});
+    expect_usage_error({"emv", "export-key", "--reader", ""});
+    expect_usage_error({"emv", "export-key", "--unknown", picc});
+    const auto fresh = run({"emv", "challenge"});
+    require(fresh.status == 0 && fresh.err.empty() && fresh.out.size() == 9 && fresh.out.back() == '\n'
+            && fresh.out.find_first_not_of("0123456789abcdef") == 8 && enumerations == 0,
+            "Expected one four-byte challenge in lowercase hex");
+    for (const auto invalid : {"123456", "G1234567", "0G234567"}) {
+        const auto result = run({"emv", "prove", invalid});
+        require(result.status == 1 && result.out.empty() && !result.err.empty() && enumerations == 0,
+                "Invalid challenge reached a reader");
+    }
+
+    const TestFiles files;
+    const auto key_path = (files.directory / "public.pem").string();
+    const auto proof_path = (files.directory / "proof.txt").string();
+    const auto verify = [&](std::string_view challenge) {
+        return run({"emv", "verify", key_path, challenge, proof_path});
+    };
+    const auto rejected = [&](std::string_view challenge) {
+        const auto result = verify(challenge);
+        require(result.status == 1 && result.out.empty() && !result.err.empty()
+                && enumerations == 0 && emv_sessions == 0, "Invalid offline verification result");
+    };
+    rejected(emv_vectors::nonce); // key file is absent
+    available = {sam, picc};
+    for (const auto profile : {Profile::mastercard_cda, Profile::visa_fdda}) {
+        card_profile = profile;
+        const auto key = card_command({"export-key", "--reader", picc});
+        require(key == pyloros::emv::write_public_key(emv_fixture::icc_key()), "Wrong exported ICC public key");
+        files.write("public.pem", key);
+        const auto proof = card_command({"prove", emv_vectors::nonce});
+        const std::string_view tag = profile == Profile::mastercard_cda ? "pyloros-emv1-cda " : "pyloros-emv1-fdda ";
+        require(proof.starts_with(tag) && proof.back() == '\n', "Wrong exported proof format");
+        files.write("proof.txt", proof);
+        const auto result = verify(emv_vectors::nonce);
+        require(result.status == 0 && result.out == "EMV challenge signature verified.\n"
+                && result.err.empty() && enumerations == 0 && emv_sessions == 0, "Offline verification failed");
+        rejected("00000000"); // proof is intact, but was signed for a different challenge
+    }
+    for (const auto invalid : {"unknown 01", "pyloros-emv1-fdda", "pyloros-emv1-cda",
+                               "pyloros-emv1-cda 00 extra", "pyloros-emv1-cda 0"}) {
+        files.write("proof.txt", invalid);
+        rejected(emv_vectors::nonce);
+    }
+    files.write("proof.txt", std::string(4097, '0'));
+    rejected(emv_vectors::nonce);
 }
 
 } // namespace
@@ -77,6 +180,15 @@ std::vector<std::uint8_t> read_uid_response(const std::string& reader)
         throw std::runtime_error("Card disconnected");
     }
     return response;
+}
+
+void with_card(const std::string& reader, const std::function<void(const ApduExchange&)>& use)
+{
+    ++emv_sessions;
+    require(reader == picc, "Unexpected EMV reader");
+    const auto responses = emv_fixture::replies(card_profile);
+    std::size_t next = 0;
+    use([&](std::span<const std::uint8_t>) { return responses.at(next++); });
 }
 
 #ifdef __linux__
@@ -145,6 +257,7 @@ int main()
                 "Failed card status");
         disconnected = true;
         require(run({"uid"}).status == 1 && reads == 1, "Disconnected reader");
+        test_emv();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

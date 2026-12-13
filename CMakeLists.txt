@@ -12,6 +12,11 @@ endif()
 add_library(pyloros_diagnostics STATIC src/diagnostics.cpp)
 target_include_directories(pyloros_diagnostics PUBLIC include)
 
+find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
+add_library(pyloros_emv STATIC src/emv_key.cpp src/emv_card.cpp src/emv_legacy_digest.cpp)
+target_include_directories(pyloros_emv PUBLIC include)
+target_link_libraries(pyloros_emv PRIVATE OpenSSL::Crypto)
+
 add_library(pyloros_pcsc STATIC src/pcsc.cpp)
 target_include_directories(pyloros_pcsc PUBLIC include)
 if(WIN32)
@@ -25,8 +30,8 @@ else()
     target_link_libraries(pyloros_pcsc PRIVATE PkgConfig::PCSC)
 endif()
 
-add_executable(pylorosctl src/main.cpp src/cli.cpp)
-target_link_libraries(pylorosctl PRIVATE pyloros_diagnostics pyloros_pcsc)
+add_executable(pylorosctl src/main.cpp src/cli.cpp src/emv_cli.cpp)
+target_link_libraries(pylorosctl PRIVATE pyloros_diagnostics pyloros_pcsc pyloros_emv OpenSSL::Crypto)
 install(TARGETS pylorosctl RUNTIME DESTINATION bin)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -51,9 +56,13 @@ if(BUILD_TESTING)
     target_link_libraries(diagnostics_test PRIVATE pyloros_diagnostics)
     add_test(NAME diagnostics COMMAND diagnostics_test)
 
-    add_executable(cli_test tests/cli_test.cpp src/cli.cpp)
+    add_executable(emv_test tests/emv_test.cpp)
+    target_link_libraries(emv_test PRIVATE pyloros_emv OpenSSL::Crypto)
+    add_test(NAME emv_crypto COMMAND emv_test)
+
+    add_executable(cli_test tests/cli_test.cpp src/cli.cpp src/emv_cli.cpp)
     target_include_directories(cli_test PRIVATE src)
-    target_link_libraries(cli_test PRIVATE pyloros_diagnostics)
+    target_link_libraries(cli_test PRIVATE pyloros_diagnostics pyloros_emv OpenSSL::Crypto)
     add_test(NAME cli_with_simulated_reader COMMAND cli_test)
     add_test(NAME cli_help COMMAND pylorosctl --help)
 

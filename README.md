@@ -8,35 +8,37 @@ the account password. A card UID can be copied.
 
 ## Build and test
 
-On Ubuntu, install the compiler, CMake and PC/SC development files:
+On Ubuntu, install the compiler, CMake, OpenSSL and PC/SC development files:
 
 ```sh
-sudo apt install build-essential cmake pkg-config libpcsclite-dev libpam0g-dev libpam-modules
+sudo apt install build-essential cmake pkg-config libpcsclite-dev libpam0g-dev libpam-modules libssl-dev
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
 On Windows, use Visual Studio 2022 with the Desktop development with C++
-workload and the Windows SDK. Run these commands in a developer shell:
+workload, the Windows SDK and 64-bit OpenSSL 3 or newer. Point CMake at the
+OpenSSL installation if it is outside the standard search paths.
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 "-DOPENSSL_ROOT_DIR=$env:ProgramFiles/OpenSSL"
 cmake --build build --config Debug
 ctest --test-dir build -C Debug --output-on-failure
 ```
 
-On macOS, install the Xcode Command Line Tools and CMake. The build links
-against the PC/SC framework in the macOS SDK.
+On macOS, install the Xcode Command Line Tools, CMake and OpenSSL 3 or newer.
+The build links against the PC/SC framework in the macOS SDK.
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+brew install openssl@3
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug "-DOPENSSL_ROOT_DIR=$(brew --prefix openssl@3)"
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-CTest exercises reader selection, response validation and command handling with
-synthetic data. On Linux it also checks binding storage and loads a test build
+CTest exercises reader selection, response validation, command handling and
+EMV signatures using synthetic data. On Linux it also checks binding storage and loads a test build
 of the module through Linux-PAM (1.4 or newer) using a private service directory
 and simulated card responses. The suite runs as an ordinary user without a
 reader. Use `-DPYLOROS_BUILD_PAM=OFF` for a Linux build without PAM dependencies.
@@ -44,8 +46,8 @@ reader. Use `-DPYLOROS_BUILD_PAM=OFF` for a Linux build without PAM dependencies
 Changes to the default branch go through pull requests. On Linux, Windows and
 macOS, CI requires tests to exercise every executable line and both outcomes of
 every source condition reported by LLVM for that platform. Linux and Windows
-also check line coverage with GCC. SonarQube Cloud receives the full Linux GCC
-report, whose branch counts include compiler-generated exception paths. CI
+also check line coverage with GCC. SonarQube Cloud receives the Linux GCC
+report with compiler-generated exception and non-code branches filtered. CI
 requires the Sonar quality gate to pass, zero findings of any severity
 (including accepted and deferred issues), and zero security hotspots awaiting review.
 
@@ -121,6 +123,45 @@ either check fails. See the [Linux-PAM configuration manual](https://man7.org/li
 The module sends operational warnings to the system log for invalid options,
 failed card reads and binding store errors. These warnings are available to
 administrators even when a PAM service such as `sudo` requests silent operation.
+
+## Try the EMV challenge demo
+
+Use an expired test card on the ACR1252 contactless slot. The demo supports
+first-cryptogram Mastercard CDA and Visa qVSDC fDDA v1 when the card returns
+an ARQC. It uses zero-amount local EMV exchanges. The card can update its
+transaction counter even though the reader sends no authorization request
+to a payment network.
+
+At enrollment, export the card public key as a PEM file and give the client
+a trusted copy. The demo verifies the issuer and card certificate signatures
+with known CA keys. It accepts archived certificates for the physical demo.
+
+```sh
+./build/pylorosctl emv export-key > card-public.pem
+```
+
+Generate a fresh challenge on the verifier. Return the challenge to the
+machine with the reader and run `prove` there. Send the resulting proof to
+the verifier, which uses its saved challenge and previously enrolled key.
+`verify` works without a reader.
+
+```sh
+challenge=$(./build/pylorosctl emv challenge)
+./build/pylorosctl emv prove "$challenge" > proof.txt
+./build/pylorosctl emv verify card-public.pem "$challenge" proof.txt
+```
+
+The verifier checks that the card signed its four-byte challenge. The reader
+also checks the original CDA transaction digest before returning the proof.
+The exported proof omits card account records and the CDA transaction input.
+Use each challenge once. The 32-bit challenge and legacy EMV RSA profiles
+are for demonstration. These RSA formats specify SHA-1 for verification. The
+Sonar exception for that operation applies only to the EMV digest source file.
+The PAM prototype uses the UID binding described above.
+
+The bundled roots cover [Mastercard M/Chip index 06](https://www.mastercard.us/content/dam/mccom/en-us/issuers/Documents/mchip-payment-system-public-keys-12042018.pdf#page=2),
+[archived Visa index 08](https://www.eftlabs.com/knowledge-base/list-of-ca-public-keys),
+and [Visa index 09](https://docs.worldpay.com/assets/pdf/EMVNetworkKeys_Production3.pdf#page=4).
 
 ## Roadmap
 

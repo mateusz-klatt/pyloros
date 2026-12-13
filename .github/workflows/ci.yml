@@ -44,6 +44,8 @@ jobs:
       - name: Build and test with Visual Studio 2022
         if: runner.os == 'Windows'
         shell: bash
+        env:
+          OPENSSL_ROOT_DIR: C:/Program Files/OpenSSL
         run: |
           build_dir="$RUNNER_TEMP/pyloros-msvc"
           cmake -S . -B "$build_dir" -G "Visual Studio 17 2022" -A x64
@@ -56,7 +58,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite-dev libpam0g-dev libpam-modules ninja-build gcovr clang llvm libclang-rt-dev
+          sudo apt-get install -y --no-install-recommends libpcsclite-dev libpam0g-dev libpam-modules libssl-dev ninja-build gcovr clang llvm libclang-rt-dev
 
       - name: Install Windows dependencies
         if: runner.os == 'Windows'
@@ -67,7 +69,13 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-gcovr
             mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-compiler-rt mingw-w64-ucrt-x86_64-llvm-tools
-            mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-lld mingw-w64-ucrt-x86_64-openssl
+
+      - name: Install macOS OpenSSL
+        if: runner.os == 'macOS'
+        run: |
+          brew install openssl@3
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
 
       - name: Configure with GCC coverage
         if: runner.os != 'macOS'
@@ -95,6 +103,7 @@ jobs:
           GCOV_COMMAND: ${{ matrix.gcov }}
         run: >-
           gcovr --root . --filter src/ --filter include/ --gcov-executable "$GCOV_COMMAND"
+          --exclude-throw-branches --exclude-unreachable-branches
           --sonarqube build/coverage.xml build
 
       - name: Keep the Linux report for SonarQube Cloud
@@ -161,7 +170,7 @@ jobs:
           BASE: ${{ github.base_ref || 'master' }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite-dev libpam0g-dev ninja-build
+          sudo apt-get install -y --no-install-recommends libpcsclite-dev libpam0g-dev libssl-dev ninja-build
           bash .github/scripts/sonar_checkout.sh "$GITHUB_WORKSPACE/scan" "$BASE"
           cmake -S scan -B scan/build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 

@@ -35,6 +35,8 @@ struct Service {
     Status connect_result{};
     Status transmit_result{};
     Word protocol = SCARD_PROTOCOL_T1;
+    Word expected_sharing = SCARD_SHARE_SHARED;
+    std::vector<std::uint8_t> expected_command{0xff, 0xca, 0x00, 0x00, 0x00};
     std::string names{"PICC\0SAM\0\0", 10};
     Word size_report = 10;
     Word size_after_first_fill{};
@@ -230,6 +232,48 @@ void test_read()
     check_resources(1, 1, 1);
 }
 
+void test_with_card()
+{
+    const std::string name(reader);
+    service = {};
+    service.expected_sharing = SCARD_SHARE_EXCLUSIVE;
+    pyloros::with_card(name, [](const pyloros::ApduExchange& exchange) {
+        const std::array<std::uint8_t, 4> first{0xfa, 0x01, 0x02, 0x03};
+        service.expected_command.assign(first.begin(), first.end());
+        check(std::ranges::equal(exchange(first), response), "Incorrect first exchange reply");
+
+        std::vector<std::uint8_t> full(261, 0xab);
+        full.back() = 0xcd;
+        service.expected_command = full;
+        service.reply = {0x6a, 0x82};
+        service.response_report = static_cast<Word>(service.reply.size());
+        check(exchange(full) == service.reply, "Incorrect reply for maximum-length command");
+        check(service.connected == 1 && service.disconnected == 0,
+              "Exchanges must share a live card connection");
+    });
+    check_resources(1, 1, 2);
+
+    service = {};
+    service.expected_sharing = SCARD_SHARE_EXCLUSIVE;
+    expect_error([&] {
+        pyloros::with_card(name, [](const pyloros::ApduExchange& exchange) {
+            const std::array<std::uint8_t, 262> oversized{};
+            exchange(oversized);
+        });
+    }, "APDU exceeds short command length");
+    check_resources(1, 1, 0);
+
+    service = {};
+    service.expected_sharing = SCARD_SHARE_EXCLUSIVE;
+    service.connect_result = static_cast<Status>(SCARD_E_SHARING_VIOLATION);
+    expect_error([&] {
+        pyloros::with_card(name, [](const pyloros::ApduExchange&) {
+            throw std::logic_error("Callback invoked after exclusive connection failed");
+        });
+    }, "Connecting to the card");
+    check_resources(1, 0, 0);
+}
+
 } // namespace
 
 extern "C" {
@@ -293,7 +337,7 @@ Status PCSC_CALL SCardConnect(
     SCARDHANDLE* output, Word* negotiated)
 {
     service.invalid_call |= handle != context || !name || name != reader
-                            || sharing != SCARD_SHARE_SHARED
+                            || sharing != service.expected_sharing
                             || protocols != (SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1);
     if (service.connect_result == SCARD_S_SUCCESS) {
         ++service.connected;
@@ -314,11 +358,11 @@ Status PCSC_CALL SCardTransmit(SCARDHANDLE handle, const SCARD_IO_REQUEST* pci,
                                const unsigned char* command, Word size, SCARD_IO_REQUEST* receive_pci,
                                unsigned char* output, Word* length)
 {
-    constexpr std::array<std::uint8_t, 5> get_uid{0xff, 0xca, 0x00, 0x00, 0x00};
     const auto* expected_pci = service.protocol == SCARD_PROTOCOL_T1 ? SCARD_PCI_T1 : SCARD_PCI_T0;
     service.invalid_call |= handle != card || pci != expected_pci || receive_pci != nullptr
-                            || size != get_uid.size() || !command
-                            || !std::equal(get_uid.begin(), get_uid.end(), command);
+                            || size != service.expected_command.size() || !command
+                            || !std::equal(service.expected_command.begin(),
+                                           service.expected_command.end(), command);
     service.transmit_capacity = length ? *length : 0;
     ++service.transmitted;
     if (!length || !output || *length < service.reply.size()) {
@@ -336,6 +380,7 @@ int main()
     try {
         test_list();
         test_read();
+        test_with_card();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
