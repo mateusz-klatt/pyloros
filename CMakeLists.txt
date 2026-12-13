@@ -64,7 +64,9 @@ if(BUILD_TESTING)
     target_include_directories(cli_test PRIVATE src)
     target_link_libraries(cli_test PRIVATE pyloros_diagnostics pyloros_emv OpenSSL::Crypto)
     add_test(NAME cli_with_simulated_reader COMMAND cli_test)
-    add_test(NAME cli_help COMMAND pylorosctl --help)
+    add_test(NAME cli_help COMMAND ${CMAKE_COMMAND}
+        -DEXECUTABLE=$<TARGET_FILE:pylorosctl>
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_process.cmake)
 
     if(TARGET pyloros_bindings)
         target_link_libraries(cli_test PRIVATE pyloros_bindings)
