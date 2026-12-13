@@ -72,7 +72,7 @@ if(BUILD_TESTING)
         add_executable(bindings_test tests/bindings_test.cpp tests/bindings_io.cpp)
         target_link_options(bindings_test PRIVATE
             "LINKER:--wrap=open" "LINKER:--wrap=fstat" "LINKER:--wrap=openat" "LINKER:--wrap=fsync"
-            "LINKER:--wrap=fchmod" "LINKER:--wrap=linkat"
+            "LINKER:--wrap=fchmod" "LINKER:--wrap=linkat" "LINKER:--wrap=close"
             "LINKER:--wrap=read" "LINKER:--wrap=__read_chk" "LINKER:--wrap=write")
         target_include_directories(bindings_test PRIVATE src)
         target_link_libraries(bindings_test PRIVATE pyloros_bindings Threads::Threads)
@@ -80,7 +80,7 @@ if(BUILD_TESTING)
     endif()
 
     if(TARGET pam_pyloros)
-        add_library(pam_test_module SHARED src/pam.cpp tests/pam_fake.cpp)
+        add_library(pam_test_module SHARED src/pam.cpp src/account_name.cpp tests/pam_fake.cpp)
         target_include_directories(pam_test_module PRIVATE src "${PAM_INCLUDE_DIR}")
         target_link_libraries(pam_test_module PRIVATE pyloros_diagnostics "${PAM_LIBRARY}")
         target_link_options(pam_test_module PRIVATE "LINKER:--wrap=pam_get_user" "LINKER:--wrap=pam_syslog")
