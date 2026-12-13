@@ -91,6 +91,9 @@ std::vector<std::string> parse_reader_names(std::string_view remaining)
         readers.emplace_back(remaining.substr(0, end));
         remaining.remove_prefix(end + 1);
     }
+    if (!readers.empty() && remaining.empty()) {
+        throw std::runtime_error("Malformed PC/SC reader list");
+    }
     return readers;
 }
 
@@ -113,6 +116,9 @@ void validate_reader(const std::string& reader)
 std::vector<std::uint8_t> transmit(Card& card, const SCARD_IO_REQUEST* pci,
                                    std::span<const std::uint8_t> command, const char* operation)
 {
+    if (command.size() < 4) {
+        throw std::invalid_argument("APDU is shorter than the 4-byte command header");
+    }
     if (command.size() > 261) {
         throw std::invalid_argument("APDU exceeds short command length");
     }
@@ -140,6 +146,10 @@ std::vector<std::string> list_readers()
         check_status(status, "Listing PC/SC readers");
         if (length == 0) {
             return {};
+        }
+        constexpr PcscWord max_reader_list_bytes = 65536;
+        if (length > max_reader_list_bytes) {
+            throw std::runtime_error("Oversized PC/SC reader list");
         }
 
         std::vector<char> names(length);
