@@ -21,6 +21,10 @@ namespace {
 using View = std::span<const std::uint8_t>;
 
 constexpr std::size_t max_p256_der_signature_size = 72;
+constexpr std::size_t min_emv_signature_size = 128;
+constexpr std::size_t max_emv_signature_size = 256;
+constexpr std::size_t min_visa_card_auth_data_size = 5;
+constexpr std::size_t max_visa_card_auth_data_size = 16;
 constexpr std::size_t bio_pair_buffer_size = 16384;
 constexpr std::size_t fingerprint_hex_size = 64;
 
@@ -88,15 +92,61 @@ bool is_clean_reason_phrase(std::string_view value) noexcept
     return true;
 }
 
+std::string encode_hex(View bytes)
+{
+    constexpr std::string_view digits{"0123456789abcdef"};
+    std::string buffer(bytes.size() * 2, '0');
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        buffer[2 * i] = digits[(bytes[i] >> 4) & 0x0f];
+        buffer[2 * i + 1] = digits[bytes[i] & 0x0f];
+    }
+    return buffer;
+}
+
 std::uint8_t parse_hex_nibble(char ch)
 {
     if (ch >= '0' && ch <= '9') {
         return static_cast<std::uint8_t>(ch - '0');
     }
     const char lower = ascii_lower(ch);
-    require(lower >= 'a', "Invalid hexadecimal fingerprint character");
-    require(lower <= 'f', "Invalid hexadecimal fingerprint character");
+    require(lower >= 'a', "Invalid hexadecimal character");
+    require(lower <= 'f', "Invalid hexadecimal character");
     return static_cast<std::uint8_t>(10 + (lower - 'a'));
+}
+
+piv::Bytes parse_hex_bytes(std::string_view hex)
+{
+    require(hex.size() % 2 == 0, "Hexadecimal value must have even length");
+    piv::Bytes out(hex.size() / 2);
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        const auto high = parse_hex_nibble(hex[2 * i]);
+        const auto low = parse_hex_nibble(hex[2 * i + 1]);
+        out[i] = static_cast<std::uint8_t>((high << 4) | low);
+    }
+    return out;
+}
+
+void validate_proof_shape(token::Kind kind, std::size_t signature_size, std::size_t card_auth_data_size)
+{
+    if (kind == token::Kind::piv_p256) {
+        require(signature_size > 0, "Empty PIV signature");
+        require(signature_size <= max_p256_der_signature_size, "Oversized PIV signature");
+        require(card_auth_data_size == 0, "Unexpected card authentication data for PIV proof");
+        return;
+    }
+    require(signature_size >= min_emv_signature_size, "Truncated EMV signature");
+    require(signature_size <= max_emv_signature_size, "Oversized EMV signature");
+    if (kind == token::Kind::emv_visa_fdda) {
+        require(card_auth_data_size >= min_visa_card_auth_data_size, "Truncated Visa card authentication data");
+        require(card_auth_data_size <= max_visa_card_auth_data_size, "Oversized Visa card authentication data");
+        return;
+    }
+    require(card_auth_data_size == 0, "Unexpected card authentication data for Mastercard proof");
+}
+
+std::vector<token::EnrolledKey> single_piv_key(const piv::P256PublicKey& key)
+{
+    return std::vector<token::EnrolledKey>(1, token::EnrolledKey{token::Kind::piv_p256, key});
 }
 
 std::size_t parse_decimal_size(std::string_view text)
@@ -309,6 +359,15 @@ int parse_http_status_code(std::string_view status_line)
     return code;
 }
 
+ParsedHttp parse_ok_octet_response(View raw)
+{
+    auto http = split_http_message(raw);
+    require(parse_http_status_code(http.start_line) == 200, "Remote reader returned non-200 status");
+    require(require_header(http, "content-type") == content_type, "Unexpected response Content-Type");
+    require(!http.headers.contains("transfer-encoding"), "Response Transfer-Encoding is not permitted");
+    return http;
+}
+
 } // namespace
 
 Fingerprint certificate_sha256_pem(std::string_view cert_pem)
@@ -319,24 +378,15 @@ Fingerprint certificate_sha256_pem(std::string_view cert_pem)
 
 std::string fingerprint_hex(const Fingerprint& fingerprint)
 {
-    constexpr std::string_view digits{"0123456789abcdef"};
-    std::array<char, fingerprint_hex_size> buffer{};
-    for (std::size_t i = 0; i < fingerprint.size(); ++i) {
-        buffer[2 * i] = digits[(fingerprint[i] >> 4) & 0x0f];
-        buffer[2 * i + 1] = digits[fingerprint[i] & 0x0f];
-    }
-    return {buffer.data(), buffer.size()};
+    return encode_hex(fingerprint);
 }
 
 Fingerprint parse_fingerprint_hex(std::string_view hex)
 {
     require(hex.size() == fingerprint_hex_size, "Fingerprint hex must be 64 characters");
+    const auto decoded = parse_hex_bytes(hex);
     Fingerprint out{};
-    for (std::size_t i = 0; i < out.size(); ++i) {
-        const auto high = parse_hex_nibble(hex[2 * i]);
-        const auto low = parse_hex_nibble(hex[2 * i + 1]);
-        out[i] = static_cast<std::uint8_t>((high << 4) | low);
-    }
+    std::ranges::copy(decoded, out.begin());
     return out;
 }
 
@@ -383,6 +433,28 @@ piv::Bytes format_challenge_response(View der_signature)
     return ascii_to_bytes(header, der_signature);
 }
 
+piv::Bytes format_proof_response(const token::Proof& proof)
+{
+    validate_proof_shape(proof.kind, proof.signature.size(), proof.card_authentication_data.size());
+    std::string header = "HTTP/1.1 200 OK\r\nContent-Type: ";
+    header += content_type;
+    header += "\r\n";
+    header += token_kind_header;
+    header += ": ";
+    header += token::kind_name(proof.kind);
+    if (proof.kind == token::Kind::emv_visa_fdda) {
+        header += "\r\n";
+        header += card_auth_data_header;
+        header += ": ";
+        header += encode_hex(proof.card_authentication_data);
+    }
+    header += "\r\nContent-Length: ";
+    header += std::to_string(proof.signature.size());
+    header += "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+
+    return ascii_to_bytes(header, proof.signature);
+}
+
 piv::Bytes format_error_response(int status_code, std::string_view reason)
 {
     require(status_code >= 400, "HTTP error status code must be >= 400");
@@ -399,15 +471,35 @@ piv::Bytes format_error_response(int status_code, std::string_view reason)
 
 piv::Bytes parse_challenge_response(View raw)
 {
-    const auto http = split_http_message(raw);
-    require(parse_http_status_code(http.start_line) == 200, "Remote reader returned non-200 status");
-    require(require_header(http, "content-type") == content_type, "Unexpected response Content-Type");
-    require(!http.headers.contains("transfer-encoding"), "Response Transfer-Encoding is not permitted");
+    const auto http = parse_ok_octet_response(raw);
     const auto declared_length = parse_decimal_size(require_header(http, "content-length"));
     require(declared_length > 0, "Empty response signature length");
     require(declared_length <= max_p256_der_signature_size, "Oversized response signature length");
     require(http.body.size() == declared_length, "Response body length mismatch");
     return {http.body.begin(), http.body.end()};
+}
+
+token::Proof parse_proof_response(View raw)
+{
+    const auto http = parse_ok_octet_response(raw);
+    const auto kind = token::parse_kind(require_header(http, "x-pyloros-token-kind"));
+    piv::Bytes card_auth_data;
+    const auto auth_it = http.headers.find("x-pyloros-card-auth-data");
+    if (kind == token::Kind::emv_visa_fdda) {
+        require(auth_it != http.headers.end(), "Missing Visa card authentication data header");
+        card_auth_data = parse_hex_bytes(auth_it->second);
+    } else {
+        require(auth_it == http.headers.end(), "Unexpected card authentication data header");
+    }
+    const auto declared_length = parse_decimal_size(require_header(http, "content-length"));
+    validate_proof_shape(kind, declared_length, card_auth_data.size());
+    require(http.body.size() == declared_length, "Response body length mismatch");
+
+    token::Proof proof;
+    proof.kind = kind;
+    proof.signature.assign(http.body.begin(), http.body.end());
+    proof.card_authentication_data = std::move(card_auth_data);
+    return proof;
 }
 
 void ClientAllowlist::enroll(const Fingerprint& fingerprint, std::string host_name)
@@ -448,12 +540,7 @@ PendingAttempt::PendingAttempt(std::string expected_server_dns,
                                const piv::P256PublicKey& enrolled_public_key,
                                const piv::Challenge& challenge,
                                std::chrono::steady_clock::duration lifetime)
-    : PendingAttempt(std::move(expected_server_dns),
-                     std::move(target_account),
-                     enrolled_public_key,
-                     challenge,
-                     lifetime,
-                     [] { return std::chrono::steady_clock::now(); })
+    : PendingAttempt(std::move(expected_server_dns), std::move(target_account), single_piv_key(enrolled_public_key), challenge, lifetime)
 {
 }
 
@@ -463,17 +550,40 @@ PendingAttempt::PendingAttempt(std::string expected_server_dns,
                                const piv::Challenge& challenge,
                                std::chrono::steady_clock::duration lifetime,
                                Clock clock)
+    : PendingAttempt(std::move(expected_server_dns), std::move(target_account), single_piv_key(enrolled_public_key), challenge, lifetime, std::move(clock))
+{
+}
+
+PendingAttempt::PendingAttempt(std::string expected_server_dns,
+                               std::string target_account,
+                               std::vector<token::EnrolledKey> enrolled_keys,
+                               const token::Challenge& challenge,
+                               std::chrono::steady_clock::duration lifetime)
+    : PendingAttempt(std::move(expected_server_dns), std::move(target_account), std::move(enrolled_keys), challenge, lifetime, [] { return std::chrono::steady_clock::now(); })
+{
+}
+
+PendingAttempt::PendingAttempt(std::string expected_server_dns,
+                               std::string target_account,
+                               std::vector<token::EnrolledKey> enrolled_keys,
+                               const token::Challenge& challenge,
+                               std::chrono::steady_clock::duration lifetime,
+                               Clock clock)
     : expected_server_dns_(std::move(expected_server_dns)),
       target_account_(std::move(target_account)),
-      enrolled_public_key_(enrolled_public_key),
+      enrolled_keys_(std::move(enrolled_keys)),
       challenge_(challenge),
       clock_(std::move(clock))
 {
     require(is_clean_header_token(expected_server_dns_), "Invalid expected server DNS name");
     require(!target_account_.empty(), "Target account must not be empty");
+    require(!enrolled_keys_.empty(), "At least one enrolled key is required");
+    require(enrolled_keys_.size() <= max_enrolled_keys, "Too many enrolled keys");
     require(static_cast<bool>(clock_), "Clock must be provided");
     require(lifetime > std::chrono::steady_clock::duration::zero(), "Attempt lifetime must be positive");
-    static_cast<void>(piv::read_public_key_bytes(enrolled_public_key_));
+    for (const auto& key : enrolled_keys_) {
+        static_cast<void>(token::write_public_key_pem(key));
+    }
     deadline_ = clock_() + lifetime;
 }
 
@@ -505,6 +615,14 @@ void PendingAttempt::abort() noexcept
 
 bool PendingAttempt::verify(View der_signature, std::string_view verified_server_dns)
 {
+    token::Proof proof;
+    proof.kind = token::Kind::piv_p256;
+    proof.signature.assign(der_signature.begin(), der_signature.end());
+    return verify(proof, verified_server_dns);
+}
+
+bool PendingAttempt::verify(const token::Proof& proof, std::string_view verified_server_dns)
+{
     std::scoped_lock lock(mutex_);
     if (consumed_) {
         return false;
@@ -516,21 +634,19 @@ bool PendingAttempt::verify(View der_signature, std::string_view verified_server
     if (clock_() >= deadline_) {
         return false;
     }
-    try {
-        piv::verify_signature(enrolled_public_key_, challenge_, der_signature);
-    } catch (const std::runtime_error&) {
+    if (!token::verify_any_key(enrolled_keys_, challenge_, proof)) {
         return false;
     }
     return clock_() < deadline_;
 }
 
-ExchangeResult exchange_over_mtls_pair(const TlsCredentials& client_credentials,
-                                       const TlsCredentials& server_credentials,
-                                       std::string_view server_dns_name,
-                                       std::string_view host_header,
-                                       const ClientAllowlist& allowlist,
-                                       const Signer& signer,
-                                       PendingAttempt& attempt)
+ExchangeResult exchange_proof_over_mtls_pair(const TlsCredentials& client_credentials,
+                                             const TlsCredentials& server_credentials,
+                                             std::string_view server_dns_name,
+                                             std::string_view host_header,
+                                             const ClientAllowlist& allowlist,
+                                             const ProofSigner& signer,
+                                             PendingAttempt& attempt)
 {
     require(is_clean_header_token(server_dns_name), "Invalid server DNS name");
     require(static_cast<bool>(signer), "Signer callback must be provided");
@@ -579,9 +695,9 @@ ExchangeResult exchange_over_mtls_pair(const TlsCredentials& client_credentials,
     } else {
         result.authorized_client_host = *authorized_host;
         const auto challenge = parse_challenge_request(server_request, host_header);
-        const auto signature = signer(challenge);
+        const auto proof = signer(challenge);
         result.http_status = 200;
-        server_response = format_challenge_response(signature);
+        server_response = format_proof_response(proof);
     }
 
     const auto client_response = transfer_tls_message(server_ssl.get(), server_response, client_ssl.get(), true);
@@ -592,9 +708,29 @@ ExchangeResult exchange_over_mtls_pair(const TlsCredentials& client_credentials,
         return result;
     }
 
-    const auto signature = parse_challenge_response(client_response);
-    result.verified = attempt.verify(signature, server_dns_name);
+    const auto proof = parse_proof_response(client_response);
+    result.token_kind = proof.kind;
+    result.verified = attempt.verify(proof, server_dns_name);
     return result;
+}
+
+ExchangeResult exchange_over_mtls_pair(const TlsCredentials& client_credentials,
+                                       const TlsCredentials& server_credentials,
+                                       std::string_view server_dns_name,
+                                       std::string_view host_header,
+                                       const ClientAllowlist& allowlist,
+                                       const Signer& signer,
+                                       PendingAttempt& attempt)
+{
+    require(static_cast<bool>(signer), "Signer callback must be provided");
+    const ProofSigner proof_signer = [&](const token::Challenge& challenge) {
+        token::Proof proof;
+        proof.kind = token::Kind::piv_p256;
+        proof.signature = signer(challenge);
+        return proof;
+    };
+    return exchange_proof_over_mtls_pair(client_credentials, server_credentials, server_dns_name,
+                                         host_header, allowlist, proof_signer, attempt);
 }
 
 } // namespace pyloros::remote_reader

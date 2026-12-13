@@ -1,6 +1,7 @@
 #include "pyloros/remote_reader.hpp"
 
 #include <openssl/bio.h>
+#include <openssl/bn.h>
 #include <openssl/ec.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -28,6 +29,9 @@ using pyloros::remote_reader::ClientAllowlist;
 using pyloros::remote_reader::Fingerprint;
 using pyloros::remote_reader::PendingAttempt;
 using pyloros::remote_reader::TlsCredentials;
+using pyloros::token::EnrolledKey;
+using pyloros::token::Kind;
+using pyloros::token::Proof;
 
 template<typename T, auto Free>
 using OpenSslPtr = std::unique_ptr<T, decltype(Free)>;
@@ -214,6 +218,88 @@ Bytes sign_piv_challenge(EVP_PKEY* token_key, const Challenge& challenge)
     signature.resize(length);
     return signature;
 }
+
+struct SyntheticEmvToken {
+    OpenSslPtr<EVP_PKEY, EVP_PKEY_free> rsa_key;
+    pyloros::emv::RsaPublicKey public_key;
+
+    SyntheticEmvToken() : rsa_key(EVP_RSA_gen(1024), EVP_PKEY_free)
+    {
+        check(rsa_key != nullptr, "Failed to generate synthetic EMV RSA key");
+        public_key = pyloros::emv::read_public_key(write_pubkey_pem(rsa_key.get()));
+    }
+
+    Bytes raw_rsa_sign(std::span<const std::uint8_t> block) const
+    {
+        BIGNUM* raw_n = nullptr;
+        BIGNUM* raw_d = nullptr;
+        check(EVP_PKEY_get_bn_param(rsa_key.get(), "n", &raw_n) == 1, "Missing RSA n");
+        OpenSslPtr<BIGNUM, BN_free> n(raw_n, BN_free);
+        check(EVP_PKEY_get_bn_param(rsa_key.get(), "d", &raw_d) == 1, "Missing RSA d");
+        OpenSslPtr<BIGNUM, BN_free> d(raw_d, BN_free);
+        OpenSslPtr<BIGNUM, BN_free> m(
+            BN_bin2bn(block.data(), static_cast<int>(block.size()), nullptr), BN_free);
+        OpenSslPtr<BIGNUM, BN_free> sig_bn(BN_new(), BN_free);
+        OpenSslPtr<BN_CTX, BN_CTX_free> ctx(BN_CTX_new(), BN_CTX_free);
+        check(m != nullptr && sig_bn != nullptr && ctx != nullptr
+                  && BN_mod_exp(sig_bn.get(), m.get(), d.get(), n.get(), ctx.get()) == 1,
+              "Raw RSA signing failed");
+        Bytes sig(public_key.modulus.size());
+        check(BN_bn2binpad(sig_bn.get(), sig.data(), static_cast<int>(sig.size()))
+                  == static_cast<int>(sig.size()),
+              "Raw RSA serialization failed");
+        return sig;
+    }
+
+    Bytes build_dynamic_signature(std::uint8_t format, const Bytes& dynamic_data,
+                                  const Bytes& context_tail) const
+    {
+        const std::size_t mod_len = public_key.modulus.size();
+        const std::size_t pad_body_len = mod_len - 21;
+        Bytes block(mod_len, 0xbb);
+        block[0] = 0x6a;
+        block[1] = format;
+        block[2] = 0x01;
+        block[3] = static_cast<std::uint8_t>(dynamic_data.size());
+        std::ranges::copy(dynamic_data, block.begin() + 4);
+
+        Bytes to_hash(block.begin() + 1, block.begin() + static_cast<std::ptrdiff_t>(pad_body_len));
+        to_hash.insert(to_hash.end(), context_tail.begin(), context_tail.end());
+        std::array<std::uint8_t, 20> sha1{};
+        check(EVP_Q_digest(nullptr, "SHA1", nullptr, to_hash.data(), to_hash.size(), sha1.data(), nullptr) == 1,
+              "SHA-1 failed");
+        std::ranges::copy(sha1, block.begin() + static_cast<std::ptrdiff_t>(pad_body_len));
+        block.back() = 0xbc;
+        return raw_rsa_sign(block);
+    }
+
+    Proof sign_mastercard(const Challenge& challenge) const
+    {
+        const auto un = pyloros::token::derive_emv_challenge(challenge);
+        Bytes dyn{0x04, 0x11, 0x22, 0x33, 0x44, 0x80};
+        dyn.insert(dyn.end(), 28, 0x55);
+        const Bytes context(un.begin(), un.end());
+        Proof proof;
+        proof.kind = Kind::emv_mastercard_cda;
+        proof.signature = build_dynamic_signature(0x05, dyn, context);
+        return proof;
+    }
+
+    Proof sign_visa(const Challenge& challenge) const
+    {
+        const auto un = pyloros::token::derive_emv_challenge(challenge);
+        const Bytes card_auth_data{0x01, 0x02, 0x03, 0x04, 0x05};
+        Bytes context(un.begin(), un.end());
+        context.insert(context.end(), {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x85});
+        context.insert(context.end(), card_auth_data.begin(), card_auth_data.end());
+        const Bytes dyn{0x04, 0xaa, 0xbb, 0xcc, 0xdd};
+        Proof proof;
+        proof.kind = Kind::emv_visa_fdda;
+        proof.signature = build_dynamic_signature(0x95, dyn, context);
+        proof.card_authentication_data = card_auth_data;
+        return proof;
+    }
+};
 
 void test_fingerprints_and_allowlist()
 {
@@ -475,6 +561,102 @@ void test_http_framing()
                 to_bytes("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\n\r\nabc"));
         },
         "body length mismatch", "Truncated response body accepted");
+
+    // Multi-token proof response formatting and parsing (PIV, Mastercard CDA, Visa fDDA).
+    const Proof piv_proof{Kind::piv_p256, Bytes(64, 0x30), {}};
+    const auto piv_raw = pyloros::remote_reader::format_proof_response(piv_proof);
+    const auto piv_parsed = pyloros::remote_reader::parse_proof_response(piv_raw);
+    check(piv_parsed.kind == Kind::piv_p256 && piv_parsed.signature == piv_proof.signature
+              && piv_parsed.card_authentication_data.empty(),
+          "PIV proof HTTP round-trip mismatch");
+
+    const Proof mc_proof{Kind::emv_mastercard_cda, Bytes(192, 0xab), {}};
+    const auto mc_raw = pyloros::remote_reader::format_proof_response(mc_proof);
+    const auto mc_parsed = pyloros::remote_reader::parse_proof_response(mc_raw);
+    check(mc_parsed.kind == Kind::emv_mastercard_cda && mc_parsed.signature == mc_proof.signature
+              && mc_parsed.card_authentication_data.empty(),
+          "Mastercard CDA proof HTTP round-trip mismatch");
+
+    const Proof visa_proof{Kind::emv_visa_fdda, Bytes(128, 0xcd), {0x01, 0x02, 0x03, 0x04, 0x05}};
+    const auto visa_raw = pyloros::remote_reader::format_proof_response(visa_proof);
+    const auto visa_parsed = pyloros::remote_reader::parse_proof_response(visa_raw);
+    check(visa_parsed.kind == Kind::emv_visa_fdda && visa_parsed.signature == visa_proof.signature
+              && visa_parsed.card_authentication_data == visa_proof.card_authentication_data,
+          "Visa fDDA proof HTTP round-trip mismatch");
+
+    // Proof shape rejections in format_proof_response.
+    expect_rejection([] { pyloros::remote_reader::format_proof_response({Kind::piv_p256, {}, {}}); },
+                     "Empty PIV signature", "Empty PIV proof formatted");
+    expect_rejection([] { pyloros::remote_reader::format_proof_response({Kind::piv_p256, Bytes(73, 0x30), {}}); },
+                     "Oversized PIV signature", "73-byte PIV proof formatted");
+    expect_rejection([] { pyloros::remote_reader::format_proof_response({Kind::piv_p256, Bytes(64, 0x30), {0x01}}); },
+                     "Unexpected card authentication data for PIV", "PIV proof with 9F69 formatted");
+    expect_rejection(
+        [] { pyloros::remote_reader::format_proof_response({Kind::emv_mastercard_cda, Bytes(127, 0xaa), {}}); },
+        "Truncated EMV signature", "127-byte Mastercard signature formatted");
+    expect_rejection(
+        [] { pyloros::remote_reader::format_proof_response({Kind::emv_mastercard_cda, Bytes(257, 0xaa), {}}); },
+        "Oversized EMV signature", "257-byte Mastercard signature formatted");
+    expect_rejection(
+        [] { pyloros::remote_reader::format_proof_response({Kind::emv_mastercard_cda, Bytes(128, 0xaa), {0x01}}); },
+        "Unexpected card authentication data for Mastercard", "Mastercard proof with 9F69 formatted");
+    expect_rejection(
+        [] { pyloros::remote_reader::format_proof_response({Kind::emv_visa_fdda, Bytes(128, 0xaa), {1, 2, 3, 4}}); },
+        "Truncated Visa card authentication data", "4-byte Visa 9F69 formatted");
+    expect_rejection(
+        [] { pyloros::remote_reader::format_proof_response({Kind::emv_visa_fdda, Bytes(128, 0xaa), Bytes(17, 0x01)}); },
+        "Oversized Visa card authentication data", "17-byte Visa 9F69 formatted");
+
+    // Proof HTTP parsing rejections.
+    auto make_proof_resp = [](std::string_view headers, Bytes body) {
+        Bytes raw = to_bytes(std::string("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n")
+                             + std::string(headers) + "\r\n\r\n");
+        raw.insert(raw.end(), body.begin(), body.end());
+        return raw;
+    };
+    expect_rejection(
+        [&] { pyloros::remote_reader::parse_proof_response(make_proof_resp("Content-Length: 64", Bytes(64, 0x30))); },
+        "Missing required HTTP header", "Missing X-Pyloros-Token-Kind accepted");
+    expect_rejection(
+        [&] {
+            pyloros::remote_reader::parse_proof_response(
+                make_proof_resp("X-Pyloros-Token-Kind: uid-legacy\r\nContent-Length: 64", Bytes(64, 0x30)));
+        },
+        "Unsupported token credential kind", "Unknown X-Pyloros-Token-Kind accepted");
+    expect_rejection(
+        [&] {
+            pyloros::remote_reader::parse_proof_response(make_proof_resp(
+                "X-Pyloros-Token-Kind: piv-p256\r\nX-Pyloros-Card-Auth-Data: 0102030405\r\nContent-Length: 64",
+                Bytes(64, 0x30)));
+        },
+        "Unexpected card authentication data header", "Unexpected 9F69 header for PIV accepted");
+    expect_rejection(
+        [&] {
+            pyloros::remote_reader::parse_proof_response(make_proof_resp(
+                "X-Pyloros-Token-Kind: emv-mastercard-cda\r\nX-Pyloros-Card-Auth-Data: 0102030405\r\nContent-Length: 128",
+                Bytes(128, 0xaa)));
+        },
+        "Unexpected card authentication data header", "Unexpected 9F69 header for Mastercard accepted");
+    expect_rejection(
+        [&] {
+            pyloros::remote_reader::parse_proof_response(
+                make_proof_resp("X-Pyloros-Token-Kind: emv-visa-fdda\r\nContent-Length: 128", Bytes(128, 0xaa)));
+        },
+        "Missing Visa card authentication data header", "Missing 9F69 header for Visa accepted");
+    expect_rejection(
+        [&] {
+            pyloros::remote_reader::parse_proof_response(make_proof_resp(
+                "X-Pyloros-Token-Kind: emv-visa-fdda\r\nX-Pyloros-Card-Auth-Data: 01020\r\nContent-Length: 128",
+                Bytes(128, 0xaa)));
+        },
+        "even length", "Odd-length Visa 9F69 hex accepted");
+    expect_rejection(
+        [&] {
+            pyloros::remote_reader::parse_proof_response(make_proof_resp(
+                "X-Pyloros-Token-Kind: emv-visa-fdda\r\nX-Pyloros-Card-Auth-Data: 0102030405\r\nContent-Length: 128",
+                Bytes(127, 0xaa)));
+        },
+        "body length mismatch", "Truncated proof response body accepted");
 }
 
 void test_pending_attempt()
@@ -547,6 +729,30 @@ void test_pending_attempt()
     };
     PendingAttempt late_finish("reader.home.internal", "alice", enrolled_pub, challenge, 5s, stepping_clock);
     check(!late_finish.verify(valid_sig, "reader.home.internal"), "Signature completed at deadline accepted");
+
+    // Multi-key PendingAttempt constructor validation & default-clock multi-token verification.
+    const SyntheticEmvToken walletmor_mc;
+    const SyntheticEmvToken old_visa;
+    const std::vector<EnrolledKey> multi_keys{
+        EnrolledKey{Kind::piv_p256, enrolled_pub},
+        EnrolledKey{Kind::emv_mastercard_cda, walletmor_mc.public_key},
+        EnrolledKey{Kind::emv_visa_fdda, old_visa.public_key},
+    };
+    expect_rejection([&] { PendingAttempt("reader.home.internal", "alice", std::vector<EnrolledKey>{}, challenge, 5s, fixed_clock); },
+                     "At least one enrolled key", "Empty enrolled key list accepted");
+    std::vector<EnrolledKey> too_many_keys(pyloros::remote_reader::max_enrolled_keys + 1,
+                                           EnrolledKey{Kind::piv_p256, enrolled_pub});
+    expect_rejection([&] { PendingAttempt("reader.home.internal", "alice", std::move(too_many_keys), challenge, 5s, fixed_clock); },
+                     "Too many enrolled keys", "Over-limit enrolled key list accepted");
+    const std::vector<EnrolledKey> bad_variant_keys{EnrolledKey{Kind::emv_mastercard_cda, enrolled_pub}};
+    expect_rejection([&] { PendingAttempt("reader.home.internal", "alice", bad_variant_keys, challenge, 5s, fixed_clock); },
+                     "RSA public key", "Mismatched EMV key variant accepted");
+
+    PendingAttempt multi_default("reader.home.internal", "alice", multi_keys, challenge);
+    check(multi_default.verify(walletmor_mc.sign_mastercard(challenge), "reader.home.internal"),
+          "Default-clock multi-key attempt rejected valid Mastercard CDA proof");
+    check(!multi_default.verify(old_visa.sign_visa(challenge), "reader.home.internal"),
+          "Multi-key attempt was reusable after verification");
 }
 
 void test_mtls_exchange()
@@ -838,6 +1044,96 @@ void test_mtls_exchange()
             valid_client, valid_server, "reader.home.internal", "reader.home.internal:8443",
             allowlist, slow_signer, attempt);
         check(!res.verified && res.http_status == 200, "Late response over mTLS verified");
+    }
+
+    // 12. Multi-token stateless HTTPS mTLS proxy: one account with YubiKey PIV + Walletmor Mastercard + old Visa!
+    {
+        now = base;
+        const SyntheticEmvToken walletmor_mc;
+        const SyntheticEmvToken old_visa;
+        const SyntheticEmvToken rogue_mc;
+        const std::vector<EnrolledKey> account_keys{
+            EnrolledKey{Kind::piv_p256, enrolled_pub},
+            EnrolledKey{Kind::emv_mastercard_cda, walletmor_mc.public_key},
+            EnrolledKey{Kind::emv_visa_fdda, old_visa.public_key},
+        };
+
+        // Null ProofSigner guard.
+        {
+            PendingAttempt attempt("reader.home.internal", "alice", account_keys,
+                                   pyloros::piv::generate_challenge(), 5s, clock);
+            expect_rejection(
+                [&] {
+                    pyloros::remote_reader::exchange_proof_over_mtls_pair(
+                        valid_client, valid_server, "reader.home.internal", "reader.home.internal:8443",
+                        allowlist, {}, attempt);
+                },
+                "Signer callback", "Null proof signer accepted");
+        }
+
+        // Tap YubiKey PIV -> verified with token_kind == piv_p256.
+        {
+            const auto challenge = pyloros::piv::generate_challenge();
+            PendingAttempt attempt("reader.home.internal", "alice", account_keys, challenge, 5s, clock);
+            const auto res = pyloros::remote_reader::exchange_proof_over_mtls_pair(
+                valid_client, valid_server, "reader.home.internal", "reader.home.internal:8443", allowlist,
+                [&](const Challenge& c) { return Proof{Kind::piv_p256, sign_piv_challenge(token_key.get(), c), {}}; },
+                attempt);
+            check(res.verified && res.http_status == 200 && res.authorized_client_host == "workstation-1"
+                      && res.token_kind == Kind::piv_p256,
+                  "Multi-token mTLS exchange rejected enrolled YubiKey PIV");
+        }
+
+        // Tap Walletmor Mastercard CDA -> verified with token_kind == emv_mastercard_cda.
+        {
+            const auto challenge = pyloros::piv::generate_challenge();
+            PendingAttempt attempt("reader.home.internal", "alice", account_keys, challenge, 5s, clock);
+            const auto res = pyloros::remote_reader::exchange_proof_over_mtls_pair(
+                valid_client, valid_server, "reader.home.internal", "reader.home.internal:8443", allowlist,
+                [&](const Challenge& c) { return walletmor_mc.sign_mastercard(c); }, attempt);
+            check(res.verified && res.http_status == 200 && res.authorized_client_host == "workstation-1"
+                      && res.token_kind == Kind::emv_mastercard_cda,
+                  "Multi-token mTLS exchange rejected enrolled Walletmor Mastercard CDA");
+        }
+
+        // Tap old Visa fDDA -> verified with token_kind == emv_visa_fdda.
+        {
+            const auto challenge = pyloros::piv::generate_challenge();
+            PendingAttempt attempt("reader.home.internal", "alice", account_keys, challenge, 5s, clock);
+            const auto res = pyloros::remote_reader::exchange_proof_over_mtls_pair(
+                valid_client, valid_server, "reader.home.internal", "reader.home.internal:8443", allowlist,
+                [&](const Challenge& c) { return old_visa.sign_visa(c); }, attempt);
+            check(res.verified && res.http_status == 200 && res.authorized_client_host == "workstation-1"
+                      && res.token_kind == Kind::emv_visa_fdda,
+                  "Multi-token mTLS exchange rejected enrolled old Visa fDDA");
+        }
+
+        // Tap unenrolled rogue Mastercard -> rejected cleanly with verified == false.
+        {
+            const auto challenge = pyloros::piv::generate_challenge();
+            PendingAttempt attempt("reader.home.internal", "alice", account_keys, challenge, 5s, clock);
+            const auto res = pyloros::remote_reader::exchange_proof_over_mtls_pair(
+                valid_client, valid_server, "reader.home.internal", "reader.home.internal:8443", allowlist,
+                [&](const Challenge& c) { return rogue_mc.sign_mastercard(c); }, attempt);
+            check(!res.verified && res.http_status == 200 && res.token_kind == Kind::emv_mastercard_cda,
+                  "Multi-token mTLS exchange accepted unenrolled rogue Mastercard");
+        }
+
+        // Tampered Visa 9F69 Card Auth Data over valid mTLS -> rejected cleanly.
+        {
+            const auto challenge = pyloros::piv::generate_challenge();
+            PendingAttempt attempt("reader.home.internal", "alice", account_keys, challenge, 5s, clock);
+            const auto res = pyloros::remote_reader::exchange_proof_over_mtls_pair(
+                valid_client, valid_server, "reader.home.internal", "reader.home.internal:8443", allowlist,
+                [&](const Challenge& c) {
+                    auto proof = old_visa.sign_visa(c);
+                    proof.card_authentication_data.back() ^= 0xff;
+                    return proof;
+                },
+                attempt);
+            check(!res.verified && res.http_status == 200 && res.token_kind == Kind::emv_visa_fdda,
+                  "Multi-token mTLS exchange accepted tampered Visa 9F69 data");
+        }
     }
 }
 
