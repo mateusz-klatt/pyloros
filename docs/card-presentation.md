@@ -66,4 +66,5 @@ Record calls to the simulated signer and the reservation owner.
 | Worker exits after a timeout but the reader backend is still busy | Keep the reader unavailable until backend recovery is confirmed. |
 
 These cases cover the dedicated-token hardware pilot in
-[the remote reader pilot](https://github.com/mateusz-klatt/pyloros/issues/14).
+[the remote reader contract](remote-reader.md)
+([#14](https://github.com/mateusz-klatt/pyloros/issues/14)).
