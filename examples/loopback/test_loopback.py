@@ -32,14 +32,22 @@ class LoopbackTest(unittest.TestCase):
         self.assertTrue(pending.verify(signature))
         self.assertFalse(pending.verify(signature))
 
-    def test_changed_response_and_wrong_challenge_are_refused(self):
+    def test_changed_response_ends_attempt(self):
         pending = PendingChallenge(self.public_key)
         signature = request_signature(self.port, pending.challenge)
         changed = bytes([signature[0] ^ 1]) + signature[1:]
         self.assertFalse(pending.verify(changed))
+        self.assertFalse(pending.verify(signature))
+
+    def test_short_response_is_refused(self):
+        pending = PendingChallenge(self.public_key)
+        signature = request_signature(self.port, pending.challenge)
         self.assertFalse(pending.verify(signature[:-1]))
-        self.assertFalse(PendingChallenge(self.public_key).verify(signature))
-        self.assertTrue(pending.verify(signature))
+
+    def test_response_for_another_challenge_is_refused(self):
+        pending = PendingChallenge(self.public_key)
+        other = PendingChallenge(self.public_key)
+        self.assertFalse(pending.verify(request_signature(self.port, other.challenge)))
 
     def test_untrusted_key_is_refused(self):
         other_key = Ed25519PrivateKey.generate().public_key()

@@ -27,23 +27,21 @@ class PendingChallenge:
         self._public_key = public_key
         self._clock = clock
         self._expires_at = clock() + CHALLENGE_LIFETIME_SECONDS
-        self._used = False
+        self._consumed = False
         self._lock = threading.Lock()
 
     def verify(self, signature):
         with self._lock:
-            if self._used or self._clock() >= self._expires_at:
+            if self._consumed or self._clock() >= self._expires_at:
                 return False
+            self._consumed = True
             if len(signature) != SIGNATURE_SIZE:
                 return False
             try:
                 self._public_key.verify(signature, SIGNING_CONTEXT + self.challenge)
             except InvalidSignature:
                 return False
-            if self._clock() >= self._expires_at:
-                return False
-            self._used = True
-            return True
+            return self._clock() < self._expires_at
 
 
 @contextmanager

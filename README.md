@@ -176,7 +176,7 @@ python3 -B examples/loopback/test_loopback.py
 The example starts a simulated Ed25519 signer on `127.0.0.1` with an ephemeral
 test key. The client sends a 32-byte random challenge over HTTP and verifies the
 response with the test public key it received before the exchange. A challenge
-expires after five seconds and accepts one valid response. The example runs
+expires after five seconds and the first verification attempt consumes it. The example runs
 without a reader or changes to the PAM configuration and stops its server on
 exit. Remote transport and host authentication are tracked in [#14](https://github.com/mateusz-klatt/pyloros/issues/14).
 
