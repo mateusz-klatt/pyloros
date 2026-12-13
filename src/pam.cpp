@@ -1,6 +1,7 @@
 #include "bindings.hpp"
 #include "pyloros/diagnostics.hpp"
 #include "pyloros/pcsc.hpp"
+#include "pyloros/piv.hpp"
 
 #include <security/pam_ext.h>
 #include <security/pam_modules.h>
@@ -44,6 +45,24 @@ extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int, int argc, const char
         if (pam_get_user(pamh, &user, nullptr) != PAM_SUCCESS || user == nullptr
             || !pyloros::detail::valid_account_name(user)) {
             return PAM_AUTH_ERR;
+        }
+        failure_message = "Cannot verify the Pyloros account binding";
+        const auto binding = pyloros::load_binding(user);
+        if (binding.kind == pyloros::BindingKind::none) {
+            return PAM_AUTH_ERR;
+        }
+        if (binding.kind == pyloros::BindingKind::piv_p256) {
+            const auto public_key = pyloros::piv::read_public_key_bytes(binding.piv_public_key);
+            failure_message = "Cannot read a card using the configured PC/SC readers";
+            const auto reader = pyloros::select_reader(pyloros::list_readers(), requested);
+            const auto challenge = pyloros::piv::generate_challenge();
+            pyloros::piv::Bytes signature;
+            pyloros::with_card(reader, [&](const pyloros::ApduExchange& exchange) {
+                signature = pyloros::piv::sign_challenge(exchange, challenge);
+            });
+            failure_message = "Cannot verify the Pyloros PIV signature";
+            pyloros::piv::verify_signature(public_key, challenge, signature);
+            return PAM_SUCCESS;
         }
         failure_message = "Cannot read a card using the configured PC/SC readers";
         const auto reader = pyloros::select_reader(pyloros::list_readers(), requested);

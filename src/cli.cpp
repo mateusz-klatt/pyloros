@@ -4,11 +4,16 @@
 #include "pyloros/pcsc.hpp"
 #ifdef __linux__
 #include "bindings.hpp"
+#include "pyloros/piv.hpp"
 #endif
 
 #include <algorithm>
 #include <array>
 #include <exception>
+#ifdef __linux__
+#include <filesystem>
+#include <fstream>
+#endif
 #include <optional>
 #include <ostream>
 #include <string>
@@ -21,10 +26,15 @@ constexpr std::string_view usage =
     "       pylorosctl uid [--reader <exact PC/SC name>]\n"
 #ifdef __linux__
     "       pylorosctl enroll <user> [--reader <exact PC/SC name>]\n"
+    "       pylorosctl enroll-piv <user> <public-key.pem> [--reader <exact PC/SC name>]\n"
 #endif
     "       pylorosctl --help\n";
 
 #ifdef __linux__
+constexpr std::string_view account_name_error =
+    "pylorosctl: Invalid account name. Use 1 to 32 ASCII letters, digits, "
+    "underscores, dots or hyphens. Start with a letter, digit or underscore.\n";
+
 void reject_random_uid(std::span<const std::uint8_t> response, const ApduExchange& exchange)
 {
     const auto uid = response.first(uid_length(response));
@@ -41,6 +51,54 @@ void reject_random_uid(std::span<const std::uint8_t> response, const ApduExchang
         throw std::runtime_error("This Type A card uses a random UID. Enroll a card with a stable UID.");
     }
 }
+
+std::string read_piv_public_key_file(std::string_view filename)
+{
+    constexpr std::size_t limit = 4096;
+    std::ifstream input(std::filesystem::path(filename), std::ios::binary);
+    if (!input.is_open()) {
+        throw std::runtime_error("Could not open the PIV public key file");
+    }
+    std::array<char, limit + 1> buffer{};
+    input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    if (!input.eof()) {
+        throw std::runtime_error("Could not read the PIV public key file or it exceeds 4096 bytes");
+    }
+    return {buffer.data(), static_cast<std::size_t>(input.gcount())};
+}
+
+int enroll_piv_command(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
+{
+    if (args.size() < 2 || args[0].starts_with('-') || args[1].empty() || args[1].starts_with('-')) {
+        err << usage;
+        return 2;
+    }
+    if (!detail::valid_account_name(args[0])) {
+        err << account_name_error;
+        return 2;
+    }
+    const auto user = args[0];
+    const auto key_file = args[1];
+    args = args.subspan(2);
+
+    std::optional<std::string> requested;
+    if (args.size() == 2 && args[0] == "--reader" && !args[1].empty()) {
+        requested = args[1];
+    } else if (!args.empty()) {
+        err << usage;
+        return 2;
+    }
+
+    const auto public_key = piv::read_public_key_pem(read_piv_public_key_file(key_file));
+    const auto reader = select_reader(list_readers(), requested);
+    const auto challenge = piv::generate_challenge();
+    with_card(reader, [&](const ApduExchange& exchange) {
+        piv::authenticate(exchange, public_key, challenge);
+    });
+    enroll_piv_binding(user, public_key);
+    out << "PIV key enrolled.\n";
+    return 0;
+}
 #endif
 
 } // namespace
@@ -56,6 +114,11 @@ int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostr
         if (!args.empty() && args.front() == "emv") {
             return run_emv_cli(args.subspan(1), out, err);
         }
+#ifdef __linux__
+        if (!args.empty() && args.front() == "enroll-piv") {
+            return enroll_piv_command(args.subspan(1), out, err);
+        }
+#endif
         if (args.size() == 1 && args.front() == "readers") {
             const auto readers = list_readers();
             if (readers.empty()) {
@@ -75,8 +138,7 @@ int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostr
 #ifdef __linux__
         } else if (args.size() >= 2 && args[0] == "enroll" && !args[1].starts_with('-')) {
             if (!detail::valid_account_name(args[1])) {
-                err << "pylorosctl: Invalid account name. Use 1 to 32 ASCII letters, digits, "
-                       "underscores, dots or hyphens. Start with a letter, digit or underscore.\n";
+                err << account_name_error;
                 return 2;
             }
             user = args[1];
