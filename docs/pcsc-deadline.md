@@ -9,44 +9,61 @@ process if PAM is to return while PC/SC is still blocked.
 
 ## Supervised operation
 
-The prototype uses a private Unix-domain sequenced-packet socket. Opening a
-connection requests the one simulated operation. Its reply is a single byte
-representing success, unavailable reader, deadline expiry, busy or service
-failure. The client uses one monotonic deadline for connecting and receiving
-the result. Only success can satisfy a reader check. The eventual PAM client
-also has to verify that the result applies to its account and current attempt.
+The prototype uses a private Unix-domain sequenced-packet socket. Each request
+is a bounded UTF-8 JSON frame carrying an `attempt_id`, target `account` name
+(validated with the same 1–32 byte ASCII rule as enrollment), and caller
+`deadline_ms` budget. The reply echoes `attempt_id` and `account` along with
+one outcome: `ok`, `unavailable`, `deadline`, `busy`, `unauthorized` or
+`service_error`. The client enforces one monotonic deadline across connecting,
+sending and receiving, and rejects any reply that arrives past its deadline or
+does not match its active `attempt_id` and `account`.
+
+Before admitting an operation or touching a reader, the supervisor reads the
+kernel-supplied caller credentials with `SO_PEERCRED` and applies the local
+caller policy in [pam-binding-access.md](pam-binding-access.md):
+
+- Root (`uid == 0`) may request verification for any valid target account.
+- Configured dedicated service UIDs may request verification only for their
+  explicitly permitted target accounts.
+- Any other unprivileged caller is restricted to self-authentication for the
+  account resolved from its own peer UID.
+
+Unauthorized callers, malformed frames and already-expired requests
+(`deadline_ms <= 0`) are rejected before reserving the reader slot.
 
 The supervisor owns one worker slot and rejects overlapping operations as
-busy. It starts a worker process from service configuration and enforces a
-separate operation deadline. On expiry it replies to the client and signals the
-worker. It also signals the worker if the client disconnects first. Both paths
-retain the slot until a nonblocking poll reaps the worker. The supervisor skips
-connections that have already closed when it checks admission. A production
-request should carry its attempt identifier and deadline so the supervisor can
-reject expired work before it reserves a reader. The worker must also check
-that the request is current immediately before a signature-producing operation.
-The prototype's worker simulates the entire reader backend.
+`busy`. It starts a worker process from service configuration with a timeout
+clamped to `min(operation_timeout, deadline_ms)`. On expiry it replies
+`deadline` to the client and kills the worker. It also kills the worker if the
+client disconnects first. Both paths retain the slot as `busy` until a
+nonblocking poll reaps the worker. The supervisor skips connections that closed
+before sending a request frame. The prototype's worker simulates the entire
+reader backend.
 
 When using real PC/SC, the service may still be executing a driver call after
-the worker exits. The pilot needs a separate recovery criterion. Keep a timed
-out reader unavailable until recovery has been confirmed, and supervise the
-worker and service together so a replacement service cannot reuse an old
-worker's slot. The pcsc-lite daemon runs the transmit call before replying to
-its client. [pcsc-lite daemon](https://github.com/LudovicRousseau/PCSC/blob/master/src/winscard_svc.c)
+the worker exits. After any forced stop (deadline expiry or mid-operation
+client disconnect), the supervisor places the reader into a quarantined state
+and returns `unavailable` without starting new workers until an explicit
+`recovery_probe` confirms backend recovery (failing closed if no recovery probe
+is configured). Supervise the worker and PC/SC service together so a
+replacement service cannot reuse an old worker's slot. The pcsc-lite daemon
+runs the transmit call before replying to its client.
+[pcsc-lite daemon](https://github.com/LudovicRousseau/PCSC/blob/master/src/winscard_svc.c)
 
 ## Linux PAM compatibility
 
 A production endpoint depends on an always-available local service and a PAM
-host that can access its socket. Service credentials must authorize which local
-account a caller can verify, including when a privileged PAM host acts for
-another user. Check the socket and binding-store policy in
-[#18](https://github.com/mateusz-klatt/pyloros/issues/18) and the reader
-presentation policy in [#17](https://github.com/mateusz-klatt/pyloros/issues/17).
-Exercise the pilot against a private PAM stack before choosing a default.
-Test privileged login and sudo, and evaluate each intended unprivileged PAM
-host with its actual credentials. Service or reader failures must fail the
-configured reader factor. Operational diagnostics can report the outcome
-without account names, card values or proof data.
+host that can access its socket. Service credentials authorize which local
+account a caller can verify, including when a privileged PAM host or dedicated
+login coordinator acts for another user. Coordinate the socket and
+binding-store policy with [pam-binding-access.md](pam-binding-access.md) (#18)
+and the reader presentation policy with
+[card-presentation.md](card-presentation.md) (#17). Exercise the pilot against
+a private PAM stack before choosing a default. Test privileged login and sudo,
+and evaluate each intended unprivileged PAM host with its actual credentials.
+Service or reader failures must fail the configured reader factor. Operational
+diagnostics report the outcome without account names, card values or proof
+data.
 
 ## Run the evaluation
 
