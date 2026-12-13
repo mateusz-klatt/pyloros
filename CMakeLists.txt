@@ -45,6 +45,10 @@ else()
     target_link_libraries(pyloros_pcsc PRIVATE PkgConfig::PCSC)
 endif()
 
+add_library(pyloros_pilot_reader STATIC src/pilot_reader.cpp)
+target_include_directories(pyloros_pilot_reader PUBLIC include)
+target_link_libraries(pyloros_pilot_reader PUBLIC pyloros_presentation pyloros_pcsc pyloros_token)
+
 add_executable(pylorosctl src/main.cpp src/cli.cpp src/emv_cli.cpp)
 target_link_libraries(pylorosctl PRIVATE pyloros_diagnostics pyloros_pcsc pyloros_emv OpenSSL::Crypto)
 install(TARGETS pylorosctl RUNTIME DESTINATION bin)
@@ -96,6 +100,11 @@ if(BUILD_TESTING)
     target_link_libraries(remote_reader_test PRIVATE pyloros_remote_reader pyloros_piv OpenSSL::SSL OpenSSL::Crypto)
     add_test(NAME remote_reader_mtls COMMAND remote_reader_test)
 
+    find_package(Threads REQUIRED)
+    add_executable(pilot_reader_test tests/pilot_reader_test.cpp)
+    target_link_libraries(pilot_reader_test PRIVATE pyloros_pilot_reader OpenSSL::Crypto Threads::Threads)
+    add_test(NAME pilot_reader COMMAND pilot_reader_test)
+
     add_executable(cli_test tests/cli_test.cpp src/cli.cpp src/emv_cli.cpp)
     target_include_directories(cli_test PRIVATE src)
     target_link_libraries(cli_test PRIVATE pyloros_diagnostics pyloros_emv OpenSSL::Crypto)
@@ -111,7 +120,6 @@ if(BUILD_TESTING)
 
     if(TARGET pyloros_bindings)
         target_link_libraries(cli_test PRIVATE pyloros_bindings pyloros_token)
-        find_package(Threads REQUIRED)
         add_executable(bindings_test tests/bindings_test.cpp tests/bindings_io.cpp)
         target_link_options(bindings_test PRIVATE
             "LINKER:--wrap=open" "LINKER:--wrap=fstat" "LINKER:--wrap=openat" "LINKER:--wrap=fsync"

@@ -1,0 +1,823 @@
+#include "emv_fixture.hpp"
+#include "pyloros/pilot_reader.hpp"
+
+#include <openssl/bn.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace std::chrono_literals;
+using pyloros::ApduExchange;
+using pyloros::ReaderCardState;
+using pyloros::ReaderObservation;
+using pyloros::ReaderStatusPoll;
+using pyloros::emv::Profile;
+using pyloros::pilot_reader::Dependencies;
+using pyloros::pilot_reader::PilotReader;
+using pyloros::pilot_reader::SignRequest;
+using pyloros::presentation::Outcome;
+using pyloros::presentation::TimePoint;
+using pyloros::token::Bytes;
+using pyloros::token::Challenge;
+using pyloros::token::EnrolledKey;
+using pyloros::token::Kind;
+
+constexpr std::string_view kReader = "ACS ACR1252 Dual Reader PICC 00 00";
+
+using PkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
+using CtxPtr = std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)>;
+
+void require(bool condition, const char* message)
+{
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+template<typename Exception, typename Operation>
+void expect_throws(Operation operation, const char* message)
+{
+    try {
+        operation();
+    } catch (const Exception&) {
+        return;
+    }
+    throw std::runtime_error(message);
+}
+
+class FakeClock {
+public:
+    explicit FakeClock(std::chrono::milliseconds initial = 100'000ms)
+        : now_(TimePoint{initial})
+    {
+    }
+
+    TimePoint operator()() const
+    {
+        std::scoped_lock lock(mutex_);
+        return now_;
+    }
+
+    TimePoint advance(std::chrono::milliseconds delta)
+    {
+        std::scoped_lock lock(mutex_);
+        now_ += delta;
+        return now_;
+    }
+
+    void set(std::chrono::milliseconds offset)
+    {
+        std::scoped_lock lock(mutex_);
+        now_ = TimePoint{offset};
+    }
+
+    [[nodiscard]] pyloros::presentation::Clock callable()
+    {
+        return [this] { return (*this)(); };
+    }
+
+private:
+    mutable std::mutex mutex_;
+    TimePoint now_;
+};
+
+PkeyPtr make_p256_key()
+{
+    PkeyPtr key(EVP_EC_gen("P-256"), &EVP_PKEY_free);
+    require(key != nullptr, "Failed to generate test P-256 key");
+    return key;
+}
+
+std::string to_pem(EVP_PKEY* key)
+{
+    BioPtr bio(BIO_new(BIO_s_mem()), &BIO_free);
+    require(bio != nullptr && PEM_write_bio_PUBKEY(bio.get(), key) == 1, "Failed to write P-256 PEM");
+    const char* data = nullptr;
+    const auto size = BIO_get_mem_data(bio.get(), &data);
+    require(size > 0, "Empty P-256 PEM");
+    return {data, static_cast<std::size_t>(size)};
+}
+
+Bytes sign_p256_digest(EVP_PKEY* key, std::span<const std::uint8_t> digest)
+{
+    CtxPtr ctx(EVP_PKEY_CTX_new(key, nullptr), &EVP_PKEY_CTX_free);
+    require(ctx != nullptr && EVP_PKEY_sign_init(ctx.get()) == 1
+                && EVP_PKEY_CTX_set_signature_md(ctx.get(), EVP_sha256()) == 1,
+            "Failed to initialize P-256 signer");
+    std::size_t len = 0;
+    require(EVP_PKEY_sign(ctx.get(), nullptr, &len, digest.data(), digest.size()) == 1,
+            "Failed to size P-256 signature");
+    Bytes sig(len);
+    require(EVP_PKEY_sign(ctx.get(), sig.data(), &len, digest.data(), digest.size()) == 1,
+            "Failed to sign P-256 digest");
+    sig.resize(len);
+    return sig;
+}
+
+Bytes wrap_piv_sig(std::span<const std::uint8_t> sig)
+{
+    Bytes reply{0x7c, static_cast<std::uint8_t>(sig.size() + 2), 0x82, static_cast<std::uint8_t>(sig.size())};
+    reply.insert(reply.end(), sig.begin(), sig.end());
+    reply.push_back(0x90);
+    reply.push_back(0x00);
+    return reply;
+}
+
+class SyntheticEmvCard {
+public:
+    SyntheticEmvCard() : rsa_key_(EVP_RSA_gen(1024), &EVP_PKEY_free)
+    {
+        require(rsa_key_ != nullptr, "Failed to generate synthetic EMV RSA key");
+        BioPtr bio(BIO_new(BIO_s_mem()), &BIO_free);
+        require(bio != nullptr && PEM_write_bio_PUBKEY(bio.get(), rsa_key_.get()) == 1,
+                "Failed to serialize synthetic EMV RSA PEM");
+        const char* data = nullptr;
+        const auto size = BIO_get_mem_data(bio.get(), &data);
+        require(size > 0, "Empty synthetic EMV RSA PEM");
+        public_key_ = pyloros::emv::read_public_key({data, static_cast<std::size_t>(size)});
+    }
+
+    [[nodiscard]] const pyloros::emv::RsaPublicKey& public_key() const noexcept { return public_key_; }
+
+    [[nodiscard]] std::vector<Bytes> mastercard_replies(const pyloros::emv::Challenge& un) const
+    {
+        Bytes dyn{0x04, 0x11, 0x22, 0x33, 0x44, 0x80};
+        dyn.insert(dyn.end(), 28, 0x55);
+        const Bytes context(un.begin(), un.end());
+        const auto sig = build_dynamic_signature(0x05, dyn, context);
+
+        auto replies = emv_fixture::replies(Profile::mastercard_cda);
+        replies.back() = emv_fixture::ok(emv_fixture::tlv(
+            "77", emv_fixture::join({emv_fixture::hex(emv_vectors::cda_response_without_sdad),
+                                     emv_fixture::tlv("9F4B", sig)})));
+        return replies;
+    }
+
+    [[nodiscard]] std::vector<Bytes> visa_replies(const pyloros::emv::Challenge& un) const
+    {
+        const Bytes card_auth_data{0x01, 0x02, 0x03, 0x04, 0x05};
+        Bytes context(un.begin(), un.end());
+        context.insert(context.end(), {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x85});
+        context.insert(context.end(), card_auth_data.begin(), card_auth_data.end());
+        const Bytes dyn{0x04, 0xaa, 0xbb, 0xcc, 0xdd};
+        const auto sig = build_dynamic_signature(0x95, dyn, context);
+
+        auto replies = emv_fixture::replies(Profile::visa_fdda);
+        replies.back() = emv_fixture::ok(emv_fixture::tlv(
+            "70", emv_fixture::join({emv_fixture::tlv("9F4B", sig),
+                                     emv_fixture::tlv("9F69", card_auth_data)})));
+        return replies;
+    }
+
+private:
+    Bytes raw_rsa_sign(std::span<const std::uint8_t> block) const
+    {
+        BIGNUM* raw_n = nullptr;
+        BIGNUM* raw_d = nullptr;
+        require(EVP_PKEY_get_bn_param(rsa_key_.get(), "n", &raw_n) == 1, "Missing RSA n");
+        std::unique_ptr<BIGNUM, decltype(&BN_free)> n(raw_n, &BN_free);
+        require(EVP_PKEY_get_bn_param(rsa_key_.get(), "d", &raw_d) == 1, "Missing RSA d");
+        std::unique_ptr<BIGNUM, decltype(&BN_free)> d(raw_d, &BN_free);
+        std::unique_ptr<BIGNUM, decltype(&BN_free)> m(
+            BN_bin2bn(block.data(), static_cast<int>(block.size()), nullptr), &BN_free);
+        std::unique_ptr<BIGNUM, decltype(&BN_free)> sig_bn(BN_new(), &BN_free);
+        std::unique_ptr<BN_CTX, decltype(&BN_CTX_free)> ctx(BN_CTX_new(), &BN_CTX_free);
+        require(m != nullptr && sig_bn != nullptr && ctx != nullptr
+                    && BN_mod_exp(sig_bn.get(), m.get(), d.get(), n.get(), ctx.get()) == 1,
+                "Raw RSA signing failed");
+        Bytes sig(public_key_.modulus.size());
+        require(BN_bn2binpad(sig_bn.get(), sig.data(), static_cast<int>(sig.size()))
+                    == static_cast<int>(sig.size()),
+                "Raw RSA serialization failed");
+        return sig;
+    }
+
+    Bytes build_dynamic_signature(std::uint8_t format, const Bytes& dynamic_data,
+                                  const Bytes& context_tail) const
+    {
+        const std::size_t mod_len = public_key_.modulus.size();
+        const std::size_t pad_body_len = mod_len - 21;
+        Bytes block(mod_len, 0xbb);
+        block[0] = 0x6a;
+        block[1] = format;
+        block[2] = 0x01;
+        block[3] = static_cast<std::uint8_t>(dynamic_data.size());
+        std::ranges::copy(dynamic_data, block.begin() + 4);
+
+        Bytes to_hash(block.begin() + 1, block.begin() + static_cast<std::ptrdiff_t>(pad_body_len));
+        to_hash.insert(to_hash.end(), context_tail.begin(), context_tail.end());
+        std::array<std::uint8_t, 20> sha1{};
+        require(EVP_Q_digest(nullptr, "SHA1", nullptr, to_hash.data(), to_hash.size(), sha1.data(), nullptr) == 1,
+                "SHA-1 failed");
+        std::ranges::copy(sha1, block.begin() + static_cast<std::ptrdiff_t>(pad_body_len));
+        block.back() = 0xbc;
+        return raw_rsa_sign(block);
+    }
+
+    PkeyPtr rsa_key_{nullptr, &EVP_PKEY_free};
+    pyloros::emv::RsaPublicKey public_key_;
+};
+
+ApduExchange make_piv_exchange(EVP_PKEY* key)
+{
+    const auto select_piv = pyloros::piv::build_select_command();
+    return [key, select_piv](std::span<const std::uint8_t> cmd) -> Bytes {
+        if (std::ranges::equal(cmd, select_piv)) {
+            return {0x61, 0x00, 0x90, 0x00};
+        }
+        require(cmd.size() == 44, "Unexpected PIV authenticate APDU length");
+        return wrap_piv_sig(sign_p256_digest(key, cmd.subspan(11, 32)));
+    };
+}
+
+ApduExchange make_emv_exchange(std::vector<Bytes> replies)
+{
+    const auto select_piv = pyloros::piv::build_select_command();
+    auto index = std::make_shared<std::size_t>(0);
+    return [select_piv, replies = std::move(replies), index](std::span<const std::uint8_t> cmd) -> Bytes {
+        if (std::ranges::equal(cmd, select_piv)) {
+            return {0x6a, 0x82};
+        }
+        require(*index < replies.size(), "Unexpected extra EMV APDU");
+        return replies[(*index)++];
+    };
+}
+
+SignRequest make_request(std::string id, TimePoint deadline, bool connected = true)
+{
+    return SignRequest{
+        std::move(id),
+        pyloros::piv::generate_challenge(),
+        deadline,
+        connected,
+    };
+}
+
+void test_constructor_and_request_validation()
+{
+    expect_throws<std::invalid_argument>(
+        [] { PilotReader reader(""); },
+        "Empty reader name must throw");
+    expect_throws<std::invalid_argument>(
+        [] { PilotReader reader(std::string("Reader\0Name", 11)); },
+        "NUL reader name must throw");
+    expect_throws<std::invalid_argument>(
+        [] {
+            Dependencies deps;
+            deps.poll_slice = 0ms;
+            PilotReader reader(std::string(kReader), std::move(deps));
+        },
+        "Zero poll slice must throw");
+    expect_throws<std::invalid_argument>(
+        [] {
+            Dependencies deps;
+            deps.poll_slice = pyloros::max_reader_status_timeout + 1ms;
+            PilotReader reader(std::string(kReader), std::move(deps));
+        },
+        "Oversized poll slice must throw");
+
+    // Default dependencies construct cleanly and evaluate steady_clock::now() without touching PC/SC.
+    PilotReader default_reader{std::string(kReader)};
+    require(default_reader.reader_name() == kReader, "Reader name mismatch");
+    require(!default_reader.owner().has_value(), "Idle owner must be empty");
+    require(default_reader.reader_available(), "Fresh reader must be available");
+    require(default_reader.discarded_result_count() == 0, "Fresh discarded count must be 0");
+    require(!default_reader.disconnect("missing"), "Idle disconnect must return false");
+    require(default_reader.confirm_backend_recovery(), "Idle recovery confirmation must return true");
+
+    const auto invalid = default_reader.sign_fresh_presentation(make_request("", TimePoint{}));
+    require(invalid.outcome == Outcome::invalid && !invalid.proof.has_value(), "Empty ID must fail invalid");
+
+    const auto disconnected = default_reader.sign_fresh_presentation(make_request("disc-0", TimePoint{}, false));
+    require(disconnected.outcome == Outcome::disconnected, "Disconnected request must fail disconnected");
+
+    const auto expired = default_reader.sign_fresh_presentation(make_request("exp-0", TimePoint{}));
+    require(expired.outcome == Outcome::deadline, "Expired request must fail deadline");
+}
+
+void test_multi_token_interchangeable_fresh_presentations()
+{
+    const auto yubikey_evp = make_p256_key();
+    const SyntheticEmvCard walletmor_mc;
+    const SyntheticEmvCard old_visa;
+
+    const std::vector<EnrolledKey> account_keys{
+        pyloros::token::parse_public_key_pem(Kind::piv_p256, to_pem(yubikey_evp.get())),
+        pyloros::token::parse_public_key_pem(Kind::emv_mastercard_cda,
+                                             pyloros::emv::write_public_key(walletmor_mc.public_key())),
+        pyloros::token::parse_public_key_pem(Kind::emv_visa_fdda,
+                                             pyloros::emv::write_public_key(old_visa.public_key())),
+    };
+
+    FakeClock clock;
+    std::deque<ReaderObservation> events;
+    std::vector<std::chrono::milliseconds> recorded_timeouts;
+    ApduExchange active_card;
+    int card_sessions = 0;
+
+    Dependencies deps;
+    deps.clock = clock.callable();
+    deps.poll_slice = 200ms;
+    deps.watch_status = [&](const std::string& reader,
+                            const std::function<void(const ReaderStatusPoll&)>& observe) {
+        require(reader == kReader, "Unexpected watched reader");
+        observe([&](std::chrono::milliseconds timeout) -> ReaderObservation {
+            recorded_timeouts.push_back(timeout);
+            require(!events.empty(), "Test ran out of reader events");
+            const auto next = events.front();
+            events.pop_front();
+            clock.advance(timeout == 0ms ? 10ms : std::min(timeout, 100ms));
+            return next;
+        });
+    };
+    deps.with_card_session = [&](const std::string& reader,
+                                 const std::function<void(const ApduExchange&)>& use) {
+        require(reader == kReader, "Unexpected card session reader");
+        ++card_sessions;
+        use(active_card);
+    };
+
+    PilotReader pilot(std::string(kReader), std::move(deps));
+
+    // 1. YubiKey PIV P-256: empty -> timeout -> unchanged -> empty -> present_usable.
+    {
+        const auto req = make_request("tap-piv", clock() + 1000ms);
+        active_card = make_piv_exchange(yubikey_evp.get());
+        events = {
+            {ReaderCardState::empty, false},
+            {ReaderCardState::unchanged, true},
+            {ReaderCardState::unchanged, false},
+            {ReaderCardState::empty, false},
+            {ReaderCardState::present_usable, false},
+        };
+        const auto res = pilot.sign_fresh_presentation(req);
+        require(res.outcome == Outcome::signed_ok && res.sign_calls == 1 && res.proof.has_value(),
+                "PIV fresh tap did not succeed");
+        require(res.proof->kind == Kind::piv_p256, "Expected PIV kind");
+        require(pyloros::token::verify_any_key(account_keys, req.challenge, *res.proof),
+                "PIV proof did not verify against multi-key account");
+        require(recorded_timeouts.front() == 0ms && recorded_timeouts[1] == 200ms,
+                "Poll timeout clamping mismatch");
+        require(!pilot.owner().has_value(), "Owner must clear after PIV sign");
+    }
+
+    // 2. Walletmor / Mastercard CDA: already present -> repeated present -> empty -> present_usable.
+    {
+        const auto req = make_request("tap-walletmor", clock() + 2000ms);
+        const auto emv_un = pyloros::token::derive_emv_challenge(req.challenge);
+        active_card = make_emv_exchange(walletmor_mc.mastercard_replies(emv_un));
+        events = {
+            {ReaderCardState::present_usable, false},
+            {ReaderCardState::present_usable, false},
+            {ReaderCardState::unchanged, false},
+            {ReaderCardState::empty, false},
+            {ReaderCardState::present_usable, false},
+        };
+        const auto res = pilot.sign_fresh_presentation(req);
+        require(res.outcome == Outcome::signed_ok && res.sign_calls == 1 && res.proof.has_value(),
+                "Walletmor Mastercard CDA fresh tap did not succeed");
+        require(res.proof->kind == Kind::emv_mastercard_cda, "Expected Mastercard CDA kind");
+        require(pyloros::token::verify_any_key(account_keys, req.challenge, *res.proof),
+                "Mastercard CDA proof did not verify against multi-key account");
+    }
+
+    // 3. Old Visa fDDA: empty -> present_mute -> present_usable (must NOT sign!) -> empty -> present_usable.
+    {
+        const auto req = make_request("tap-visa", clock() + 2000ms);
+        const auto emv_un = pyloros::token::derive_emv_challenge(req.challenge);
+        active_card = make_emv_exchange(old_visa.visa_replies(emv_un));
+        events = {
+            {ReaderCardState::empty, false},
+            {ReaderCardState::present_mute, false},
+            {ReaderCardState::present_usable, false},
+            {ReaderCardState::empty, false},
+            {ReaderCardState::present_usable, false},
+        };
+        const auto res = pilot.sign_fresh_presentation(req);
+        require(res.outcome == Outcome::signed_ok && res.sign_calls == 1 && res.proof.has_value(),
+                "Visa fDDA fresh tap did not succeed");
+        require(res.proof->kind == Kind::emv_visa_fdda && !res.proof->card_authentication_data.empty(),
+                "Expected Visa fDDA kind with tag 9F69 card auth data");
+        require(pyloros::token::verify_any_key(account_keys, req.challenge, *res.proof),
+                "Visa fDDA proof did not verify against multi-key account");
+    }
+
+    require(card_sessions == 3, "Expected exactly 3 card sessions across 3 requests");
+}
+
+void test_baseline_and_unavailable_edges()
+{
+    FakeClock clock;
+    ReaderObservation baseline_obs{ReaderCardState::unavailable, false};
+    bool watcher_invokes_callback = true;
+    bool watcher_throws_before_baseline = false;
+    bool watcher_throws_after_baseline = false;
+    bool watcher_throws_during_wait = false;
+    bool watcher_throws_after_ready = false;
+    bool disconnect_during_baseline = false;
+    bool disconnect_after_ready = false;
+    bool expire_after_ready = false;
+    bool disappear_during_wait = false;
+    PilotReader* pilot_ptr = nullptr;
+
+    Dependencies deps;
+    deps.clock = clock.callable();
+    deps.poll_slice = 200ms;
+    deps.watch_status = [&](const std::string&,
+                            const std::function<void(const ReaderStatusPoll&)>& observe) {
+        if (watcher_throws_before_baseline) {
+            throw std::runtime_error("SCARD_E_NO_SERVICE");
+        }
+        if (!watcher_invokes_callback) {
+            return;
+        }
+        int polls = 0;
+        observe([&](std::chrono::milliseconds timeout) -> ReaderObservation {
+            ++polls;
+            if (polls == 1) {
+                require(timeout == 0ms, "Baseline poll must use 0ms timeout");
+                require(pilot_ptr->owner().has_value(), "Owner must be visible during baseline");
+                require(!pilot_ptr->confirm_backend_recovery(), "Recovery must fail during baseline");
+                require(!pilot_ptr->disconnect("wrong-id"), "Wrong ID disconnect must fail during baseline");
+                const auto busy = pilot_ptr->sign_fresh_presentation(
+                    make_request("busy-during-baseline", clock() + 1000ms));
+                require(busy.outcome == Outcome::busy, "Concurrent request during baseline must be busy");
+                if (disconnect_during_baseline) {
+                    require(pilot_ptr->disconnect(*pilot_ptr->owner()), "Baseline disconnect must succeed");
+                }
+                return baseline_obs;
+            }
+            if (watcher_throws_during_wait) {
+                throw std::runtime_error("PC/SC daemon restarted");
+            }
+            if (disappear_during_wait) {
+                return {ReaderCardState::unavailable, false};
+            }
+            return {ReaderCardState::present_usable, false};
+        });
+        if (watcher_throws_after_baseline) {
+            throw std::runtime_error("Context teardown error after baseline reject");
+        }
+        if (disconnect_after_ready) {
+            require(pilot_ptr->disconnect(*pilot_ptr->owner()), "Post-ready disconnect must succeed");
+        }
+        if (expire_after_ready) {
+            clock.advance(5000ms);
+        }
+        if (watcher_throws_after_ready) {
+            throw std::runtime_error("Context teardown error after ready");
+        }
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>&) {
+        throw std::runtime_error("Unexpected card session");
+    };
+
+    PilotReader pilot(std::string(kReader), std::move(deps));
+    pilot_ptr = &pilot;
+
+    // 1. Baseline timed out -> unavailable.
+    baseline_obs = {ReaderCardState::unchanged, true};
+    require(pilot.sign_fresh_presentation(make_request("b-timeout", clock() + 500ms)).outcome
+                == Outcome::unavailable,
+            "Baseline timeout must return unavailable");
+
+    // 2. Baseline unchanged -> unavailable.
+    baseline_obs = {ReaderCardState::unchanged, false};
+    require(pilot.sign_fresh_presentation(make_request("b-unchanged", clock() + 500ms)).outcome
+                == Outcome::unavailable,
+            "Baseline unchanged must return unavailable");
+
+    // 3. Baseline unavailable + teardown throw -> unavailable.
+    baseline_obs = {ReaderCardState::unavailable, false};
+    watcher_throws_after_baseline = true;
+    require(pilot.sign_fresh_presentation(make_request("b-unavail-throw", clock() + 500ms)).outcome
+                == Outcome::unavailable,
+            "Baseline unavailable + throw must return unavailable");
+    watcher_throws_after_baseline = false;
+
+    // 4. Disconnect during baseline observation -> disconnected.
+    baseline_obs = {ReaderCardState::empty, false};
+    disconnect_during_baseline = true;
+    require(pilot.sign_fresh_presentation(make_request("b-disc", clock() + 500ms)).outcome
+                == Outcome::disconnected,
+            "Baseline disconnect must return disconnected");
+    disconnect_during_baseline = false;
+
+    // 5. Watcher throws before baseline -> unavailable & clears reserving state.
+    watcher_throws_before_baseline = true;
+    require(pilot.sign_fresh_presentation(make_request("b-throw-pre", clock() + 500ms)).outcome
+                == Outcome::unavailable,
+            "Pre-baseline watch throw must return unavailable");
+    watcher_throws_before_baseline = false;
+    require(!pilot.owner().has_value(), "Owner must clear after pre-baseline throw");
+
+    // 6. Watcher returns without calling callback -> unavailable & clears reserving state.
+    watcher_invokes_callback = false;
+    require(pilot.sign_fresh_presentation(make_request("b-noop", clock() + 500ms)).outcome
+                == Outcome::unavailable,
+            "No-op watcher must return unavailable");
+    watcher_invokes_callback = true;
+    require(!pilot.owner().has_value(), "Owner must clear after no-op watcher");
+
+    // 7. Reader disappears mid-wait -> unavailable.
+    disappear_during_wait = true;
+    require(pilot.sign_fresh_presentation(make_request("w-disappear", clock() + 500ms)).outcome
+                == Outcome::unavailable,
+            "Mid-wait reader disappearance must return unavailable");
+    disappear_during_wait = false;
+
+    // 8. Watcher throws mid-wait while pending -> unavailable.
+    watcher_throws_during_wait = true;
+    require(pilot.sign_fresh_presentation(make_request("w-throw", clock() + 500ms)).outcome
+                == Outcome::unavailable,
+            "Mid-wait watch throw must return unavailable");
+    watcher_throws_during_wait = false;
+
+    // 9. Watcher throws on teardown AFTER ready_to_sign (while pending) -> signing_failed.
+    watcher_throws_after_ready = true;
+    const auto teardown_fail = pilot.sign_fresh_presentation(make_request("w-teardown-fail", clock() + 500ms));
+    require(teardown_fail.outcome == Outcome::signing_failed && teardown_fail.sign_calls == 1,
+            "Teardown throw after ready must fail signing cleanly");
+    require(!pilot.owner().has_value(), "Owner must clear after teardown signing_failed");
+
+    // 10. Watcher throws on teardown AFTER ready_to_sign AND disconnect -> disconnected + cleanup.
+    disconnect_after_ready = true;
+    const auto teardown_disc = pilot.sign_fresh_presentation(make_request("w-teardown-disc", clock() + 500ms));
+    require(teardown_disc.outcome == Outcome::disconnected && teardown_disc.sign_calls == 1,
+            "Teardown throw after disconnect must return disconnected");
+    disconnect_after_ready = false;
+
+    // 11. Watcher throws on teardown AFTER ready_to_sign AND deadline expiry -> deadline + cleanup.
+    expire_after_ready = true;
+    const auto teardown_exp = pilot.sign_fresh_presentation(make_request("w-teardown-exp", clock() + 500ms));
+    require(teardown_exp.outcome == Outcome::deadline && teardown_exp.sign_calls == 1,
+            "Teardown throw after deadline must return deadline");
+    expire_after_ready = false;
+    watcher_throws_after_ready = false;
+
+    // 12. Disconnect right after watch_status_ returns ready_to_sign (before with_card_session_) -> skips card!
+    disconnect_after_ready = true;
+    const auto pre_sign_disc = pilot.sign_fresh_presentation(make_request("pre-sign-disc", clock() + 500ms));
+    require(pre_sign_disc.outcome == Outcome::disconnected && pre_sign_disc.sign_calls == 1,
+            "Disconnect before card connect must skip card session and return disconnected");
+    disconnect_after_ready = false;
+    require(!pilot.owner().has_value(), "Owner must clear after pre-sign disconnect");
+}
+
+void test_deadlines_disconnect_signing_failure_and_quarantine()
+{
+    FakeClock clock;
+    const auto yubikey_evp = make_p256_key();
+    enum class Mode {
+        expire_via_loop_clock,
+        expire_via_poll_timeout,
+        disconnect_during_wait,
+        throw_during_wait_after_disconnect,
+        signing_throws,
+        deadline_during_signing,
+        disconnect_during_signing,
+    };
+    Mode mode = Mode::expire_via_loop_clock;
+    int recovery_behavior = 0; // 0 = true, 1 = false, 2 = throw
+    PilotReader* pilot_ptr = nullptr;
+    std::vector<std::chrono::milliseconds> wait_timeouts;
+
+    Dependencies deps;
+    deps.clock = clock.callable();
+    deps.poll_slice = 200ms;
+    deps.check_backend_recovery = [&]() -> bool {
+        if (recovery_behavior == 2) {
+            throw std::runtime_error("Recovery probe failed");
+        }
+        return recovery_behavior == 0;
+    };
+    deps.watch_status = [&](const std::string&,
+                            const std::function<void(const ReaderStatusPoll&)>& observe) {
+        int polls = 0;
+        observe([&](std::chrono::milliseconds timeout) -> ReaderObservation {
+            ++polls;
+            if (polls == 1) {
+                return {ReaderCardState::present_mute, false};
+            }
+            wait_timeouts.push_back(timeout);
+            require(!pilot_ptr->confirm_backend_recovery(), "Recovery must fail while request active");
+            if (mode == Mode::expire_via_loop_clock) {
+                clock.advance(timeout);
+                return {ReaderCardState::unchanged, false};
+            }
+            if (mode == Mode::expire_via_poll_timeout) {
+                clock.advance(1000ms);
+                return {ReaderCardState::unchanged, true};
+            }
+            if (mode == Mode::disconnect_during_wait) {
+                require(pilot_ptr->disconnect(*pilot_ptr->owner()), "Wait disconnect must succeed");
+                return {ReaderCardState::empty, false};
+            }
+            if (mode == Mode::throw_during_wait_after_disconnect) {
+                require(pilot_ptr->disconnect(*pilot_ptr->owner()), "Pre-throw disconnect must succeed");
+                throw std::runtime_error("Wait canceled with error");
+            }
+            if (polls == 2) {
+                return {ReaderCardState::empty, false};
+            }
+            return {ReaderCardState::present_usable, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        if (mode == Mode::signing_throws) {
+            throw std::runtime_error("Card removed mid-APDU");
+        }
+        if (mode == Mode::deadline_during_signing) {
+            clock.advance(5000ms);
+        } else if (mode == Mode::disconnect_during_signing) {
+            require(pilot_ptr->disconnect(*pilot_ptr->owner()), "Signing disconnect must succeed");
+        }
+        use(make_piv_exchange(yubikey_evp.get()));
+    };
+
+    PilotReader pilot(std::string(kReader), std::move(deps));
+    pilot_ptr = &pilot;
+
+    // 1. Deadline expires cleanly via remaining=0ms in wait loop (also tests remaining < poll_slice clamping).
+    mode = Mode::expire_via_loop_clock;
+    wait_timeouts.clear();
+    const auto r1 = pilot.sign_fresh_presentation(make_request("exp-loop", clock() + 350ms));
+    require(r1.outcome == Outcome::deadline && r1.sign_calls == 0 && !r1.proof.has_value(),
+            "Loop deadline expiry failed");
+    require(wait_timeouts.size() == 2 && wait_timeouts[0] == 200ms && wait_timeouts[1] == 150ms,
+            "Expected 200ms then clamped 150ms poll timeout");
+    require(pilot.reader_available(), "Recovered backend should keep reader available");
+
+    // 2. Deadline expires during poll timeout -> backend probe returns false -> quarantined!
+    mode = Mode::expire_via_poll_timeout;
+    recovery_behavior = 1;
+    const auto r2 = pilot.sign_fresh_presentation(make_request("exp-poll", clock() + 300ms));
+    require(r2.outcome == Outcome::deadline && !pilot.reader_available(),
+            "Unrecovered backend must quarantine reader");
+    const auto blocked = pilot.sign_fresh_presentation(make_request("blocked-quarantine", clock() + 500ms));
+    require(blocked.outcome == Outcome::unavailable, "Quarantined reader must return unavailable");
+    require(pilot.confirm_backend_recovery() && pilot.reader_available(),
+            "Recovery confirmation must clear quarantine");
+
+    // 3. Disconnect during wait -> recovery probe throws -> fails closed into quarantine!
+    mode = Mode::disconnect_during_wait;
+    recovery_behavior = 2;
+    const auto r3 = pilot.sign_fresh_presentation(make_request("disc-wait", clock() + 500ms));
+    require(r3.outcome == Outcome::disconnected && !pilot.reader_available(),
+            "Throwing recovery probe must fail closed into quarantine");
+    require(pilot.confirm_backend_recovery(), "Clear quarantine after throwing probe");
+
+    // 4. Watcher throws after disconnect during wait -> cleanup runs & returns disconnected.
+    mode = Mode::throw_during_wait_after_disconnect;
+    recovery_behavior = 0;
+    const auto r4 = pilot.sign_fresh_presentation(make_request("disc-throw-wait", clock() + 500ms));
+    require(r4.outcome == Outcome::disconnected && pilot.reader_available(),
+            "Watch throw after disconnect must still return disconnected");
+
+    // 5. Card removed mid-signing -> signing_failed, 1 sign_call, no retry, reader stays free.
+    mode = Mode::signing_throws;
+    const auto r5 = pilot.sign_fresh_presentation(make_request("sign-fail", clock() + 1000ms));
+    require(r5.outcome == Outcome::signing_failed && r5.sign_calls == 1 && !r5.proof.has_value(),
+            "APDU error during signing must return signing_failed without retry");
+    require(pilot.reader_available() && !pilot.owner().has_value(), "Reader must be free after signing_failed");
+
+    // 6. Deadline expires while signing -> late proof discarded, discarded_result_count increments, quarantined.
+    mode = Mode::deadline_during_signing;
+    recovery_behavior = 1;
+    const auto r6 = pilot.sign_fresh_presentation(make_request("late-deadline", clock() + 1000ms));
+    require(r6.outcome == Outcome::deadline && !r6.proof.has_value() && r6.sign_calls == 1,
+            "Late signature after deadline must be discarded");
+    require(pilot.discarded_result_count() == 1 && !pilot.reader_available(),
+            "Discarded count or quarantine mismatch after late deadline");
+    require(pilot.confirm_backend_recovery(), "Clear quarantine after late deadline");
+
+    // 7. Client disconnects while signing -> late proof discarded, discarded_result_count == 2.
+    mode = Mode::disconnect_during_signing;
+    recovery_behavior = 0;
+    const auto r7 = pilot.sign_fresh_presentation(make_request("late-disc", clock() + 1000ms));
+    require(r7.outcome == Outcome::disconnected && !r7.proof.has_value() && r7.sign_calls == 1,
+            "Late signature after disconnect must be discarded");
+    require(pilot.discarded_result_count() == 2 && pilot.reader_available(),
+            "Discarded count mismatch after late disconnect");
+
+    // 8. Monotonic clock crosses deadline right after commit_reservation before wait poll -> expire_if_needed().
+    int ticks = 0;
+    const TimePoint base_time{200'000ms};
+    const TimePoint tight_deadline = base_time + 10ms;
+    Dependencies tick_deps;
+    tick_deps.clock = [&]() -> TimePoint {
+        ++ticks;
+        // Calls 1 (begin_reservation) and 2 (coordinator_.reserve) stay before deadline; call 3 (next_poll_timeout) crosses it.
+        return ticks <= 2 ? base_time : tight_deadline;
+    };
+    tick_deps.watch_status = [&](const std::string&,
+                                 const std::function<void(const ReaderStatusPoll&)>& observe) {
+        observe([](std::chrono::milliseconds timeout) -> ReaderObservation {
+            require(timeout == 0ms, "Wait poll must not run once clock already crossed deadline");
+            return {ReaderCardState::empty, false};
+        });
+    };
+    tick_deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>&) {
+        throw std::runtime_error("Card session must not run after pre-poll expiry");
+    };
+    PilotReader tick_pilot(std::string(kReader), std::move(tick_deps));
+    const auto r8 = tick_pilot.sign_fresh_presentation(make_request("tick-exp", tight_deadline));
+    require(r8.outcome == Outcome::deadline && r8.sign_calls == 0 && !r8.proof.has_value(),
+            "Pre-poll clock expiry must return deadline via expire_if_needed");
+    require(tick_pilot.reader_available() && !tick_pilot.owner().has_value(),
+            "Reader must be released cleanly after pre-poll clock expiry");
+}
+
+void test_multithreaded_busy_rejection_and_owner_continuity()
+{
+    FakeClock clock;
+    const SyntheticEmvCard walletmor_mc;
+    const auto enrolled = pyloros::token::parse_public_key_pem(
+        Kind::emv_mastercard_cda, pyloros::emv::write_public_key(walletmor_mc.public_key()));
+
+    std::mutex sync_mutex;
+    std::condition_variable sync_cv;
+    bool first_waiting = false;
+    bool allow_tap = false;
+
+    const auto req1 = make_request("thread-owner", clock() + 5000ms);
+    const auto emv_un = pyloros::token::derive_emv_challenge(req1.challenge);
+
+    Dependencies deps;
+    deps.clock = clock.callable();
+    deps.watch_status = [&](const std::string&,
+                            const std::function<void(const ReaderStatusPoll&)>& observe) {
+        int polls = 0;
+        observe([&](std::chrono::milliseconds) -> ReaderObservation {
+            ++polls;
+            if (polls == 1) {
+                return {ReaderCardState::empty, false};
+            }
+            std::unique_lock lock(sync_mutex);
+            first_waiting = true;
+            sync_cv.notify_all();
+            sync_cv.wait(lock, [&] { return allow_tap; });
+            return {ReaderCardState::present_usable, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        use(make_emv_exchange(walletmor_mc.mastercard_replies(emv_un)));
+    };
+
+    PilotReader pilot(std::string(kReader), std::move(deps));
+
+    pyloros::pilot_reader::SignResult result1;
+    std::thread owner_thread([&] { result1 = pilot.sign_fresh_presentation(req1); });
+
+    {
+        std::unique_lock lock(sync_mutex);
+        sync_cv.wait(lock, [&] { return first_waiting; });
+    }
+
+    require(pilot.owner() == "thread-owner", "Expected thread-owner while waiting");
+    const auto result2 = pilot.sign_fresh_presentation(make_request("thread-contender", clock() + 5000ms));
+    require(result2.outcome == Outcome::busy && !result2.proof.has_value() && result2.sign_calls == 0,
+            "Contending thread must receive busy immediately");
+
+    {
+        std::scoped_lock lock(sync_mutex);
+        allow_tap = true;
+    }
+    sync_cv.notify_all();
+    owner_thread.join();
+
+    require(result1.outcome == Outcome::signed_ok && result1.proof.has_value(),
+            "Owner thread did not complete signing after contending busy");
+    require(pyloros::token::verify_any_key(std::span(&enrolled, 1), req1.challenge, *result1.proof),
+            "Owner thread Walletmor proof failed verification");
+    require(!pilot.owner().has_value(), "Owner must be cleared after completion");
+}
+
+} // namespace
+
+int main()
+{
+    test_constructor_and_request_validation();
+    test_multi_token_interchangeable_fresh_presentations();
+    test_baseline_and_unavailable_edges();
+    test_deadlines_disconnect_signing_failure_and_quarantine();
+    test_multithreaded_busy_rejection_and_owner_continuity();
+    std::cout << "Pilot reader tests passed.\n";
+    return 0;
+}
