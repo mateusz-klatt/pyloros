@@ -1,4 +1,5 @@
 #include "pyloros/emv.hpp"
+#include "emv_demo_parameters.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -138,10 +139,17 @@ struct Tlv {
     View encoded;
 };
 
+bool has_tlv(View& input)
+{
+    while (!input.empty() && input.front() == 0) {
+        input = input.subspan(1);
+    }
+    return !input.empty();
+}
+
 Tlv read_tlv(View& input)
 {
     const auto full = input;
-    require(!input.empty(), "Missing EMV data");
     const auto is_constructed = (input.front() & 32U) != 0;
     const auto tag = read_tag(input);
     const auto size = read_length(input);
@@ -151,11 +159,19 @@ Tlv read_tlv(View& input)
     return {tag, is_constructed, value, full.first(full.size() - input.size())};
 }
 
+Tlv read_template(View input, std::string_view extra_data_error)
+{
+    require(has_tlv(input), "Missing EMV data");
+    const auto outer = read_tlv(input);
+    require(!has_tlv(input), extra_data_error);
+    return outer;
+}
+
 template<typename Visit>
 void read_fields(View input, const Visit& visit, int depth = 0)
 {
     require(depth <= 8, "EMV data is nested too deeply");
-    while (!input.empty()) {
+    while (has_tlv(input)) {
         const auto field = read_tlv(input);
         if (field.constructed) {
             read_fields(field.value, visit, depth + 1);
@@ -250,7 +266,7 @@ struct Dol {
     bool contains_challenge = false;
 };
 
-Dol make_dol(View description, const Fields& terminal)
+Dol make_dol(View description, const Fields& terminal, std::size_t max_size)
 {
     Dol result;
     while (!description.empty()) {
@@ -258,6 +274,7 @@ Dol make_dol(View description, const Fields& terminal)
         require(!description.empty(), "Missing EMV data object size");
         const auto length = description.front();
         description = description.subspan(1);
+        require(result.data.size() + length <= max_size, "EMV data object list is too large");
         const auto& value = field(terminal, tag);
         if (value.empty()) {
             result.data.insert(result.data.end(), length, 0);
@@ -269,7 +286,6 @@ Dol make_dol(View description, const Fields& terminal)
             require(!result.contains_challenge, "Repeated EMV challenge field");
             result.contains_challenge = true;
         }
-        require(result.data.size() <= 253, "EMV data object list is too large");
     }
     return result;
 }
@@ -305,13 +321,18 @@ Bytes read_records(const Exchange& exchange, View afl, Fields& fields)
             const std::array<std::uint8_t, 5> command{
                 0, 0xb2, static_cast<std::uint8_t>(number), static_cast<std::uint8_t>(sfi_byte | 4), 0};
             const auto record = exchange_apdu(exchange, command, "EMV READ RECORD");
-            View input(record);
-            const auto outer = read_tlv(input);
+            const auto outer = read_template(record, "Extra data after the EMV record");
             require(outer.tag == 0x70, "Invalid EMV record template");
-            require(input.empty(), "Extra data after the EMV record");
             read_fields(outer.value, fields);
             if (number < first + signed_count) {
-                append(static_data, sfi <= 10 ? outer.value : outer.encoded);
+                // Book 3 §10.3 includes all record bytes, omitting only the 70 tag and
+                // length for SFI 1–10. Padding around and inside the record is signed.
+                if (sfi <= 10) {
+                    append(static_data, {record.data(), outer.encoded.data()});
+                    append(static_data, {outer.value.data(), record.data() + record.size()});
+                } else {
+                    append(static_data, record);
+                }
             }
         }
         afl = afl.subspan(4);
@@ -328,10 +349,13 @@ Session start(const Exchange& exchange, const Challenge& challenge)
     Fields terminal;
     terminal.emplace(0x9f66, Bytes{0x21, 0, 0, 0});
     terminal.emplace(0x9f1a, Bytes{0x06, 0x16});
-    terminal.emplace(0x5f2a, Bytes{0x09, 0x85});
+    terminal.emplace(0x9f02, Bytes(detail::demo_amount.begin(), detail::demo_amount.end()));
+    terminal.emplace(0x5f2a, Bytes(detail::demo_currency.begin(), detail::demo_currency.end()));
     terminal.emplace(0x9a, transaction_date());
+    terminal.emplace(0x9c, Bytes{detail::demo_transaction_type});
     terminal.emplace(0x9f37, Bytes(challenge.begin(), challenge.end()));
-    auto pdol = make_dol(field(fci, 0x9f38), terminal);
+    // At maximum length the 83 tag and its two length bytes occupy three bytes of Lc.
+    auto pdol = make_dol(field(fci, 0x9f38), terminal, 252);
     if (profile == Profile::visa_fdda) {
         require(pdol.contains_challenge, "Visa did not request the reader challenge");
     }
@@ -343,9 +367,7 @@ Session start(const Exchange& exchange, const Challenge& challenge)
     append(body, pdol.data);
     const auto gpo = send_data(exchange, {0x80, 0xa8, 0, 0}, body, "EMV GPO");
     Fields fields;
-    View input(gpo);
-    const auto outer = read_tlv(input);
-    require(input.empty(), "Extra data after the EMV GPO response");
+    const auto outer = read_template(gpo, "Extra data after the EMV GPO response");
     Bytes aip, afl;
     if (outer.tag == 0x80) {
         require(outer.value.size() >= 2, "Truncated EMV application profile");
@@ -360,7 +382,9 @@ Session start(const Exchange& exchange, const Challenge& challenge)
     require(aip.size() == 2, "Missing EMV application profile");
     if (profile == Profile::mastercard_cda) {
         require((aip[0] & 1) != 0, "Mastercard does not declare CDA");
-        require((aip[1] & 1) == 0, "Mastercard requires a profile outside the CDA demo");
+        // The reader does not perform RRP, including when the card advertises it.
+        // Book C-2 S3.65 records that outcome in byte 5 of the TVR for CDOL1.
+        terminal.emplace(0x95, Bytes{0, 0, 0, 0, 1});
     } else {
         require((aip[0] & 0x20) != 0, "Visa does not declare dynamic authentication");
     }
@@ -404,12 +428,21 @@ RsaPublicKey card_key(const Session& session, const AuthorityLookup& lookup)
     return recover_card_key(lookup(session.profile, field(fields, 0x8f)), chain);
 }
 
-std::uint8_t require_arqc(const Fields& fields)
+std::uint8_t require_arqc(const Fields& fields, Profile profile)
 {
-    const auto& cid = field(fields, 0x9f27);
-    require(cid.size() == 1, "Missing EMV cryptogram type");
-    require((cid.front() & 0xc0) == 0x80, "The EMV demo expects an ARQC response");
-    return cid.front();
+    std::uint8_t cid;
+    if (profile == Profile::visa_fdda && !fields.contains(0x9f27)) {
+        const auto& iad = field(fields, 0x9f10);
+        require(iad.size() >= 5 && iad.size() <= 32, "Invalid Visa issuer application data for missing CID");
+        // Book C-3 §5.4.3.1 maps IAD byte 5 bits 6–5 into CID bits 8–7.
+        cid = static_cast<std::uint8_t>((iad[4] & 0x30U) << 2U);
+    } else {
+        const auto& given = field(fields, 0x9f27);
+        require(given.size() == 1, "Missing EMV cryptogram type");
+        cid = given.front();
+    }
+    require((cid & 0xc0) == 0x80, "The EMV demo expects an ARQC response");
+    return cid;
 }
 
 Proof mastercard_proof(const Exchange& exchange, const Challenge& challenge, const Session& session,
@@ -418,20 +451,18 @@ Proof mastercard_proof(const Exchange& exchange, const Challenge& challenge, con
     auto terminal = session.terminal;
     terminal[0x9f35] = {0x22};
     terminal[0x9f34] = {0x3f, 0, 0};
-    const auto cdol = make_dol(field(session.fields, 0x8c), terminal);
+    const auto cdol = make_dol(field(session.fields, 0x8c), terminal, 255);
     require(cdol.contains_challenge, "Mastercard did not request the reader challenge");
     const auto answer = send_data(exchange, {0x80, 0xae, 0x90, 0}, cdol.data, "EMV GENERATE AC");
-    View input(answer);
-    const auto outer = read_tlv(input);
+    const auto outer = read_template(answer, "Extra data after the Mastercard response");
     require(outer.tag == 0x77, "Mastercard returned no CDA signature");
-    require(input.empty(), "Extra data after the Mastercard response");
 
     Bytes transaction = session.pdol;
     append(transaction, cdol.data);
     Bytes signature;
     Fields fields;
     auto values = outer.value;
-    while (!values.empty()) {
+    while (has_tlv(values)) {
         const auto item = read_tlv(values);
         if (item.tag == 0x9f4b) {
             require(signature.empty(), "Duplicate CDA signature");
@@ -441,7 +472,7 @@ Proof mastercard_proof(const Exchange& exchange, const Challenge& challenge, con
             fields.insert_or_assign(item.tag, Bytes(item.value.begin(), item.value.end()));
         }
     }
-    const auto cid = require_arqc(fields);
+    const auto cid = require_arqc(fields, session.profile);
     require(field(fields, 0x9f36).size() == 2, "Missing CDA transaction counter");
     const Proof proof{Profile::mastercard_cda, std::move(signature), {}};
     verify_cda(key, challenge, proof, transaction, cid);
@@ -464,7 +495,7 @@ Proof request_proof(const Exchange& exchange, const Challenge& challenge,
     if (session.profile == Profile::mastercard_cda) {
         return mastercard_proof(exchange, challenge, session, key);
     }
-    require_arqc(session.fields);
+    require_arqc(session.fields, session.profile);
     const Proof proof{session.profile, field(session.fields, 0x9f4b), field(session.fields, 0x9f69)};
     verify_challenge(key, challenge, proof);
     return proof;
