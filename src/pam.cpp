@@ -2,6 +2,9 @@
 #include "pyloros/diagnostics.hpp"
 #include "pyloros/pcsc.hpp"
 #include "pyloros/piv.hpp"
+#include "pyloros/remote_config.hpp"
+#include "pyloros/remote_reader.hpp"
+#include "pyloros/remote_transport.hpp"
 #include "pyloros/token.hpp"
 
 #include <security/pam_ext.h>
@@ -13,23 +16,41 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
-std::optional<std::string> reader_argument(int argc, const char** argv)
+struct ModuleOptions {
+    std::optional<std::string> reader;
+    std::optional<std::string> remote_config_path;
+};
+
+ModuleOptions parse_module_options(int argc, const char** argv)
 {
     if (argc == 0) {
-        return std::nullopt;
+        return {};
     }
     if (argc != 1 || argv == nullptr || argv[0] == nullptr) {
         throw std::invalid_argument("Invalid PAM module arguments");
     }
-    constexpr std::string_view prefix = "reader=";
     const std::string_view argument(argv[0]);
-    if (!argument.starts_with(prefix) || argument.size() == prefix.size()) {
-        throw std::invalid_argument("Expected a nonempty reader option");
+    constexpr std::string_view reader_prefix = "reader=";
+    if (argument.starts_with(reader_prefix)) {
+        const auto value = argument.substr(reader_prefix.size());
+        if (value.empty()) {
+            throw std::invalid_argument("Expected a nonempty reader option");
+        }
+        return {std::string(value), std::nullopt};
     }
-    return std::string(argument.substr(prefix.size()));
+    constexpr std::string_view remote_prefix = "remote=";
+    if (argument.starts_with(remote_prefix)) {
+        const auto value = argument.substr(remote_prefix.size());
+        if (value.empty() || value.front() != '/') {
+            throw std::invalid_argument("Expected an absolute remote configuration path");
+        }
+        return {std::nullopt, std::string(value)};
+    }
+    throw std::invalid_argument("Expected a reader or remote PAM option");
 }
 
 void validate_enrolled_keys(std::span<const pyloros::token::EnrolledKey> keys)
@@ -42,6 +63,59 @@ void validate_enrolled_keys(std::span<const pyloros::token::EnrolledKey> keys)
     }
 }
 
+int authenticate_remote_keys(std::string_view user,
+                             std::span<const pyloros::token::EnrolledKey> keys,
+                             const std::string& config_path,
+                             const char*& failure_message)
+{
+    failure_message = "Cannot load the Pyloros remote reader configuration";
+    const auto config = pyloros::remote_config::load_client_config(config_path);
+    const auto credentials = pyloros::remote_config::load_tls_credentials(
+        config.ca_cert_path, config.client_cert_path, config.client_key_path);
+
+    pyloros::remote_transport::ClientEndpoint endpoint;
+    endpoint.connect_host = config.connect_host;
+    endpoint.port = config.port;
+    endpoint.server_dns_name = config.server_dns_name;
+    endpoint.host_header = config.host_header;
+    endpoint.credentials = credentials;
+
+    const auto challenge = pyloros::piv::generate_challenge();
+    const std::string target_user(user);
+    const std::vector<pyloros::token::EnrolledKey> enrolled_keys(keys.begin(), keys.end());
+    pyloros::remote_reader::PendingAttempt attempt(
+        config.server_dns_name, target_user, enrolled_keys, challenge, config.timeout);
+
+    failure_message = "Cannot contact the Pyloros remote reader";
+    const auto result = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
+    if (result.http_status != 200) {
+        throw std::runtime_error("Remote reader returned non-200 status");
+    }
+    failure_message = "Cannot verify the Pyloros token signature";
+    if (!result.verified) {
+        throw std::runtime_error("Remote token signature verification failed");
+    }
+    return PAM_SUCCESS;
+}
+
+int authenticate_local_keys(std::span<const pyloros::token::EnrolledKey> keys,
+                            const std::optional<std::string>& requested_reader,
+                            const char*& failure_message)
+{
+    failure_message = "Cannot read a card using the configured PC/SC readers";
+    const auto reader = pyloros::select_reader(pyloros::list_readers(), requested_reader);
+    const auto challenge = pyloros::piv::generate_challenge();
+    pyloros::token::Proof proof;
+    pyloros::with_card(reader, [&](const pyloros::ApduExchange& exchange) {
+        proof = pyloros::token::sign_challenge(exchange, challenge);
+    });
+    failure_message = "Cannot verify the Pyloros token signature";
+    if (!pyloros::token::verify_any_key(keys, challenge, proof)) {
+        throw std::runtime_error("Token signature verification failed");
+    }
+    return PAM_SUCCESS;
+}
+
 } // namespace
 
 extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int, int argc, const char** argv)
@@ -51,7 +125,7 @@ extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int, int argc, const char
     }
     const char* failure_message = "Invalid Pyloros PAM module options";
     try {
-        const auto requested = reader_argument(argc, argv);
+        const auto options = parse_module_options(argc, argv);
         const char* user = nullptr;
         if (pam_get_user(pamh, &user, nullptr) != PAM_SUCCESS || user == nullptr
             || !pyloros::detail::valid_account_name(user)) {
@@ -62,23 +136,20 @@ extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int, int argc, const char
         if (binding.kind == pyloros::BindingKind::none) {
             return PAM_AUTH_ERR;
         }
+        if (options.remote_config_path.has_value()) {
+            if (binding.kind != pyloros::BindingKind::keys) {
+                failure_message = "Remote Pyloros mode requires a cryptographic key binding";
+                throw std::runtime_error("Legacy UID binding is not allowed in remote mode");
+            }
+            validate_enrolled_keys(binding.keys);
+            return authenticate_remote_keys(user, binding.keys, *options.remote_config_path, failure_message);
+        }
         if (binding.kind == pyloros::BindingKind::keys) {
             validate_enrolled_keys(binding.keys);
-            failure_message = "Cannot read a card using the configured PC/SC readers";
-            const auto reader = pyloros::select_reader(pyloros::list_readers(), requested);
-            const auto challenge = pyloros::piv::generate_challenge();
-            pyloros::token::Proof proof;
-            pyloros::with_card(reader, [&](const pyloros::ApduExchange& exchange) {
-                proof = pyloros::token::sign_challenge(exchange, challenge);
-            });
-            failure_message = "Cannot verify the Pyloros token signature";
-            if (!pyloros::token::verify_any_key(binding.keys, challenge, proof)) {
-                throw std::runtime_error("Token signature verification failed");
-            }
-            return PAM_SUCCESS;
+            return authenticate_local_keys(binding.keys, options.reader, failure_message);
         }
         failure_message = "Cannot read a card using the configured PC/SC readers";
-        const auto reader = pyloros::select_reader(pyloros::list_readers(), requested);
+        const auto reader = pyloros::select_reader(pyloros::list_readers(), options.reader);
         const auto response = pyloros::read_uid_response(reader);
         const auto uid = std::span(response).first(pyloros::uid_length(response));
         failure_message = "Cannot verify the Pyloros account binding";
@@ -93,7 +164,7 @@ extern "C" int pam_sm_setcred(pam_handle_t* pamh, int, int argc, const char** ar
 {
     // This mechanism creates no process or session credentials.
     try {
-        reader_argument(argc, argv);
+        static_cast<void>(parse_module_options(argc, argv));
         return pamh != nullptr ? PAM_SUCCESS : PAM_CRED_ERR;
     } catch (...) {
         return PAM_CRED_ERR;

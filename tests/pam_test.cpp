@@ -1,12 +1,26 @@
+#include "pyloros/pcsc.hpp"
+#include "pyloros/pilot_reader.hpp"
+#include "pyloros/remote_reader.hpp"
+#include "pyloros/remote_transport.hpp"
+
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <security/pam_appl.h>
 #include <security/pam_modules.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -17,6 +31,7 @@ std::string take_pam_test_log();
 unsigned take_pam_test_list_calls();
 unsigned take_pam_test_uid_calls();
 std::array<std::uint8_t, 32> take_pam_test_piv_digest();
+pyloros::ApduExchange make_pam_test_remote_exchange(std::string_view mode);
 
 namespace {
 
@@ -206,6 +221,319 @@ void test_direct_entry_points_with_handle(const fs::path& directory, const char*
     if (!take_pam_test_log().empty() || take_pam_test_list_calls() != 0 || prompted) {
         throw std::runtime_error("Unexpected side effects during direct PAM entry-point checks");
     }
+    const char* bad_remote[] = {"remote=relative.conf"};
+    if (pam_sm_setcred(handle, PAM_ESTABLISH_CRED, 1, bad_remote) != PAM_CRED_ERR) {
+        throw std::runtime_error("Relative remote= path was accepted by pam_sm_setcred");
+    }
+    const char* empty_remote[] = {"remote="};
+    if (pam_sm_setcred(handle, PAM_ESTABLISH_CRED, 1, empty_remote) != PAM_CRED_ERR) {
+        throw std::runtime_error("Empty remote= path was accepted by pam_sm_setcred");
+    }
+    const char* valid_remote[] = {"remote=/etc/security/pyloros/remote.conf"};
+    if (pam_sm_setcred(handle, PAM_ESTABLISH_CRED, 1, valid_remote) != PAM_SUCCESS) {
+        throw std::runtime_error("Valid remote= path was rejected by pam_sm_setcred");
+    }
+}
+
+template<typename T, auto Free>
+using OpenSslPtr = std::unique_ptr<T, decltype(Free)>;
+
+std::string bio_to_pem(BIO* bio)
+{
+    const char* data = nullptr;
+    const auto size = BIO_get_mem_data(bio, &data);
+    if (size <= 0) {
+        throw std::runtime_error("Empty test PEM");
+    }
+    return {data, static_cast<std::size_t>(size)};
+}
+
+void write_text_file(const fs::path& path, std::string_view content)
+{
+    std::ofstream out;
+    out.exceptions(std::ios::badbit | std::ios::failbit);
+    out.open(path, std::ios::binary | std::ios::trunc);
+    out << content;
+}
+
+void add_test_ext(X509* issuer, X509* subject, int nid, const char* value)
+{
+    X509V3_CTX ctx;
+    X509V3_set_ctx_nodb(&ctx);
+    X509V3_set_ctx(&ctx, issuer, subject, nullptr, nullptr, 0);
+    OpenSslPtr<X509_EXTENSION, X509_EXTENSION_free> ext(
+        X509V3_EXT_conf_nid(nullptr, &ctx, nid, value), X509_EXTENSION_free);
+    if (!ext || X509_add_ext(subject, ext.get(), -1) != 1) {
+        throw std::runtime_error("Failed to attach X.509 extension in PAM remote test");
+    }
+}
+
+struct PamTestPki {
+    std::string ca_pem;
+    std::string server_cert_pem;
+    std::string server_key_pem;
+    std::string client_cert_pem;
+    std::string client_key_pem;
+    pyloros::remote_reader::Fingerprint client_fp{};
+    std::string unenrolled_cert_pem;
+    std::string unenrolled_key_pem;
+};
+
+PamTestPki build_pam_test_pki()
+{
+    auto gen_key = [] {
+        OpenSslPtr<EVP_PKEY, EVP_PKEY_free> k(EVP_EC_gen("prime256v1"), EVP_PKEY_free);
+        if (!k) {
+            throw std::runtime_error("Failed to generate PAM remote test key");
+        }
+        return k;
+    };
+    auto cert_pem = [](X509* c) {
+        OpenSslPtr<BIO, BIO_free> b(BIO_new(BIO_s_mem()), BIO_free);
+        if (!b || PEM_write_bio_X509(b.get(), c) != 1) {
+            throw std::runtime_error("Failed to serialize cert PEM");
+        }
+        return bio_to_pem(b.get());
+    };
+    auto key_pem = [](EVP_PKEY* k) {
+        OpenSslPtr<BIO, BIO_free> b(BIO_new(BIO_s_mem()), BIO_free);
+        if (!b || PEM_write_bio_PrivateKey(b.get(), k, nullptr, nullptr, 0, nullptr, nullptr) != 1) {
+            throw std::runtime_error("Failed to serialize key PEM");
+        }
+        return bio_to_pem(b.get());
+    };
+
+    auto ca_key = gen_key();
+    OpenSslPtr<X509, X509_free> ca_cert(X509_new(), X509_free);
+    OpenSslPtr<X509_NAME, X509_NAME_free> ca_name(X509_NAME_new(), X509_NAME_free);
+    if (!ca_cert || !ca_name || X509_set_version(ca_cert.get(), 2) != 1
+        || ASN1_INTEGER_set(X509_get_serialNumber(ca_cert.get()), 1) != 1
+        || X509_gmtime_adj(X509_getm_notBefore(ca_cert.get()), -3600) == nullptr
+        || X509_gmtime_adj(X509_getm_notAfter(ca_cert.get()), 86400) == nullptr
+        || X509_set_pubkey(ca_cert.get(), ca_key.get()) != 1
+        || X509_NAME_add_entry_by_txt(ca_name.get(), "CN", MBSTRING_ASC,
+                                      reinterpret_cast<const unsigned char*>("Pyloros PAM Test CA"), -1, -1, 0) != 1
+        || X509_set_subject_name(ca_cert.get(), ca_name.get()) != 1
+        || X509_set_issuer_name(ca_cert.get(), ca_name.get()) != 1) {
+        throw std::runtime_error("Failed to initialize PAM test CA");
+    }
+    add_test_ext(ca_cert.get(), ca_cert.get(), NID_basic_constraints, "critical,CA:TRUE,pathlen:0");
+    add_test_ext(ca_cert.get(), ca_cert.get(), NID_key_usage, "critical,keyCertSign,cRLSign");
+    add_test_ext(ca_cert.get(), ca_cert.get(), NID_subject_key_identifier, "hash");
+    if (X509_sign(ca_cert.get(), ca_key.get(), EVP_sha256()) <= 0) {
+        throw std::runtime_error("Failed to sign PAM test CA");
+    }
+
+    long serial = 2;
+    auto issue = [&](const char* cn, const char* dns, const char* eku) {
+        auto leaf_key = gen_key();
+        OpenSslPtr<X509, X509_free> leaf(X509_new(), X509_free);
+        OpenSslPtr<X509_NAME, X509_NAME_free> sub(X509_NAME_new(), X509_NAME_free);
+        if (!leaf || !sub || X509_set_version(leaf.get(), 2) != 1
+            || ASN1_INTEGER_set(X509_get_serialNumber(leaf.get()), serial++) != 1
+            || X509_gmtime_adj(X509_getm_notBefore(leaf.get()), -3600) == nullptr
+            || X509_gmtime_adj(X509_getm_notAfter(leaf.get()), 3600) == nullptr
+            || X509_set_pubkey(leaf.get(), leaf_key.get()) != 1
+            || X509_NAME_add_entry_by_txt(sub.get(), "CN", MBSTRING_ASC,
+                                          reinterpret_cast<const unsigned char*>(cn), -1, -1, 0) != 1
+            || X509_set_subject_name(leaf.get(), sub.get()) != 1
+            || X509_set_issuer_name(leaf.get(), X509_get_subject_name(ca_cert.get())) != 1) {
+            throw std::runtime_error("Failed to initialize leaf cert");
+        }
+        add_test_ext(ca_cert.get(), leaf.get(), NID_basic_constraints, "critical,CA:FALSE");
+        add_test_ext(ca_cert.get(), leaf.get(), NID_key_usage, "critical,digitalSignature");
+        add_test_ext(ca_cert.get(), leaf.get(), NID_ext_key_usage, eku);
+        const std::string san = std::string("DNS:") + dns;
+        add_test_ext(ca_cert.get(), leaf.get(), NID_subject_alt_name, san.c_str());
+        add_test_ext(ca_cert.get(), leaf.get(), NID_authority_key_identifier, "keyid:always");
+        if (X509_sign(leaf.get(), ca_key.get(), EVP_sha256()) <= 0) {
+            throw std::runtime_error("Failed to sign leaf cert");
+        }
+        return std::pair{cert_pem(leaf.get()), key_pem(leaf_key.get())};
+    };
+
+    const auto srv = issue("reader", "reader.home.internal", "serverAuth");
+    const auto cli = issue("sudo-host", "sudo-host.home.internal", "clientAuth");
+    const auto rogue = issue("rogue-host", "rogue-host.home.internal", "clientAuth");
+
+    PamTestPki pki;
+    pki.ca_pem = cert_pem(ca_cert.get());
+    pki.server_cert_pem = srv.first;
+    pki.server_key_pem = srv.second;
+    pki.client_cert_pem = cli.first;
+    pki.client_key_pem = cli.second;
+    pki.client_fp = pyloros::remote_reader::certificate_sha256_pem(cli.first);
+    pki.unenrolled_cert_pem = rogue.first;
+    pki.unenrolled_key_pem = rogue.second;
+    return pki;
+}
+
+void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
+                             std::string_view options_failure, std::string_view binding_failure)
+{
+    using namespace std::chrono_literals;
+    constexpr auto multi_user = "multi-user";
+    constexpr auto piv_user = "piv-user";
+    constexpr auto remote_uid_failure = "Remote Pyloros mode requires a cryptographic key binding";
+    constexpr auto remote_config_failure = "Cannot load the Pyloros remote reader configuration";
+    constexpr auto remote_contact_failure = "Cannot contact the Pyloros remote reader";
+    constexpr auto token_verify_failure = "Cannot verify the Pyloros token signature";
+
+    // Option validation in remote mode.
+    check(directory, "empty remote option", "present", multi_user, auth + " remote=\n",
+          PAM_AUTH_ERR, options_failure, 0, 0);
+    check(directory, "relative remote option", "present", multi_user, auth + " remote=relative.conf\n",
+          PAM_AUTH_ERR, options_failure, 0, 0);
+
+    const auto pki = build_pam_test_pki();
+    const auto ca_path = directory / "ca.pem";
+    const auto cli_cert_path = directory / "client.pem";
+    const auto cli_key_path = directory / "client.key";
+    const auto rogue_cert_path = directory / "rogue.pem";
+    const auto rogue_key_path = directory / "rogue.key";
+    write_text_file(ca_path, pki.ca_pem);
+    write_text_file(cli_cert_path, pki.client_cert_pem);
+    write_text_file(cli_key_path, pki.client_key_pem);
+    write_text_file(rogue_cert_path, pki.unenrolled_cert_pem);
+    write_text_file(rogue_key_path, pki.unenrolled_key_pem);
+
+    std::mutex sim_mutex;
+    std::deque<pyloros::ReaderObservation> events;
+    std::string active_token_mode = "emv-mc-valid";
+
+    pyloros::pilot_reader::Dependencies deps;
+    deps.poll_slice = 20ms;
+    deps.watch_status = [&](const std::string&,
+                            const std::function<void(const pyloros::ReaderStatusPoll&)>& observe) {
+        observe([&](std::chrono::milliseconds) -> pyloros::ReaderObservation {
+            std::scoped_lock lock(sim_mutex);
+            if (events.empty()) {
+                return {pyloros::ReaderCardState::unchanged, true};
+            }
+            const auto next = events.front();
+            events.pop_front();
+            return next;
+        });
+    };
+    deps.with_card_session = [&](const std::string&,
+                                 const std::function<void(const pyloros::ApduExchange&)>& use) {
+        std::string mode_copy;
+        {
+            std::scoped_lock lock(sim_mutex);
+            mode_copy = active_token_mode;
+        }
+        use(make_pam_test_remote_exchange(mode_copy));
+    };
+
+    pyloros::pilot_reader::PilotReader pilot("ACS ACR1252 Dual Reader PICC 00 00", std::move(deps));
+    pyloros::remote_reader::ClientAllowlist allowlist;
+    allowlist.enroll(pki.client_fp, "sudo-host");
+
+    const auto remote_conf_path = directory / "remote.conf";
+    const auto unenrolled_conf_path = directory / "remote-unenrolled.conf";
+    const std::string remote_required = auth + " remote=" + remote_conf_path.string() + "\n";
+    const std::string remote_both = remote_required + "auth required pam_permit.so\n";
+
+    auto write_remote_conf = [&](const fs::path& dest, std::uint16_t port,
+                                 const fs::path& cert, const fs::path& key) {
+        write_text_file(dest,
+                        "connect_host = 127.0.0.1\n"
+                        "port = " + std::to_string(port) + "\n"
+                        "server_dns_name = reader.home.internal\n"
+                        "host_header = reader.home.internal:8443\n"
+                        "ca_cert = " + ca_path.string() + "\n"
+                        "client_cert = " + cert.string() + "\n"
+                        "client_key = " + key.string() + "\n"
+                        "timeout_ms = 5000\n");
+    };
+
+    std::uint16_t stopped_port = 0;
+    {
+        pyloros::remote_transport::ServerConfig srv_cfg;
+        srv_cfg.listen_host = "127.0.0.1";
+        srv_cfg.listen_port = 0;
+        srv_cfg.expected_host_header = "reader.home.internal:8443";
+        srv_cfg.credentials = {pki.ca_pem, pki.server_cert_pem, pki.server_key_pem};
+        srv_cfg.accept_poll_interval = 20ms;
+
+        pyloros::remote_transport::RemoteReaderServer server(
+            srv_cfg, allowlist, pyloros::remote_transport::make_pilot_handler(pilot));
+        server.start();
+        stopped_port = server.bound_port();
+        write_remote_conf(remote_conf_path, server.bound_port(), cli_cert_path, cli_key_path);
+        write_remote_conf(unenrolled_conf_path, server.bound_port(), rogue_cert_path, rogue_key_path);
+
+        auto arm_tap = [&](std::string mode, std::deque<pyloros::ReaderObservation> obs) {
+            std::scoped_lock lock(sim_mutex);
+            active_token_mode = std::move(mode);
+            events = std::move(obs);
+        };
+        auto check_remote = [&](const char* label, const char* user, const std::string& stack,
+                                int expected, std::string_view expected_log = {}) {
+            take_pam_test_uid_calls();
+            check(directory, label, "present", user, stack, expected, expected_log, 0, 0);
+            if (take_pam_test_uid_calls() != 0) {
+                throw std::runtime_error(std::string(label) + " fell back to UID lookup in remote mode");
+            }
+        };
+
+        // 1. Walletmor / Mastercard CDA over real mTLS 1.3 TCP through libpam.
+        arm_tap("emv-mc-valid", {{pyloros::ReaderCardState::present_usable, false},
+                                 {pyloros::ReaderCardState::empty, false},
+                                 {pyloros::ReaderCardState::present_usable, false}});
+        check_remote("Remote PAM Walletmor Mastercard CDA", multi_user, remote_both, PAM_SUCCESS);
+
+        // 2. YubiKey PIV P-256 over real mTLS 1.3 TCP through libpam.
+        arm_tap("piv-valid", {{pyloros::ReaderCardState::empty, false},
+                              {pyloros::ReaderCardState::present_usable, false}});
+        check_remote("Remote PAM YubiKey PIV", multi_user, remote_both, PAM_SUCCESS);
+
+        // 3. Old Visa fDDA (tag 9F69) over real mTLS 1.3 TCP through libpam.
+        arm_tap("emv-visa-valid", {{pyloros::ReaderCardState::empty, false},
+                                   {pyloros::ReaderCardState::present_usable, false}});
+        check_remote("Remote PAM Visa fDDA", multi_user, remote_both, PAM_SUCCESS);
+
+        // 4. Second factor still required.
+        arm_tap("piv-valid", {{pyloros::ReaderCardState::empty, false},
+                              {pyloros::ReaderCardState::present_usable, false}});
+        check_remote("Remote PAM second factor denied", multi_user,
+                     remote_required + "auth required pam_deny.so\n", PAM_AUTH_ERR);
+
+        // 5. Rogue tokens fail local verification on the PAM client even when proxy returns HTTP 200.
+        for (const char* rogue_mode : {"emv-mc-wrong-key", "piv-wrong-key", "emv-visa-wrong-key"}) {
+            arm_tap(rogue_mode, {{pyloros::ReaderCardState::empty, false},
+                                 {pyloros::ReaderCardState::present_usable, false}});
+            check_remote(rogue_mode, multi_user, remote_both, PAM_AUTH_ERR, token_verify_failure);
+        }
+        arm_tap("emv-mc-valid", {{pyloros::ReaderCardState::empty, false},
+                                 {pyloros::ReaderCardState::present_usable, false}});
+        check_remote("Remote PAM PIV-only account rejects Mastercard", piv_user,
+                     remote_both, PAM_AUTH_ERR, token_verify_failure);
+
+        // 6. Proxy returns non-200: 403 Forbidden (unenrolled client cert) and 503 Unavailable.
+        check_remote("Remote PAM unenrolled client cert 403", multi_user,
+                     auth + " remote=" + unenrolled_conf_path.string() + "\n",
+                     PAM_AUTH_ERR, remote_contact_failure);
+        arm_tap("piv-valid", {{pyloros::ReaderCardState::unavailable, false}});
+        check_remote("Remote PAM reader unavailable 503", multi_user,
+                     remote_required, PAM_AUTH_ERR, remote_contact_failure);
+
+        // 7. Legacy UID account rejected in remote mode without touching network or PC/SC.
+        check_remote("Remote PAM rejects legacy UID account", "enrolled-user",
+                     remote_required, PAM_AUTH_ERR, remote_uid_failure);
+        check_remote("Remote PAM rejects empty key binding", "piv-empty-keys",
+                     remote_required, PAM_AUTH_ERR, binding_failure);
+        check_remote("Remote PAM rejects missing config file", multi_user,
+                     auth + " remote=" + (directory / "missing.conf").string() + "\n",
+                     PAM_AUTH_ERR, remote_config_failure);
+
+        server.stop();
+    }
+
+    // 8. Stopped/unreachable proxy fails closed with static remote contact log.
+    write_remote_conf(remote_conf_path, stopped_port, cli_cert_path, cli_key_path);
+    check(directory, "Remote PAM unreachable proxy", "present", multi_user,
+          remote_required, PAM_AUTH_ERR, remote_contact_failure, 0, 0);
 }
 
 } // namespace
@@ -277,6 +605,7 @@ int main(int argc, char** argv)
         check(directory, "second factor required", "present", enrolled,
               required + "auth required pam_deny.so\n", PAM_AUTH_ERR);
         test_piv_stack(directory, auth, required, reader_failure, binding_failure);
+        test_remote_proxy_stack(directory, auth, options_failure, binding_failure);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
