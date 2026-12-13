@@ -28,9 +28,12 @@ public key.
 - **ECDSA P-384 (`0x14`)** (48-byte SHA-384 digest, ~104-byte DER signature)
   also fits in one short APDU exchange if preferred for a specific token.
 - **RSA-2048 (`0x07`)** `GENERAL AUTHENTICATE` (>255-byte command data and
-  >256-byte response) and on-card X.509 certificate reads via `GET DATA`
-  (`5FC105` / `5FC101`) exceed short APDU limits and require command chaining
-  and `61 xx` `GET RESPONSE` handling in `src/pcsc.cpp` before use.
+  >256-byte response) exceeds short APDU limits and requires command chaining
+  in `src/pcsc.cpp` before use. For read-only public-key export from slot `9E`,
+  `pylorosctl piv export-key` (`src/piv.cpp`) already implements bounded
+  `61 xx` `GET RESPONSE` chaining over `GET DATA` (`5FC101`) with automatic
+  read-only fallback to Yubico `GET METADATA` (`00 F7 00 9E 00`) when no
+  on-card X.509 certificate is stored in slot `9E`.
 
 See [NIST SP 800-73-5 Part 1](https://csrc.nist.gov/pubs/sp/800/73/pt1/5/final),
 [NIST SP 800-73-5 Part 2](https://csrc.nist.gov/pubs/sp/800/73/pt2/5/final),
@@ -150,9 +153,12 @@ Local PIV authentication reuses the exact framing verified above:
 - **No UID fallback and explicit migration:** `pam_pyloros.so` inspects the
   account's binding type first and never falls back to UID matching for a PIV
   account. Because enrollment refuses to overwrite an existing binding, moving
-  an account from UID to PIV requires removing the old UID file and running
-  `pylorosctl enroll-piv <user> <public-key.pem>`, which verifies a live
-  signature from the token before publishing the PIV binding.
+  an account from UID to cryptographic keys requires removing the old UID file,
+  exporting the token's slot `9E` public key (`pylorosctl piv export-key >
+  yubikey.pem`), and running `pylorosctl enroll-key <user> piv-p256
+  yubikey.pem` (or `pylorosctl enroll-piv <user> yubikey.pem`), which verifies
+  a live signature from the token before publishing the binding (unless
+  `--offline` is passed on a remote host without a local reader).
 - **Possession factor and firmware policy:** slot `9E` (`PIN=never`) proves
   token possession within contactless range and must remain paired with the
   account password (`auth required pam_unix.so`) in `examples/pam.d/pyloros-test`.
