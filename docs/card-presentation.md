@@ -77,6 +77,15 @@ fourteen acceptance scenarios above plus admission, deadline-boundary and
 quarantine checks under CTest (`card_presentation`) on Linux, Windows and
 macOS.
 
+The C++20 pilot reader adapter (`pyloros_pilot_reader` in
+`include/pyloros/pilot_reader.hpp` and `src/pilot_reader.cpp`) bridges
+`ReaderCoordinator`, bounded PC/SC status observation (`watch_reader_status`),
+exclusive card access (`with_card`), and unified multi-token signing
+(`pyloros::token::sign_challenge` for PIV P-256, Mastercard CDA / Walletmor,
+and Visa fDDA) under CTest (`pilot_reader`) using injectable clocks, reader
+watchers, card sessions, and backend-recovery probes without touching physical
+readers.
+
 The standalone Python simulator also runs without a physical reader, card, or
 PAM configuration change and exercises the same scenarios:
 
@@ -85,6 +94,7 @@ python3 -B examples/card-presentation/card_presentation.py
 python3 -B examples/card-presentation/test_card_presentation.py -v
 ```
 
-On Windows, invoke `python` instead of `python3`. Integration tests against the
-pilot reader worker and PIV signer remain tracked in
+On Windows, invoke `python` instead of `python3`. Integration with the
+out-of-process deadline supervisor and live hardware reader daemon remains
+tracked in [#13](https://github.com/mateusz-klatt/pyloros/issues/13) and
 [#17](https://github.com/mateusz-klatt/pyloros/issues/17).
