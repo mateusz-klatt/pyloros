@@ -92,22 +92,40 @@ challenges, or signatures recorded.
   returned containing a `70–72` byte DER signature in `7C`/`82`, `90 00`).
   Both transports fit short APDUs with zero command chaining and zero
   `61 xx` `GET RESPONSE` exchanges.
-- **Observed latency**: `GENERAL AUTHENTICATE` took `70.0 ms` over USB
-  (Windows WinSCard) and averaged `101.4 ms` (`101.2–101.9 ms`; full
-  connect-to-disconnect exchange `112.0–203.6 ms`, median `115.1 ms`) over NFC
-  on the ACR1252U across consecutive fresh-challenge sessions with independent
-  OpenSSL `dgst -sha256 -verify` validation against the USB-exported public
-  key.
+- **Observed latency**:
+  - **USB (Windows WinSCard)**: `GENERAL AUTHENTICATE` took `70.0 ms`.
+  - **Seated NFC (ACR1252U, fresh PC/SC sessions while resting on pad)**:
+    `GENERAL AUTHENTICATE` averaged `101.4 ms` (`101.2–101.9 ms`; full
+    connect-to-disconnect `112.0–203.6 ms`, median `115.1 ms`).
+  - **Physical remove-and-re-present NFC (`PIV-03`, 10 verified cold-RF
+    cycles)**: `connect` `5.4–6.7 ms` (median `5.8 ms`), cold `SELECT`
+    `260.1–446.5 ms` (median `372.0 ms`), `GENERAL AUTHENTICATE`
+    `84.4–126.8 ms` (median `101.2 ms`), OpenSSL `verify` `9.5–12.0 ms`
+    (median `10.5 ms`), total **`363.4–579.3 ms` (median `501.1 ms`)**.
+- **Early-lift failures and recovery (`PIV-03` / `PIV-09`)**: across the
+  remove-and-re-present trials, **7 early-lift presentations** (6 in the main
+  run before holding ~0.5–0.6 s, plus 1 in an initial run) ended with
+  `SCardTransmit` status `0x80100016` (`SCARD_E_NOT_TRANSACTED`) because the
+  token left the RF field before cold `SELECT` and signing completed. Every
+  `0x80100016` failed cleanly without hanging the reader or leaving a stale
+  slot and recovered immediately on the next `EMPTY` → `PRESENT` cycle. Once
+  held for roughly `0.6 s`, cycles 2–10 passed 9/9 consecutively on first tap
+  with zero RF errors.
 - **Matrix status**:
-  - **Pass**: `PIV-01` (USB), `PIV-02` (NFC via ACR1252U; 5/5 and 10/10
-    consecutive fresh challenges verified while seated on the pad), `PIV-04`
-    (domain separation on USB and NFC), `PIV-05` (tampered signature on USB
-    and NFC), `PIV-06` (wrong challenge on USB and NFC), `PIV-07` (wrong
-    public key on USB and NFC), `PIV-11` (log and output hygiene).
-  - **Not run**: `PIV-03` (physical remove-and-re-present taps — consecutive
-    NFC runs kept the key seated on the pad), `PIV-08` (non-PIV card),
-    `PIV-09` (mid-exchange removal / mute card), `PIV-10` (PIN-protected slot
-    without `VERIFY`).
+  - **Pass**: `PIV-01` (USB), `PIV-02` (seated NFC via ACR1252U: 5/5 and
+    10/10 fresh challenges verified), `PIV-03` (10 verified physical
+    remove-and-re-present cycles on ACR1252U alongside 7 early-lift
+    `0x80100016` failures that recovered cleanly; requires holding the token
+    ~0.6 s for cold RF), `PIV-04` (domain separation on USB and NFC),
+    `PIV-05` (tampered signature on USB and NFC), `PIV-06` (wrong challenge
+    on USB and NFC), `PIV-07` (wrong public key on USB and NFC), `PIV-11`
+    (log and output hygiene).
+  - **Partial**: `PIV-09` (mid-exchange removal during cold `SELECT`/signing
+    failed cleanly with `0x80100016` and recovered on the next presentation
+    across 7 early lifts; mute/unusable contactless card branch not observed,
+    `mute_events=0`).
+  - **Not run**: `PIV-08` (non-PIV contactless card), `PIV-10` (PIN-protected
+    slot without `VERIFY`).
 - **Deployment advisory**: YubiKey 5 firmware prior to `5.7.0` is affected by
   EUCLEAK (CVE-2024-45678,
   [Yubico Security Advisory YSA-2024-03](https://www.yubico.com/support/security-advisories/ysa-2024-03/)).
