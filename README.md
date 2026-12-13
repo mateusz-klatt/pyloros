@@ -171,6 +171,23 @@ The bundled roots cover [Mastercard M/Chip index 06](https://www.mastercard.us/c
 [archived Visa index 08](https://www.eftlabs.com/knowledge-base/list-of-ca-public-keys),
 and [Visa index 09](https://docs.worldpay.com/assets/pdf/EMVNetworkKeys_Production3.pdf#page=4).
 
+## Try the loopback HTTP prototype
+
+Run the standalone example with Python 3 and the `cryptography` package
+(`python3-cryptography` on Ubuntu).
+
+```sh
+python3 -B examples/loopback/loopback.py
+python3 -B examples/loopback/test_loopback.py
+```
+
+The example starts a simulated Ed25519 signer on `127.0.0.1` with an ephemeral
+test key. The client sends a 32-byte random challenge over HTTP and verifies the
+response with the test public key it received before the exchange. A challenge
+expires after five seconds and the first verification attempt consumes it. The example runs
+without a reader or changes to the PAM configuration and stops its server on
+exit. Remote transport and host authentication are tracked in [#14](https://github.com/mateusz-klatt/pyloros/issues/14).
+
 ## Roadmap
 
 [Remote reader access](https://github.com/mateusz-klatt/pyloros/issues/14)
