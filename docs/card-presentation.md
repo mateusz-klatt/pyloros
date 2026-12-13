@@ -68,3 +68,18 @@ Record calls to the simulated signer and the reservation owner.
 These cases cover the dedicated-token hardware pilot in
 [the remote reader contract](remote-reader.md)
 ([#14](https://github.com/mateusz-klatt/pyloros/issues/14)).
+
+## Run the evaluation
+
+The simulated coordinator uses Python's standard library and runs without a
+physical reader, card, or PAM configuration change. It exercises all fourteen
+acceptance scenarios above, plus admission and deadline-boundary checks.
+
+```sh
+python3 -B examples/card-presentation/card_presentation.py
+python3 -B examples/card-presentation/test_card_presentation.py -v
+```
+
+On Windows, invoke `python` instead of `python3`. Integration tests against the
+pilot reader worker and PIV signer remain tracked in
+[#17](https://github.com/mateusz-klatt/pyloros/issues/17).
