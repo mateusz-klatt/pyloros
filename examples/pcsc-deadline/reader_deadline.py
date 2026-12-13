@@ -62,6 +62,17 @@ def reply_and_close(client, result):
             pass
 
 
+def peer_is_waiting(client):
+    # This protocol has no request bytes. A pending read means the peer is open.
+    try:
+        client.recv(1, socket.MSG_PEEK)
+    except BlockingIOError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
 @dataclass
 class Operation:
     worker: subprocess.Popen
@@ -70,10 +81,14 @@ class Operation:
 
     def advance(self):
         status = self.worker.poll()
-        if self.client is not None and time.monotonic() >= self.deadline:
-            reply_and_close(self.client, Result.DEADLINE)
-            self.client = None
-            if status is None:
+        if self.client is not None:
+            if not peer_is_waiting(self.client):
+                self.client.close()
+                self.client = None
+            elif time.monotonic() >= self.deadline:
+                reply_and_close(self.client, Result.DEADLINE)
+                self.client = None
+            if self.client is None and status is None:
                 self.worker.kill()
         if status is None:
             return False
@@ -111,6 +126,9 @@ def serve(listener, launch_worker, stop, operation_timeout=OPERATION_TIMEOUT):
             if stop.is_set():
                 reply_and_close(client, Result.SERVICE_ERROR)
                 break
+            if not peer_is_waiting(client):
+                client.close()
+                continue
             if current is not None:
                 reply_and_close(client, Result.BUSY)
                 continue

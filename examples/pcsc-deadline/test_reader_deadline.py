@@ -95,6 +95,48 @@ class ReaderDeadlineTest(unittest.TestCase):
                 self.assertEqual(request(path), Result.SERVICE_ERROR)
                 accepting.result(timeout=1)
 
+    def test_expired_queued_connection_does_not_launch_worker(self):
+        starting = threading.Event()
+        resume_launch = threading.Event()
+        launches = []
+
+        def launch():
+            launches.append(None)
+            if len(launches) == 1:
+                starting.set()
+                if not resume_launch.wait(timeout=2):
+                    raise TimeoutError
+            return launch_simulated_worker("ok")
+
+        with running_supervisor(launch) as path:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                first = executor.submit(request, path, 2)
+                try:
+                    self.assertTrue(starting.wait(timeout=1))
+                    self.assertEqual(request(path, timeout=0.05), Result.DEADLINE)
+                finally:
+                    resume_launch.set()
+                self.assertEqual(first.result(timeout=2), Result.OK)
+                self.assertEqual(request(path), Result.OK)
+                self.assertEqual(len(launches), 2)
+
+    def test_disconnect_stops_worker_and_keeps_its_slot(self):
+        spawned = threading.Event()
+        worker = RetiringWorker()
+
+        def launch():
+            spawned.set()
+            return worker
+
+        with running_supervisor(launch, operation_timeout=3) as path:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+                client.connect(str(path))
+                self.assertTrue(spawned.wait(timeout=1))
+            self.assertTrue(worker.killed.wait(timeout=1))
+            self.assertEqual(request(path), Result.BUSY)
+            worker.reap.set()
+            self.assertTrue(worker.reaped.wait(timeout=1))
+
     def test_worker_slot_remains_reserved_until_reaped(self):
         spawned = threading.Event()
         worker = RetiringWorker()

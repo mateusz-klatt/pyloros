@@ -18,10 +18,14 @@ also has to verify that the result applies to its account and current attempt.
 
 The supervisor owns one worker slot and rejects overlapping operations as
 busy. It starts a worker process from service configuration and enforces a
-separate operation deadline. On expiry it replies to the client, signals the
-worker and retains the slot until a nonblocking poll reaps the worker. A new
-client can time out independently of that cleanup. The prototype's worker
-simulates the entire reader backend.
+separate operation deadline. On expiry it replies to the client and signals the
+worker. It also signals the worker if the client disconnects first. Both paths
+retain the slot until a nonblocking poll reaps the worker. The supervisor skips
+connections that have already closed when it checks admission. A production
+request should carry its attempt identifier and deadline so the supervisor can
+reject expired work before it reserves a reader. The worker must also check
+that the request is current immediately before a signature-producing operation.
+The prototype's worker simulates the entire reader backend.
 
 When using real PC/SC, the service may still be executing a driver call after
 the worker exits. The pilot needs a separate recovery criterion. Keep a timed
