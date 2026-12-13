@@ -72,7 +72,7 @@ if(BUILD_TESTING)
         add_executable(bindings_test tests/bindings_test.cpp tests/bindings_io.cpp)
         target_link_options(bindings_test PRIVATE
             "LINKER:--wrap=open" "LINKER:--wrap=fstat" "LINKER:--wrap=openat" "LINKER:--wrap=fsync"
-            "LINKER:--wrap=fchmod" "LINKER:--wrap=linkat"
+            "LINKER:--wrap=fchmod" "LINKER:--wrap=linkat" "LINKER:--wrap=close"
             "LINKER:--wrap=read" "LINKER:--wrap=__read_chk" "LINKER:--wrap=write")
         target_include_directories(bindings_test PRIVATE src)
         target_link_libraries(bindings_test PRIVATE pyloros_bindings Threads::Threads)
