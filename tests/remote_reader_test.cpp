@@ -1,0 +1,858 @@
+#include "pyloros/remote_reader.hpp"
+
+#include <openssl/bio.h>
+#include <openssl/ec.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using namespace std::chrono_literals;
+using pyloros::piv::Bytes;
+using pyloros::piv::Challenge;
+using pyloros::piv::P256PublicKey;
+using pyloros::remote_reader::ClientAllowlist;
+using pyloros::remote_reader::Fingerprint;
+using pyloros::remote_reader::PendingAttempt;
+using pyloros::remote_reader::TlsCredentials;
+
+template<typename T, auto Free>
+using OpenSslPtr = std::unique_ptr<T, decltype(Free)>;
+
+void check(bool condition, const char* message)
+{
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+template<typename Operation>
+void expect_rejection(Operation operation, std::string_view expected_fragment, const char* message)
+{
+    try {
+        operation();
+    } catch (const std::runtime_error& error) {
+        check(std::string_view(error.what()).find(expected_fragment) != std::string_view::npos,
+              message);
+        return;
+    }
+    throw std::runtime_error(message);
+}
+
+Bytes to_bytes(std::string_view text)
+{
+    Bytes out;
+    out.reserve(text.size());
+    for (char ch : text) {
+        out.push_back(static_cast<std::uint8_t>(ch));
+    }
+    return out;
+}
+
+OpenSslPtr<EVP_PKEY, EVP_PKEY_free> generate_p256_key()
+{
+    OpenSslPtr<EVP_PKEY, EVP_PKEY_free> key(EVP_EC_gen("prime256v1"), EVP_PKEY_free);
+    check(key != nullptr, "Failed to generate P-256 test key");
+    return key;
+}
+
+std::string write_pubkey_pem(EVP_PKEY* key)
+{
+    OpenSslPtr<BIO, BIO_free> bio(BIO_new(BIO_s_mem()), BIO_free);
+    check(bio != nullptr, "Failed to allocate public key PEM buffer");
+    check(PEM_write_bio_PUBKEY(bio.get(), key) == 1, "Failed to serialize public key PEM");
+    const char* data = nullptr;
+    const auto size = BIO_get_mem_data(bio.get(), &data);
+    check(size > 0, "Empty public key PEM");
+    return {data, static_cast<std::size_t>(size)};
+}
+
+std::string write_private_key_pem(EVP_PKEY* key)
+{
+    OpenSslPtr<BIO, BIO_free> bio(BIO_new(BIO_s_mem()), BIO_free);
+    check(bio != nullptr, "Failed to allocate private key PEM buffer");
+    check(PEM_write_bio_PrivateKey(bio.get(), key, nullptr, nullptr, 0, nullptr, nullptr) == 1,
+          "Failed to serialize private key PEM");
+    const char* data = nullptr;
+    const auto size = BIO_get_mem_data(bio.get(), &data);
+    check(size > 0, "Empty private key PEM");
+    return {data, static_cast<std::size_t>(size)};
+}
+
+std::string write_cert_pem(X509* cert)
+{
+    OpenSslPtr<BIO, BIO_free> bio(BIO_new(BIO_s_mem()), BIO_free);
+    check(bio != nullptr, "Failed to allocate certificate PEM buffer");
+    check(PEM_write_bio_X509(bio.get(), cert) == 1, "Failed to serialize certificate PEM");
+    const char* data = nullptr;
+    const auto size = BIO_get_mem_data(bio.get(), &data);
+    check(size > 0, "Empty certificate PEM");
+    return {data, static_cast<std::size_t>(size)};
+}
+
+void add_x509_ext(X509* issuer, X509* subject, int nid, const char* value)
+{
+    X509V3_CTX ctx;
+    X509V3_set_ctx_nodb(&ctx);
+    X509V3_set_ctx(&ctx, issuer, subject, nullptr, nullptr, 0);
+    OpenSslPtr<X509_EXTENSION, X509_EXTENSION_free> ext(
+        X509V3_EXT_conf_nid(nullptr, &ctx, nid, value), X509_EXTENSION_free);
+    check(ext != nullptr, "Failed to build X.509v3 extension");
+    check(X509_add_ext(subject, ext.get(), -1) == 1, "Failed to attach X.509v3 extension");
+}
+
+struct TestCa {
+    OpenSslPtr<EVP_PKEY, EVP_PKEY_free> key;
+    OpenSslPtr<X509, X509_free> cert;
+    std::string cert_pem;
+    long next_serial = 2;
+};
+
+TestCa make_test_ca(const char* common_name)
+{
+    auto key = generate_p256_key();
+    OpenSslPtr<X509, X509_free> cert(X509_new(), X509_free);
+    check(cert != nullptr, "Failed to allocate CA X509");
+    check(X509_set_version(cert.get(), 2) == 1, "Failed to set CA X509 version");
+    check(ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1) == 1, "Failed to set CA serial");
+    check(X509_gmtime_adj(X509_getm_notBefore(cert.get()), -3600) != nullptr, "Failed to set CA notBefore");
+    check(X509_gmtime_adj(X509_getm_notAfter(cert.get()), 86400) != nullptr, "Failed to set CA notAfter");
+    check(X509_set_pubkey(cert.get(), key.get()) == 1, "Failed to set CA public key");
+
+    OpenSslPtr<X509_NAME, X509_NAME_free> name(X509_NAME_new(), X509_NAME_free);
+    check(name != nullptr, "Failed to allocate CA X509_NAME");
+    check(X509_NAME_add_entry_by_txt(
+              name.get(), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(common_name), -1, -1, 0) == 1,
+          "Failed to set CA CN");
+    check(X509_set_subject_name(cert.get(), name.get()) == 1, "Failed to set CA subject");
+    check(X509_set_issuer_name(cert.get(), name.get()) == 1, "Failed to set CA issuer");
+    add_x509_ext(cert.get(), cert.get(), NID_basic_constraints, "critical,CA:TRUE,pathlen:0");
+    add_x509_ext(cert.get(), cert.get(), NID_key_usage, "critical,keyCertSign,cRLSign");
+    add_x509_ext(cert.get(), cert.get(), NID_subject_key_identifier, "hash");
+    check(X509_sign(cert.get(), key.get(), EVP_sha256()) > 0, "Failed to self-sign test CA");
+
+    std::string pem = write_cert_pem(cert.get());
+    return TestCa{std::move(key), std::move(cert), std::move(pem)};
+}
+
+struct IssuedCert {
+    std::string cert_pem;
+    std::string key_pem;
+    Fingerprint fingerprint{};
+};
+
+IssuedCert issue_leaf_cert(TestCa& ca,
+                           const char* common_name,
+                           const char* dns_san,
+                           const char* eku,
+                           long not_before_offset = -3600,
+                           long not_after_offset = 3600)
+{
+    auto key = generate_p256_key();
+    OpenSslPtr<X509, X509_free> cert(X509_new(), X509_free);
+    check(cert != nullptr, "Failed to allocate leaf X509");
+    check(X509_set_version(cert.get(), 2) == 1, "Failed to set leaf X509 version");
+    check(ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), ca.next_serial++) == 1,
+          "Failed to set leaf serial");
+    check(X509_gmtime_adj(X509_getm_notBefore(cert.get()), not_before_offset) != nullptr,
+          "Failed to set leaf notBefore");
+    check(X509_gmtime_adj(X509_getm_notAfter(cert.get()), not_after_offset) != nullptr,
+          "Failed to set leaf notAfter");
+    check(X509_set_pubkey(cert.get(), key.get()) == 1, "Failed to set leaf public key");
+
+    OpenSslPtr<X509_NAME, X509_NAME_free> subject(X509_NAME_new(), X509_NAME_free);
+    check(subject != nullptr, "Failed to allocate leaf X509_NAME");
+    check(X509_NAME_add_entry_by_txt(
+              subject.get(), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(common_name), -1, -1, 0) == 1,
+          "Failed to set leaf CN");
+    check(X509_set_subject_name(cert.get(), subject.get()) == 1, "Failed to set leaf subject");
+    check(X509_set_issuer_name(cert.get(), X509_get_subject_name(ca.cert.get())) == 1,
+          "Failed to set leaf issuer");
+    add_x509_ext(ca.cert.get(), cert.get(), NID_basic_constraints, "critical,CA:FALSE");
+    add_x509_ext(ca.cert.get(), cert.get(), NID_key_usage, "critical,digitalSignature");
+    add_x509_ext(ca.cert.get(), cert.get(), NID_ext_key_usage, eku);
+    if (dns_san != nullptr) {
+        const std::string san_value = std::string("DNS:") + dns_san;
+        add_x509_ext(ca.cert.get(), cert.get(), NID_subject_alt_name, san_value.c_str());
+    }
+    add_x509_ext(ca.cert.get(), cert.get(), NID_authority_key_identifier, "keyid:always");
+    check(X509_sign(cert.get(), ca.key.get(), EVP_sha256()) > 0, "Failed to sign leaf cert");
+
+    IssuedCert out;
+    out.cert_pem = write_cert_pem(cert.get());
+    out.key_pem = write_private_key_pem(key.get());
+    out.fingerprint = pyloros::remote_reader::certificate_sha256_pem(out.cert_pem);
+    return out;
+}
+
+Bytes sign_piv_challenge(EVP_PKEY* token_key, const Challenge& challenge)
+{
+    const auto message = pyloros::piv::authentication_message(challenge);
+    OpenSslPtr<EVP_MD_CTX, EVP_MD_CTX_free> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    check(ctx != nullptr, "Failed to allocate test signing context");
+    check(EVP_DigestSignInit(ctx.get(), nullptr, EVP_sha256(), nullptr, token_key) == 1,
+          "Failed to initialize test signing");
+    std::size_t length = 0;
+    check(EVP_DigestSign(ctx.get(), nullptr, &length, message.data(), message.size()) == 1,
+          "Failed to query test signature length");
+    Bytes signature(length);
+    check(EVP_DigestSign(ctx.get(), signature.data(), &length, message.data(), message.size()) == 1,
+          "Failed to sign test PIV challenge");
+    signature.resize(length);
+    return signature;
+}
+
+void test_fingerprints_and_allowlist()
+{
+    auto ca = make_test_ca("Pyloros Unit Test CA");
+    const auto leaf = issue_leaf_cert(ca, "client-a", "client-a.home.internal", "clientAuth");
+    const auto leaf2 = issue_leaf_cert(ca, "client-b", "client-b.home.internal", "clientAuth");
+
+    const auto hex = pyloros::remote_reader::fingerprint_hex(leaf.fingerprint);
+    check(hex.size() == 64, "Fingerprint hex must be 64 characters");
+    check(pyloros::remote_reader::parse_fingerprint_hex(hex) == leaf.fingerprint,
+          "Fingerprint hex round-trip failed");
+
+    std::string upper_hex = hex;
+    for (char& ch : upper_hex) {
+        if (ch >= 'a' && ch <= 'f') {
+            ch = static_cast<char>(ch - ('a' - 'A'));
+        }
+    }
+    check(pyloros::remote_reader::parse_fingerprint_hex(upper_hex) == leaf.fingerprint,
+          "Uppercase hex fingerprint parsing failed");
+
+    expect_rejection([] { pyloros::remote_reader::parse_fingerprint_hex("deadbeef"); },
+                     "64 characters", "Short fingerprint hex accepted");
+    std::string bad_below_zero = hex;
+    bad_below_zero[0] = '/';
+    expect_rejection([&] { pyloros::remote_reader::parse_fingerprint_hex(bad_below_zero); },
+                     "Invalid hexadecimal", "Character below '0' accepted");
+    std::string bad_between = hex;
+    bad_between[1] = ':';
+    expect_rejection([&] { pyloros::remote_reader::parse_fingerprint_hex(bad_between); },
+                     "Invalid hexadecimal", "Character between '9' and 'a' accepted");
+    std::string bad_above_f = hex;
+    bad_above_f[2] = 'g';
+    expect_rejection([&] { pyloros::remote_reader::parse_fingerprint_hex(bad_above_f); },
+                     "Invalid hexadecimal", "Character above 'f' accepted");
+
+    expect_rejection([] { pyloros::remote_reader::certificate_sha256_pem(""); },
+                     "empty", "Empty certificate PEM accepted");
+    expect_rejection(
+        [] {
+            pyloros::remote_reader::certificate_sha256_pem(
+                std::string(pyloros::remote_reader::max_pem_size + 1, 'A'));
+        },
+        "too large", "Oversized certificate PEM accepted");
+    expect_rejection([] { pyloros::remote_reader::certificate_sha256_pem("not a certificate"); },
+                     "parse X.509", "Malformed certificate PEM accepted");
+
+    ClientAllowlist allowlist;
+    expect_rejection([&] { allowlist.enroll(leaf.fingerprint, ""); },
+                     "must not be empty", "Empty host enrolled");
+    check(!allowlist.lookup(leaf.fingerprint).has_value(), "Unenrolled fingerprint found");
+    check(!allowlist.revoke(leaf.fingerprint), "Revoking unknown fingerprint returned true");
+
+    allowlist.enroll(leaf.fingerprint, "workstation-a");
+    check(allowlist.lookup(leaf.fingerprint) == std::optional<std::string>{"workstation-a"},
+          "Enrolled fingerprint lookup failed");
+
+    expect_rejection([&] { allowlist.rotate(leaf.fingerprint, leaf2.fingerprint, ""); },
+                     "must not be empty", "Empty host rotated");
+    check(allowlist.rotate(leaf.fingerprint, leaf2.fingerprint, "workstation-a-v2"),
+          "Rotating enrolled fingerprint returned false");
+    check(!allowlist.lookup(leaf.fingerprint).has_value(), "Old rotated fingerprint still present");
+    check(allowlist.lookup(leaf2.fingerprint) == std::optional<std::string>{"workstation-a-v2"},
+          "New rotated fingerprint missing");
+
+    check(!allowlist.rotate(leaf.fingerprint, leaf2.fingerprint, "workstation-a-v3"),
+          "Rotating absent fingerprint returned true");
+    check(allowlist.lookup(leaf2.fingerprint) == std::optional<std::string>{"workstation-a-v3"},
+          "Rotation target was not updated");
+    check(allowlist.revoke(leaf2.fingerprint), "Revoking enrolled fingerprint returned false");
+    check(!allowlist.lookup(leaf2.fingerprint).has_value(), "Revoked fingerprint still present");
+}
+
+void test_http_framing()
+{
+    const auto challenge = pyloros::piv::generate_challenge();
+    const auto request = pyloros::remote_reader::format_challenge_request("reader.home.internal:8443", challenge);
+    const auto parsed = pyloros::remote_reader::parse_challenge_request(request, "reader.home.internal:8443");
+    check(parsed == challenge, "HTTP challenge request round-trip mismatch");
+
+    expect_rejection([&] { pyloros::remote_reader::format_challenge_request("", challenge); },
+                     "Invalid Host", "Empty Host accepted");
+    expect_rejection([&] { pyloros::remote_reader::format_challenge_request("bad host", challenge); },
+                     "Invalid Host", "Host with space accepted");
+    expect_rejection([&] { pyloros::remote_reader::format_challenge_request("bad\x7fhost", challenge); },
+                     "Invalid Host", "Host with DEL accepted");
+
+    // Case-insensitive headers, leading/trailing OWS, and whitespace-only header value.
+    std::string ows_req = "POST /v1/pyloros/challenge HTTP/1.1\r\n"
+                          "HOST: \t reader.home.internal:8443 \t \r\n"
+                          "CONTENT-TYPE: \tapplication/octet-stream\t\r\n"
+                          "Content-Length:  32 \r\n"
+                          "X-Blank:  \t \r\n\r\n";
+    Bytes ows_bytes = to_bytes(ows_req);
+    ows_bytes.insert(ows_bytes.end(), challenge.begin(), challenge.end());
+    check(pyloros::remote_reader::parse_challenge_request(ows_bytes, "reader.home.internal:8443") == challenge,
+          "OWS and mixed-case header request rejected");
+
+    // Negative HTTP message splitting and request validation.
+    expect_rejection([] { pyloros::remote_reader::parse_challenge_request({}, "h"); },
+                     "Empty HTTP", "Empty HTTP message accepted");
+    Bytes oversized(pyloros::remote_reader::max_http_message_size + 1, 'X');
+    expect_rejection([&] { pyloros::remote_reader::parse_challenge_request(oversized, "h"); },
+                     "Oversized HTTP", "Oversized HTTP message accepted");
+    expect_rejection(
+        [] { pyloros::remote_reader::parse_challenge_request(to_bytes("POST /v1/pyloros/challenge HTTP/1.1\r\n"), "h"); },
+        "Unterminated HTTP", "Unterminated HTTP headers accepted");
+    expect_rejection(
+        [] { pyloros::remote_reader::parse_challenge_request(to_bytes("POST /v1/pyloros/challenge HTTP/1.1\r\n\r\n"), "h"); },
+        "Missing HTTP headers", "Headerless HTTP message accepted");
+    expect_rejection(
+        [] { pyloros::remote_reader::parse_challenge_request(to_bytes("POST /v1/pyloros/challenge HTTP/1.1\r\nNoColon\r\n\r\n"), "h"); },
+        "Malformed HTTP header", "Header without colon accepted");
+    expect_rejection(
+        [] { pyloros::remote_reader::parse_challenge_request(to_bytes("POST /v1/pyloros/challenge HTTP/1.1\r\n: val\r\n\r\n"), "h"); },
+        "Empty HTTP header name", "Header with empty name accepted");
+    expect_rejection(
+        [] {
+            pyloros::remote_reader::parse_challenge_request(
+                to_bytes("POST /v1/pyloros/challenge HTTP/1.1\r\nHost: a\r\nhost: b\r\n\r\n"), "a");
+        },
+        "Duplicate HTTP header", "Duplicate Host header accepted");
+    expect_rejection(
+        [] {
+            pyloros::remote_reader::parse_challenge_request(
+                to_bytes("GET /v1/pyloros/challenge HTTP/1.1\r\nHost: a\r\n\r\n"), "a");
+        },
+        "Unexpected HTTP request line", "GET request accepted");
+    expect_rejection(
+        [] {
+            pyloros::remote_reader::parse_challenge_request(
+                to_bytes("POST /v1/pyloros/challenge HTTP/1.1\r\nContent-Type: application/octet-stream\r\n\r\n"), "a");
+        },
+        "Missing required HTTP header", "Missing Host header accepted");
+    expect_rejection(
+        [&] { pyloros::remote_reader::parse_challenge_request(request, "other.home.internal:8443"); },
+        "Mismatched Host", "Mismatched Host header accepted");
+
+    auto make_req = [&](std::string_view headers, Bytes body) {
+        Bytes raw = to_bytes(std::string("POST /v1/pyloros/challenge HTTP/1.1\r\n") + std::string(headers) + "\r\n\r\n");
+        raw.insert(raw.end(), body.begin(), body.end());
+        return raw;
+    };
+    const Bytes challenge_vec(challenge.begin(), challenge.end());
+
+    expect_rejection(
+        [&] {
+            pyloros::remote_reader::parse_challenge_request(
+                make_req("Host: h\r\nContent-Type: text/plain\r\nContent-Length: 32", challenge_vec), "h");
+        },
+        "Unsupported Content-Type", "Wrong Content-Type accepted");
+    expect_rejection(
+        [&] {
+            pyloros::remote_reader::parse_challenge_request(
+                make_req("Host: h\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nContent-Length: 32",
+                         challenge_vec),
+                "h");
+        },
+        "Transfer-Encoding", "Transfer-Encoding request accepted");
+    expect_rejection(
+        [&] {
+            pyloros::remote_reader::parse_challenge_request(
+                make_req("Host: h\r\nContent-Type: application/octet-stream\r\nContent-Length: ", challenge_vec), "h");
+        },
+        "Empty Content-Length", "Empty Content-Length accepted");
+    expect_rejection(
+        [&] {
+            pyloros::remote_reader::parse_challenge_request(
+                make_req("Host: h\r\nContent-Type: application/octet-stream\r\nContent-Length: abc", challenge_vec), "h");
+        },
+        "Invalid Content-Length", "Non-numeric Content-Length accepted");
+    expect_rejection(
+        [&] {
+            pyloros::remote_reader::parse_challenge_request(
+                make_req("Host: h\r\nContent-Type: application/octet-stream\r\nContent-Length: 32x", challenge_vec), "h");
+        },
+        "Trailing characters", "Content-Length with trailing text accepted");
+    expect_rejection(
+        [&] {
+            pyloros::remote_reader::parse_challenge_request(
+                make_req("Host: h\r\nContent-Type: application/octet-stream\r\nContent-Length: 31", challenge_vec), "h");
+        },
+        "Unexpected Content-Length", "Content-Length != 32 accepted");
+    expect_rejection(
+        [&] {
+            pyloros::remote_reader::parse_challenge_request(
+                make_req("Host: h\r\nContent-Type: application/octet-stream\r\nContent-Length: 32", Bytes(31, 0xaa)), "h");
+        },
+        "body size mismatch", "Truncated challenge body accepted");
+
+    // Response formatting and parsing.
+    const Bytes sample_sig(64, 0x30);
+    const auto response = pyloros::remote_reader::format_challenge_response(sample_sig);
+    check(pyloros::remote_reader::parse_challenge_response(response) == sample_sig,
+          "HTTP response round-trip mismatch");
+
+    expect_rejection([] { pyloros::remote_reader::format_challenge_response({}); },
+                     "Empty signature", "Empty signature formatted");
+    expect_rejection([] { pyloros::remote_reader::format_challenge_response(Bytes(73, 0x30)); },
+                     "Oversized signature", "73-byte signature formatted");
+
+    const auto err_403 = pyloros::remote_reader::format_error_response(403, "Forbidden");
+    const auto err_503 = pyloros::remote_reader::format_error_response(503, "Service Unavailable");
+    expect_rejection([&] { pyloros::remote_reader::parse_challenge_response(err_403); },
+                     "non-200", "403 error response parsed as 200");
+    expect_rejection([&] { pyloros::remote_reader::parse_challenge_response(err_503); },
+                     "non-200", "503 error response parsed as 200");
+
+    expect_rejection([] { pyloros::remote_reader::format_error_response(200, "OK"); },
+                     ">= 400", "Non-error status < 400 formatted");
+    expect_rejection([] { pyloros::remote_reader::format_error_response(600, "Invalid"); },
+                     "<= 599", "Out-of-range status > 599 formatted");
+    expect_rejection([] { pyloros::remote_reader::format_error_response(403, ""); },
+                     "reason phrase", "Empty reason phrase formatted");
+    expect_rejection([] { pyloros::remote_reader::format_error_response(403, "Bad\r\n"); },
+                     "reason phrase", "Control char in reason phrase formatted");
+    expect_rejection([] { pyloros::remote_reader::format_error_response(403, "Bad\x7f"); },
+                     "reason phrase", "DEL char in reason phrase formatted");
+
+    expect_rejection(
+        [] { pyloros::remote_reader::parse_challenge_response(to_bytes("HTTP/1.0 200 OK\r\nContent-Length: 1\r\n\r\nx")); },
+        "response version", "HTTP/1.0 response accepted");
+    expect_rejection(
+        [] { pyloros::remote_reader::parse_challenge_response(to_bytes("HTTP/1.1 20\r\nContent-Length: 1\r\n\r\nx")); },
+        "Truncated HTTP status", "Truncated status code accepted");
+    expect_rejection(
+        [] { pyloros::remote_reader::parse_challenge_response(to_bytes("HTTP/1.1 abc OK\r\nContent-Length: 1\r\n\r\nx")); },
+        "Invalid HTTP status", "Non-numeric status code accepted");
+    expect_rejection(
+        [] { pyloros::remote_reader::parse_challenge_response(to_bytes("HTTP/1.1 20x OK\r\nContent-Length: 1\r\n\r\nx")); },
+        "Incomplete HTTP status", "Partially numeric status code accepted");
+    expect_rejection(
+        [] {
+            pyloros::remote_reader::parse_challenge_response(
+                to_bytes("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1\r\n\r\nx"));
+        },
+        "response Content-Type", "Wrong response Content-Type accepted");
+    expect_rejection(
+        [] {
+            pyloros::remote_reader::parse_challenge_response(
+                to_bytes("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\nx"));
+        },
+        "Transfer-Encoding", "Transfer-Encoding response accepted");
+    expect_rejection(
+        [] {
+            pyloros::remote_reader::parse_challenge_response(
+                to_bytes("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\n\r\n"));
+        },
+        "Empty response signature", "Zero-length response accepted");
+    expect_rejection(
+        [] {
+            pyloros::remote_reader::parse_challenge_response(
+                to_bytes("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 73\r\n\r\n" + std::string(73, 'a')));
+        },
+        "Oversized response signature", "73-byte response accepted");
+    expect_rejection(
+        [] {
+            pyloros::remote_reader::parse_challenge_response(
+                to_bytes("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\n\r\nabc"));
+        },
+        "body length mismatch", "Truncated response body accepted");
+}
+
+void test_pending_attempt()
+{
+    const auto token_key = generate_p256_key();
+    const auto enrolled_pub = pyloros::piv::read_public_key_pem(write_pubkey_pem(token_key.get()));
+    const auto challenge = pyloros::piv::generate_challenge();
+    const auto valid_sig = sign_piv_challenge(token_key.get(), challenge);
+
+    // Default-clock constructor + accessors + single-use replay prevention.
+    PendingAttempt default_attempt("reader.home.internal", "alice", enrolled_pub, challenge);
+    check(default_attempt.expected_server_dns() == "reader.home.internal", "Unexpected server DNS");
+    check(default_attempt.target_account() == "alice", "Unexpected target account");
+    check(default_attempt.challenge() == challenge, "Unexpected challenge");
+    check(default_attempt.deadline() > std::chrono::steady_clock::now(), "Default deadline not in future");
+    check(default_attempt.verify(valid_sig, "reader.home.internal"), "Default attempt failed verification");
+    check(!default_attempt.verify(valid_sig, "reader.home.internal"), "Replayed attempt was accepted");
+
+    // Constructor validation.
+    const auto base = std::chrono::steady_clock::time_point{100s};
+    auto fixed_clock = [&] { return base; };
+    expect_rejection([&] { PendingAttempt("", "alice", enrolled_pub, challenge, 5s, fixed_clock); },
+                     "expected server DNS", "Empty server DNS accepted");
+    expect_rejection([&] { PendingAttempt("reader.home.internal", "", enrolled_pub, challenge, 5s, fixed_clock); },
+                     "Target account", "Empty target account accepted");
+    expect_rejection([&] { PendingAttempt("reader.home.internal", "alice", enrolled_pub, challenge, 5s, {}); },
+                     "Clock", "Null clock accepted");
+    expect_rejection([&] { PendingAttempt("reader.home.internal", "alice", enrolled_pub, challenge, 0s, fixed_clock); },
+                     "positive", "Zero lifetime accepted");
+    P256PublicKey invalid_pub{};
+    invalid_pub[0] = 0x04;
+    expect_rejection([&] { PendingAttempt("reader.home.internal", "alice", invalid_pub, challenge, 5s, fixed_clock); },
+                     "PIV P-256", "Invalid enrolled key accepted");
+
+    // Aborted attempt rejects valid signature.
+    PendingAttempt aborted("reader.home.internal", "alice", enrolled_pub, challenge, 5s, fixed_clock);
+    aborted.abort();
+    check(!aborted.verify(valid_sig, "reader.home.internal"), "Aborted attempt accepted signature");
+
+    // Wrong verified server DNS rejects and consumes attempt.
+    PendingAttempt wrong_server("reader.home.internal", "alice", enrolled_pub, challenge, 5s, fixed_clock);
+    check(!wrong_server.verify(valid_sig, "other.home.internal"), "Wrong server DNS accepted");
+    check(!wrong_server.verify(valid_sig, "reader.home.internal"), "Wrong-server attempt was reusable");
+
+    // Expired before verification.
+    auto now = base;
+    PendingAttempt expired("reader.home.internal", "alice", enrolled_pub, challenge, 5s, [&] { return now; });
+    now = base + 5s;
+    check(!expired.verify(valid_sig, "reader.home.internal"), "Expired attempt accepted");
+
+    // Tampered signature rejected and consumes attempt.
+    now = base;
+    PendingAttempt bad_sig_attempt("reader.home.internal", "alice", enrolled_pub, challenge, 5s, [&] { return now; });
+    auto altered = valid_sig;
+    altered.back() ^= 0x01;
+    check(!bad_sig_attempt.verify(altered, "reader.home.internal"), "Tampered signature accepted");
+    check(!bad_sig_attempt.verify(valid_sig, "reader.home.internal"), "Failed-signature attempt was reusable");
+
+    // Deadline expires between pre-check and post-verify check.
+    int clock_calls = 0;
+    auto stepping_clock = [&]() {
+        ++clock_calls;
+        if (clock_calls == 1) {
+            return base;
+        }
+        if (clock_calls == 2) {
+            return base + 4s;
+        }
+        return base + 5s;
+    };
+    PendingAttempt late_finish("reader.home.internal", "alice", enrolled_pub, challenge, 5s, stepping_clock);
+    check(!late_finish.verify(valid_sig, "reader.home.internal"), "Signature completed at deadline accepted");
+}
+
+void test_mtls_exchange()
+{
+    auto ca = make_test_ca("Pyloros Private Test CA");
+    auto other_ca = make_test_ca("Rogue External CA");
+
+    const auto server_cert = issue_leaf_cert(ca, "reader", "reader.home.internal", "serverAuth");
+    const auto wildcard_server_cert = issue_leaf_cert(ca, "reader-wc", "*.home.internal", "serverAuth");
+    const auto client_cert = issue_leaf_cert(ca, "client-1", "client-1.home.internal", "clientAuth");
+    const auto client_cert_v2 = issue_leaf_cert(ca, "client-1-v2", "client-1.home.internal", "clientAuth");
+    const auto rogue_client_cert = issue_leaf_cert(other_ca, "rogue", "rogue.home.internal", "clientAuth");
+    const auto rogue_server_cert = issue_leaf_cert(other_ca, "reader", "reader.home.internal", "serverAuth");
+    const auto expired_server_cert = issue_leaf_cert(ca, "reader", "reader.home.internal", "serverAuth", -7200, -60);
+    const auto expired_client_cert = issue_leaf_cert(ca, "client-exp", "client-exp.home.internal", "clientAuth", -7200, -60);
+    const auto wrong_eku_server = issue_leaf_cert(ca, "reader", "reader.home.internal", "clientAuth");
+    const auto wrong_eku_client = issue_leaf_cert(ca, "client-eku", "client-eku.home.internal", "serverAuth");
+
+    const TlsCredentials valid_server{ca.cert_pem, server_cert.cert_pem, server_cert.key_pem};
+    const TlsCredentials valid_client{ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+    const TlsCredentials valid_client_v2{ca.cert_pem, client_cert_v2.cert_pem, client_cert_v2.key_pem};
+
+    const auto token_key = generate_p256_key();
+    const auto enrolled_pub = pyloros::piv::read_public_key_pem(write_pubkey_pem(token_key.get()));
+    const auto base = std::chrono::steady_clock::time_point{1000s};
+    auto now = base;
+    auto clock = [&] { return now; };
+
+    ClientAllowlist allowlist;
+    allowlist.enroll(client_cert.fingerprint, "workstation-1");
+
+    int signer_calls = 0;
+    const auto signer = [&](const Challenge& challenge) {
+        ++signer_calls;
+        return sign_piv_challenge(token_key.get(), challenge);
+    };
+
+    // 1. Valid mTLS 1.3 exchange + enrolled client + valid P-256 PIV signature.
+    {
+        const auto challenge = pyloros::piv::generate_challenge();
+        PendingAttempt attempt("reader.home.internal", "alice", enrolled_pub, challenge, 5s, clock);
+        const auto res = pyloros::remote_reader::exchange_over_mtls_pair(
+            valid_client, valid_server, "reader.home.internal", "reader.home.internal:8443",
+            allowlist, signer, attempt);
+        check(res.verified && res.http_status == 200 && res.authorized_client_host == "workstation-1",
+              "Valid mTLS exchange did not verify");
+        check(signer_calls == 1, "Signer was not called exactly once");
+    }
+
+    // 2. Valid CA client NOT in allowlist -> 403 Forbidden, signer NOT called, attempt aborted.
+    {
+        signer_calls = 0;
+        const auto challenge = pyloros::piv::generate_challenge();
+        const auto valid_sig = sign_piv_challenge(token_key.get(), challenge);
+        PendingAttempt attempt("reader.home.internal", "alice", enrolled_pub, challenge, 5s, clock);
+        const auto res = pyloros::remote_reader::exchange_over_mtls_pair(
+            valid_client_v2, valid_server, "reader.home.internal", "reader.home.internal:8443",
+            allowlist, signer, attempt);
+        check(!res.verified && res.http_status == 403 && res.authorized_client_host.empty(),
+              "Unenrolled client was not rejected with 403");
+        check(signer_calls == 0, "Signer was invoked for unenrolled client");
+        check(!attempt.verify(valid_sig, "reader.home.internal"),
+              "Attempt was not aborted after 403 response");
+    }
+
+    // 3. Certificate rotation and revocation.
+    check(allowlist.rotate(client_cert.fingerprint, client_cert_v2.fingerprint, "workstation-1-rot"),
+          "Client certificate rotation failed");
+    {
+        signer_calls = 0;
+        PendingAttempt old_attempt("reader.home.internal", "alice", enrolled_pub,
+                                   pyloros::piv::generate_challenge(), 5s, clock);
+        const auto old_res = pyloros::remote_reader::exchange_over_mtls_pair(
+            valid_client, valid_server, "reader.home.internal", "reader.home.internal:8443",
+            allowlist, signer, old_attempt);
+        check(!old_res.verified && old_res.http_status == 403 && signer_calls == 0,
+              "Rotated-out client certificate was accepted");
+
+        PendingAttempt new_attempt("reader.home.internal", "alice", enrolled_pub,
+                                   pyloros::piv::generate_challenge(), 5s, clock);
+        const auto new_res = pyloros::remote_reader::exchange_over_mtls_pair(
+            valid_client_v2, valid_server, "reader.home.internal", "reader.home.internal:8443",
+            allowlist, signer, new_attempt);
+        check(new_res.verified && new_res.http_status == 200
+                  && new_res.authorized_client_host == "workstation-1-rot" && signer_calls == 1,
+              "Rotated-in client certificate was rejected");
+    }
+    check(allowlist.revoke(client_cert_v2.fingerprint), "Revoking rotated client failed");
+    {
+        signer_calls = 0;
+        PendingAttempt revoked_attempt("reader.home.internal", "alice", enrolled_pub,
+                                       pyloros::piv::generate_challenge(), 5s, clock);
+        const auto res = pyloros::remote_reader::exchange_over_mtls_pair(
+            valid_client_v2, valid_server, "reader.home.internal", "reader.home.internal:8443",
+            allowlist, signer, revoked_attempt);
+        check(!res.verified && res.http_status == 403 && signer_calls == 0,
+              "Revoked client certificate was accepted");
+    }
+    allowlist.enroll(client_cert.fingerprint, "workstation-1");
+
+    // 4. Untrusted client certificate (different CA) -> handshake fails, signer not called.
+    {
+        signer_calls = 0;
+        const TlsCredentials rogue_client{ca.cert_pem, rogue_client_cert.cert_pem, rogue_client_cert.key_pem};
+        PendingAttempt attempt("reader.home.internal", "alice", enrolled_pub,
+                               pyloros::piv::generate_challenge(), 5s, clock);
+        expect_rejection(
+            [&] {
+                pyloros::remote_reader::exchange_over_mtls_pair(
+                    rogue_client, valid_server, "reader.home.internal", "reader.home.internal:8443",
+                    allowlist, signer, attempt);
+            },
+            "mTLS server handshake failed", "Untrusted client CA accepted");
+        check(signer_calls == 0, "Signer called for untrusted client");
+    }
+
+    // 5. Untrusted server certificate (different CA) -> client handshake fails.
+    {
+        const TlsCredentials rogue_server{ca.cert_pem, rogue_server_cert.cert_pem, rogue_server_cert.key_pem};
+        PendingAttempt attempt("reader.home.internal", "alice", enrolled_pub,
+                               pyloros::piv::generate_challenge(), 5s, clock);
+        expect_rejection(
+            [&] {
+                pyloros::remote_reader::exchange_over_mtls_pair(
+                    valid_client, rogue_server, "reader.home.internal", "reader.home.internal:8443",
+                    allowlist, signer, attempt);
+            },
+            "mTLS client handshake failed", "Untrusted server CA accepted");
+    }
+
+    // 6. Server DNS SAN mismatch and wildcard DNS SAN -> client handshake fails.
+    {
+        PendingAttempt attempt("wrong.home.internal", "alice", enrolled_pub,
+                               pyloros::piv::generate_challenge(), 5s, clock);
+        expect_rejection(
+            [&] {
+                pyloros::remote_reader::exchange_over_mtls_pair(
+                    valid_client, valid_server, "wrong.home.internal", "wrong.home.internal:8443",
+                    allowlist, signer, attempt);
+            },
+            "mTLS client handshake failed", "Mismatched server DNS SAN accepted");
+    }
+    {
+        const TlsCredentials wc_server{ca.cert_pem, wildcard_server_cert.cert_pem, wildcard_server_cert.key_pem};
+        PendingAttempt attempt("reader.home.internal", "alice", enrolled_pub,
+                               pyloros::piv::generate_challenge(), 5s, clock);
+        expect_rejection(
+            [&] {
+                pyloros::remote_reader::exchange_over_mtls_pair(
+                    valid_client, wc_server, "reader.home.internal", "reader.home.internal:8443",
+                    allowlist, signer, attempt);
+            },
+            "mTLS client handshake failed", "Wildcard server DNS SAN accepted");
+    }
+
+    // 7. Expired server and expired client certificates rejected.
+    {
+        const TlsCredentials exp_server{ca.cert_pem, expired_server_cert.cert_pem, expired_server_cert.key_pem};
+        PendingAttempt attempt("reader.home.internal", "alice", enrolled_pub,
+                               pyloros::piv::generate_challenge(), 5s, clock);
+        expect_rejection(
+            [&] {
+                pyloros::remote_reader::exchange_over_mtls_pair(
+                    valid_client, exp_server, "reader.home.internal", "reader.home.internal:8443",
+                    allowlist, signer, attempt);
+            },
+            "mTLS client handshake failed", "Expired server certificate accepted");
+    }
+    {
+        const TlsCredentials exp_client{ca.cert_pem, expired_client_cert.cert_pem, expired_client_cert.key_pem};
+        PendingAttempt attempt("reader.home.internal", "alice", enrolled_pub,
+                               pyloros::piv::generate_challenge(), 5s, clock);
+        expect_rejection(
+            [&] {
+                pyloros::remote_reader::exchange_over_mtls_pair(
+                    exp_client, valid_server, "reader.home.internal", "reader.home.internal:8443",
+                    allowlist, signer, attempt);
+            },
+            "mTLS server handshake failed", "Expired client certificate accepted");
+    }
+
+    // 8. Wrong EKU rejected on both sides.
+    {
+        const TlsCredentials bad_eku_srv{ca.cert_pem, wrong_eku_server.cert_pem, wrong_eku_server.key_pem};
+        PendingAttempt attempt("reader.home.internal", "alice", enrolled_pub,
+                               pyloros::piv::generate_challenge(), 5s, clock);
+        expect_rejection(
+            [&] {
+                pyloros::remote_reader::exchange_over_mtls_pair(
+                    valid_client, bad_eku_srv, "reader.home.internal", "reader.home.internal:8443",
+                    allowlist, signer, attempt);
+            },
+            "mTLS client handshake failed", "Server certificate without serverAuth EKU accepted");
+    }
+    {
+        const TlsCredentials bad_eku_cli{ca.cert_pem, wrong_eku_client.cert_pem, wrong_eku_client.key_pem};
+        PendingAttempt attempt("reader.home.internal", "alice", enrolled_pub,
+                               pyloros::piv::generate_challenge(), 5s, clock);
+        expect_rejection(
+            [&] {
+                pyloros::remote_reader::exchange_over_mtls_pair(
+                    bad_eku_cli, valid_server, "reader.home.internal", "reader.home.internal:8443",
+                    allowlist, signer, attempt);
+            },
+            "mTLS server handshake failed", "Client certificate without clientAuth EKU accepted");
+    }
+
+    // 9. Credential validation (empty/oversized/malformed/mismatched private key) & input guards.
+    {
+        PendingAttempt attempt("reader.home.internal", "alice", enrolled_pub,
+                               pyloros::piv::generate_challenge(), 5s, clock);
+        expect_rejection(
+            [&] {
+                pyloros::remote_reader::exchange_over_mtls_pair(
+                    valid_client, valid_server, "", "reader.home.internal:8443", allowlist, signer, attempt);
+            },
+            "Invalid server DNS", "Empty server DNS accepted");
+        expect_rejection(
+            [&] {
+                pyloros::remote_reader::exchange_over_mtls_pair(
+                    valid_client, valid_server, "reader.home.internal", "reader.home.internal:8443",
+                    allowlist, {}, attempt);
+            },
+            "Signer callback", "Null signer accepted");
+
+        const TlsCredentials empty_key{ca.cert_pem, client_cert.cert_pem, ""};
+        expect_rejection(
+            [&] {
+                pyloros::remote_reader::exchange_over_mtls_pair(
+                    empty_key, valid_server, "reader.home.internal", "reader.home.internal:8443",
+                    allowlist, signer, attempt);
+            },
+            "Private key PEM is empty", "Empty private key accepted");
+
+        const TlsCredentials huge_key{ca.cert_pem, client_cert.cert_pem,
+                                      std::string(pyloros::remote_reader::max_pem_size + 1, 'K')};
+        expect_rejection(
+            [&] {
+                pyloros::remote_reader::exchange_over_mtls_pair(
+                    huge_key, valid_server, "reader.home.internal", "reader.home.internal:8443",
+                    allowlist, signer, attempt);
+            },
+            "too large", "Oversized private key accepted");
+
+        const TlsCredentials bad_key{ca.cert_pem, client_cert.cert_pem, "not a key"};
+        expect_rejection(
+            [&] {
+                pyloros::remote_reader::exchange_over_mtls_pair(
+                    bad_key, valid_server, "reader.home.internal", "reader.home.internal:8443",
+                    allowlist, signer, attempt);
+            },
+            "parse private key", "Malformed private key accepted");
+
+        const TlsCredentials mismatched_key{ca.cert_pem, client_cert.cert_pem, client_cert_v2.key_pem};
+        expect_rejection(
+            [&] {
+                pyloros::remote_reader::exchange_over_mtls_pair(
+                    mismatched_key, valid_server, "reader.home.internal", "reader.home.internal:8443",
+                    allowlist, signer, attempt);
+            },
+            "private key", "Mismatched certificate and private key accepted");
+    }
+
+    // 10. Tampered signature over valid mTLS fails verification.
+    {
+        const auto challenge = pyloros::piv::generate_challenge();
+        PendingAttempt attempt("reader.home.internal", "alice", enrolled_pub, challenge, 5s, clock);
+        const auto bad_signer = [&](const Challenge& c) {
+            auto sig = sign_piv_challenge(token_key.get(), c);
+            sig.back() ^= 0x01;
+            return sig;
+        };
+        const auto res = pyloros::remote_reader::exchange_over_mtls_pair(
+            valid_client, valid_server, "reader.home.internal", "reader.home.internal:8443",
+            allowlist, bad_signer, attempt);
+        check(!res.verified && res.http_status == 200, "Tampered signature over mTLS verified");
+    }
+
+    // 11. Late response over valid mTLS fails verification.
+    {
+        now = base;
+        const auto challenge = pyloros::piv::generate_challenge();
+        PendingAttempt attempt("reader.home.internal", "alice", enrolled_pub, challenge, 5s, clock);
+        const auto slow_signer = [&](const Challenge& c) {
+            now = base + 6s;
+            return sign_piv_challenge(token_key.get(), c);
+        };
+        const auto res = pyloros::remote_reader::exchange_over_mtls_pair(
+            valid_client, valid_server, "reader.home.internal", "reader.home.internal:8443",
+            allowlist, slow_signer, attempt);
+        check(!res.verified && res.http_status == 200, "Late response over mTLS verified");
+    }
+}
+
+} // namespace
+
+int main()
+{
+    try {
+        test_fingerprints_and_allowlist();
+        test_http_framing();
+        test_pending_attempt();
+        test_mtls_exchange();
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
