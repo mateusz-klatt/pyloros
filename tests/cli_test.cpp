@@ -35,7 +35,6 @@ unsigned int enrollments{};
 unsigned int enrollment_sessions{};
 unsigned int picc_data_reads{};
 bool already_enrolled{};
-bool enrolling{};
 std::vector<std::uint8_t> picc_data;
 #endif
 
@@ -50,7 +49,6 @@ Result run(std::initializer_list<std::string_view> args)
     enumerations = reads = emv_sessions = 0;
 #ifdef __linux__
     enrollments = enrollment_sessions = picc_data_reads = 0;
-    enrolling = args.size() != 0 && *args.begin() == "enroll";
 #endif
     std::ostringstream out;
     std::ostringstream err;
@@ -231,26 +229,25 @@ std::vector<std::uint8_t> read_uid_response(const std::string& reader)
     return response;
 }
 
+#ifdef __linux__
+std::vector<std::uint8_t> read_uid_response(const std::string& reader, const UidInspection& inspect)
+{
+    require(reader == picc, "Only the ACS reader supports enrollment inspection");
+    ++enrollment_sessions;
+    const auto uid = read_uid_response(reader);
+    inspect(uid, [](std::span<const std::uint8_t> command) {
+        constexpr std::array<std::uint8_t, 5> get_picc_data{0xff, 0xca, 0x00, 0x02, 0x00};
+        require(reads == 1 && picc_data_reads == 0 && std::ranges::equal(command, get_picc_data),
+                "Expected at most one Get PICC Data in the same card session");
+        ++picc_data_reads;
+        return picc_data;
+    });
+    return uid;
+}
+#endif
+
 void with_card(const std::string& reader, const std::function<void(const ApduExchange&)>& use)
 {
-#ifdef __linux__
-    if (enrolling) {
-        ++enrollment_sessions;
-        use([&](std::span<const std::uint8_t> command) {
-            constexpr std::array<std::uint8_t, 5> get_uid{0xff, 0xca, 0x00, 0x00, 0x00};
-            constexpr std::array<std::uint8_t, 5> get_picc_data{0xff, 0xca, 0x00, 0x02, 0x00};
-            if (reads == 0) {
-                require(std::ranges::equal(command, get_uid), "Expected Get UID first in enrollment");
-                return read_uid_response(reader);
-            }
-            require(reads == 1 && picc_data_reads == 0 && std::ranges::equal(command, get_picc_data),
-                    "Expected at most one Get PICC Data in the same card session");
-            ++picc_data_reads;
-            return picc_data;
-        });
-        return;
-    }
-#endif
     ++emv_sessions;
     require(reader == picc, "Unexpected EMV reader");
     const auto responses = emv_fixture::replies(card_profile);
