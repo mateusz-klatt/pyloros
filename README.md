@@ -46,8 +46,8 @@ reader. Use `-DPYLOROS_BUILD_PAM=OFF` for a Linux build without PAM dependencies
 Changes to the default branch go through pull requests. On Linux, Windows and
 macOS, CI requires tests to exercise every executable line and both outcomes of
 every source condition reported by LLVM for that platform. Linux and Windows
-also check line coverage with GCC. SonarQube Cloud receives the full Linux GCC
-report, whose branch counts include compiler-generated exception paths. CI
+also check line coverage with GCC. SonarQube Cloud receives the Linux GCC
+report with compiler-generated exception and non-code branches filtered. CI
 requires the Sonar quality gate to pass, zero findings of any severity
 (including accepted and deferred issues), and zero security hotspots awaiting review.
 

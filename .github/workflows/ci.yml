@@ -103,6 +103,7 @@ jobs:
           GCOV_COMMAND: ${{ matrix.gcov }}
         run: >-
           gcovr --root . --filter src/ --filter include/ --gcov-executable "$GCOV_COMMAND"
+          --exclude-throw-branches --exclude-unreachable-branches
           --sonarqube build/coverage.xml build
 
       - name: Keep the Linux report for SonarQube Cloud
