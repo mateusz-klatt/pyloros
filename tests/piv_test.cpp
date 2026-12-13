@@ -4,6 +4,7 @@
 #include <openssl/ec.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/x509.h>
 
 #include <algorithm>
 #include <array>
@@ -358,6 +359,252 @@ void test_simulated_token_authentication()
     check(removed_calls == 2, "Mid-exchange removal did not occur on second APDU");
 }
 
+Bytes make_ber_tlv(std::uint8_t tag, std::span<const std::uint8_t> value)
+{
+    Bytes out{tag};
+    if (value.size() < 0x80) {
+        out.push_back(static_cast<std::uint8_t>(value.size()));
+    } else if (value.size() <= 0xff) {
+        out.push_back(0x81);
+        out.push_back(static_cast<std::uint8_t>(value.size()));
+    } else {
+        out.push_back(0x82);
+        out.push_back(static_cast<std::uint8_t>((value.size() >> 8) & 0xff));
+        out.push_back(static_cast<std::uint8_t>(value.size() & 0xff));
+    }
+    out.insert(out.end(), value.begin(), value.end());
+    return out;
+}
+
+Bytes make_self_signed_cert_der(EVP_PKEY* key)
+{
+    OpenSslPtr<X509, X509_free> cert(X509_new(), X509_free);
+    check(cert != nullptr, "Failed to allocate test X509");
+    check(X509_set_version(cert.get(), 2) == 1, "Failed to set test X509 version");
+    check(ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1) == 1, "Failed to set test X509 serial");
+    check(X509_gmtime_adj(X509_getm_notBefore(cert.get()), -3600) != nullptr, "Failed to set notBefore");
+    check(X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600) != nullptr, "Failed to set notAfter");
+    check(X509_set_pubkey(cert.get(), key) == 1, "Failed to set X509 pubkey");
+    check(X509_sign(cert.get(), key, EVP_sha256()) > 0, "Failed to sign test X509");
+    const int der_len = i2d_X509(cert.get(), nullptr);
+    check(der_len > 0, "Failed to measure test X509 DER");
+    Bytes der(static_cast<std::size_t>(der_len));
+    unsigned char* out_ptr = der.data();
+    check(i2d_X509(cert.get(), &out_ptr) == der_len, "Failed to encode test X509 DER");
+    return der;
+}
+
+void test_read_only_key_export()
+{
+    const auto p256_key = generate_ec_key("prime256v1");
+    const auto expected_pub = pyloros::piv::read_public_key_pem(encode_pubkey_pem(p256_key.get()));
+    const auto cert_der = make_self_signed_cert_der(p256_key.get());
+
+    // Build standard NIST SP 800-73-4 5FC101 payload: 53 [ 70 <cert_der> | 71 01 00 | FE 00 ].
+    Bytes inner = make_ber_tlv(0x70, cert_der);
+    const Bytes cert_info{0x71, 0x01, 0x00, 0xfe, 0x00};
+    inner.insert(inner.end(), cert_info.begin(), cert_info.end());
+    const Bytes cert_object = make_ber_tlv(0x53, inner);
+
+    check(pyloros::piv::parse_card_auth_cert_response(cert_object) == expected_pub,
+          "parse_card_auth_cert_response failed on valid 5FC101 X.509 payload");
+
+    // 1. Multi-chunk 61 xx GET RESPONSE chaining for 5FC101 certificate export.
+    const auto select_cmd = pyloros::piv::build_select_command();
+    const auto get_cert_cmd = pyloros::piv::build_get_card_auth_cert_command();
+    const auto get_meta_cmd = pyloros::piv::build_get_slot_metadata_command();
+    {
+        std::size_t offset = 0;
+        const std::size_t chunk_size = 180;
+        unsigned int calls = 0;
+        const auto chunked_exchange = [&](std::span<const std::uint8_t> cmd) -> Bytes {
+            ++calls;
+            if (calls == 1) {
+                check(std::ranges::equal(cmd, select_cmd), "Expected SELECT PIV first");
+                return {0x90, 0x00};
+            }
+            if (calls == 2) {
+                check(std::ranges::equal(cmd, get_cert_cmd), "Expected GET DATA 5FC101 second");
+            } else {
+                check(cmd.size() == 5 && cmd[0] == 0x00 && cmd[1] == 0xc0, "Expected GET RESPONSE");
+            }
+            const std::size_t remaining = cert_object.size() - offset;
+            const std::size_t take = std::min(chunk_size, remaining);
+            Bytes reply(cert_object.begin() + static_cast<std::ptrdiff_t>(offset),
+                        cert_object.begin() + static_cast<std::ptrdiff_t>(offset + take));
+            offset += take;
+            if (offset < cert_object.size()) {
+                const auto left = std::min<std::size_t>(255, cert_object.size() - offset);
+                reply.push_back(0x61);
+                reply.push_back(static_cast<std::uint8_t>(left));
+            } else {
+                reply.push_back(0x90);
+                reply.push_back(0x00);
+            }
+            return reply;
+        };
+        const auto exported = pyloros::piv::export_public_key(chunked_exchange);
+        check(exported == expected_pub && calls >= 3, "Chunked 5FC101 certificate export failed");
+    }
+
+    // 2. 6A 82 on 5FC101 -> read-only Yubico GET METADATA fallback (00 F7 00 9E 00) for bare slot 9E key!
+    Bytes pub_tpl = make_ber_tlv(0x86, expected_pub);
+    Bytes meta_payload{0x01, 0x01, 0x11, 0x02, 0x02, 0x01, 0x01, 0x03, 0x01, 0x01};
+    const Bytes tag04 = make_ber_tlv(0x04, pub_tpl);
+    meta_payload.insert(meta_payload.end(), tag04.begin(), tag04.end());
+    check(pyloros::piv::parse_slot_metadata_response(meta_payload) == expected_pub,
+          "parse_slot_metadata_response failed on valid Yubico metadata");
+    {
+        unsigned int calls = 0;
+        const auto bare_yubikey = [&](std::span<const std::uint8_t> cmd) -> Bytes {
+            ++calls;
+            if (calls == 1) {
+                check(std::ranges::equal(cmd, select_cmd), "Expected SELECT PIV");
+                return {0x90, 0x00};
+            }
+            if (calls == 2) {
+                check(std::ranges::equal(cmd, get_cert_cmd), "Expected GET DATA 5FC101");
+                return {0x6a, 0x82};
+            }
+            check(calls == 3 && std::ranges::equal(cmd, get_meta_cmd), "Expected Yubico GET METADATA");
+            Bytes reply = meta_payload;
+            reply.push_back(0x90);
+            reply.push_back(0x00);
+            return reply;
+        };
+        check(pyloros::piv::export_public_key(bare_yubikey) == expected_pub && calls == 3,
+              "Yubico GET METADATA fallback failed");
+    }
+
+    // 3. Also test 0x81 1-byte extended BER-TLV length (128..255 bytes).
+    {
+        Bytes medium_inner(150, 0x00);
+        medium_inner[0] = 0xfe;
+        medium_inner[1] = 0x00;
+        const Bytes medium_obj = make_ber_tlv(0x53, medium_inner);
+        expect_rejection([&] { pyloros::piv::parse_card_auth_cert_response(medium_obj); },
+                         "Missing X.509 certificate", "0x81 TLV without cert accepted");
+    }
+
+    // 4. Negative BER-TLV, certificate, metadata, and APDU chaining checks.
+    expect_rejection([] { pyloros::piv::export_public_key({}); },
+                     "Missing PIV APDU exchange", "Null exchange accepted");
+    expect_rejection(
+        [&] {
+            pyloros::piv::export_public_key([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                if (std::ranges::equal(cmd, select_cmd)) {
+                    return {0x90, 0x00};
+                }
+                return {0x69, 0x82};
+            });
+        },
+        "PIV GET DATA for slot 9E failed", "Non-6A82 GET DATA failure triggered metadata fallback");
+    expect_rejection(
+        [&] {
+            pyloros::piv::export_public_key([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                if (std::ranges::equal(cmd, select_cmd)) {
+                    return {0x90, 0x00};
+                }
+                return {0x6a, 0x82};
+            });
+        },
+        "GET METADATA is unavailable", "Missing cert + missing metadata accepted");
+
+    // Chaining bounds: truncated, oversized APDU (>258), oversized total (>4096), too many chunks (>20).
+    expect_rejection(
+        [&] {
+            pyloros::piv::export_public_key([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                return std::ranges::equal(cmd, select_cmd) ? Bytes{0x90, 0x00} : Bytes{0x90};
+            });
+        },
+        "Truncated PIV APDU", "1-byte chained reply accepted");
+    expect_rejection(
+        [&] {
+            pyloros::piv::export_public_key([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                return std::ranges::equal(cmd, select_cmd) ? Bytes{0x90, 0x00} : Bytes(259, 0x00);
+            });
+        },
+        "Oversized PIV APDU", "259-byte chained reply accepted");
+    expect_rejection(
+        [&] {
+            pyloros::piv::export_public_key([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                if (std::ranges::equal(cmd, select_cmd)) {
+                    return {0x90, 0x00};
+                }
+                Bytes chunk(258, 0xaa);
+                chunk[256] = 0x61;
+                chunk[257] = 0x00;
+                return chunk;
+            });
+        },
+        "exceeds maximum size", "Over-4096-byte chained object accepted");
+    expect_rejection(
+        [&] {
+            pyloros::piv::export_public_key([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                return std::ranges::equal(cmd, select_cmd) ? Bytes{0x90, 0x00} : Bytes{0xaa, 0x61, 0x01};
+            });
+        },
+        "chaining limit exceeded", "Over-20-chunk response accepted");
+
+    // BER-TLV malformed encodings.
+    expect_rejection([] { pyloros::piv::parse_card_auth_cert_response(std::array<std::uint8_t, 1>{0x53}); },
+                     "Truncated PIV BER-TLV object", "1-byte BER-TLV accepted");
+    expect_rejection([] { pyloros::piv::parse_card_auth_cert_response(std::array<std::uint8_t, 2>{0x53, 0x81}); },
+                     "Truncated 1-byte", "Truncated 0x81 length accepted");
+    expect_rejection([] { pyloros::piv::parse_card_auth_cert_response(std::array<std::uint8_t, 3>{0x53, 0x82, 0x01}); },
+                     "Truncated 2-byte", "Truncated 0x82 length accepted");
+    expect_rejection([] { pyloros::piv::parse_card_auth_cert_response(std::array<std::uint8_t, 2>{0x53, 0x80}); },
+                     "Unsupported PIV BER-TLV length", "Indefinite BER-TLV accepted");
+    expect_rejection([] { pyloros::piv::parse_card_auth_cert_response(std::array<std::uint8_t, 3>{0x53, 0x05, 0x00}); },
+                     "Truncated PIV BER-TLV value", "Truncated value accepted");
+    expect_rejection([] { pyloros::piv::parse_card_auth_cert_response(std::array<std::uint8_t, 2>{0x54, 0x00}); },
+                     "Unexpected PIV certificate data object tag", "Wrong outer tag accepted");
+    expect_rejection([] { pyloros::piv::parse_card_auth_cert_response(std::array<std::uint8_t, 3>{0x53, 0x00, 0xff}); },
+                     "Trailing bytes", "Trailing outer bytes accepted");
+
+    // Certificate object errors: missing 0x70, duplicate 0x70, compressed 0x71, invalid DER, trailing DER bytes.
+    expect_rejection([] { pyloros::piv::parse_card_auth_cert_response(std::array<std::uint8_t, 4>{0x53, 0x02, 0xfe, 0x00}); },
+                     "Missing X.509 certificate", "5FC101 without 0x70 accepted");
+    {
+        Bytes dup = make_ber_tlv(0x70, cert_der);
+        dup.insert(dup.end(), dup.begin(), dup.end());
+        expect_rejection([&] { pyloros::piv::parse_card_auth_cert_response(make_ber_tlv(0x53, dup)); },
+                         "Duplicate PIV certificate", "Duplicate 0x70 accepted");
+    }
+    {
+        Bytes gzip = make_ber_tlv(0x70, cert_der);
+        gzip.insert(gzip.end(), {0x71, 0x01, 0x01});
+        expect_rejection([&] { pyloros::piv::parse_card_auth_cert_response(make_ber_tlv(0x53, gzip)); },
+                         "Compressed PIV certificates", "Gzipped cert accepted");
+        Bytes bad_info = make_ber_tlv(0x70, cert_der);
+        bad_info.insert(bad_info.end(), {0x71, 0x02, 0x00, 0x00});
+        expect_rejection([&] { pyloros::piv::parse_card_auth_cert_response(make_ber_tlv(0x53, bad_info)); },
+                         "Compressed PIV certificates", "2-byte 0x71 accepted");
+    }
+    {
+        const Bytes garbage{0x30, 0x03, 0x01, 0x02, 0x03};
+        expect_rejection([&] { pyloros::piv::parse_card_auth_cert_response(make_ber_tlv(0x53, make_ber_tlv(0x70, garbage))); },
+                         "Invalid X.509 certificate", "Malformed X.509 DER accepted");
+        Bytes with_tail = cert_der;
+        with_tail.push_back(0x00);
+        expect_rejection([&] { pyloros::piv::parse_card_auth_cert_response(make_ber_tlv(0x53, make_ber_tlv(0x70, with_tail))); },
+                         "Trailing bytes in PIV slot 9E certificate", "X.509 DER with trailing byte accepted");
+    }
+
+    // Metadata response errors: empty, wrong algorithm, wrong algorithm length, missing 0x04, missing 0x86.
+    expect_rejection([] { pyloros::piv::parse_slot_metadata_response({}); },
+                     "Empty PIV slot metadata", "Empty metadata accepted");
+    expect_rejection([] { pyloros::piv::parse_slot_metadata_response(std::array<std::uint8_t, 3>{0x01, 0x01, 0x07}); },
+                     "not ECDSA P-256", "RSA metadata algorithm accepted");
+    expect_rejection([] { pyloros::piv::parse_slot_metadata_response(std::array<std::uint8_t, 4>{0x01, 0x02, 0x11, 0x00}); },
+                     "not ECDSA P-256", "2-byte metadata algorithm accepted");
+    expect_rejection([] { pyloros::piv::parse_slot_metadata_response(std::array<std::uint8_t, 3>{0x01, 0x01, 0x11}); },
+                     "Missing public key", "Metadata without 0x04 accepted");
+    expect_rejection(
+        [] { pyloros::piv::parse_slot_metadata_response(std::array<std::uint8_t, 5>{0x04, 0x03, 0x81, 0x01, 0x03}); },
+        "Missing EC point", "RSA public key template accepted in metadata");
+}
+
 } // namespace
 
 int main()
@@ -367,6 +614,7 @@ int main()
         test_public_key_parsing();
         test_response_parsing();
         test_simulated_token_authentication();
+        test_read_only_key_export();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

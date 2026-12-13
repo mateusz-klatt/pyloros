@@ -62,7 +62,7 @@ if(WIN32)
     target_link_libraries(pyloros_remote_transport PRIVATE ws2_32)
 endif()
 
-add_executable(pylorosctl src/main.cpp src/cli.cpp src/emv_cli.cpp src/proxy_cli.cpp)
+add_executable(pylorosctl src/main.cpp src/cli.cpp src/emv_cli.cpp src/piv_cli.cpp src/proxy_cli.cpp)
 target_link_libraries(pylorosctl PRIVATE pyloros_diagnostics pyloros_remote_config
                                          pyloros_remote_transport OpenSSL::Crypto)
 install(TARGETS pylorosctl RUNTIME DESTINATION bin)
@@ -140,6 +140,11 @@ if(BUILD_TESTING)
     target_include_directories(emv_cli_test PRIVATE src)
     target_link_libraries(emv_cli_test PRIVATE pyloros_diagnostics pyloros_emv OpenSSL::Crypto)
     add_test(NAME emv_cli_options COMMAND emv_cli_test)
+
+    add_executable(piv_cli_test tests/piv_cli_test.cpp src/piv_cli.cpp)
+    target_include_directories(piv_cli_test PRIVATE src)
+    target_link_libraries(piv_cli_test PRIVATE pyloros_diagnostics pyloros_piv OpenSSL::Crypto)
+    add_test(NAME piv_cli_export COMMAND piv_cli_test)
 
     add_executable(proxy_cli_test tests/proxy_cli_test.cpp src/proxy_cli.cpp)
     target_include_directories(proxy_cli_test PRIVATE src)

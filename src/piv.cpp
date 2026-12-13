@@ -6,6 +6,7 @@
 #include <openssl/param_build.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
+#include <openssl/x509.h>
 
 #include <algorithm>
 #include <memory>
@@ -18,12 +19,23 @@ using View = std::span<const std::uint8_t>;
 
 constexpr std::size_t max_pem_size = 4096;
 constexpr std::size_t max_short_response_size = 258;
+constexpr std::size_t max_card_object_size = 4096;
+constexpr std::size_t max_response_chunks = 20;
 constexpr std::size_t max_p256_der_signature_size = 72;
 constexpr std::size_t p256_coord_size = 32;
 constexpr std::uint8_t uncompressed_point_tag = 0x04;
 constexpr std::uint8_t dynamic_auth_template_tag = 0x7c;
 constexpr std::uint8_t auth_response_tag = 0x82;
 constexpr std::uint8_t short_tlv_length_limit = 0x80;
+constexpr std::uint8_t piv_data_object_tag = 0x53;
+constexpr std::uint8_t piv_cert_tag = 0x70;
+constexpr std::uint8_t piv_cert_info_tag = 0x71;
+constexpr std::uint8_t metadata_algorithm_tag = 0x01;
+constexpr std::uint8_t metadata_public_key_tag = 0x04;
+constexpr std::uint8_t piv_ec_point_tag = 0x86;
+constexpr std::uint8_t piv_p256_algorithm = 0x11;
+constexpr std::uint16_t sw_ok = 0x9000;
+constexpr std::uint16_t sw_not_found = 0x6a82;
 
 constexpr std::array<std::uint8_t, 17> select_piv_apdu{
     0x00, 0xa4, 0x04, 0x00, 0x0b,
@@ -34,6 +46,15 @@ constexpr std::array<std::uint8_t, 17> select_piv_apdu{
 constexpr std::array<std::uint8_t, 11> authenticate_apdu_prefix{
     0x00, 0x87, 0x11, 0x9e, 0x26,
     0x7c, 0x24, 0x82, 0x00, 0x81, 0x20,
+};
+
+constexpr std::array<std::uint8_t, 11> get_card_auth_cert_apdu{
+    0x00, 0xcb, 0x3f, 0xff, 0x05,
+    0x5c, 0x03, 0x5f, 0xc1, 0x01, 0x00,
+};
+
+constexpr std::array<std::uint8_t, 5> get_slot_metadata_apdu{
+    0x00, 0xf7, 0x00, 0x9e, 0x00,
 };
 
 template<typename T, auto Free>
@@ -73,6 +94,64 @@ View read_strict_tlv(View input, std::uint8_t expected_tag)
     require(length < short_tlv_length_limit, "Unsupported PIV TLV length");
     require(input.size() == length + 2, "Invalid PIV TLV length");
     return input.subspan(2, length);
+}
+
+struct BerTlv {
+    std::uint8_t tag{0};
+    View value;
+    View rest;
+};
+
+BerTlv next_ber_tlv(View input)
+{
+    require(input.size() >= 2, "Truncated PIV BER-TLV object");
+    const std::uint8_t tag = input[0];
+    const std::uint8_t len_byte = input[1];
+    std::size_t offset = 2;
+    std::size_t length = 0;
+    if (len_byte < short_tlv_length_limit) {
+        length = len_byte;
+    } else if (len_byte == 0x81) {
+        require(input.size() >= 3, "Truncated 1-byte PIV BER-TLV length");
+        length = input[2];
+        offset = 3;
+    } else if (len_byte == 0x82) {
+        require(input.size() >= 4, "Truncated 2-byte PIV BER-TLV length");
+        length = (static_cast<std::size_t>(input[2]) << 8) | input[3];
+        offset = 4;
+    } else {
+        throw std::runtime_error("Unsupported PIV BER-TLV length encoding");
+    }
+    require(input.size() - offset >= length, "Truncated PIV BER-TLV value");
+    return BerTlv{tag, input.subspan(offset, length), input.subspan(offset + length)};
+}
+
+struct ChainedReply {
+    std::uint16_t status{0};
+    Bytes payload;
+};
+
+void send_chained_apdu(const Exchange& exchange, View command, ChainedReply& out)
+{
+    out.payload.clear();
+    out.status = 0;
+    Bytes reply = exchange(command);
+    for (std::size_t chunk = 0; chunk < max_response_chunks; ++chunk) {
+        require(reply.size() >= 2, "Truncated PIV APDU response");
+        require(reply.size() <= max_short_response_size, "Oversized PIV APDU response");
+        const std::size_t data_len = reply.size() - 2;
+        require(out.payload.size() + data_len <= max_card_object_size, "PIV response exceeds maximum size");
+        out.payload.insert(out.payload.end(), reply.begin(), reply.begin() + static_cast<std::ptrdiff_t>(data_len));
+        const std::uint8_t sw1 = reply[reply.size() - 2];
+        const std::uint8_t sw2 = reply[reply.size() - 1];
+        if (sw1 != 0x61) {
+            out.status = static_cast<std::uint16_t>((static_cast<std::uint16_t>(sw1) << 8) | sw2);
+            return;
+        }
+        const std::array<std::uint8_t, 5> get_response{0x00, 0xc0, 0x00, 0x00, sw2};
+        reply = exchange(get_response);
+    }
+    throw std::runtime_error("PIV response chaining limit exceeded");
 }
 
 OpenSslPtr<EVP_PKEY, EVP_PKEY_free> make_p256_pkey(const P256PublicKey& key)
@@ -206,6 +285,16 @@ Bytes build_authenticate_command(const Challenge& challenge)
     return {command.begin(), command.end()};
 }
 
+Bytes build_get_card_auth_cert_command()
+{
+    return {get_card_auth_cert_apdu.begin(), get_card_auth_cert_apdu.end()};
+}
+
+Bytes build_get_slot_metadata_command()
+{
+    return {get_slot_metadata_apdu.begin(), get_slot_metadata_apdu.end()};
+}
+
 Bytes parse_authenticate_response(View response)
 {
     const auto payload = check_apdu_response(response, "PIV GENERAL AUTHENTICATE failed");
@@ -214,6 +303,87 @@ Bytes parse_authenticate_response(View response)
     require(!signature.empty(), "Empty PIV signature");
     require(signature.size() <= max_p256_der_signature_size, "Oversized PIV signature");
     return {signature.begin(), signature.end()};
+}
+
+P256PublicKey parse_card_auth_cert_response(View payload)
+{
+    const auto outer = next_ber_tlv(payload);
+    require(outer.tag == piv_data_object_tag, "Unexpected PIV certificate data object tag");
+    require(outer.rest.empty(), "Trailing bytes after PIV certificate data object");
+
+    View cert_der;
+    View remaining = outer.value;
+    while (!remaining.empty()) {
+        const auto item = next_ber_tlv(remaining);
+        remaining = item.rest;
+        if (item.tag == piv_cert_tag) {
+            require(cert_der.empty(), "Duplicate PIV certificate TLV");
+            cert_der = item.value;
+        } else if (item.tag == piv_cert_info_tag) {
+            require(item.value.size() == 1 && item.value[0] == 0x00,
+                    "Compressed PIV certificates are not supported");
+        }
+    }
+    require(!cert_der.empty(), "Missing X.509 certificate in PIV slot 9E object");
+
+    const unsigned char* cursor = cert_der.data();
+    OpenSslPtr<X509, X509_free> cert(
+        d2i_X509(nullptr, &cursor, static_cast<long>(cert_der.size())), X509_free);
+    require(cert != nullptr, "Invalid X.509 certificate in PIV slot 9E");
+    require(cursor == cert_der.data() + cert_der.size(), "Trailing bytes in PIV slot 9E certificate");
+    EVP_PKEY* pubkey = X509_get0_pubkey(cert.get());
+    require(pubkey != nullptr, "Missing public key in PIV slot 9E certificate");
+    return extract_p256_key(pubkey);
+}
+
+P256PublicKey parse_slot_metadata_response(View payload)
+{
+    require(!payload.empty(), "Empty PIV slot metadata response");
+    View pub_template;
+    View remaining = payload;
+    while (!remaining.empty()) {
+        const auto item = next_ber_tlv(remaining);
+        remaining = item.rest;
+        if (item.tag == metadata_algorithm_tag) {
+            require(item.value.size() == 1 && item.value[0] == piv_p256_algorithm,
+                    "PIV slot 9E key is not ECDSA P-256");
+        } else if (item.tag == metadata_public_key_tag) {
+            pub_template = item.value;
+        }
+    }
+    require(!pub_template.empty(), "Missing public key in PIV slot 9E metadata");
+
+    View point;
+    View inner = pub_template;
+    while (!inner.empty()) {
+        const auto item = next_ber_tlv(inner);
+        inner = item.rest;
+        if (item.tag == piv_ec_point_tag) {
+            point = item.value;
+        }
+    }
+    require(!point.empty(), "Missing EC point in PIV slot 9E metadata");
+    return read_public_key_bytes(point);
+}
+
+P256PublicKey export_public_key(const Exchange& exchange)
+{
+    require(static_cast<bool>(exchange), "Missing PIV APDU exchange callback");
+    const auto select_reply = exchange(build_select_command());
+    static_cast<void>(check_apdu_response(select_reply, "PIV SELECT failed"));
+
+    ChainedReply cert_reply;
+    send_chained_apdu(exchange, build_get_card_auth_cert_command(), cert_reply);
+    if (cert_reply.status == sw_ok) {
+        return parse_card_auth_cert_response(cert_reply.payload);
+    }
+    require(cert_reply.status == sw_not_found, "PIV GET DATA for slot 9E failed");
+
+    ChainedReply meta_reply;
+    send_chained_apdu(exchange, build_get_slot_metadata_command(), meta_reply);
+    require(meta_reply.status == sw_ok,
+            "Slot 9E contains no X.509 certificate and Yubico GET METADATA is unavailable");
+    return parse_slot_metadata_response(meta_reply.payload);
 }
 
 Bytes sign_challenge(const Exchange& exchange, const Challenge& challenge)
