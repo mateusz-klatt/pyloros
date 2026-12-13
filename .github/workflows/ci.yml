@@ -64,6 +64,10 @@ jobs:
         if: runner.os == 'Linux'
         run: /usr/bin/python3 -B examples/loopback/test_loopback.py
 
+      - name: Test the remote reader mTLS prototype
+        if: runner.os == 'Linux'
+        run: /usr/bin/python3 -B examples/remote-reader/test_remote_reader.py
+
       - name: Install Windows dependencies
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
@@ -79,6 +83,10 @@ jobs:
       - name: Test the loopback HTTP prototype on Windows
         if: runner.os == 'Windows'
         run: /ucrt64/bin/python -B examples/loopback/test_loopback.py
+
+      - name: Test the remote reader mTLS prototype on Windows
+        if: runner.os == 'Windows'
+        run: /ucrt64/bin/python -B examples/remote-reader/test_remote_reader.py
 
       - name: Install macOS OpenSSL
         if: runner.os == 'macOS'

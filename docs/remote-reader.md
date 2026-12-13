@@ -82,3 +82,15 @@ event. Define any stronger user-presence requirement in
   Use simulated reader states before repeating the successful flow with the
   dedicated NFC PIV token.
 - Check that logs record outcomes without challenges, proofs or card data.
+
+## Run the simulated mTLS prototype
+
+Run the standalone mTLS TLS 1.3 prototype with Python 3 and the `cryptography`
+package (`python3-cryptography` on Ubuntu). It uses a private ephemeral CA,
+simulated PIV P-256 signing, and simulated reader states without touching
+physical readers or host PAM configuration.
+
+```sh
+python3 -B examples/remote-reader/remote_reader.py
+python3 -B examples/remote-reader/test_remote_reader.py -v
+```
