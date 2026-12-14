@@ -1,3 +1,5 @@
 # Dedicated test service for local Unix accounts.
+# Require the Unix password first (`requisite`) so failed passwords abort before
+# accessing the reader. `pam_pyloros.so` fails closed for unenrolled accounts (including root).
+auth requisite pam_unix.so
 auth required /usr/local/lib/pyloros/pam_pyloros.so
-auth required pam_unix.so
