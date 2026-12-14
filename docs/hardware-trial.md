@@ -82,7 +82,9 @@ Expected: proxy prints
 terminal 2 shows **no** code prompt, only
 `Pyloros: the reader is busy with another request. Try again.` and
 `Authentication failure`. Terminal 1 keeps its prompt. Finish terminal 1 with a
-tap or `r`.
+tap or `r`. If you repeat terminal 2 within 5 seconds, the proxy may count the
+refusal instead of printing a second `Busy` line (the next line shows
+`(N suppressed)`); terminal 2 must still show the busy message without a code.
 `[ ] PASS / [ ] FAIL`
 
 **A4. Timeout.** Do not tap; wait about 15 seconds.
