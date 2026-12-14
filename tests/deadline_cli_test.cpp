@@ -251,26 +251,34 @@ void test_worker_attempt_and_recovery_probe()
                                         make_valid_worker_runtime(key_a, key_b.pkey.get())) == 1,
             "Wrong key accepted by worker");
 
-    // Absent binding, legacy UID binding, empty keys, corrupt key, throwing loader -> 1.
+    // Absent binding, legacy UID binding, empty keys, corrupt key, throwing loader -> 1 and not enrolled.
     {
         auto rt = make_valid_worker_runtime(key_a, key_a.pkey.get());
+        require(account_has_enrolled_keys("alice", rt), "Valid key binding should be enrolled");
+        require(!account_has_enrolled_keys("bob", rt), "Unknown account should not be enrolled");
+
         rt.load_binding = [](std::string_view) { return AccountBinding{BindingKind::none, {}}; };
         require(run_deadline_worker_attempt(req, std::nullopt, rt) == 1, "Missing binding accepted");
+        require(!account_has_enrolled_keys("alice", rt), "Missing binding should not be enrolled");
 
         rt.load_binding = [](std::string_view) { return AccountBinding{BindingKind::uid, {}}; };
         require(run_deadline_worker_attempt(req, std::nullopt, rt) == 1, "Legacy UID accepted");
+        require(!account_has_enrolled_keys("alice", rt), "Legacy UID should not be enrolled");
 
         rt.load_binding = [](std::string_view) { return AccountBinding{BindingKind::keys, {}}; };
         require(run_deadline_worker_attempt(req, std::nullopt, rt) == 1, "Empty key list accepted");
+        require(!account_has_enrolled_keys("alice", rt), "Empty key list should not be enrolled");
 
         token::EnrolledKey corrupt{token::Kind::piv_p256, piv::P256PublicKey{}};
         rt.load_binding = [corrupt](std::string_view) { return AccountBinding{BindingKind::keys, {corrupt}}; };
         require(run_deadline_worker_attempt(req, std::nullopt, rt) == 1, "Corrupt key accepted");
+        require(!account_has_enrolled_keys("alice", rt), "Corrupt key should not be enrolled");
 
         rt.load_binding = [](std::string_view) -> AccountBinding {
             throw std::runtime_error("store error");
         };
         require(run_deadline_worker_attempt(req, std::nullopt, rt) == 1, "Throwing loader unhandled");
+        require(!account_has_enrolled_keys("alice", rt), "Throwing loader should not be enrolled");
     }
 
     // Reader missing / unavailable -> worker_exit_unavailable (10).
@@ -412,13 +420,40 @@ void test_single_threaded_forked_worker_and_recovery()
 
     DeadlineServerRuntime runtime;
     runtime.worker = make_valid_worker_runtime(key_a, key_a.pkey.get());
+    const auto base_load_binding = runtime.worker.load_binding;
+    runtime.worker.load_binding = [base_load_binding](std::string_view user) -> AccountBinding {
+        if (user == "legacy") {
+            return AccountBinding{BindingKind::uid, {}};
+        }
+        return base_load_binding(user);
+    };
     runtime.resolve_uid = [self_uid](uid_t uid) -> std::optional<std::string> {
         return uid == self_uid ? std::optional<std::string>{"alice"} : std::nullopt;
     };
 
+    bool saw_accepted = false;
     bool saw_ok = false;
     bool saw_recovered = false;
     runtime.run_loop = [&](deadline::Supervisor& sup) {
+        // Delegated caller without binding-store permissions: unenrolled and legacy UID return
+        // not_enrolled immediately without accepted, without starting a worker or arming cooldown.
+        for (const auto& account : {"unenrolled", "legacy"}) {
+            auto c_no = connect_raw(sock_path);
+            const auto f_no = deadline::encode_request({"no-bind", account, 500});
+            require(::send(c_no.get(), f_no.data(), f_no.size(), MSG_NOSIGNAL)
+                        == static_cast<ssize_t>(f_no.size()),
+                    "Could not send unenrolled request");
+            sup.step(10ms);
+            char buf[512]{};
+            const auto n = ::recv(c_no.get(), buf, sizeof(buf), MSG_DONTWAIT);
+            require(n > 0
+                        && deadline::decode_reply(std::string_view(buf, static_cast<std::size_t>(n)),
+                                                  "no-bind", account)
+                            == deadline::Outcome::not_enrolled,
+                    "Expected not_enrolled without accepted for missing/legacy binding");
+        }
+
+        // Immediate enrolled request succeeds right after not_enrolled (proving zero cooldown).
         // Real forked isolated child worker (single-threaded, POSIX-safe!).
         auto client = connect_raw(sock_path);
         const auto frame = deadline::encode_request({"fork-ok", "alice", 500});
@@ -430,10 +465,15 @@ void test_single_threaded_forked_worker_and_recovery()
             char buf[512]{};
             const auto n = ::recv(client.get(), buf, sizeof(buf), MSG_DONTWAIT);
             if (n > 0) {
-                saw_ok = deadline::decode_reply(
-                             std::string_view(buf, static_cast<std::size_t>(n)), "fork-ok", "alice")
-                    == deadline::Outcome::ok;
-                break;
+                const auto packet = deadline::decode_packet(
+                    std::string_view(buf, static_cast<std::size_t>(n)), "fork-ok", "alice");
+                if (!packet.has_value()) {
+                    require(!saw_accepted, "Duplicate accepted packet from forked supervisor");
+                    saw_accepted = true;
+                } else {
+                    saw_ok = saw_accepted && *packet == deadline::Outcome::ok;
+                    break;
+                }
             }
         }
 
@@ -449,7 +489,9 @@ void test_single_threaded_forked_worker_and_recovery()
         saw_recovered = true;
     };
 
-    const std::vector<std::string_view> args{"--socket", sock_path, "--timeout-ms", "1000"};
+    const std::string self_delegate = std::to_string(self_uid) + ":alice,unenrolled,legacy";
+    const std::vector<std::string_view> args{
+        "--socket", sock_path, "--timeout-ms", "1000", "--delegate-uid", self_delegate};
     std::ostringstream out, err;
     require(run_deadline_cli(args, out, err, std::move(runtime)) == 0, "Forked serve-deadline failed");
     require(saw_ok && saw_recovered, "Forked isolated worker did not return ok");
@@ -503,6 +545,7 @@ void test_default_recovery_probe_and_sigint_shutdown()
                 return uid == self_uid ? std::optional<std::string>{"alice"} : std::nullopt;
             };
             rt.recovery_probe_timeout = probe_timeout;
+            rt.post_cancel_cooldown = 0ms;
 
             std::optional<deadline::Outcome> got_outcome;
             rt.run_loop = [&](deadline::Supervisor& sup) {
@@ -522,9 +565,12 @@ void test_default_recovery_probe_and_sigint_shutdown()
                     char buf[512]{};
                     const auto n = ::recv(c2.get(), buf, sizeof(buf), MSG_DONTWAIT);
                     if (n > 0) {
-                        got_outcome = deadline::decode_reply(
+                        const auto packet = deadline::decode_packet(
                             std::string_view(buf, static_cast<std::size_t>(n)), "q-2", "alice");
-                        break;
+                        if (packet.has_value()) {
+                            got_outcome = *packet;
+                            break;
+                        }
                     }
                 }
             };
@@ -567,9 +613,69 @@ void test_default_recovery_probe_and_sigint_shutdown()
             deadline::Outcome::unavailable, 30ms);
     }
 
+    // Verify serve-deadline wires the default 2s post-cancel cooldown using an injectable clock.
+    {
+        TempDir cool_dir;
+        const std::string cool_sock = (cool_dir.path / "cooldown.sock").string();
+        auto now = std::chrono::steady_clock::time_point{1000ms};
+        int cool_probes = 0;
+        DeadlineServerRuntime cool_rt;
+        cool_rt.clock = [&] { return now; };
+        cool_rt.override_worker_factory = [](const deadline::Request&) {
+            return std::make_unique<HangingWorker>();
+        };
+        cool_rt.override_recovery_probe = [&] {
+            ++cool_probes;
+            return true;
+        };
+        cool_rt.resolve_uid = [self_uid](uid_t uid) -> std::optional<std::string> {
+            return uid == self_uid ? std::optional<std::string>{"alice"} : std::nullopt;
+        };
+        cool_rt.run_loop = [&](deadline::Supervisor& sup) {
+            auto c1 = connect_raw(cool_sock);
+            const auto f1 = deadline::encode_request({"cd-1", "alice", 20});
+            static_cast<void>(::send(c1.get(), f1.data(), f1.size(), MSG_NOSIGNAL));
+            sup.step(0ms);
+            now += 20ms;
+            sup.step(0ms);
+
+            now += deadline::default_post_cancel_cooldown - 1ms;
+            auto c2 = connect_raw(cool_sock);
+            const auto f2 = deadline::encode_request({"cd-2", "alice", 20});
+            static_cast<void>(::send(c2.get(), f2.data(), f2.size(), MSG_NOSIGNAL));
+            sup.step(0ms);
+            char buf[512]{};
+            const auto n2 = ::recv(c2.get(), buf, sizeof(buf), MSG_DONTWAIT);
+            require(n2 > 0
+                        && deadline::decode_reply(std::string_view(buf, static_cast<std::size_t>(n2)),
+                                                  "cd-2", "alice")
+                            == deadline::Outcome::busy
+                        && cool_probes == 0,
+                    "serve-deadline must enforce default 2s cooldown before probing");
+
+            now += 1ms;
+            auto c3 = connect_raw(cool_sock);
+            const auto f3 = deadline::encode_request({"cd-3", "alice", 20});
+            static_cast<void>(::send(c3.get(), f3.data(), f3.size(), MSG_NOSIGNAL));
+            sup.step(0ms);
+            const auto n3 = ::recv(c3.get(), buf, sizeof(buf), MSG_DONTWAIT);
+            require(n3 > 0
+                        && !deadline::decode_packet(std::string_view(buf, static_cast<std::size_t>(n3)),
+                                                    "cd-3", "alice")
+                                .has_value()
+                        && cool_probes == 1,
+                    "serve-deadline must accept after default 2s cooldown expires");
+        };
+        const std::vector<std::string_view> cool_args{"--socket", cool_sock, "--timeout-ms", "100"};
+        std::ostringstream cool_out, cool_err;
+        require(run_deadline_cli(cool_args, cool_out, cool_err, std::move(cool_rt)) == 0,
+                "serve-deadline cooldown check failed");
+    }
+
     // Exercise default run_deadline_supervisor_loop + SIGINT shutdown.
     int probe_calls = 0;
     DeadlineServerRuntime runtime;
+    runtime.post_cancel_cooldown = 0ms;
     runtime.override_worker_factory = [](const deadline::Request&) {
         return std::make_unique<HangingWorker>();
     };
@@ -583,10 +689,16 @@ void test_default_recovery_probe_and_sigint_shutdown()
 
     std::thread client_and_signal([&] {
         std::this_thread::sleep_for(15ms);
-        const auto first = deadline::request_operation(sock_path, {"q1", "alice", 20}, 200ms);
-        require(first == deadline::Outcome::deadline, "Expected deadline to trigger quarantine");
-        const auto second = deadline::request_operation(sock_path, {"q2", "alice", 20}, 200ms);
-        require(second == deadline::Outcome::deadline, "Expected recovered request to run worker");
+        int accepted_first = 0;
+        const auto first = deadline::request_operation(
+            sock_path, {"q1", "alice", 20}, 200ms, {}, std::nullopt, [&] { ++accepted_first; });
+        require(first == deadline::Outcome::deadline && accepted_first == 1,
+                "Expected accepted then deadline to trigger quarantine");
+        int accepted_second = 0;
+        const auto second = deadline::request_operation(
+            sock_path, {"q2", "alice", 20}, 200ms, {}, std::nullopt, [&] { ++accepted_second; });
+        require(second == deadline::Outcome::deadline && accepted_second == 1,
+                "Expected recovered request to accept and run worker");
         ::raise(SIGINT);
     });
 
@@ -596,9 +708,15 @@ void test_default_recovery_probe_and_sigint_shutdown()
     client_and_signal.join();
     require(probe_calls >= 1, "Recovery probe was not invoked after quarantine");
 
-    // Also exercise override_recovery_probe path cleanly.
+    // Also exercise override_recovery_probe and override_account_enrolled paths cleanly.
     bool custom_probe_used = false;
+    int custom_enrolled_calls = 0;
     DeadlineServerRuntime override_rt;
+    override_rt.post_cancel_cooldown = 0ms;
+    override_rt.override_account_enrolled = [&](std::string_view account) {
+        ++custom_enrolled_calls;
+        return account == "alice";
+    };
     override_rt.override_worker_factory = [](const deadline::Request&) {
         return std::make_unique<HangingWorker>();
     };
@@ -610,6 +728,19 @@ void test_default_recovery_probe_and_sigint_shutdown()
         return uid == self_uid ? std::optional<std::string>{"alice"} : std::nullopt;
     };
     override_rt.run_loop = [&](deadline::Supervisor& sup) {
+        auto c0 = connect_raw(sock_path);
+        const auto f0 = deadline::encode_request({"ovr-0", "bob", 10});
+        static_cast<void>(::send(c0.get(), f0.data(), f0.size(), MSG_NOSIGNAL));
+        sup.step(5ms);
+        char buf0[512]{};
+        const auto n0 = ::recv(c0.get(), buf0, sizeof(buf0), 0);
+        require(n0 > 0
+                    && deadline::decode_reply(std::string_view(buf0, static_cast<std::size_t>(n0)),
+                                              "ovr-0", "bob")
+                        == deadline::Outcome::unauthorized
+                    && custom_enrolled_calls == 0,
+                "Unauthorized request must not invoke override_account_enrolled");
+
         auto c1 = connect_raw(sock_path);
         const auto f1 = deadline::encode_request({"ovr-1", "alice", 10});
         static_cast<void>(::send(c1.get(), f1.data(), f1.size(), MSG_NOSIGNAL));
@@ -629,7 +760,8 @@ void test_default_recovery_probe_and_sigint_shutdown()
                 "Override failing recovery probe should return unavailable");
     };
     std::ostringstream out2, err2;
-    require(run_deadline_cli(args, out2, err2, std::move(override_rt)) == 0 && custom_probe_used,
+    require(run_deadline_cli(args, out2, err2, std::move(override_rt)) == 0 && custom_probe_used
+                && custom_enrolled_calls == 2,
             "Override recovery probe failed");
 }
 

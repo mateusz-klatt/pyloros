@@ -187,6 +187,20 @@ void parse_json_object(std::string_view raw,
     require(cursor.pos == cursor.text.size(), "Trailing bytes after JSON object");
 }
 
+std::string encode_reply_frame(std::string_view attempt_id, std::string_view account,
+                               std::string_view result)
+{
+    return "{\"attempt_id\":\"" + std::string(attempt_id) + "\",\"account\":\""
+        + std::string(account) + "\",\"result\":\"" + std::string(result) + "\"}";
+}
+
+bool send_accepted(int client_fd, std::string_view attempt_id, std::string_view account)
+{
+    const auto frame = encode_accepted(attempt_id, account);
+    const auto sent = ::send(client_fd, frame.data(), frame.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+    return sent == static_cast<ssize_t>(frame.size());
+}
+
 void send_reply_and_close(Fd& client, std::string_view attempt_id,
                           std::string_view account, Outcome outcome)
 {
@@ -252,6 +266,40 @@ struct ActiveOperation {
     bool retiring{false};
 };
 
+Outcome receive_operation_outcome(int client_fd, const Request& request,
+                                  std::chrono::steady_clock::time_point deadline,
+                                  const Clock& clock,
+                                  const AcceptedCallback& on_accepted)
+{
+    bool accepted = false;
+    for (;;) {
+        if (!wait_socket_ready(client_fd, POLLIN, deadline, clock)) {
+            return Outcome::deadline;
+        }
+
+        std::array<char, max_packet_bytes + 1> buffer{};
+        const auto received = ::recv(client_fd, buffer.data(), buffer.size(), MSG_DONTWAIT | MSG_TRUNC);
+        if (now_from(clock) >= deadline) {
+            return Outcome::deadline;
+        }
+        require(received > 0 && static_cast<std::size_t>(received) <= max_packet_bytes,
+                "Invalid reply packet length");
+        const auto packet = decode_packet(
+            std::string_view(buffer.data(), static_cast<std::size_t>(received)),
+            request.attempt_id, request.account);
+        if (!packet.has_value()) {
+            require(!accepted, "Duplicate accepted packet");
+            accepted = true;
+            if (on_accepted) {
+                on_accepted();
+            }
+            continue;
+        }
+        require(*packet != Outcome::ok || accepted, "Success reply without accepted packet");
+        return *packet;
+    }
+}
+
 } // namespace
 
 std::string_view outcome_name(Outcome outcome)
@@ -267,6 +315,8 @@ std::string_view outcome_name(Outcome outcome)
         return "busy";
     case Outcome::unauthorized:
         return "unauthorized";
+    case Outcome::not_enrolled:
+        return "not_enrolled";
     case Outcome::service_error:
     default:
         return "service_error";
@@ -275,12 +325,13 @@ std::string_view outcome_name(Outcome outcome)
 
 std::optional<Outcome> parse_outcome(std::string_view text)
 {
-    constexpr std::array<std::pair<std::string_view, Outcome>, 6> table{{
+    constexpr std::array<std::pair<std::string_view, Outcome>, 7> table{{
         {"ok", Outcome::ok},
         {"unavailable", Outcome::unavailable},
         {"deadline", Outcome::deadline},
         {"busy", Outcome::busy},
         {"unauthorized", Outcome::unauthorized},
+        {"not_enrolled", Outcome::not_enrolled},
         {"service_error", Outcome::service_error},
     }};
     for (const auto& [name, value] : table) {
@@ -336,14 +387,18 @@ Request decode_request(std::string_view raw)
     return Request{std::move(*attempt_id), std::move(*account), *deadline_ms};
 }
 
-std::string encode_reply(const Reply& reply)
+std::string encode_accepted(std::string_view attempt_id, std::string_view account)
 {
-    const auto result = std::string(outcome_name(reply.outcome));
-    return "{\"attempt_id\":\"" + reply.attempt_id + "\",\"account\":\"" + reply.account + "\",\"result\":\"" + result + "\"}";
+    return encode_reply_frame(attempt_id, account, "accepted");
 }
 
-Outcome decode_reply(std::string_view raw, std::string_view expected_attempt_id,
-                     std::string_view expected_account)
+std::string encode_reply(const Reply& reply)
+{
+    return encode_reply_frame(reply.attempt_id, reply.account, outcome_name(reply.outcome));
+}
+
+std::optional<Outcome> decode_packet(std::string_view raw, std::string_view expected_attempt_id,
+                                     std::string_view expected_account)
 {
     std::optional<std::string> attempt_id;
     std::optional<std::string> account;
@@ -368,9 +423,20 @@ Outcome decode_reply(std::string_view raw, std::string_view expected_attempt_id,
             "Missing required reply field");
     require(*attempt_id == expected_attempt_id && *account == expected_account,
             "Reply does not match the active attempt");
+    if (*result == "accepted") {
+        return std::nullopt;
+    }
     const auto parsed = parse_outcome(*result);
     require(parsed.has_value(), "Unknown reply outcome");
     return *parsed;
+}
+
+Outcome decode_reply(std::string_view raw, std::string_view expected_attempt_id,
+                     std::string_view expected_account)
+{
+    const auto packet = decode_packet(raw, expected_attempt_id, expected_account);
+    require(packet.has_value(), "Unexpected accepted packet");
+    return *packet;
 }
 
 std::optional<std::string> detail::resolve_system_uid_with_buffer(uid_t uid, std::size_t buffer_size)
@@ -486,7 +552,8 @@ void PosixProcessWorker::stop()
 
 Outcome request_operation(std::string_view socket_path, const Request& request,
                           std::chrono::milliseconds client_timeout, Clock clock,
-                          std::optional<uid_t> expected_server_uid)
+                          std::optional<uid_t> expected_server_uid,
+                          AcceptedCallback on_accepted)
 {
     if (client_timeout.count() <= 0) {
         return Outcome::deadline;
@@ -512,20 +579,8 @@ Outcome request_operation(std::string_view socket_path, const Request& request,
         const auto sent = ::send(client.get(), frame.data(), frame.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
         require(sent == static_cast<ssize_t>(frame.size()), "Could not send request frame");
 
-        if (!wait_socket_ready(client.get(), POLLIN, deadline, clock)) {
-            return Outcome::deadline;
-        }
-
-        std::array<char, max_packet_bytes + 1> buffer{};
-        const auto received = ::recv(client.get(), buffer.data(), buffer.size(), MSG_DONTWAIT | MSG_TRUNC);
-        if (now_from(clock) >= deadline) {
-            return Outcome::deadline;
-        }
-        require(received > 0 && static_cast<std::size_t>(received) <= max_packet_bytes,
-                "Invalid reply packet length");
-        return decode_reply(std::string_view(buffer.data(), static_cast<std::size_t>(received)),
-                            request.attempt_id, request.account);
-    } catch (const std::exception&) {
+        return receive_operation_outcome(client.get(), request, deadline, clock, on_accepted);
+    } catch (...) {
         return Outcome::service_error;
     }
 }
@@ -535,12 +590,14 @@ struct Supervisor::Impl {
     Fd listen_socket;
     std::vector<PendingClient> pending;
     std::optional<ActiveOperation> active;
+    std::optional<std::chrono::steady_clock::time_point> cooldown_until;
     bool quarantined{false};
 
     static SupervisorConfig validate_config(SupervisorConfig cfg)
     {
         require(cfg.operation_timeout.count() > 0, "Invalid supervisor operation timeout");
         require(cfg.request_read_timeout.count() > 0, "Invalid supervisor request read timeout");
+        require(cfg.post_cancel_cooldown.count() >= 0, "Invalid supervisor post-cancel cooldown");
         require(static_cast<bool>(cfg.start_worker), "Supervisor requires a worker factory");
         return cfg;
     }
@@ -585,6 +642,33 @@ struct Supervisor::Impl {
         return now_from(config.clock);
     }
 
+    bool in_cooldown(std::chrono::steady_clock::time_point current_time) const
+    {
+        return cooldown_until.has_value() && current_time < *cooldown_until;
+    }
+
+    void arm_cooldown()
+    {
+        cooldown_until = now() + config.post_cancel_cooldown;
+    }
+
+    void stop_active_worker(bool notify_deadline)
+    {
+        if (notify_deadline) {
+            send_reply_and_close(active->client, active->attempt_id, active->account,
+                                 Outcome::deadline);
+        } else {
+            active->client.reset();
+        }
+        active->worker->stop();
+        active->retiring = true;
+        quarantined = true;
+        if (active->worker->poll() != WorkerStatus::running) {
+            active.reset();
+            arm_cooldown();
+        }
+    }
+
     void accept_incoming()
     {
         for (std::size_t accepted = 0; accepted < max_accepts_per_step; ++accepted) {
@@ -599,6 +683,32 @@ struct Supervisor::Impl {
                 pending.push_back(PendingClient{std::move(client), read_deadline});
             }
         }
+    }
+
+    bool is_account_enrolled(std::string_view account) const
+    {
+        if (!config.account_enrolled) {
+            return true;
+        }
+        try {
+            return config.account_enrolled(account);
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool try_recover_quarantine()
+    {
+        bool recovered = false;
+        try {
+            recovered = config.recovery_probe && config.recovery_probe();
+        } catch (...) {
+            recovered = false;
+        }
+        if (recovered) {
+            quarantined = false;
+        }
+        return recovered;
     }
 
     void admit_request(Fd client, std::string_view raw)
@@ -626,18 +736,20 @@ struct Supervisor::Impl {
         const auto budget = std::min(config.operation_timeout, std::chrono::milliseconds(req.deadline_ms));
         const auto op_deadline = admitted_at + budget;
 
+        if (!is_account_enrolled(req.account)) {
+            send_reply_and_close(client, req.attempt_id, req.account, Outcome::not_enrolled);
+            return;
+        }
+
         advance_active();
-        if (active.has_value()) {
+        if (active.has_value() || in_cooldown(now())) {
             send_reply_and_close(client, req.attempt_id, req.account, Outcome::busy);
             return;
         }
 
-        if (quarantined) {
-            if (!config.recovery_probe || !config.recovery_probe()) {
-                send_reply_and_close(client, req.attempt_id, req.account, Outcome::unavailable);
-                return;
-            }
-            quarantined = false;
+        if (quarantined && !try_recover_quarantine()) {
+            send_reply_and_close(client, req.attempt_id, req.account, Outcome::unavailable);
+            return;
         }
 
         if (!peer_is_waiting(client.get())) {
@@ -662,6 +774,9 @@ struct Supervisor::Impl {
         }
 
         active = ActiveOperation{std::move(client), std::move(worker), std::move(req.attempt_id), std::move(req.account), op_deadline, false};
+        if (!send_accepted(active->client.get(), active->attempt_id, active->account)) {
+            stop_active_worker(false);
+        }
     }
 
     void handle_pending_client(Fd client)
@@ -701,16 +816,21 @@ struct Supervisor::Impl {
 
     void finish_active(WorkerStatus status)
     {
+        bool succeeded = false;
         if (!active->retiring) {
             if (now() >= active->deadline) {
                 send_reply_and_close(active->client, active->attempt_id, active->account,
                                      Outcome::deadline);
             } else if (peer_is_waiting(active->client.get())) {
-                send_reply_and_close(active->client, active->attempt_id, active->account,
-                                     outcome_from_worker(status));
+                const auto outcome = outcome_from_worker(status);
+                send_reply_and_close(active->client, active->attempt_id, active->account, outcome);
+                succeeded = outcome == Outcome::ok;
             }
         }
         active.reset();
+        if (!succeeded) {
+            arm_cooldown();
+        }
     }
 
     void handle_running_active()
@@ -722,18 +842,7 @@ struct Supervisor::Impl {
         if (!expired && peer_is_waiting(active->client.get())) {
             return;
         }
-        if (expired) {
-            send_reply_and_close(active->client, active->attempt_id, active->account,
-                                 Outcome::deadline);
-        } else {
-            active->client.reset();
-        }
-        active->worker->stop();
-        active->retiring = true;
-        quarantined = true;
-        if (active->worker->poll() != WorkerStatus::running) {
-            active.reset();
-        }
+        stop_active_worker(expired);
     }
 
     void advance_active()
