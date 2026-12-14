@@ -633,7 +633,13 @@ struct Supervisor::Impl {
         }
 
         if (quarantined) {
-            if (!config.recovery_probe || !config.recovery_probe()) {
+            bool recovered = false;
+            try {
+                recovered = config.recovery_probe && config.recovery_probe();
+            } catch (...) {
+                recovered = false;
+            }
+            if (!recovered) {
                 send_reply_and_close(client, req.attempt_id, req.account, Outcome::unavailable);
                 return;
             }

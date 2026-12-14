@@ -465,6 +465,7 @@ void test_supervisor_lifecycle()
     bool next_finish_on_stop = true;
     int probe_calls = 0;
     bool probe_result = false;
+    bool throw_in_probe = false;
     std::chrono::milliseconds probe_duration{0};
     std::chrono::milliseconds factory_duration{0};
     TestSocket* disconnect_during_probe = nullptr;
@@ -478,6 +479,9 @@ void test_supervisor_lifecycle()
     cfg.recovery_probe = [&] {
         ++probe_calls;
         clock.advance(probe_duration);
+        if (throw_in_probe) {
+            throw std::runtime_error("probe failed");
+        }
         if (disconnect_during_probe != nullptr) {
             disconnect_during_probe->reset();
         }
@@ -688,6 +692,17 @@ void test_supervisor_lifecycle()
                     "failing probe returns unavailable");
             require(probe_calls == 1 && sup.quarantined(), "quarantine preserved after failed probe");
 
+            throw_in_probe = true;
+            auto c_probe_error = connect_seqpacket(sock_path);
+            send_frame(c_probe_error, encode_request({"q-throw", "alice", 100}));
+            sup.step(0ms);
+            require(decode_reply(recv_frame(c_probe_error), "q-throw", "alice") == Outcome::unavailable,
+                    "throwing probe returns unavailable");
+            require(probe_calls == 2 && sup.quarantined() && !sup.busy()
+                        && last_worker_req.attempt_id == "retire-1",
+                    "throwing probe preserves quarantine without starting a worker");
+            throw_in_probe = false;
+
             // Recovery and factory time count toward the original deadline.
             probe_result = true;
             probe_duration = 30ms;
@@ -696,7 +711,7 @@ void test_supervisor_lifecycle()
             auto c_rec = connect_seqpacket(sock_path);
             send_frame(c_rec, encode_request({"q-pass", "alice", 80}));
             sup.step(0ms);
-            require(probe_calls == 2 && !sup.quarantined() && sup.busy(), "probe cleared quarantine");
+            require(probe_calls == 3 && !sup.quarantined() && sup.busy(), "probe cleared quarantine");
             require(last_worker_req.deadline_ms == 50, "worker budget excludes recovery time");
             clock.advance(30ms);
             sup.step(0ms);
