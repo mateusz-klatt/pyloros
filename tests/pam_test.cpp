@@ -1241,7 +1241,11 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
         std::scoped_lock lock(state_mutex);
         worker_mode = "service_error";
     }
-    check_supervised("Supervised PAM service_error", "self-user", sup_short, PAM_AUTH_ERR, service_error_log);
+    // A worker failure after "accepted" (for example a token not enrolled for the account)
+    // is reported as a rejected token, not as a broken service.
+    check_messages(directory, "Supervised PAM service_error after accepted", "binding-error", "self-user", sup_short,
+                   PAM_AUTH_ERR, "Pyloros reader supervisor did not accept the token",
+                   {"Pyloros: tap your token on the reader within 1s."}, {"Pyloros: the token was not accepted."});
     check_supervised("Supervised PAM busy during post-error cooldown", "self-user", sup_reversed,
                      PAM_AUTH_ERR, busy_log, false);
     clock_offset_ms.fetch_add(pyloros::deadline::default_post_cancel_cooldown.count());
@@ -1331,6 +1335,9 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
     check_supervised("Supervised PAM missing socket", "self-user",
                      auth + " supervisor=" + (directory / "missing.sock").string() + " timeout_ms=100\n",
                      PAM_AUTH_ERR, service_error_log, false);
+    check_messages(directory, "Supervised PAM missing socket tells the user", "binding-error", "self-user",
+                   auth + " supervisor=" + (directory / "missing.sock").string() + " timeout_ms=100\n",
+                   PAM_AUTH_ERR, service_error_log, {}, {"Pyloros: the reader service is not working."});
 }
 
 } // namespace

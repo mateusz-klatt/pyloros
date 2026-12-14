@@ -339,7 +339,9 @@ int authenticate_supervised(pam_handle_t* pamh,
     // request (busy, not enrolled, unauthorized) never invites a tap. As in local
     // mode the prompt is informational: there is no code to compare, so a failing
     // conversation does not end the attempt.
-    const auto on_accepted = [pamh, deadline]() noexcept {
+    bool accepted = false;
+    const auto on_accepted = [pamh, deadline, &accepted]() noexcept {
+        accepted = true;
         const auto remaining =
             std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
         // The supervisor applies the smaller of its own and this timeout, so this is an upper bound.
@@ -350,7 +352,12 @@ int authenticate_supervised(pam_handle_t* pamh,
     if (outcome == pyloros::deadline::Outcome::ok) {
         return PAM_SUCCESS;
     }
-    const auto text = supervisor_failure_text(outcome);
+    auto text = supervisor_failure_text(outcome);
+    if (outcome == pyloros::deadline::Outcome::service_error && accepted) {
+        // After acceptance the worker failed: most often a token not enrolled for the
+        // account, removed too early, or unsupported. This only selects the text.
+        text = {"Pyloros reader supervisor did not accept the token", "Pyloros: the token was not accepted."};
+    }
     failure_message = text.log;
     show_result(pamh, text.user);
     throw std::runtime_error("Supervised authentication did not succeed");
