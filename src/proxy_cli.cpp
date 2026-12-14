@@ -216,14 +216,16 @@ private:
     bool pop_buffered_line(std::string& line)
     {
         const auto end = buffer_.find('\n');
+        if (std::min(end, buffer_.size()) > max_command_bytes) {
+            discarding_line_ = true;
+        }
         if (end == std::string::npos) {
-            if (buffer_.size() > max_command_bytes) {
+            if (discarding_line_) {
                 buffer_.clear();
-                discarding_line_ = true;
             }
             return false;
         }
-        if (discarding_line_ || end > max_command_bytes) {
+        if (discarding_line_) {
             line.clear();
         } else {
             line = buffer_.substr(0, end);

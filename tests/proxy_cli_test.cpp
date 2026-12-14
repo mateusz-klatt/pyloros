@@ -36,6 +36,7 @@
 
 #ifndef _WIN32
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -951,9 +952,10 @@ int main()
                           && res.out.find("Proxy stopped.") != std::string::npos,
                       "POSIX stdin did not process complete commands and the final line at EOF");
             }
-            enum class StdinState { eof, closed, unreadable, oversized_tail };
+            enum class StdinState { eof, closed, write_only, directory, oversized_tail };
             const auto write_only_file = dir.write("stdin-write-only", "");
-            for (const auto stdin_state : {StdinState::eof, StdinState::closed, StdinState::unreadable,
+            for (const auto stdin_state : {StdinState::eof, StdinState::closed, StdinState::write_only,
+                                           StdinState::directory,
                                            StdinState::oversized_tail}) {
                 ScopedStdinPipe pipe;
                 if (stdin_state == StdinState::oversized_tail) {
@@ -967,16 +969,29 @@ int main()
                                                                           std::mutex& out_mutex) {
                     if (stdin_state == StdinState::closed) {
                         check(::close(STDIN_FILENO) == 0, "Could not close test stdin");
-                    } else if (stdin_state == StdinState::unreadable) {
-                        const int output_fd = ::open(write_only_file.c_str(), O_WRONLY);
-                        check(output_fd >= 0, "Could not open write-only stdin fixture");
-                        const auto result = ::dup2(output_fd, STDIN_FILENO);
-                        ::close(output_fd);
+                    } else if (stdin_state == StdinState::write_only || stdin_state == StdinState::directory) {
+                        const int input_fd = stdin_state == StdinState::write_only
+                            ? ::open(write_only_file.c_str(), O_WRONLY) : ::open(".", O_RDONLY);
+                        check(input_fd >= 0, "Could not open unreadable stdin fixture");
+                        const auto result = ::dup2(input_fd, STDIN_FILENO);
+                        ::close(input_fd);
                         check(result == STDIN_FILENO, "Could not redirect stdin to an unreadable input");
                     }
                     std::atomic<bool> signal_sent = false;
+                    bool pipe_drained = false;
                     auto signal_thread = std::async(std::launch::async, [&] {
-                        std::this_thread::sleep_for(stdin_state == StdinState::oversized_tail ? 400ms : 50ms);
+                        if (stdin_state == StdinState::oversized_tail) {
+                            const auto deadline = std::chrono::steady_clock::now() + 2s;
+                            do {
+                                int remaining = 0;
+                                if (::ioctl(STDIN_FILENO, FIONREAD, &remaining) == 0 && remaining == 0) {
+                                    pipe_drained = true;
+                                    break;
+                                }
+                                std::this_thread::sleep_for(10ms);
+                            } while (std::chrono::steady_clock::now() < deadline);
+                        }
+                        std::this_thread::sleep_for(50ms);
                         signal_sent = true;
                         std::raise(SIGINT);
                     });
@@ -984,6 +999,9 @@ int main()
                     const bool signaled_before_return = signal_sent;
                     signal_thread.get();
                     check(signaled_before_return, "POSIX stdin stopped before SIGINT on EOF or an oversized command");
+                    if (stdin_state == StdinState::oversized_tail) {
+                        check(pipe_drained, "POSIX stdin did not consume the oversized command before SIGINT");
+                    }
                 };
                 const auto res = run_with_runtime({"--config", conf_path}, std::move(runtime));
                 check(res.status == 0 && res.out.find("Proxy stopped.") != std::string::npos,
