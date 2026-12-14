@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <openssl/evp.h>
@@ -17,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -179,8 +182,21 @@ void test_list_and_revoke_runtime_paths(const GeneratedKey& piv_key,
     bool removed = false;
     BindingsCliRuntime rt;
     rt.load_binding = [&](std::string_view) { return current; };
-    rt.replace_key_binding = [&](std::string_view, std::span<const token::EnrolledKey> keys) {
-        current = AccountBinding{BindingKind::keys, {keys.begin(), keys.end()}};
+    rt.revoke_key_binding = [&](std::string_view, const KeyIndexSelector& selector) -> std::size_t {
+        if (current.kind == BindingKind::none) {
+            throw std::runtime_error("No binding exists for this account.");
+        }
+        if (current.kind == BindingKind::uid) {
+            throw std::runtime_error("Account uses a legacy UID binding. Pass --all to revoke it.");
+        }
+        const std::size_t idx = selector(current.keys);
+        current.keys.erase(current.keys.begin() + static_cast<std::ptrdiff_t>(idx));
+        if (current.keys.empty()) {
+            removed = true;
+            current = {};
+            return 0;
+        }
+        return current.keys.size();
     };
     rt.remove_binding = [&](std::string_view) {
         removed = true;
@@ -257,8 +273,8 @@ void test_real_store_round_trip(const GeneratedKey& piv_key,
 
     BindingsCliRuntime rt;
     rt.load_binding = [&](std::string_view user) { return detail::load_binding(store, user); };
-    rt.replace_key_binding = [&](std::string_view user, std::span<const token::EnrolledKey> keys) {
-        detail::replace_key_binding(store, user, keys);
+    rt.revoke_key_binding = [&](std::string_view user, const KeyIndexSelector& selector) {
+        return detail::revoke_key_binding(store, user, selector);
     };
     rt.remove_binding = [&](std::string_view user) { detail::remove_binding(store, user); };
 
@@ -307,6 +323,80 @@ void test_real_store_round_trip(const GeneratedKey& piv_key,
                 "Failed to revoke final key");
         require(detail::load_binding(store, "alice").kind == BindingKind::none,
                 "Binding file still existed after revoking final key");
+    }
+
+    // 5. revoke-key --all must still remove a damaged 0600 binding file.
+    {
+        const auto damaged = dir.path / "damaged-alice";
+        {
+            std::ofstream file(damaged, std::ios::binary);
+            file << "PYLOROSKEYS1\ncorrupted-line\n";
+        }
+        fs::permissions(damaged, fs::perms::owner_read | fs::perms::owner_write);
+        std::ostringstream out, err;
+        const std::vector<std::string_view> list_args{"damaged-alice"};
+        expect_throws([&] { static_cast<void>(run_list_keys_cli(list_args, out, err, rt)); },
+                      "Invalid account key binding", "list-keys accepted a damaged binding file");
+        const std::vector<std::string_view> rev_all{"damaged-alice", "--all"};
+        require(run_revoke_key_cli(rev_all, out, err, rt) == 0 && err.str().empty()
+                    && out.str() == "Revoked all bindings.\n",
+                "revoke-key --all failed on a damaged 0600 binding file");
+        require(!fs::exists(damaged), "Damaged binding file remained after revoke-key --all");
+
+        // Non-binding files (e.g. client.key / remote.conf) must be refused by revoke-key --all.
+        const auto client_key = dir.path / "client.key";
+        {
+            std::ofstream file(client_key, std::ios::binary);
+            file << "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n";
+        }
+        fs::permissions(client_key, fs::perms::owner_read | fs::perms::owner_write);
+        const std::vector<std::string_view> rev_key_file{"client.key", "--all"};
+        expect_throws([&] { static_cast<void>(run_revoke_key_cli(rev_key_file, out, err, rt)); },
+                      "not a Pyloros account binding",
+                      "revoke-key --all deleted a non-binding PEM key file");
+        require(fs::exists(client_key), "Refused client.key was deleted by revoke-key --all");
+    }
+
+    // 6. Concurrent CLI revoke-key and enroll-key --add must not resurrect the revoked key.
+    {
+        detail::enroll_key_binding(store, "race-alice", mc_key.enrolled, false);
+        detail::enroll_key_binding(store, "race-alice", piv_key.enrolled, true);
+        std::atomic<int> ready{0};
+        std::thread revoker([&] {
+            ++ready;
+            while (ready.load() < 2) {
+                std::this_thread::yield();
+            }
+            std::ostringstream out, err;
+            const std::string prefix = mc_key.expected_sha256.substr(0, 12);
+            const std::vector<std::string_view> args{"race-alice", prefix};
+            require(run_revoke_key_cli(args, out, err, rt) == 0 && err.str().empty(),
+                    "Concurrent CLI revoke-key failed");
+        });
+        std::thread adder([&] {
+            ++ready;
+            while (ready.load() < 2) {
+                std::this_thread::yield();
+            }
+            detail::enroll_key_binding(store, "race-alice", visa_key.enrolled, true);
+        });
+        revoker.join();
+        adder.join();
+
+        const auto loaded = detail::load_binding(store, "race-alice");
+        require(loaded.kind == BindingKind::keys && loaded.keys.size() == 2,
+                "Concurrent CLI revoke-key + enroll-key --add ended with wrong key count");
+        const bool has_mc = std::ranges::any_of(loaded.keys, [&](const auto& k) {
+            return k.public_key == mc_key.enrolled.public_key;
+        });
+        const bool has_piv = std::ranges::any_of(loaded.keys, [&](const auto& k) {
+            return k.public_key == piv_key.enrolled.public_key;
+        });
+        const bool has_visa = std::ranges::any_of(loaded.keys, [&](const auto& k) {
+            return k.public_key == visa_key.enrolled.public_key;
+        });
+        require(!has_mc && has_piv && has_visa,
+                "Concurrent CLI revoke-key resurrected revoked key or lost added key");
     }
 }
 

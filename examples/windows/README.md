@@ -17,8 +17,15 @@ built-in `pylorosctl.exe pki` subcommand directly.
 
 ## Step 1 — Bootstrap private mTLS 1.3 PKI and configs
 
-Generate the private EC P-256 CA, server certificate, client certificate, tightened NTFS
-ACLs (`icacls`) on private keys, and validated `proxy.conf` / `remote.conf` templates:
+Generate the private EC P-256 CA, server certificate, client certificate, protected NTFS
+ACLs (current user + `SYSTEM`, inheritance disabled directly from key creation in
+`pylorosctl.exe pki` and pre-applied on `pki\` by `init-pki.ps1` across both Windows
+PowerShell 5.1 and PowerShell 7), and validated `proxy.conf` / `remote.conf` templates:
+
+> **Note on key ACL checks on Windows:** `pylorosctl.exe pki` enforces protected NTFS ACLs
+> when creating private keys, whereas read-side `--ca-key` mode enforcement (`0600`) and
+> `doctor` key-permission checks are POSIX-only in `v1.0.0`. Keep `pki\` restricted to the
+> proxy account and `SYSTEM`.
 
 ```powershell
 .\examples\windows\init-pki.ps1 `
@@ -33,9 +40,10 @@ ACLs (`icacls`) on private keys, and validated `proxy.conf` / `remote.conf` temp
 By default `ListenHost` binds to loopback (`127.0.0.1`). Set `-ListenHost` to your
 private LAN or VPN IPv4/IPv6 address when serving remote Linux hosts.
 
-Copy **only** `ca.pem`, `client.pem`, `client.key`, and `remote.conf` to `/etc/pyloros/`
-on the remote Linux host (`0644` for certificates, `0600` for `client.key`, `0640` for
-`remote.conf`). Keep `ca.key` and `server.key` private on the Windows machine.
+Copy **only** `ca.pem`, `client.pem`, `client.key`, and `remote.conf` to
+`/etc/pyloros/remote/` on the remote Linux host (`root:root`, `0700` directory, `0600`
+files), kept separate from `/etc/security/pyloros/<user>` account bindings. Keep `ca.key`
+and `server.key` private on the Windows machine.
 
 ## Step 2 — Scope Windows Defender Firewall (Administrator)
 
@@ -48,6 +56,12 @@ Private/Domain profiles:
 
 Pass `-WhatIf` first to preview the rule without modifying firewall settings.
 
+> **WireGuard / Tailscale adapters:** Windows often classifies VPN interfaces as the
+> `Public` network profile by default. If your Linux host connects over a VPN adapter,
+> switch that adapter's profile to `Private` first so the `-Profile Private,Domain` rule
+> matches:
+> `Set-NetConnectionProfile -InterfaceAlias "<adapter-name>" -NetworkCategory Private`.
+
 ## Step 3 — Export token public keys on Windows
 
 Export public keys from each physical contactless token (YubiKey PIV slot `9E`,
@@ -59,6 +73,9 @@ Mastercard CDA / Walletmor, or Visa fDDA):
 
 # Mastercard CDA / Walletmor or Visa fDDA (auto-detects credential kind)
 .\examples\windows\export-token-keys.ps1 -Pylorosctl .\pylorosctl.exe -Mode emv -LinuxUser alice -AddToExisting
+
+# Optional: pin a multi-word PC/SC reader name or pass an explicit EMV CA public key
+.\examples\windows\export-token-keys.ps1 -Pylorosctl .\pylorosctl.exe -Mode emv -Reader 'ACS ACR1252 1S CL Reader PICC 0' -CaKey .\ca-pub.pem -LinuxUser alice
 ```
 
 Copy the exported `.pem` public keys to the remote Linux host and enroll them with the
@@ -71,19 +88,21 @@ printed `sudo pylorosctl enroll-key ... --offline` commands.
 .\examples\windows\run-proxy.ps1 -Pylorosctl .\pylorosctl.exe -Config "$env:ProgramData\Pyloros\proxy.conf"
 ```
 
-When a remote Linux host requests authentication, the proxy console displays the
-authenticated host alias and a TLS 1.3 comparison code (`XXXX-XXXX`) matching the
-remote terminal:
+When a remote Linux host requests authentication, first check the proxy console to confirm
+the authenticated host alias and matching TLS 1.3 comparison code (`XXXX-XXXX`) before
+tapping:
 
 - Tap your enrolled token to approve.
 - Type `r` + Enter (or `reject`) to explicitly deny the active request (`HTTP 403`).
 - Type `q` + Enter (or press `Ctrl+C`) to stop the proxy cleanly.
 
-Verify end-to-end from the Linux host before touching any PAM service:
+Verify end-to-end from the Linux host before touching any PAM service (run with `sudo`
+when reading root-owned `0600` files under `/etc/pyloros/remote/`):
 
 ```bash
-pylorosctl remote check-config --config /etc/pyloros/remote.conf
-pylorosctl remote verify --config /etc/pyloros/remote.conf --key piv-p256:piv-p256.pem
+sudo pylorosctl doctor --remote-config /etc/pyloros/remote/remote.conf
+sudo pylorosctl remote check-config --config /etc/pyloros/remote/remote.conf
+sudo pylorosctl remote verify --config /etc/pyloros/remote/remote.conf --key piv-p256:piv-p256.pem
 ```
 
 ## Teardown
