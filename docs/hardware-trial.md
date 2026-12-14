@@ -22,7 +22,11 @@ the release version). It takes about 15 minutes for the required parts.
 ## Preparation (2 minutes)
 
 - **Reader host** (Windows, macOS, or Linux): `pylorosctl serve-proxy --config
-  <proxy.conf>` with `handshake_timeout_ms = 5000` and `request_timeout_ms = 15000`.
+  <proxy.conf>` with `handshake_timeout_ms = 5000` and `request_timeout_ms = 15000`,
+  built from the **same tested commit** as the Linux client. `pylorosctl --version`
+  cannot show this, because earlier builds also print `1.0.0`. A proxy built
+  before the reservation confirmation (`102`) never shows the code on the client
+  and makes A1 fail with `cannot reach the reader`.
 - **Linux client host:** `sudo cmake --install build` from the tested commit,
   the three services installed from `examples/pam.d/`, and the client TLS files
   in `/etc/pyloros/remote/` (`0700` directory, `0600` files) with
