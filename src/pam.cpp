@@ -303,6 +303,11 @@ SupervisorFailureText supervisor_failure_text(pyloros::deadline::Outcome outcome
         return {"Pyloros reader supervisor rejected caller authorization",
                 "Pyloros: this account may not use the reader service."};
     }
+    if (outcome == Outcome::not_enrolled) {
+        // Covers no binding, a legacy UID binding, and an unreadable or invalid binding.
+        return {"Pyloros reader supervisor found no usable key binding for the user",
+                "Pyloros: this account has no usable token enrollment."};
+    }
     return {"Cannot complete authentication with the Pyloros reader supervisor",
             "Pyloros: the reader service is not working."};
 }
@@ -318,11 +323,20 @@ int authenticate_supervised(pam_handle_t* pamh,
     populate_attempt_id(request.attempt_id);
     request.account = std::string(user);
     request.deadline_ms = timeout.count();
-    // No tap prompt yet: the supervisor protocol does not confirm that it has
-    // reserved the reader, so a prompt now could lead to a tap meant for another request.
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
 
+    // The tap prompt waits for the supervisor's "accepted" packet, so a refused
+    // request (busy, not enrolled, unauthorized) never invites a tap. As in local
+    // mode the prompt is informational: there is no code to compare, so a failing
+    // conversation does not end the attempt.
+    const auto on_accepted = [pamh, deadline]() noexcept {
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        // The supervisor applies the smaller of its own and this timeout, so this is an upper bound.
+        show_tap_prompt(pamh, remaining);
+    };
     const auto outcome = pyloros::deadline::request_operation(
-        socket_path, request, timeout, {}, pyloros::supervisor_owner_uid());
+        socket_path, request, timeout, {}, pyloros::supervisor_owner_uid(), on_accepted);
     if (outcome == pyloros::deadline::Outcome::ok) {
         return PAM_SUCCESS;
     }
