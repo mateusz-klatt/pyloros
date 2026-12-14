@@ -9,8 +9,11 @@ the release version). It takes about 15 minutes for the required parts.
 - The required parts use only the test PAM services through `pamtester`
   (`pyloros-remote-test`, `pyloros-test`, `pyloros-supervised-test`). Do not
   change `/etc/pam.d/sudo`, `common-auth`, or `sshd` outside the optional part D.
-- Taps are read-only. Never reset a token, write a PIV slot, or change a PIN,
-  PUK, or management key.
+- Nothing is written to or reset on any token. A PIV tap only signs the
+  challenge. An EMV tap runs a zero-amount exchange with a cryptogram and
+  increments the card's transaction counter (`9F36`). Never reset a token,
+  write a PIV slot, or change a PIN, PUK, or management key. The Mastercard
+  CDA and Visa fDDA rows are optional: the card owner decides whether to tap.
 - Never record card UIDs, PANs, cardholder names, ATRs, challenges,
   signatures, or private keys in notes, issues, or pull requests.
 - Keep a root shell open (`sudo -i`) for the whole trial. On WSL,
@@ -29,7 +32,7 @@ the release version). It takes about 15 minutes for the required parts.
   installing: `sudo systemctl restart pyloros-deadline.service`.
 - The test account `<user>` has enrolled keys: `sudo pylorosctl list-keys <user>`.
 
-After any failed attempt, wait 2 seconds before the next one. A retry inside
+After any attempt that did not end with a signature, wait 2 seconds before the next one. A retry inside
 that window gets `the reader is busy` — that is expected, not a failure.
 
 ## Part A — remote mode (`pyloros-remote-test`, about 6 minutes)
@@ -55,8 +58,15 @@ Check that the codes match, then tap the enrolled token. Expected: proxy prints
 `pamtester: successfully authenticated`.
 
 - PIV P-256 (YubiKey slot `9E`): `[ ] PASS / [ ] FAIL`
-- Mastercard CDA (Walletmor): `[ ] PASS / [ ] FAIL`
-- Visa fDDA: `[ ] PASS / [ ] FAIL`
+- Mastercard CDA (Walletmor), optional: `[ ] PASS / [ ] FAIL / [ ] SKIPPED`
+- Visa fDDA, optional: `[ ] PASS / [ ] FAIL / [ ] SKIPPED`
+
+**A1a. Fresh presentation (PIV, required).** Put the PIV token on the reader
+*before* starting the attempt and leave it there. Type the password.
+Expected: the code prompt appears, but the attempt is **not** accepted while
+the token stays on the reader. Lift it and present it again: the attempt now
+succeeds.
+`[ ] PASS / [ ] FAIL`
 
 **A2. Reject.** Wait until both screens show the same code, then type `r` +
 Enter on the proxy console. Do not tap.
@@ -142,12 +152,23 @@ Do this only with the root shell open, and restore the files right after.
 `auth required /usr/local/lib/pyloros/pam_pyloros.so remote=/etc/pyloros/remote/remote.conf`
 after the password line in `/etc/pam.d/sudo`, then run `sudo -k && sudo id` in
 a new terminal.
-Expected: the code prompt appears before the tap even though `sudo` sets
-`PAM_SILENT`; after the tap, `uid=0(root)`. If you get locked out on WSL, open
+Check all three:
+
+1. the code prompt appears before the tap even though `sudo` sets
+   `PAM_SILENT`; after the tap, `uid=0(root)`;
+2. `sudo -k && sudo id` again, then type `r` on the proxy console: `sudo` is
+   refused;
+3. `sudo -k && sudo id` with a wrong password: no request appears on the
+   proxy console.
+
+This recipe is for Debian and Ubuntu; see the README before trying another
+distribution. If you get locked out on WSL, open
 `wsl -u root` from Windows and remove the line.
 `[ ] PASS / [ ] FAIL / [ ] SKIPPED`
 
-**D2. `ssh` keyboard-interactive.** With `KbdInteractiveAuthentication yes` and
+**D2. `ssh` keyboard-interactive.** Only with an OpenSSH 10.3 or newer server
+(`sshd -V`); with an older server mark this SKIPPED, because the code is not
+shown before the tap. With `KbdInteractiveAuthentication yes` and
 `UsePAM yes` on a test `sshd` configuration, connect with
 `ssh -o PreferredAuthentications=keyboard-interactive <user>@<host>`.
 Expected: the code prompt appears before the tap; login succeeds after it.
@@ -160,11 +181,11 @@ configurations marked PASS here.
 
 | Configuration | PIV P-256 | Mastercard CDA | Visa fDDA | Token not enrolled | Reject / busy / timeout / down |
 | --- | --- | --- | --- | --- | --- |
-| Remote mode (`pamtester`) | `[ ]` | `[ ]` | `[ ]` | `[ ]` | `[ ]` |
+| Remote mode (`pamtester`) | `[ ]` | `[ ]` | `[ ]` | `[ ]` | `[ ]` (+ fresh presentation `[ ]`) |
 | Direct local mode (`pamtester`) | `[ ]` | `[ ]` | `[ ]` | — | timeout `[ ]` |
 | Supervised local mode (`pamtester`) | `[ ]` | `[ ]` | `[ ]` | — | busy `[ ]` |
 | Optional: `sudo` | `[ ]` | `[ ]` | `[ ]` | — | — |
-| Optional: `sshd` keyboard-interactive | `[ ]` | `[ ]` | `[ ]` | — | — |
+| Optional: `sshd` keyboard-interactive (OpenSSH ≥ 10.3) | `[ ]` | `[ ]` | `[ ]` | — | — |
 
 - Tested commit: `<full master SHA>`
 - Date: `<YYYY-MM-DD>`

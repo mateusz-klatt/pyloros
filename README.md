@@ -47,7 +47,7 @@ sequenceDiagram
 
 - **Multi-token cryptographic bindings (`PYLOROSKEYS1`):** Enroll up to 16 public keys per Unix account across **PIV ECDSA P-256** (slot `9E`), **Mastercard CDA** (including **Walletmor** implants), and **Visa qVSDC fDDA v1** — tap any enrolled token interchangeably with zero card-UID fallback.
 - **Stateless mTLS 1.3 reader proxy:** Run `pylorosctl serve-proxy` natively on **Windows** (WinSCard), **macOS** (PCSC.framework), or **Linux** (`pcscd`). The proxy holds no account bindings or token verification keys and makes no authentication decisions.
-- **Conscious Request Approval:** The proxy console shows the authenticated host alias, the TLS 1.3-bound comparison code (`XXXX-XXXX`), and the remaining TTL once it has reserved the reader. The PAM or CLI terminal shows the same code and the reader's DNS name only after that reservation. A second request while the reader is busy gets `409 Conflict` and no prompt. Press `r` + Enter on the proxy console to fail closed with HTTP `403 Forbidden`: if you reject before tapping, the card is never contacted; once the card is signing, the rejection comes too late for that request.
+- **Conscious Request Approval:** The proxy console shows the authenticated host alias, the TLS 1.3-bound comparison code (`XXXX-XXXX`), and the remaining TTL once it has reserved the reader. The PAM or CLI terminal shows the same code and the reader's DNS name only after that reservation. A second request while the reader is busy gets `409 Conflict` and no prompt. Press `r` + Enter on the proxy console to fail closed with HTTP `403 Forbidden`: a rejection typed while the request is on the console always ends it with `403`. If you reject before tapping, the card is never contacted; if the token was already tapped, the card may have been used, but its signature is discarded.
 - **Built-in cross-platform PKI & diagnostics:** Bootstrap EC P-256 private CAs and exact-SAN mTLS certificates natively with `pylorosctl pki` (zero WSL or external `openssl` CLI required), validate deployments offline with `pylorosctl doctor` and `pylorosctl remote check-config`, and verify live remote mTLS handshakes from user space with `pylorosctl remote verify`.
 - **Hardened local & supervised Linux-PAM:** Supports direct local readers (`PilotReader` fresh-presentation enforcement), an isolated `serve-deadline` Unix-socket supervisor run as root (`SO_PEERCRED` peer UID verification + forked `SIGKILL` recovery probes), atomic `list-keys` / `revoke-key`, hardened `examples/systemd/` units, and native `examples/windows/` PowerShell deployment kits.
 - **Strict verification & signed releases:** CI enforces 100% GCC line coverage on Linux and Windows, 100% Clang/LLVM line and branch coverage on Linux, Windows, and macOS, and zero SonarQube Cloud findings or hotspots. Release archives are signed with **Sigstore Cosign**, **Apple Developer ID** notarization (`darwin_arm64`), and **Certum Authenticode** (`windows_amd64`).
@@ -69,6 +69,7 @@ sequenceDiagram
 - **Linux reader host or PAM host:** `pcscd` and `libpcsclite1`; `pamtester` for testing PAM services. On hosts with polkit, PC/SC status `0x8010006a` means access was denied; see the [pcsc-lite polkit policy](https://github.com/LudovicRousseau/PCSC/blob/master/doc/org.debian.pcsc-lite.policy).
 - **Release archives** contain only `pylorosctl` and the license files. Linux archives need glibc 2.38 or newer and `libpcsclite.so.1` (for example Ubuntu 24.04 or newer; not Ubuntu 22.04, Debian 12, or RHEL 9 — build from source there). macOS archives need macOS 15 or newer.
 - **PAM module:** `pam_pyloros.so` is not in the release archives. Build and install it from source on each Linux host that authenticates; see [Build and install from source](#build-and-install-from-source).
+- **Displaying the code:** the module cannot tell whether the PAM application actually showed the code. It fails closed only when there is no conversation function or the conversation reports an error, not when the application queues or drops the message (some screen lockers, older `sshd`; see below).
 - **Upgrades:** Upgrade `pam_pyloros.so` together with the reader proxy (`serve-proxy`) and the deadline supervisor (`serve-deadline`), then restart those services. Mixed versions fail closed with an error and no tap prompt.
 
 ## Quickstart: remote Linux `sudo` via Windows, macOS, or Linux reader proxy
@@ -87,7 +88,7 @@ pylorosctl pki issue-client --ca-cert ./pki/ca.pem --ca-key ./pki/ca.key \
   --name workstation.home.internal --out-cert ./pki/client.pem --out-key ./pki/client.key
 ```
 
-`issue-client` prints the exact `allow_client = <64-hex-sha256> workstation.home.internal` line for `proxy.conf`. Keep `ca.key` and `server.key` private on the reader host. Leaf certificates are valid for 365 days by default (`--days` changes this); see [Troubleshooting](#troubleshooting) for renewal.
+`issue-client` prints the exact `allow_client = <64-hex-sha256> workstation.home.internal` line for `proxy.conf`. Keep `server.key` private on the reader host. After issuing the certificates, move `ca.key` off the reader host to offline storage: anyone who takes over a host holding `ca.key` can issue a server certificate for the reader's name. Leaf certificates are valid for 365 days by default (`--days` changes this); see [Troubleshooting](#troubleshooting) for renewal.
 
 On the remote Linux host, create the client directory and copy **only** `ca.pem`, `client.pem`, and `client.key` into it. Keep it separate from the account binding store `/etc/security/pyloros/`:
 
@@ -153,7 +154,7 @@ Only do this after step 5 works. A PAM mistake can lock you out of `sudo`.
 
 1. **Open a root shell first and keep it open** until you have tested a new `sudo` in another terminal (`sudo -i`). On WSL you can always open one from Windows with `wsl -u root`, whatever the PAM state.
 2. **Every account that uses `sudo` needs an enrolled binding.** With the module in the stack, an account without one, including `root` through `sudo`, cannot authenticate.
-3. Add the module after the password check in `/etc/pam.d/sudo`. On Debian and Ubuntu, put it on the line after `@include common-auth`:
+3. Add the module after the password check in `/etc/pam.d/sudo`. **This recipe is for Debian and Ubuntu only**, where a wrong password ends the stack inside `common-auth`. Put the module on the line after `@include common-auth`:
 
    ```text
    @include common-auth
@@ -161,15 +162,20 @@ Only do this after step 5 works. A PAM mistake can lock you out of `sudo`.
    ```
 
    To limit Pyloros to a group, add `auth [success=1 default=ignore] pam_succeed_if.so user notingroup pyloros` directly before the module line.
-4. Run `sudo -k && sudo id` in a **new** terminal. You should see the code prompt before you tap.
+
+   Do not copy this to other distributions without reading their stack. On Fedora and RHEL, `auth include system-auth` contains `sufficient pam_unix.so`, and a `sufficient` success inside an include skips the rest of the whole stack, so a Pyloros line after the include never runs after a correct password and there is no second factor.
+4. In a **new** terminal, run `sudo -k && sudo id` and check all three:
+   1. the code prompt appears before you tap, and the tap completes `sudo`;
+   2. when you type `r` on the proxy console instead, `sudo` is refused (this proves the factor is enforced);
+   3. a wrong password produces no request on the proxy console.
 5. **To roll back,** remove the line from `/etc/pam.d/sudo` in the root shell.
 
 Plan for these cases before relying on it:
 
 - **Proxy down or unreachable:** `sudo` fails with `Pyloros: cannot reach the reader.`. Keep the root shell, the console, or `wsl -u root` available.
 - **Expired certificate:** the TLS handshake fails the same way; renew before the 365-day default runs out.
-- **Lockout protection:** if you add `pam_faillock`, place its `authfail` line after the Pyloros line, so failed taps count as failed attempts.
-- **`ssh`:** only keyboard-interactive authentication (`KbdInteractiveAuthentication yes` with `UsePAM yes`) shows the code before the tap. With password authentication through PAM, `sshd` holds informational messages until after login, so the user never sees the code. Do not use the remote reader with that setup.
+- **Lockout protection:** `pam_pyloros.so` does not count failed attempts. With EMV tokens you need a lockout that counts failed taps. A `pam_faillock` `authfail` line after a `required` module also runs after a successful tap and records a failure, so a naive placement locks the account after a few good logins; a tested recipe is planned after 1.0.
+- **`ssh`:** with password authentication, `sshd` shows PAM messages only after login. With keyboard-interactive authentication (`KbdInteractiveAuthentication yes`, `UsePAM yes`), OpenSSH before 10.3 holds them until the next prompt or the end of authentication, so the code is not shown before the tap; OpenSSH 10.3 and newer show it at once (check `sshd -V`). Where the code is not shown, do not use the remote reader for `sshd` logins.
 
 ## Local Linux-PAM & bounded-wait supervisor mode (`serve-deadline`)
 
@@ -188,7 +194,7 @@ sudo install -o root -g root -m 0644 examples/pam.d/pyloros-supervised-test /etc
 sudo pamtester pyloros-supervised-test "$(id -un)" authenticate
 ```
 
-If a supervisor started by hand was killed, delete the leftover `/run/pyloros/reader.sock` before starting it again; the systemd unit recreates `/run/pyloros` when it restarts. After a failed attempt the reader stays busy for 2 seconds, so a retry within that window gets `the reader is busy`. With multiple PC/SC readers, pass the exact slot name from `pylorosctl readers` to `--reader`, or wrap `reader=...` in PAM brackets (`[reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC\] 00 00]`). See [`docs/pcsc-deadline.md`](docs/pcsc-deadline.md), [`docs/pam-binding-access.md`](docs/pam-binding-access.md), and the [Linux-PAM configuration manual](https://man7.org/linux/man-pages/man5/pam.conf.5.html).
+If a supervisor started by hand was killed, delete the leftover `/run/pyloros/reader.sock` before starting it again; the systemd unit recreates `/run/pyloros` when it restarts. After an attempt that did not end with a signature, the reader stays busy for 2 seconds, so a retry within that window gets `the reader is busy`. With multiple PC/SC readers, pass the exact slot name from `pylorosctl readers` to `--reader`, or wrap `reader=...` in PAM brackets (`[reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC\] 00 00]`). See [`docs/pcsc-deadline.md`](docs/pcsc-deadline.md), [`docs/pam-binding-access.md`](docs/pam-binding-access.md), and the [Linux-PAM configuration manual](https://man7.org/linux/man-pages/man5/pam.conf.5.html).
 
 For random-UID Type A cards during legacy UID enrollment, see [ACS reader API §5.2.2.2](https://www.acs.com.hk/download-manual/7131/API-ACR1252U-CN-1.16.pdf#page=25) and [NXP AN10927 §2.1.1](https://www.nxp.com/docs/en/application-note/AN10927.pdf#page=5).
 
@@ -199,7 +205,7 @@ For random-UID Type A cards during legacy UID enrollment, see [ACS reader API §
 
   | Message | Meaning |
   | --- | --- |
-  | `the reader is busy with another request` | Another request holds the reader, or a failed attempt ended less than 2 seconds ago. Retry. |
+  | `the reader is busy with another request` | Another request holds the reader, or an attempt that did not end with a signature finished less than 2 seconds ago. Retry. |
   | `the reader refused this request` | Rejected on the proxy console, or this host's certificate is not on the proxy's allowlist. |
   | `no token was presented in time` | The deadline expired before a tap. |
   | `cannot reach the reader` | The proxy is not running, the network or firewall blocks it, or the TLS handshake failed (for example an expired certificate). |

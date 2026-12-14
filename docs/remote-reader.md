@@ -140,17 +140,18 @@ Before presenting a contactless token or hand implant, the operator must be able
   name, the comparison code, and the remaining TTL only after the `102` response, so a
   busy reader (`409`), a rejection (`403`), or a timeout shows no tap prompt. PAM shows
   the prompt with `PAM_TEXT_INFO` even when the application sets `PAM_SILENT` (`sudo`
-  does by default), and fails closed if the conversation cannot show it. `pam_syslog`
+  does by default), and fails closed if there is no conversation function or it reports an error (it cannot detect an application that queues or drops the message). `pam_syslog`
   remains static and secret-free.
 - **Proxy console (`serve-proxy` + `ApprovalController`):** Announces
   `Approval requested: [<authorized_host>] code XXXX-XXXX (<N>s)` only after the
   request actually reserves the reader via `PilotReader::SignRequest::on_reserved`.
   A parallel request from another host receives HTTP `409 Conflict` (`busy`) without
   disturbing the active prompt. Typing `r` or `reject` (+ Enter) cancels the reservation
-  of the request on the console and returns fail-closed HTTP `403 Forbidden`; the card is
-  not contacted if the rejection is processed before the card session starts. After a
-  rejection, an expiry, or a disconnect, the reader accepts no new reservation for about
-  2 seconds, so a late tap cannot satisfy someone else's request. Typing `q` or `quit`
+  of the request on the console and always ends it with fail-closed HTTP `403 Forbidden`.
+  If no token was tapped yet, the card is never contacted; if it was, the card may have
+  been used, but the signature is discarded. After every reservation that did not end
+  with a signature (rejection, expiry, disconnect, failed read), the reader accepts no
+  new reservation for 2 seconds, so a late tap cannot satisfy someone else's request. Typing `q` or `quit`
   (+ Enter) stops the proxy.
 - **Pre-authentication limit:** Before the client certificate is checked, the proxy
   allows by default 2 connections per IPv4 address or IPv6 /64 and 3 seconds for the
