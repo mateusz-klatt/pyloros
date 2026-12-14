@@ -25,6 +25,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1140,8 +1141,10 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
     const std::string sup_reversed = auth + " timeout_ms=500 supervisor=" + sock_path + "\n";
 
     // expect_prompt: whether the supervisor accepted the request, so a tap prompt was shown.
+    // expected_errors, when set, is the exact list of result messages shown to the user.
     auto check_supervised = [&](const char* label, const char* user, const std::string& stack,
-                                int expected, std::string_view expected_log = {}, bool expect_prompt = true) {
+                                int expected, std::string_view expected_log = {}, bool expect_prompt = true,
+                                const std::optional<std::vector<std::string>>& expected_errors = std::nullopt) {
         take_pam_test_uid_calls();
         take_pam_test_with_card_calls();
         // Use "binding-error" scenario to prove supervised mode never calls local load_binding().
@@ -1159,6 +1162,9 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
         if (captured.saw_unexpected_style || prompted != expect_prompt) {
             throw std::runtime_error(std::string(label) + (expect_prompt ? " did not show" : " showed")
                                      + " the tap prompt");
+        }
+        if (expected_errors.has_value() && captured.errors != *expected_errors) {
+            throw std::runtime_error(std::string(label) + " showed an unexpected result message");
         }
     };
 
@@ -1246,9 +1252,9 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
     }
     // A worker failure after "accepted" (for example a token not enrolled for the account)
     // is reported as a rejected token, not as a broken service.
-    check_messages(directory, "Supervised PAM service_error after accepted", "binding-error", "self-user", sup_short,
-                   PAM_AUTH_ERR, "Pyloros reader supervisor did not accept the token",
-                   {"Pyloros: tap your token on the reader within 1s."}, {"Pyloros: the token was not accepted."});
+    check_supervised("Supervised PAM service_error after accepted", "self-user", sup_short, PAM_AUTH_ERR,
+                     "Pyloros reader supervisor did not accept the token", true,
+                     std::vector<std::string>{"Pyloros: the token was not accepted."});
     check_supervised("Supervised PAM busy during post-error cooldown", "self-user", sup_reversed,
                      PAM_AUTH_ERR, busy_log, false);
     clock_offset_ms.fetch_add(pyloros::deadline::default_post_cancel_cooldown.count());
@@ -1259,8 +1265,8 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
         std::scoped_lock lock(state_mutex);
         worker_mode = "no-worker";
     }
-    check_messages(directory, "Supervised PAM service_error before accepted", "binding-error", "self-user",
-                   sup_short, PAM_AUTH_ERR, service_error_log, {}, {"Pyloros: the reader service is not working."});
+    check_supervised("Supervised PAM service_error before accepted", "self-user", sup_short, PAM_AUTH_ERR,
+                     service_error_log, false, std::vector<std::string>{"Pyloros: the reader service is not working."});
 
     // 4. Deadline expiry kills hanging worker, returns static deadline log, and arms the default 2s cooldown.
     {
@@ -1347,9 +1353,10 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
     check_supervised("Supervised PAM missing socket", "self-user",
                      auth + " supervisor=" + (directory / "missing.sock").string() + " timeout_ms=100\n",
                      PAM_AUTH_ERR, service_error_log, false);
-    check_messages(directory, "Supervised PAM missing socket tells the user", "binding-error", "self-user",
-                   auth + " supervisor=" + (directory / "missing.sock").string() + " timeout_ms=100\n",
-                   PAM_AUTH_ERR, service_error_log, {}, {"Pyloros: the reader service is not working."});
+    check_supervised("Supervised PAM missing socket tells the user", "self-user",
+                     auth + " supervisor=" + (directory / "missing.sock").string() + " timeout_ms=100\n",
+                     PAM_AUTH_ERR, service_error_log, false,
+                     std::vector<std::string>{"Pyloros: the reader service is not working."});
 }
 
 } // namespace
