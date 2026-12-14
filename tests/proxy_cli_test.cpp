@@ -496,6 +496,18 @@ int main()
             const auto res_override =
                 run_with_runtime({"--config", conf_with_reader, "--reader", kReaderB, "--check-config"}, rt_check);
             check(res_override.status == 0 && list_calls == 0, "--check-config with --reader failed");
+#ifndef _WIN32
+            check(::chmod(srv_key_path.c_str(), 0644) == 0, "Failed to make test key world-readable");
+            expect_throws(
+                [&] { return run_with_runtime({"--config", conf_path, "--check-config"}, rt_check); },
+                "accessible to other users", "Proxy configuration accepted a world-readable key");
+            expect_throws([&] { return run_with_runtime({"--config", conf_path}, rt_check); },
+                          "accessible to other users", "Proxy startup accepted a world-readable key");
+            check(::chmod(srv_key_path.c_str(), 0640) == 0, "Failed to set test key group-read permission");
+            check(run_with_runtime({"--config", conf_path, "--check-config"}, rt_check).status == 0
+                      && list_calls == 0,
+                  "Group-readable key check failed or used PC/SC");
+#endif
         }
 
         // 3. Missing config fails cleanly.

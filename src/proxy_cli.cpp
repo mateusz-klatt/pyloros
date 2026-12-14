@@ -1,4 +1,5 @@
 #include "proxy_cli.hpp"
+#include "tls_credentials_guard.hpp"
 
 #include "pyloros/diagnostics.hpp"
 #include "pyloros/remote_config.hpp"
@@ -267,14 +268,12 @@ bool parse_proxy_options(std::span<const std::string_view> args, ProxyOptions& o
 }
 
 void populate_server_config(const remote_config::ProxyConfig& config,
-                            remote_reader::TlsCredentials credentials,
                             std::optional<std::uint16_t> override_listen_port,
                             remote_transport::ServerConfig& out)
 {
     out.listen_host = config.listen_host;
     out.listen_port = override_listen_port.value_or(config.listen_port);
     out.expected_host_header = config.expected_host_header;
-    out.credentials = std::move(credentials);
     out.max_connections = config.max_connections;
     out.handshake_timeout = config.handshake_timeout;
     out.request_timeout = config.request_timeout;
@@ -317,7 +316,10 @@ int run_proxy_cli(std::span<const std::string_view> args,
     }
 
     const auto config = remote_config::load_proxy_config(options.config_path);
-    auto credentials = remote_config::load_tls_credentials(config.ca_cert_path, config.server_cert_path, config.server_key_path);
+    auto credentials = remote_config::load_tls_credentials(
+        config.ca_cert_path, config.server_cert_path, config.server_key_path,
+        remote_config::KeyFilePolicy::owner_or_group_read);
+    const detail::TlsCredentialsGuard wipe_key{credentials};
     remote_reader::ClientAllowlist allowlist;
     remote_config::populate_client_allowlist(config, allowlist);
 
@@ -341,8 +343,9 @@ int run_proxy_cli(std::span<const std::string_view> args,
     remote_transport::ApprovalController approval(pilot, std::move(observer));
 
     remote_transport::ServerConfig server_config;
-    populate_server_config(config, std::move(credentials), runtime.override_listen_port, server_config);
+    populate_server_config(config, runtime.override_listen_port, server_config);
     auto handler = remote_transport::make_approval_handler(approval);
+    server_config.credentials = std::move(credentials);
     remote_transport::RemoteReaderServer server(
         std::move(server_config), allowlist, remote_transport::with_approval, std::move(handler));
 
