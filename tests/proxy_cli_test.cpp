@@ -935,9 +935,11 @@ int main()
                       "POSIX stdin SIGINT did not stop the proxy");
                 check(::fcntl(STDIN_FILENO, F_GETFL) == flags, "Proxy changed stdin flags after exit");
             }
-            {
+            for (const std::size_t long_line_size : {0U, 4096U, 4352U}) {
                 ScopedStdinPipe pipe;
-                pipe.write("r\nunknown\nQUIT");
+                const auto prefix = long_line_size == 0 ? std::string()
+                                                        : std::string(long_line_size, ' ') + "q\n";
+                pipe.write(prefix + "r\nunknown\nQUIT");
                 pipe.close_writer();
                 auto runtime = make_runtime();
                 runtime.wait_until_stop = pyloros::wait_for_posix_proxy_console;
@@ -948,10 +950,14 @@ int main()
                           && res.out.find("Proxy stopped.") != std::string::npos,
                       "POSIX stdin did not process complete commands and the final line at EOF");
             }
-            enum class StdinState { eof, closed, unreadable };
+            enum class StdinState { eof, closed, unreadable, oversized_tail };
             const auto write_only_file = dir.write("stdin-write-only", "");
-            for (const auto stdin_state : {StdinState::eof, StdinState::closed, StdinState::unreadable}) {
+            for (const auto stdin_state : {StdinState::eof, StdinState::closed, StdinState::unreadable,
+                                           StdinState::oversized_tail}) {
                 ScopedStdinPipe pipe;
+                if (stdin_state == StdinState::oversized_tail) {
+                    pipe.write(std::string(4352, ' ') + "q");
+                }
                 pipe.close_writer();
                 auto runtime = make_runtime();
                 runtime.wait_until_stop = [stdin_state, &write_only_file](const rt::RemoteReaderServer& server,
@@ -967,11 +973,14 @@ int main()
                         ::close(output_fd);
                         check(result == STDIN_FILENO, "Could not redirect stdin to an unreadable input");
                     }
-                    std::jthread signal_thread([] {
-                        std::this_thread::sleep_for(50ms);
+                    std::atomic<bool> signal_sent = false;
+                    std::jthread signal_thread([&] {
+                        std::this_thread::sleep_for(stdin_state == StdinState::oversized_tail ? 400ms : 50ms);
+                        signal_sent = true;
                         std::raise(SIGINT);
                     });
                     pyloros::wait_for_posix_proxy_console(server, approval, out, out_mutex);
+                    check(signal_sent, "POSIX stdin stopped before SIGINT on EOF or an oversized command");
                 };
                 const auto res = run_with_runtime({"--config", conf_path}, std::move(runtime));
                 check(res.status == 0 && res.out.find("Proxy stopped.") != std::string::npos,

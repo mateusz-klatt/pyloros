@@ -206,7 +206,7 @@ public:
             open_ = false;
             line = std::move(buffer_);
             buffer_.clear();
-            return !line.empty();
+            return !discarding_line_ && !line.empty();
         }
         buffer_.append(bytes, static_cast<std::size_t>(count));
         return pop_buffered_line(line);
@@ -217,14 +217,25 @@ private:
     {
         const auto end = buffer_.find('\n');
         if (end == std::string::npos) {
+            if (buffer_.size() > max_command_bytes) {
+                buffer_.clear();
+                discarding_line_ = true;
+            }
             return false;
         }
-        line = buffer_.substr(0, end);
+        if (discarding_line_ || end > max_command_bytes) {
+            line.clear();
+        } else {
+            line = buffer_.substr(0, end);
+        }
         buffer_.erase(0, end + 1);
+        discarding_line_ = false;
         return true;
     }
 
+    static constexpr std::size_t max_command_bytes = 4096;
     bool open_ = true;
+    bool discarding_line_ = false;
     std::string buffer_;
 };
 #endif
