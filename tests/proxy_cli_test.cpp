@@ -20,6 +20,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
@@ -910,7 +911,7 @@ int main()
                     bool returned = false;
                     bool needed_input = false;
                     int flags_while_running = -1;
-                    std::jthread signal_thread([&] {
+                    auto signal_thread = std::async(std::launch::async, [&] {
                         std::this_thread::sleep_for(50ms);
                         flags_while_running = ::fcntl(STDIN_FILENO, F_GETFL);
                         std::raise(SIGINT);
@@ -926,7 +927,7 @@ int main()
                         returned = true;
                     }
                     cv.notify_one();
-                    signal_thread.join();
+                    signal_thread.get();
                     check(!needed_input, "SIGINT required Enter with an open stdin pipe");
                     check(flags_while_running == flags, "Proxy changed inherited stdin flags while running");
                 };
@@ -974,13 +975,15 @@ int main()
                         check(result == STDIN_FILENO, "Could not redirect stdin to an unreadable input");
                     }
                     std::atomic<bool> signal_sent = false;
-                    std::jthread signal_thread([&] {
+                    auto signal_thread = std::async(std::launch::async, [&] {
                         std::this_thread::sleep_for(stdin_state == StdinState::oversized_tail ? 400ms : 50ms);
                         signal_sent = true;
                         std::raise(SIGINT);
                     });
                     pyloros::wait_for_posix_proxy_console(server, approval, out, out_mutex);
-                    check(signal_sent, "POSIX stdin stopped before SIGINT on EOF or an oversized command");
+                    const bool signaled_before_return = signal_sent;
+                    signal_thread.get();
+                    check(signaled_before_return, "POSIX stdin stopped before SIGINT on EOF or an oversized command");
                 };
                 const auto res = run_with_runtime({"--config", conf_path}, std::move(runtime));
                 check(res.status == 0 && res.out.find("Proxy stopped.") != std::string::npos,
