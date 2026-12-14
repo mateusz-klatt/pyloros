@@ -730,6 +730,12 @@ jobs:
           artifact-ids: ${{ needs.package.outputs.bundle-artifact-id }}
           path: ${{ runner.temp }}/release-bundle
 
+      - name: Install Linux PC/SC runtime library
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpcsclite1
+
       - name: Verify bundle, Linux amd64 links and execution from final archive
         id: verify
         shell: bash
@@ -776,6 +782,12 @@ jobs:
         with:
           artifact-ids: ${{ needs.package.outputs.bundle-artifact-id }}
           path: ${{ runner.temp }}/release-bundle
+
+      - name: Install Linux PC/SC runtime library
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpcsclite1
 
       - name: Verify bundle, Linux arm64 links and execution from final archive
         id: verify
