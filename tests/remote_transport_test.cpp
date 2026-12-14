@@ -60,11 +60,14 @@ using pyloros::remote_reader::Fingerprint;
 using pyloros::remote_reader::PendingAttempt;
 using pyloros::remote_reader::TlsCredentials;
 using pyloros::remote_transport::ApprovalController;
+using pyloros::remote_transport::ApprovalControllerOptions;
 using pyloros::remote_transport::ApprovalEvent;
 using pyloros::remote_transport::ApprovalEventKind;
 using pyloros::remote_transport::ApprovalPrompt;
+using pyloros::remote_transport::ApprovalRequest;
 using pyloros::remote_transport::ChallengeHandler;
 using pyloros::remote_transport::ClientEndpoint;
+using pyloros::remote_transport::PreReservationRejection;
 using pyloros::remote_transport::ProxyResponse;
 using pyloros::remote_transport::RemoteReaderServer;
 using pyloros::remote_transport::ServerConfig;
@@ -539,7 +542,8 @@ void test_end_to_end_multi_token_pilot_over_mtls_tcp()
     server_cfg.max_connections = 4;
     server_cfg.accept_poll_interval = 20ms;
 
-    RemoteReaderServer server(server_cfg, allowlist, pyloros::remote_transport::make_pilot_handler(pilot));
+    RemoteReaderServer server(server_cfg, allowlist, pyloros::remote_transport::with_approval,
+                              pyloros::remote_transport::make_pilot_handler(pilot));
     check(server.bound_port() != 0, "Expected ephemeral bound port");
     check(server.expected_host_header() == "reader.home.internal:8443", "Expected host header mismatch");
     check(!server.is_running(), "Server must not report running before start()");
@@ -565,7 +569,7 @@ void test_end_to_end_multi_token_pilot_over_mtls_tcp()
         }
         PendingAttempt attempt("reader.home.internal", "mateusz", account_keys, challenge, 5s);
         const auto res = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
-        check(res.verified && res.http_status == 200 && res.token_kind == Kind::piv_p256,
+        check(res.verified && res.reserved && res.http_status == 200 && res.token_kind == Kind::piv_p256,
               "Remote YubiKey PIV fresh tap failed");
     }
 
@@ -583,7 +587,7 @@ void test_end_to_end_multi_token_pilot_over_mtls_tcp()
         }
         PendingAttempt attempt("reader.home.internal", "mateusz", account_keys, challenge, 5s);
         const auto res = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
-        check(res.verified && res.http_status == 200 && res.token_kind == Kind::emv_mastercard_cda,
+        check(res.verified && res.reserved && res.http_status == 200 && res.token_kind == Kind::emv_mastercard_cda,
               "Remote Walletmor Mastercard CDA fresh tap failed");
     }
 
@@ -597,7 +601,7 @@ void test_end_to_end_multi_token_pilot_over_mtls_tcp()
         }
         PendingAttempt attempt("reader.home.internal", "mateusz", account_keys, challenge, 5s);
         const auto res = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
-        check(res.verified && res.http_status == 200 && res.token_kind == Kind::emv_visa_fdda,
+        check(res.verified && res.reserved && res.http_status == 200 && res.token_kind == Kind::emv_visa_fdda,
               "Remote Visa fDDA fresh tap failed");
     }
 
@@ -611,13 +615,13 @@ void test_end_to_end_multi_token_pilot_over_mtls_tcp()
         }
         PendingAttempt attempt("reader.home.internal", "mateusz", account_keys, challenge, 5s);
         const auto res = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
-        check(!res.verified && res.http_status == 200 && res.token_kind == Kind::emv_mastercard_cda,
+        check(!res.verified && res.reserved && res.http_status == 200 && res.token_kind == Kind::emv_mastercard_cda,
               "Rogue card must fail client-side verification");
         check(!attempt.verify(Proof{Kind::piv_p256, Bytes(64, 0x30), {}}, "reader.home.internal"),
               "Failed attempt must remain consumed");
     }
 
-    // 5. Concurrent second request while PilotReader is waiting -> HTTP 409 Conflict immediately!
+    // 5. Concurrent second request while PilotReader is waiting -> HTTP 409 Conflict immediately (not reserved)!
     {
         const auto ch1 = pyloros::piv::generate_challenge();
         const auto ch2 = pyloros::piv::generate_challenge();
@@ -639,8 +643,8 @@ void test_end_to_end_multi_token_pilot_over_mtls_tcp()
 
         PendingAttempt attempt2("reader.home.internal", "mateusz", account_keys, ch2, 5s);
         const auto res2 = pyloros::remote_transport::request_remote_proof(endpoint, attempt2);
-        check(!res2.verified && res2.http_status == 409 && !res2.token_kind.has_value(),
-              "Concurrent request must receive 409 Conflict");
+        check(!res2.verified && !res2.reserved && res2.http_status == 409 && !res2.token_kind.has_value(),
+              "Concurrent request must receive 409 Conflict without reservation");
 
         {
             std::scoped_lock lock(sim_mutex);
@@ -649,11 +653,11 @@ void test_end_to_end_multi_token_pilot_over_mtls_tcp()
         }
         sim_cv.notify_all();
         t1.join();
-        check(res1.verified && res1.http_status == 200 && res1.token_kind == Kind::emv_mastercard_cda,
+        check(res1.verified && res1.reserved && res1.http_status == 200 && res1.token_kind == Kind::emv_mastercard_cda,
               "First owner request must still succeed after second got 409");
     }
 
-    // 6. Reader unavailable -> 503; Card removed mid-signing -> 502.
+    // 6. Reader unavailable -> 503 (reserved=false); Card removed mid-signing -> 502 (reserved=true).
     {
         {
             std::scoped_lock lock(sim_mutex);
@@ -661,7 +665,8 @@ void test_end_to_end_multi_token_pilot_over_mtls_tcp()
         }
         PendingAttempt attempt("reader.home.internal", "mateusz", account_keys, pyloros::piv::generate_challenge(), 5s);
         const auto res = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
-        check(!res.verified && res.http_status == 503, "Unavailable reader must return 503");
+        check(!res.verified && !res.reserved && res.http_status == 503,
+              "Unavailable reader must return 503 without reservation");
     }
     {
         {
@@ -671,27 +676,30 @@ void test_end_to_end_multi_token_pilot_over_mtls_tcp()
         }
         PendingAttempt attempt("reader.home.internal", "mateusz", account_keys, pyloros::piv::generate_challenge(), 5s);
         const auto res = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
-        check(!res.verified && res.http_status == 502, "Card APDU error must return 502");
+        check(!res.verified && res.reserved && res.http_status == 502,
+              "Card APDU error after reservation must return 502 with reserved=true");
         {
             std::scoped_lock lock(sim_mutex);
             fail_card_session = false;
         }
     }
 
-    // 7. Unenrolled client certificate -> 403 Forbidden; certificate rotation works cleanly.
+    // 7. Unenrolled client certificate -> 403 Forbidden (reserved=false); certificate rotation works cleanly.
     {
         ClientEndpoint unenrolled_ep = endpoint;
         unenrolled_ep.credentials = unenrolled_creds;
         PendingAttempt attempt("reader.home.internal", "mateusz", account_keys, pyloros::piv::generate_challenge(), 5s);
         const auto res = pyloros::remote_transport::request_remote_proof(unenrolled_ep, attempt);
-        check(!res.verified && res.http_status == 403, "Unenrolled client must receive 403");
+        check(!res.verified && !res.reserved && res.http_status == 403,
+              "Unenrolled client must receive 403 without reservation");
     }
     check(allowlist.rotate(client_cert.fingerprint, client_cert_v2.fingerprint, "workstation-1"),
           "Certificate rotation failed");
     {
         PendingAttempt old_attempt("reader.home.internal", "mateusz", account_keys, pyloros::piv::generate_challenge(), 5s);
         const auto old_res = pyloros::remote_transport::request_remote_proof(endpoint, old_attempt);
-        check(!old_res.verified && old_res.http_status == 403, "Rotated-out client must receive 403");
+        check(!old_res.verified && !old_res.reserved && old_res.http_status == 403,
+              "Rotated-out client must receive 403 without reservation");
 
         ClientEndpoint v2_ep = endpoint;
         v2_ep.credentials = client_v2_creds;
@@ -703,12 +711,39 @@ void test_end_to_end_multi_token_pilot_over_mtls_tcp()
         }
         PendingAttempt v2_attempt("reader.home.internal", "mateusz", account_keys, ch, 5s);
         const auto v2_res = pyloros::remote_transport::request_remote_proof(v2_ep, v2_attempt);
-        check(v2_res.verified && v2_res.http_status == 200, "Rotated-in client must succeed");
+        check(v2_res.verified && v2_res.reserved && v2_res.http_status == 200, "Rotated-in client must succeed");
     }
 
     server.stop();
     check(!server.is_running(), "Server must report stopped after stop()");
     server.stop(); // Idempotent double stop.
+
+    // 8. Direct make_pilot_handler coverage for empty on_reserved and failing on_reserved (0 card calls).
+    {
+        auto direct = pyloros::remote_transport::make_pilot_handler(pilot);
+        {
+            std::scoped_lock lock(sim_mutex);
+            events = {{ReaderCardState::empty, false}, {ReaderCardState::present_usable, false}};
+            active_card = make_piv_exchange(yubikey_evp.get());
+        }
+        ApprovalRequest no_cb_req;
+        no_cb_req.challenge = pyloros::piv::generate_challenge();
+        no_cb_req.authorized_client_host = "workstation-1";
+        no_cb_req.deadline = std::chrono::steady_clock::now() + 5s;
+        const auto ok_direct = direct(no_cb_req);
+        check(ok_direct.http_status == 200 && ok_direct.proof.has_value(),
+              "Direct make_pilot_handler without on_reserved failed");
+
+        {
+            std::scoped_lock lock(sim_mutex);
+            events = {{ReaderCardState::empty, false}, {ReaderCardState::present_usable, false}};
+        }
+        ApprovalRequest fail_cb_req = no_cb_req;
+        fail_cb_req.on_reserved = [](std::chrono::milliseconds) { return false; };
+        const auto cancelled = direct(fail_cb_req);
+        check(cancelled.http_status == 400 && !cancelled.proof.has_value(),
+              "Direct make_pilot_handler failing on_reserved must cancel cleanly");
+    }
 }
 
 void test_security_framing_validation_and_connection_cap()
@@ -751,6 +786,11 @@ void test_security_framing_validation_and_connection_cap()
         bad.max_connections = pyloros::remote_transport::max_allowed_connections + 1;
         expect_throws([&] { RemoteReaderServer s(bad, allowlist, dummy_handler); }, "Max connections", "Oversized max_connections accepted");
         bad.max_connections = 1;
+        bad.max_preauth_connections_per_peer = 0;
+        expect_throws([&] { RemoteReaderServer s(bad, allowlist, dummy_handler); }, "pre-auth", "Zero preauth cap accepted");
+        bad.max_preauth_connections_per_peer = pyloros::remote_transport::max_allowed_connections + 1;
+        expect_throws([&] { RemoteReaderServer s(bad, allowlist, dummy_handler); }, "pre-auth", "Oversized preauth cap accepted");
+        bad.max_preauth_connections_per_peer = 2;
         bad.handshake_timeout = 0ms;
         expect_throws([&] { RemoteReaderServer s(bad, allowlist, dummy_handler); }, "Handshake timeout", "Zero handshake_timeout accepted");
         bad.handshake_timeout = 1000ms;
@@ -774,6 +814,8 @@ void test_security_framing_validation_and_connection_cap()
     bool release_handler = false;
     bool throw_in_handler = false;
 
+    std::mutex rejection_mutex;
+    std::vector<PreReservationRejection> rejections;
     ServerConfig cfg;
     cfg.listen_host = kLoopback;
     cfg.listen_port = 0;
@@ -782,12 +824,18 @@ void test_security_framing_validation_and_connection_cap()
     cfg.handshake_timeout = 1500ms;
     cfg.request_timeout = 3000ms;
     cfg.accept_poll_interval = 20ms;
+    cfg.on_pre_reservation_rejection = [&](const PreReservationRejection& rej) {
+        std::scoped_lock lock(rejection_mutex);
+        rejections.push_back(rej);
+    };
 
+    std::atomic<unsigned int> handler_calls{0};
     std::uint16_t closed_port = 0;
     {
-    RemoteReaderServer server(cfg, allowlist,
-                              [&](const Challenge& ch, std::string_view host, pyloros::presentation::TimePoint) -> ProxyResponse {
-                                  check(host == "workstation-sec", "Unexpected authorized host");
+    RemoteReaderServer server(cfg, allowlist, pyloros::remote_transport::with_approval,
+                              [&](const ApprovalRequest& req) -> ProxyResponse {
+                                  ++handler_calls;
+                                  check(req.authorized_client_host == "workstation-sec", "Unexpected authorized host");
                                   {
                                       std::unique_lock lock(gate_mutex);
                                       if (hold_request) {
@@ -799,8 +847,9 @@ void test_security_framing_validation_and_connection_cap()
                                           throw std::runtime_error("Simulated handler exception");
                                       }
                                   }
+                                  check(req.on_reserved(2000ms), "102 write failed in framing test");
                                   const auto ex = make_piv_exchange(token_key.get());
-                                  return {200, "OK", pyloros::token::sign_challenge(ex, ch)};
+                                  return {200, "OK", pyloros::token::sign_challenge(ex, req.challenge)};
                               });
     server.start();
     const auto default_host_hdr = std::string(kLoopback) + ":" + std::to_string(server.bound_port());
@@ -879,9 +928,10 @@ void test_security_framing_validation_and_connection_cap()
         ServerConfig cap_cfg = cfg;
         cap_cfg.max_connections = 1;
         RemoteReaderServer cap_server(
-            cap_cfg, allowlist,
-            [&](const Challenge& ch, std::string_view host, pyloros::presentation::TimePoint) -> ProxyResponse {
-                check(host == "workstation-sec", "Unexpected authorized host");
+            cap_cfg, allowlist, pyloros::remote_transport::with_approval,
+            [&](const ApprovalRequest& req) -> ProxyResponse {
+                check(req.authorized_client_host == "workstation-sec", "Unexpected authorized host");
+                check(req.on_reserved(2000ms), "102 write failed in cap_server");
                 {
                     std::unique_lock lock(gate_mutex);
                     if (hold_request) {
@@ -891,7 +941,7 @@ void test_security_framing_validation_and_connection_cap()
                     }
                 }
                 const auto ex = make_piv_exchange(token_key.get());
-                return {200, "OK", pyloros::token::sign_challenge(ex, ch)};
+                return {200, "OK", pyloros::token::sign_challenge(ex, req.challenge)};
             });
         cap_server.start();
         ClientEndpoint ep{kLoopback, cap_server.bound_port(), "reader.home.internal",
@@ -920,20 +970,52 @@ void test_security_framing_validation_and_connection_cap()
         check(r1.verified && r1.http_status == 200, "First request did not succeed after connection cap test");
     }
 
-    // 7. Raw TLS client tests covering TCP fragmentation, OWS (space + tab + empty), missing/invalid Content-Length,
-    //    header without colon, no headers, and oversized Content-Length.
+    // 7. Raw TLS client tests covering TCP fragmentation, OWS, protocol v2 check (426),
+    //    pre-reservation rejection observer (400/426/403), and malformed framing.
     {
         const std::string body(32, 'A');
-        // Fragmented across 3 writes with mixed space/tab OWS around Content-Length -> 200 OK!
+        // Fragmented across 3 writes with mixed space/tab OWS + X-Pyloros-Protocol: 2 -> 102 + 200 OK!
         const auto frag_resp = raw_mtls_exchange(
             server.bound_port(), client_creds,
             {
                 "POST /v1/pyloros/",
                 "challenge HTTP/1.1\r\nHost: " + default_host_hdr
-                    + "\r\nContent-Type: application/octet-stream\r\ncontent-length:\t32 \r\nConnection: close\r\n\r\n",
+                    + "\r\nX-Pyloros-Protocol: \t2 \r\n"
+                    + "Content-Type: application/octet-stream\r\ncontent-length:\t32 \r\nConnection: close\r\n\r\n",
                 body,
             });
-        check(frag_resp.starts_with("HTTP/1.1 200 OK\r\n"), "Fragmented valid request failed");
+        check(frag_resp.starts_with("HTTP/1.1 102 Processing\r\n")
+                  && frag_resp.find("\r\n\r\nHTTP/1.1 200 OK\r\n") != std::string::npos,
+              "Fragmented valid v2 request failed");
+
+        // Missing X-Pyloros-Protocol header and wrong version (1) -> 426 Upgrade Required BEFORE handler!
+        const auto calls_before_426 = handler_calls.load();
+        const auto no_proto = raw_mtls_exchange(
+            server.bound_port(), client_creds,
+            {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: " + default_host_hdr
+                 + "\r\nContent-Type: application/octet-stream\r\nContent-Length: 32\r\nConnection: close\r\n\r\n"
+                 + body});
+        check(no_proto.starts_with("HTTP/1.1 426 Upgrade Required\r\n"),
+              "Missing X-Pyloros-Protocol must return 426");
+        const auto v1_proto = raw_mtls_exchange(
+            server.bound_port(), client_creds,
+            {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: " + default_host_hdr
+                 + "\r\nX-Pyloros-Protocol: 1\r\n"
+                 + "Content-Type: application/octet-stream\r\nContent-Length: 32\r\nConnection: close\r\n\r\n"
+                 + body});
+        check(v1_proto.starts_with("HTTP/1.1 426 Upgrade Required\r\n"),
+              "Wrong X-Pyloros-Protocol must return 426");
+        check(handler_calls.load() == calls_before_426,
+              "Protocol version mismatch must reject before invoking handler");
+
+        // Trailing pipelined bytes after challenge body are dropped fail-closed.
+        const auto pipelined = raw_mtls_exchange(
+            server.bound_port(), client_creds,
+            {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: " + default_host_hdr
+                 + "\r\nX-Pyloros-Protocol: 2\r\n"
+                 + "Content-Type: application/octet-stream\r\nContent-Length: 32\r\nConnection: close\r\n\r\n"
+                 + body + "EXTRA"});
+        check(pipelined.empty(), "Pipelined trailing request data should be dropped cleanly");
 
         // Tab trailing OWS + non-colon line -> 400 Bad Request.
         const auto tab_resp = raw_mtls_exchange(
@@ -970,6 +1052,30 @@ void test_security_framing_validation_and_connection_cap()
             server.bound_port(), client_creds,
             {"POST /v1/pyloros/challenge HTTP/1.1\r\nContent-Length: 4096\r\n\r\n"});
         check(over_buf.empty(), "Oversized header+body message should be dropped cleanly");
+
+        // Verify K2 pre-reservation rejection observer recorded 400, 426, and unenrolled 403!
+        const auto unenrolled_leaf = issue_leaf_cert(ca, "stranger-sec", "stranger.home.internal", "clientAuth");
+        const TlsCredentials stranger_creds{ca.cert_pem, unenrolled_leaf.cert_pem, unenrolled_leaf.key_pem};
+        ClientEndpoint stranger_ep{kLoopback, server.bound_port(), "reader.home.internal", default_host_hdr, stranger_creds};
+        PendingAttempt stranger_attempt("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5s);
+        const auto stranger_res = pyloros::remote_transport::request_remote_proof(stranger_ep, stranger_attempt);
+        check(!stranger_res.verified && !stranger_res.reserved && stranger_res.http_status == 403,
+              "Unenrolled client must return 403");
+        {
+            std::scoped_lock lock(rejection_mutex);
+            check(std::ranges::any_of(rejections, [](const PreReservationRejection& r) {
+                      return r.http_status == 400 && r.authorized_client_host == "workstation-sec" && !r.reason.empty();
+                  }),
+                  "Expected pre-reservation rejection log for 400");
+            check(std::ranges::any_of(rejections, [](const PreReservationRejection& r) {
+                      return r.http_status == 426 && r.authorized_client_host == "workstation-sec" && !r.reason.empty();
+                  }),
+                  "Expected pre-reservation rejection log for 426");
+            check(std::ranges::any_of(rejections, [](const PreReservationRejection& r) {
+                      return r.http_status == 403 && r.authorized_client_host.empty() && !r.reason.empty();
+                  }),
+                  "Expected pre-reservation rejection log for 403");
+        }
     }
 
     closed_port = server.bound_port();
@@ -1088,19 +1194,54 @@ void test_conscious_request_approval_two_hosts()
 
     PilotReader pilot(std::string(kReader), std::move(deps));
 
+    // Verify production default post-cancel cooldown is 2000ms and validate option bounds.
+    check(pyloros::remote_transport::default_post_cancel_cooldown == 2000ms,
+          "Production default post-cancel cooldown must be 2000ms");
+    expect_throws(
+        [&] {
+            ApprovalControllerOptions bad;
+            bad.post_cancel_cooldown = -1ms;
+            ApprovalController c(pilot, {}, std::move(bad));
+        },
+        "non-negative", "Negative post_cancel_cooldown accepted");
+    expect_throws(
+        [&] {
+            ApprovalControllerOptions bad;
+            bad.post_cancel_cooldown = pyloros::remote_transport::max_post_cancel_cooldown + 1ms;
+            ApprovalController c(pilot, {}, std::move(bad));
+        },
+        "exceeds limit", "Oversized post_cancel_cooldown accepted");
+
+    std::mutex clock_mutex;
+    auto fake_now = pyloros::presentation::TimePoint{100'000ms};
+    auto fake_clock = [&]() -> pyloros::presentation::TimePoint {
+        std::scoped_lock lock(clock_mutex);
+        return fake_now;
+    };
+    auto advance_fake_clock = [&](std::chrono::milliseconds delta) {
+        std::scoped_lock lock(clock_mutex);
+        fake_now += delta;
+    };
+
     std::mutex event_mutex;
     std::condition_variable event_cv;
     std::vector<ApprovalEvent> events;
-    ApprovalController controller(pilot, [&](const ApprovalEvent& ev) {
-        {
-            std::scoped_lock lock(event_mutex);
-            events.push_back(ev);
-        }
-        event_cv.notify_all();
-    });
+    ApprovalControllerOptions controller_opts;
+    controller_opts.clock = fake_clock;
+    ApprovalController controller(
+        pilot,
+        [&](const ApprovalEvent& ev) {
+            {
+                std::scoped_lock lock(event_mutex);
+                events.push_back(ev);
+            }
+            event_cv.notify_all();
+        },
+        std::move(controller_opts));
 
     check(!controller.active_request().has_value(), "Idle controller must have no active request");
     check(!controller.reject_active(), "Idle reject_active must return false");
+    check(!controller.reject_request(1), "Idle reject_request must return false");
 
     ServerConfig srv_cfg;
     srv_cfg.listen_host = kLoopback;
@@ -1127,7 +1268,8 @@ void test_conscious_request_approval_two_hosts()
     };
 
     // 1. Two-host acceptance: host-a holds reservation, matching code on both ends,
-    //    parallel host-b gets 409 busy without disturbing host-a, fresh tap approves ONLY host-a.
+    //    parallel host-b gets 409 busy with NO prompt (K1!), wrong reject_request(id) is ignored,
+    //    fresh tap approves ONLY host-a, AND signed_ok does NOT arm cooldown for immediate host-b!
     {
         const auto ch_a = pyloros::piv::generate_challenge();
         const auto ch_b = pyloros::piv::generate_challenge();
@@ -1155,23 +1297,25 @@ void test_conscious_request_approval_two_hosts()
             });
             requested_a = events.back();
         }
-        check(requested_a.authorized_client_host == "host-a", "Expected host-a in requested event");
+        check(requested_a.authorized_client_host == "host-a" && requested_a.request_id > 0,
+              "Expected host-a with positive request_id in requested event");
         check(is_valid_comparison_code(requested_a.comparison_code), "Invalid comparison code format");
         const auto active_snap = controller.active_request();
         check(active_snap.has_value() && active_snap->peer_host == "host-a"
-                  && active_snap->comparison_code == requested_a.comparison_code,
+                  && active_snap->comparison_code == requested_a.comparison_code
+                  && active_snap->request_id == requested_a.request_id,
               "Active request snapshot mismatch for host-a");
+        check(!controller.reject_request(requested_a.request_id + 99),
+              "reject_request with wrong request_id must return false");
 
-        // Parallel host-b gets 409 Conflict immediately without displacing host-a.
+        // Parallel host-b gets 409 Conflict immediately with NO 102 and NO client prompt!
         std::optional<ApprovalPrompt> prompt_b;
         const auto ep_b = make_endpoint(host_b_creds, prompt_b);
         PendingAttempt attempt_b("reader.home.internal", "mateusz", account_keys, ch_b, 5s);
         const auto res_b = pyloros::remote_transport::request_remote_proof(ep_b, attempt_b);
-        check(!res_b.verified && res_b.http_status == 409 && !res_b.token_kind.has_value(),
-              "Parallel host-b must receive 409 Conflict while host-a is active");
-        check(prompt_b.has_value() && is_valid_comparison_code(prompt_b->comparison_code)
-                  && prompt_b->comparison_code != requested_a.comparison_code,
-              "host-b must have a distinct session-bound comparison code");
+        check(!res_b.verified && !res_b.reserved && res_b.http_status == 409 && !res_b.token_kind.has_value(),
+              "Parallel host-b must receive 409 Conflict without reservation");
+        check(!prompt_b.has_value(), "Parallel host-b must NOT show approval prompt when proxy returns 409");
         const auto active_after_b = controller.active_request();
         check(active_after_b.has_value() && active_after_b->peer_host == "host-a"
                   && active_after_b->comparison_code == requested_a.comparison_code,
@@ -1185,7 +1329,8 @@ void test_conscious_request_approval_two_hosts()
         sim_cv.notify_all();
         thread_a.join();
 
-        check(res_a.verified && res_a.http_status == 200 && res_a.token_kind == Kind::emv_mastercard_cda,
+        check(res_a.verified && res_a.reserved && res_a.http_status == 200
+                  && res_a.token_kind == Kind::emv_mastercard_cda,
               "host-a fresh tap approval failed");
         check(prompt_a.has_value() && prompt_a->peer_host == "reader.home.internal"
                   && prompt_a->comparison_code == requested_a.comparison_code,
@@ -1199,13 +1344,36 @@ void test_conscious_request_approval_two_hosts()
                   "Expected busy event for host-b");
             check(events.back().kind == ApprovalEventKind::approved
                       && events.back().authorized_client_host == "host-a"
+                      && events.back().request_id == requested_a.request_id
                       && events.back().comparison_code == requested_a.comparison_code,
                   "Expected approved event for host-a");
             events.clear();
         }
+
+        // signed_ok must NOT arm cooldown: immediate host-b (t + 0ms) gets 102 and succeeds!
+        {
+            std::scoped_lock lock(sim_mutex);
+            hold_wait = false;
+            allow_tap = true;
+            active_card = make_piv_exchange(yubikey_evp.get());
+        }
+        std::optional<ApprovalPrompt> prompt_b_after_ok;
+        const auto ep_b_ok = make_endpoint(host_b_creds, prompt_b_after_ok);
+        PendingAttempt attempt_b_ok("reader.home.internal", "mateusz", account_keys,
+                                    pyloros::piv::generate_challenge(), 5s);
+        const auto res_b_ok = pyloros::remote_transport::request_remote_proof(ep_b_ok, attempt_b_ok);
+        check(res_b_ok.verified && res_b_ok.reserved && res_b_ok.http_status == 200
+                  && prompt_b_after_ok.has_value(),
+              "signed_ok must not arm post-cancel cooldown for subsequent host-b");
+        {
+            std::scoped_lock lock(event_mutex);
+            events.clear();
+        }
     }
 
-    // 2. Explicit Reject cancels host-a (HTTP 403, zero card signing) and frees slot for host-b!
+    // 2. Explicit reject_request(id) cancels host-a (HTTP 403, reserved=true, 0 card calls)
+    //    and arms 2000ms per-reader cooldown: host-b gets 409 (no prompt, 0 card calls) inside window
+    //    and succeeds with 102 + 200 once 2000ms elapses!
     {
         const auto sessions_before = card_sessions.load();
         const auto ch_a = pyloros::piv::generate_challenge();
@@ -1221,6 +1389,7 @@ void test_conscious_request_approval_two_hosts()
         pyloros::remote_reader::ExchangeResult res_a;
         std::thread thread_a([&] { res_a = pyloros::remote_transport::request_remote_proof(ep_a, attempt_a); });
 
+        ApprovalEvent req_a_ev;
         {
             std::unique_lock lock(event_mutex);
             event_cv.wait(lock, [&] {
@@ -1228,38 +1397,96 @@ void test_conscious_request_approval_two_hosts()
                     return ev.kind == ApprovalEventKind::requested && ev.authorized_client_host == "host-a";
                 });
             });
+            req_a_ev = events.back();
         }
 
-        check(controller.reject_active(), "First reject_active on active host-a must return true");
-        check(!controller.reject_active(), "Second duplicate reject_active must return false");
+        check(controller.reject_request(req_a_ev.request_id),
+              "First reject_request on active host-a must return true");
+        check(!controller.reject_active(), "Duplicate reject_active after reject_request must return false");
+        check(!controller.reject_request(req_a_ev.request_id),
+              "Duplicate reject_request must return false");
         thread_a.join();
 
-        check(!res_a.verified && res_a.http_status == 403 && !res_a.token_kind.has_value(),
-              "Rejected host-a must receive HTTP 403 Forbidden");
+        check(!res_a.verified && res_a.reserved && res_a.http_status == 403 && !res_a.token_kind.has_value(),
+              "Rejected host-a must receive HTTP 403 Forbidden with reserved=true");
+        check(prompt_a.has_value(), "Rejected host-a should have received its pre-rejection 102 prompt");
         check(card_sessions.load() == sessions_before, "Rejected attempt must never invoke card signing");
         check(!controller.active_request().has_value(), "Slot must be free after rejection");
         {
             std::scoped_lock lock(event_mutex);
             check(events.back().kind == ApprovalEventKind::rejected
+                      && events.back().request_id == req_a_ev.request_id
                       && events.back().authorized_client_host == "host-a",
                   "Expected rejected event for host-a");
             events.clear();
         }
 
-        // Now host-b cleanly reserves the freed reader and succeeds with YubiKey PIV.
-        const auto ch_b = pyloros::piv::generate_challenge();
+        // Also verify legacy reject_active() cancels an active request cleanly.
+        advance_fake_clock(2000ms);
+        {
+            std::optional<ApprovalPrompt> prompt_active_rej;
+            const auto ep_ar = make_endpoint(host_a_creds, prompt_active_rej);
+            PendingAttempt attempt_ar("reader.home.internal", "mateusz", account_keys,
+                                      pyloros::piv::generate_challenge(), 5s);
+            pyloros::remote_reader::ExchangeResult res_ar;
+            std::thread thread_ar([&] { res_ar = pyloros::remote_transport::request_remote_proof(ep_ar, attempt_ar); });
+            {
+                std::unique_lock lock(event_mutex);
+                event_cv.wait(lock, [&] {
+                    return std::ranges::any_of(events, [](const ApprovalEvent& ev) {
+                        return ev.kind == ApprovalEventKind::requested && ev.authorized_client_host == "host-a";
+                    });
+                });
+            }
+            check(controller.reject_active(), "reject_active on active host-a must return true");
+            thread_ar.join();
+            check(!res_ar.verified && res_ar.reserved && res_ar.http_status == 403,
+                  "reject_active must return HTTP 403 with reserved=true");
+            {
+                std::scoped_lock lock(event_mutex);
+                events.clear();
+            }
+        }
+
+        // Arm immediate tap during 2000ms cooldown: host-b MUST get 409 with NO prompt and 0 card calls!
         {
             std::scoped_lock lock(sim_mutex);
             hold_wait = false;
             allow_tap = true;
             active_card = make_piv_exchange(yubikey_evp.get());
         }
+        std::optional<ApprovalPrompt> prompt_b_cool1;
+        const auto ep_b_cool1 = make_endpoint(host_b_creds, prompt_b_cool1);
+        PendingAttempt attempt_b_cool1("reader.home.internal", "mateusz", account_keys,
+                                       pyloros::piv::generate_challenge(), 5s);
+        const auto res_cool1 = pyloros::remote_transport::request_remote_proof(ep_b_cool1, attempt_b_cool1);
+        check(!res_cool1.verified && !res_cool1.reserved && res_cool1.http_status == 409
+                  && !prompt_b_cool1.has_value() && card_sessions.load() == sessions_before,
+              "host-b at t+0ms inside cooldown must get 409 without prompt or card session");
+
+        advance_fake_clock(1999ms);
+        std::optional<ApprovalPrompt> prompt_b_cool2;
+        const auto ep_b_cool2 = make_endpoint(host_b_creds, prompt_b_cool2);
+        PendingAttempt attempt_b_cool2("reader.home.internal", "mateusz", account_keys,
+                                       pyloros::piv::generate_challenge(), 5s);
+        const auto res_cool2 = pyloros::remote_transport::request_remote_proof(ep_b_cool2, attempt_b_cool2);
+        check(!res_cool2.verified && !res_cool2.reserved && res_cool2.http_status == 409
+                  && !prompt_b_cool2.has_value() && card_sessions.load() == sessions_before,
+              "host-b at t+1999ms inside cooldown must still get 409 without extending cooldown or touching card");
+
+        // Advance final 1ms (2000ms total): cooldown expires and host-b succeeds with YubiKey PIV!
+        advance_fake_clock(1ms);
+        {
+            std::scoped_lock lock(event_mutex);
+            events.clear();
+        }
+        const auto ch_b = pyloros::piv::generate_challenge();
         std::optional<ApprovalPrompt> prompt_b;
         const auto ep_b = make_endpoint(host_b_creds, prompt_b);
         PendingAttempt attempt_b("reader.home.internal", "mateusz", account_keys, ch_b, 5s);
         const auto res_b = pyloros::remote_transport::request_remote_proof(ep_b, attempt_b);
-        check(res_b.verified && res_b.http_status == 200 && res_b.token_kind == Kind::piv_p256,
-              "host-b must succeed cleanly after host-a rejection");
+        check(res_b.verified && res_b.reserved && res_b.http_status == 200 && res_b.token_kind == Kind::piv_p256,
+              "host-b must succeed cleanly once 2000ms post-cancel cooldown elapses");
         {
             std::scoped_lock lock(event_mutex);
             check(events.size() == 2 && events[0].kind == ApprovalEventKind::requested
@@ -1271,7 +1498,7 @@ void test_conscious_request_approval_two_hosts()
         }
     }
 
-    // 3. Reader unavailable -> HTTP 503 + failed event (and NO requested event!).
+    // 3. Reader unavailable -> HTTP 503 (reserved=false, NO prompt, NO requested event, NO cooldown!).
     {
         {
             std::scoped_lock lock(sim_mutex);
@@ -1282,7 +1509,8 @@ void test_conscious_request_approval_two_hosts()
         PendingAttempt attempt_a("reader.home.internal", "mateusz", account_keys,
                                  pyloros::piv::generate_challenge(), 5s);
         const auto res = pyloros::remote_transport::request_remote_proof(ep_a, attempt_a);
-        check(!res.verified && res.http_status == 503, "Unavailable reader must return 503");
+        check(!res.verified && !res.reserved && res.http_status == 503 && !prompt_a.has_value(),
+              "Unavailable reader must return 503 without reservation or prompt");
         {
             std::scoped_lock lock(event_mutex);
             check(events.size() == 1 && events[0].kind == ApprovalEventKind::failed,
@@ -1291,9 +1519,99 @@ void test_conscious_request_approval_two_hosts()
         }
     }
 
+    // 3b. Client on_approval_prompt throwing (e.g. PAM_CONV_ERR) immediately closes TLS/TCP ->
+    //     proxy cancels reservation with 0 card sessions and arms 2000ms cooldown!
+    {
+        const auto sessions_before = card_sessions.load();
+        {
+            std::scoped_lock lock(sim_mutex);
+            baseline_state = ReaderCardState::empty;
+            hold_wait = true;
+            allow_tap = false;
+            never_tap = false;
+        }
+        ClientEndpoint throwing_ep;
+        throwing_ep.connect_host = kLoopback;
+        throwing_ep.port = server.bound_port();
+        throwing_ep.server_dns_name = "reader.home.internal";
+        throwing_ep.host_header = "reader.home.internal:8443";
+        throwing_ep.credentials = host_a_creds;
+        throwing_ep.on_approval_prompt = [](const ApprovalPrompt&) {
+            throw std::runtime_error("Simulated PAM_CONV_ERR");
+        };
+        PendingAttempt attempt_a("reader.home.internal", "mateusz", account_keys,
+                                 pyloros::piv::generate_challenge(), 5s);
+        expect_throws(
+            [&] { static_cast<void>(pyloros::remote_transport::request_remote_proof(throwing_ep, attempt_a)); },
+            "Simulated PAM_CONV_ERR", "Prompt callback exception did not propagate");
+        check(!attempt_a.verify(Proof{Kind::piv_p256, Bytes(64, 0x30), {}}, "reader.home.internal"),
+              "Failed prompt attempt must be aborted");
+        {
+            std::unique_lock lock(event_mutex);
+            check(event_cv.wait_for(lock, 1500ms, [&] {
+                      return std::ranges::any_of(events, [](const ApprovalEvent& ev) {
+                          return ev.kind == ApprovalEventKind::failed && ev.authorized_client_host == "host-a";
+                      });
+                  }),
+                  "Proxy did not cancel reservation after client prompt callback threw");
+            events.clear();
+        }
+        check(card_sessions.load() == sessions_before,
+              "Client prompt callback failure must cancel with 0 card calls");
+
+        // Cooldown must be active after client prompt-failure disconnect.
+        {
+            std::scoped_lock lock(sim_mutex);
+            hold_wait = false;
+            allow_tap = true;
+        }
+        std::optional<ApprovalPrompt> prompt_b;
+        const auto ep_b = make_endpoint(host_b_creds, prompt_b);
+        PendingAttempt attempt_b("reader.home.internal", "mateusz", account_keys,
+                                 pyloros::piv::generate_challenge(), 5s);
+        const auto cool_res = pyloros::remote_transport::request_remote_proof(ep_b, attempt_b);
+        check(!cool_res.verified && !cool_res.reserved && cool_res.http_status == 409 && !prompt_b.has_value(),
+              "Client disconnect after prompt error must arm 2000ms cooldown");
+        advance_fake_clock(2000ms);
+        {
+            std::scoped_lock lock(event_mutex);
+            events.clear();
+        }
+    }
+
+    // 3c. Direct ApprovalController::handle_request: failing on_reserved (102 write failure) cancels
+    //     with 0 card calls, NO requested event, healthy reader, and arms cooldown!
+    {
+        const auto sessions_before = card_sessions.load();
+        ApprovalRequest req;
+        req.challenge = pyloros::piv::generate_challenge();
+        req.authorized_client_host = "host-a";
+        req.comparison_code = "ABCD-EFGH";
+        req.deadline = std::chrono::steady_clock::now() + 5s;
+        req.on_reserved = [](std::chrono::milliseconds) { return false; };
+        const auto resp = controller.handle_request(req);
+        check(resp.http_status == 400 && card_sessions.load() == sessions_before && pilot.reader_available(),
+              "Failed 102 write must cancel reservation cleanly with 0 card calls and healthy reader");
+        {
+            std::scoped_lock lock(event_mutex);
+            check(events.size() == 1 && events[0].kind == ApprovalEventKind::failed,
+                  "Failed 102 write must not emit ApprovalEventKind::requested");
+            events.clear();
+        }
+        // Cooldown must also be armed after 102 write failure.
+        const auto blocked = controller.handle_request(req);
+        check(blocked.http_status == 409, "102 write failure must arm post-cancel cooldown");
+        advance_fake_clock(2000ms);
+        {
+            std::scoped_lock lock(event_mutex);
+            events.clear();
+        }
+    }
+
     server.stop();
 
-    // 4. Short request_timeout expiry -> HTTP 504 + expired event + observer-less controller coverage.
+    // 4. Short request_timeout expiry -> HTTP 504 (reserved=true) + expired event + 2000ms cooldown
+    //    + observer-less / zero-cooldown controller coverage.
     {
         {
             std::scoped_lock lock(sim_mutex);
@@ -1315,7 +1633,8 @@ void test_conscious_request_approval_two_hosts()
         PendingAttempt attempt("reader.home.internal", "mateusz", account_keys,
                                pyloros::piv::generate_challenge(), 5s);
         const auto res = pyloros::remote_transport::request_remote_proof(ep, attempt);
-        check(!res.verified && res.http_status == 504, "Expired approval must return 504");
+        check(!res.verified && res.reserved && res.http_status == 504,
+              "Expired approval must return 504 with reserved=true");
         {
             std::scoped_lock lock(event_mutex);
             check(events.size() == 2 && events[0].kind == ApprovalEventKind::requested
@@ -1323,9 +1642,16 @@ void test_conscious_request_approval_two_hosts()
                   "Expected requested -> expired event sequence");
             events.clear();
         }
+        // Expiry must arm 2000ms cooldown.
+        PendingAttempt cool_attempt("reader.home.internal", "mateusz", account_keys,
+                                    pyloros::piv::generate_challenge(), 5s);
+        const auto cool_res = pyloros::remote_transport::request_remote_proof(ep, cool_attempt);
+        check(!cool_res.verified && !cool_res.reserved && cool_res.http_status == 409,
+              "Expired request must arm 2000ms cooldown");
+        advance_fake_clock(2000ms);
         exp_server.stop();
 
-        // Observer-less ApprovalController happy path covers empty observer branch.
+        // Observer-less ApprovalController happy path + zero-cooldown rejection path + direct empty on_reserved.
         {
             std::scoped_lock lock(sim_mutex);
             never_tap = false;
@@ -1341,8 +1667,37 @@ void test_conscious_request_approval_two_hosts()
         PendingAttempt ok_attempt("reader.home.internal", "mateusz", account_keys,
                                   pyloros::piv::generate_challenge(), 5s);
         const auto ok_res = pyloros::remote_transport::request_remote_proof(ep, ok_attempt);
-        check(ok_res.verified && ok_res.http_status == 200, "Silent ApprovalController failed");
+        check(ok_res.verified && ok_res.reserved && ok_res.http_status == 200, "Silent ApprovalController failed");
         silent_server.stop();
+
+        // Exercise default steady_clock cooldown path on silent_controller (no fake clock).
+        ApprovalRequest default_clock_req;
+        default_clock_req.challenge = pyloros::piv::generate_challenge();
+        default_clock_req.authorized_client_host = "host-a";
+        default_clock_req.comparison_code = "9999-8888";
+        default_clock_req.deadline = std::chrono::steady_clock::now() + 5s;
+        default_clock_req.on_reserved = [](std::chrono::milliseconds) { return false; };
+        check(silent_controller.handle_request(default_clock_req).http_status == 400,
+              "Silent default-clock 102 write failure should return 400");
+        check(silent_controller.handle_request(default_clock_req).http_status == 409,
+              "Silent default-clock 2000ms cooldown should reject immediate retry with 409");
+
+        ApprovalControllerOptions zero_opts;
+        zero_opts.post_cancel_cooldown = 0ms;
+        ApprovalController zero_controller(pilot, {}, std::move(zero_opts));
+        ApprovalRequest direct_req;
+        direct_req.challenge = pyloros::piv::generate_challenge();
+        direct_req.authorized_client_host = "host-a";
+        direct_req.comparison_code = "1234-5678";
+        direct_req.deadline = std::chrono::steady_clock::now() + 5s;
+        check(zero_controller.handle_request(direct_req).http_status == 200,
+              "Direct ApprovalController::handle_request without on_reserved failed");
+        direct_req.on_reserved = [](std::chrono::milliseconds) { return false; };
+        check(zero_controller.handle_request(direct_req).http_status == 400,
+              "Zero-cooldown failed 102 write failed");
+        direct_req.on_reserved = {};
+        check(zero_controller.handle_request(direct_req).http_status == 200,
+              "Zero-cooldown controller should not arm cooldown");
     }
 }
 
@@ -1465,16 +1820,27 @@ void test_dos_hardening_and_client_disconnect()
 
         PilotReader pilot(std::string(kReader), std::move(deps));
 
+        std::mutex clock_mutex;
+        auto fake_now = pyloros::presentation::TimePoint{500'000ms};
+        ApprovalControllerOptions ctrl_opts;
+        ctrl_opts.clock = [&]() -> pyloros::presentation::TimePoint {
+            std::scoped_lock lock(clock_mutex);
+            return fake_now;
+        };
+
         std::mutex ev_mutex;
         std::condition_variable ev_cv;
         std::vector<ApprovalEvent> events;
-        ApprovalController controller(pilot, [&](const ApprovalEvent& ev) {
-            {
-                std::scoped_lock lock(ev_mutex);
-                events.push_back(ev);
-            }
-            ev_cv.notify_all();
-        });
+        ApprovalController controller(
+            pilot,
+            [&](const ApprovalEvent& ev) {
+                {
+                    std::scoped_lock lock(ev_mutex);
+                    events.push_back(ev);
+                }
+                ev_cv.notify_all();
+            },
+            std::move(ctrl_opts));
 
         ServerConfig cfg;
         cfg.listen_host = kLoopback;
@@ -1559,7 +1925,7 @@ void test_dos_hardening_and_client_disconnect()
             check(std::chrono::steady_clock::now() - t0 < 1500ms, "Disconnect cancellation took too long");
             check(!controller.active_request().has_value(), "Active slot must clear after client disconnect");
 
-            // host-b immediately reserves the freed reader and succeeds!
+            // Disconnect arms 2000ms cooldown -> immediate host-b gets 409, after 2000ms succeeds!
             {
                 std::scoped_lock lock(sim_mutex);
                 allow_tap = true;
@@ -1570,11 +1936,20 @@ void test_dos_hardening_and_client_disconnect()
             ep_b.server_dns_name = "reader.home.internal";
             ep_b.host_header = "reader.home.internal:8443";
             ep_b.credentials = host_b_creds;
+            PendingAttempt attempt_cool("reader.home.internal", "mateusz", account_keys,
+                                        pyloros::piv::generate_challenge(), 5s);
+            const auto res_cool = pyloros::remote_transport::request_remote_proof(ep_b, attempt_cool);
+            check(!res_cool.verified && !res_cool.reserved && res_cool.http_status == 409,
+                  "host-b inside post-disconnect cooldown must get 409");
+            {
+                std::scoped_lock lock(clock_mutex);
+                fake_now += 2000ms;
+            }
             PendingAttempt attempt_b("reader.home.internal", "mateusz", account_keys,
                                      pyloros::piv::generate_challenge(), 5s);
             const auto res_b = pyloros::remote_transport::request_remote_proof(ep_b, attempt_b);
-            check(res_b.verified && res_b.http_status == 200,
-                  "host-b must succeed immediately after host-a disconnected");
+            check(res_b.verified && res_b.reserved && res_b.http_status == 200,
+                  "host-b must succeed cleanly once post-disconnect cooldown elapses");
             {
                 std::scoped_lock lock(ev_mutex);
                 events.clear();
@@ -1607,6 +1982,433 @@ void test_dos_hardening_and_client_disconnect()
     }
 }
 
+void run_scripted_mtls_server(const TlsCredentials& server_creds,
+                              const std::function<std::vector<std::string>(const Challenge&)>& build_writes,
+                              const std::function<void(std::uint16_t)>& client_fn)
+{
+    OpenSslPtr<SSL_CTX, SSL_CTX_free> ctx(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    check(ctx != nullptr && SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION) == 1
+              && SSL_CTX_set_max_proto_version(ctx.get(), TLS1_3_VERSION) == 1,
+          "Failed to init scripted TLS server context");
+    OpenSslPtr<BIO, BIO_free> ca_bio(
+        BIO_new_mem_buf(server_creds.ca_pem.data(), static_cast<int>(server_creds.ca_pem.size())), BIO_free);
+    OpenSslPtr<X509, X509_free> ca_cert(PEM_read_bio_X509(ca_bio.get(), nullptr, nullptr, nullptr), X509_free);
+    OpenSslPtr<X509_STORE, X509_STORE_free> store(X509_STORE_new(), X509_STORE_free);
+    check(X509_STORE_add_cert(store.get(), ca_cert.get()) == 1, "Failed to add scripted server CA");
+    SSL_CTX_set_cert_store(ctx.get(), store.release());
+    SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+    OpenSslPtr<BIO, BIO_free> cert_bio(
+        BIO_new_mem_buf(server_creds.cert_pem.data(), static_cast<int>(server_creds.cert_pem.size())), BIO_free);
+    OpenSslPtr<X509, X509_free> leaf(PEM_read_bio_X509(cert_bio.get(), nullptr, nullptr, nullptr), X509_free);
+    OpenSslPtr<BIO, BIO_free> key_bio(
+        BIO_new_mem_buf(server_creds.key_pem.data(), static_cast<int>(server_creds.key_pem.size())), BIO_free);
+    OpenSslPtr<EVP_PKEY, EVP_PKEY_free> key(
+        PEM_read_bio_PrivateKey(key_bio.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
+    check(SSL_CTX_use_certificate(ctx.get(), leaf.get()) == 1
+              && SSL_CTX_use_PrivateKey(ctx.get(), key.get()) == 1,
+          "Failed to configure scripted server credentials");
+
+    TestSocket listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    check(listener != kInvalidSocket, "Failed to create scripted server listener");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    check(::inet_pton(AF_INET, kLoopback, &addr.sin_addr) == 1, "inet_pton failed");
+    check(::bind(listener, reinterpret_cast<const sockaddr*>(&addr), static_cast<int>(sizeof(addr))) == 0
+              && ::listen(listener, 4) == 0,
+          "Failed to bind/listen scripted server");
+    sockaddr_in bound{};
+#ifdef _WIN32
+    int bound_len = static_cast<int>(sizeof(bound));
+#else
+    socklen_t bound_len = static_cast<socklen_t>(sizeof(bound));
+#endif
+    check(::getsockname(listener, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0,
+          "Failed to query scripted server port");
+    const std::uint16_t port = ntohs(bound.sin_port);
+
+    std::thread server_thread([&] {
+        TestSocket conn = ::accept(listener, nullptr, nullptr);
+        if (conn == kInvalidSocket) {
+            return;
+        }
+        OpenSslPtr<SSL, SSL_free> ssl(SSL_new(ctx.get()), SSL_free);
+        if (ssl != nullptr && SSL_set_fd(ssl.get(), static_cast<int>(conn)) == 1
+            && SSL_accept(ssl.get()) == 1) {
+            std::vector<std::uint8_t> req_buf;
+            std::array<std::uint8_t, 512> tmp{};
+            for (;;) {
+                const int rd = SSL_read(ssl.get(), tmp.data(), static_cast<int>(tmp.size()));
+                if (rd <= 0) {
+                    break;
+                }
+                req_buf.insert(req_buf.end(), tmp.begin(), tmp.begin() + rd);
+                const std::string text(req_buf.begin(), req_buf.end());
+                const auto hdr_end = text.find("\r\n\r\n");
+                if (hdr_end != std::string::npos && req_buf.size() >= hdr_end + 4 + 32) {
+                    break;
+                }
+            }
+            const auto ch = pyloros::remote_reader::parse_challenge_request(
+                req_buf, "reader.home.internal:8443");
+            for (const auto& payload : build_writes(ch)) {
+                if (SSL_write(ssl.get(), payload.data(), static_cast<int>(payload.size())) <= 0) {
+                    break;
+                }
+            }
+            static_cast<void>(SSL_shutdown(ssl.get()));
+        }
+        close_test_socket(conn);
+    });
+
+    try {
+        client_fn(port);
+    } catch (...) {
+        close_test_socket(listener);
+        server_thread.join();
+        throw;
+    }
+    close_test_socket(listener);
+    server_thread.join();
+}
+
+void test_k1_protocol_framing_and_k6_preauth_cap()
+{
+    auto ca = make_test_ca("Pyloros K1 CA");
+    const auto server_cert = issue_leaf_cert(ca, "reader", "reader.home.internal", "serverAuth");
+    const auto client_cert = issue_leaf_cert(ca, "client-k1", "client-k1.home.internal", "clientAuth");
+    const TlsCredentials server_creds{ca.cert_pem, server_cert.cert_pem, server_cert.key_pem};
+    const TlsCredentials client_creds{ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+
+    const auto yubikey_evp = generate_p256_key();
+    const std::vector<EnrolledKey> keys{
+        pyloros::token::parse_public_key_pem(Kind::piv_p256, write_pubkey_pem(yubikey_evp.get())),
+    };
+    auto format_valid_200 = [&](const Challenge& ch) -> std::string {
+        const auto ex = make_piv_exchange(yubikey_evp.get());
+        const auto bytes = pyloros::remote_reader::format_proof_response(pyloros::token::sign_challenge(ex, ch));
+        return std::string(bytes.begin(), bytes.end());
+    };
+
+    auto make_ep = [&](std::uint16_t port, int& prompt_calls, std::optional<ApprovalPrompt>& last_prompt) {
+        ClientEndpoint ep;
+        ep.connect_host = kLoopback;
+        ep.port = port;
+        ep.server_dns_name = "reader.home.internal";
+        ep.host_header = "reader.home.internal:8443";
+        ep.credentials = client_creds;
+        ep.on_approval_prompt = [&](const ApprovalPrompt& prompt) {
+            ++prompt_calls;
+            last_prompt = prompt;
+        };
+        return ep;
+    };
+
+    // 1. Final HTTP 200 without prior HTTP 102 -> protocol error, no prompt!
+    {
+        int prompts = 0;
+        std::optional<ApprovalPrompt> captured;
+        run_scripted_mtls_server(
+            server_creds,
+            [&](const Challenge& ch) { return std::vector<std::string>{format_valid_200(ch)}; },
+            [&](std::uint16_t port) {
+                PendingAttempt a("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5s);
+                expect_throws(
+                    [&] {
+                        static_cast<void>(pyloros::remote_transport::request_remote_proof(
+                            make_ep(port, prompts, captured), a));
+                    },
+                    "without reservation confirmation", "200 OK without 102 was accepted");
+                check(prompts == 0, "200 OK without 102 must never invoke approval prompt");
+            });
+    }
+
+    // 2. Non-102 1xx (100 Continue) -> protocol error, no prompt!
+    {
+        int prompts = 0;
+        std::optional<ApprovalPrompt> captured;
+        run_scripted_mtls_server(
+            server_creds,
+            [&](const Challenge& ch) {
+                return std::vector<std::string>{"HTTP/1.1 100 Continue\r\n\r\n", format_valid_200(ch)};
+            },
+            [&](std::uint16_t port) {
+                PendingAttempt a("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5s);
+                expect_throws(
+                    [&] {
+                        static_cast<void>(pyloros::remote_transport::request_remote_proof(
+                            make_ep(port, prompts, captured), a));
+                    },
+                    "Unexpected HTTP 1xx", "100 Continue was accepted");
+                check(prompts == 0, "100 Continue must never invoke approval prompt");
+            });
+    }
+
+    // 3. Duplicate 102 Processing -> protocol error!
+    {
+        int prompts = 0;
+        std::optional<ApprovalPrompt> captured;
+        const std::string one_02 =
+            "HTTP/1.1 102 Processing\r\nX-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: 2000\r\n\r\n";
+        run_scripted_mtls_server(
+            server_creds,
+            [&](const Challenge& ch) {
+                return std::vector<std::string>{one_02 + one_02 + format_valid_200(ch)};
+            },
+            [&](std::uint16_t port) {
+                PendingAttempt a("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5s);
+                expect_throws(
+                    [&] {
+                        static_cast<void>(pyloros::remote_transport::request_remote_proof(
+                            make_ep(port, prompts, captured), a));
+                    },
+                    "Duplicate HTTP 102", "Duplicate 102 Processing was accepted");
+                check(prompts == 1, "Duplicate 102 must fail on second 102");
+            });
+    }
+
+    // 4. 102 missing X-Pyloros-Reserved: 1 or invalid X-Pyloros-Remaining-Ms -> protocol error, no prompt!
+    for (const auto& [bad_102, expected_err] : std::vector<std::pair<std::string, std::string>>{
+             {"HTTP/1.1 102 Processing\r\nX-Pyloros-Reserved: 0\r\nX-Pyloros-Remaining-Ms: 2000\r\n\r\n",
+              "reservation confirmation"},
+             {"HTTP/1.1 102 Processing\r\nX-Pyloros-Reserved: 1\r\n\r\n",
+              "Missing required HTTP header"},
+             {"HTTP/1.1 102 Processing\r\nX-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: -5\r\n\r\n",
+              "Invalid X-Pyloros-Remaining-Ms"},
+             {"HTTP/1.1 102 Processing\r\nX-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: nope\r\n\r\n",
+              "Invalid X-Pyloros-Remaining-Ms"},
+         }) {
+        int prompts = 0;
+        std::optional<ApprovalPrompt> captured;
+        run_scripted_mtls_server(
+            server_creds,
+            [&](const Challenge& ch) { return std::vector<std::string>{bad_102, format_valid_200(ch)}; },
+            [&](std::uint16_t port) {
+                PendingAttempt a("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5s);
+                expect_throws(
+                    [&] {
+                        static_cast<void>(pyloros::remote_transport::request_remote_proof(
+                            make_ep(port, prompts, captured), a));
+                    },
+                    expected_err, "Malformed 102 Processing was accepted");
+                check(prompts == 0, "Malformed 102 must never invoke approval prompt");
+            });
+    }
+
+    // 5. X-Pyloros-Remaining-Ms clamping (min(own, proxy)) + coalesced single-write 102+200 carryover!
+    {
+        int prompts = 0;
+        std::optional<ApprovalPrompt> captured;
+        const std::string huge_remaining_102 =
+            "HTTP/1.1 102 Processing\r\nX-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: 30000\r\n\r\n";
+        run_scripted_mtls_server(
+            server_creds,
+            [&](const Challenge& ch) { return std::vector<std::string>{huge_remaining_102 + format_valid_200(ch)}; },
+            [&](std::uint16_t port) {
+                PendingAttempt a("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 1500ms);
+                const auto res = pyloros::remote_transport::request_remote_proof(
+                    make_ep(port, prompts, captured), a);
+                check(res.verified && res.reserved && res.http_status == 200 && prompts == 1 && captured.has_value(),
+                      "Coalesced 102+200 response failed");
+                check(captured->remaining <= 1500ms,
+                      "Client remaining time must never grow above own attempt lifetime");
+            });
+
+        prompts = 0;
+        captured.reset();
+        const std::string smaller_remaining_102 =
+            "HTTP/1.1 102 Processing\r\nX-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: 750\r\n\r\n";
+        run_scripted_mtls_server(
+            server_creds,
+            [&](const Challenge& ch) { return std::vector<std::string>{smaller_remaining_102, format_valid_200(ch)}; },
+            [&](std::uint16_t port) {
+                PendingAttempt a("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5000ms);
+                const auto res = pyloros::remote_transport::request_remote_proof(
+                    make_ep(port, prompts, captured), a);
+                check(res.verified && res.reserved && res.http_status == 200 && prompts == 1 && captured.has_value()
+                          && captured->remaining == 750ms,
+                      "Client prompt remaining time should take smaller proxy X-Pyloros-Remaining-Ms");
+            });
+    }
+
+    // 6. Legacy ChallengeHandler returning 200 without 102 is rejected fail-closed by K1 client.
+    {
+        ClientAllowlist allowlist;
+        allowlist.enroll(client_cert.fingerprint, "client-k1");
+        ServerConfig legacy_cfg;
+        legacy_cfg.listen_host = kLoopback;
+        legacy_cfg.listen_port = 0;
+        legacy_cfg.expected_host_header = "reader.home.internal:8443";
+        legacy_cfg.credentials = server_creds;
+        legacy_cfg.accept_poll_interval = 20ms;
+        RemoteReaderServer legacy_server(
+            legacy_cfg, allowlist,
+            [&](const Challenge& ch, std::string_view, pyloros::presentation::TimePoint) -> ProxyResponse {
+                const auto ex = make_piv_exchange(yubikey_evp.get());
+                return {200, "OK", pyloros::token::sign_challenge(ex, ch)};
+            });
+        legacy_server.start();
+        int prompts = 0;
+        std::optional<ApprovalPrompt> captured;
+        PendingAttempt a("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5s);
+        expect_throws(
+            [&] {
+                static_cast<void>(pyloros::remote_transport::request_remote_proof(
+                    make_ep(legacy_server.bound_port(), prompts, captured), a));
+            },
+            "without reservation confirmation", "Legacy 200 without 102 was accepted");
+        check(prompts == 0, "Legacy 200 without 102 must not invoke approval prompt");
+        legacy_server.stop();
+    }
+
+    // 7. K6 per-peer pre-auth connection cap (max_preauth_connections_per_peer = 2) +
+    //    request_deadline starting AFTER SSL_accept + live 102 write failure on expired deadline!
+    {
+        ClientAllowlist allowlist;
+        allowlist.enroll(client_cert.fingerprint, "client-k1");
+
+        ServerConfig k6_cfg;
+        k6_cfg.listen_host = kLoopback;
+        k6_cfg.listen_port = 0;
+        k6_cfg.expected_host_header = "reader.home.internal:8443";
+        k6_cfg.credentials = server_creds;
+        k6_cfg.max_connections = 8;
+        k6_cfg.max_preauth_connections_per_peer = 2;
+        k6_cfg.handshake_timeout = 1500ms;
+        k6_cfg.request_timeout = 400ms;
+        k6_cfg.accept_poll_interval = 20ms;
+
+        RemoteReaderServer k6_server(
+            k6_cfg, allowlist, pyloros::remote_transport::with_approval,
+            [&](const ApprovalRequest& req) -> ProxyResponse {
+                if (!req.on_reserved(400ms)) {
+                    return {400, "Bad Request", std::nullopt};
+                }
+                const auto ex = make_piv_exchange(yubikey_evp.get());
+                return {200, "OK", pyloros::token::sign_challenge(ex, req.challenge)};
+            });
+        k6_server.start();
+
+        auto open_stalled = [&]() {
+            TestSocket fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            check(fd != kInvalidSocket, "Failed to open stalled pre-auth socket");
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(k6_server.bound_port());
+            check(::inet_pton(AF_INET, kLoopback, &addr.sin_addr) == 1, "inet_pton failed");
+            check(::connect(fd, reinterpret_cast<const sockaddr*>(&addr), static_cast<int>(sizeof(addr))) == 0,
+                  "Failed to connect stalled pre-auth socket");
+            return fd;
+        };
+
+        // 2 stalled pre-auth TCP connections from 127.0.0.1 exhaust the per-peer pre-auth cap.
+        TestSocket s1 = open_stalled();
+        TestSocket s2 = open_stalled();
+        std::this_thread::sleep_for(60ms);
+
+        int prompts = 0;
+        std::optional<ApprovalPrompt> captured;
+        PendingAttempt capped("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 2s);
+        expect_throws(
+            [&] {
+                static_cast<void>(pyloros::remote_transport::request_remote_proof(
+                    make_ep(k6_server.bound_port(), prompts, captured), capped));
+            },
+            "mTLS", "3rd connection from same peer beyond pre-auth cap was not closed");
+
+        // Closing one stalled socket frees one pre-auth slot (exercises count > 1 decrement path!).
+        close_test_socket(s1);
+        std::this_thread::sleep_for(80ms);
+        PendingAttempt ok_after_release("reader.home.internal", "alice", keys,
+                                        pyloros::piv::generate_challenge(), 5s);
+        const auto res_ok = pyloros::remote_transport::request_remote_proof(
+            make_ep(k6_server.bound_port(), prompts, captured), ok_after_release);
+        check(res_ok.verified && res_ok.reserved && res_ok.http_status == 200,
+              "Client should succeed once a pre-auth slot is released");
+        close_test_socket(s2);
+        std::this_thread::sleep_for(80ms);
+
+        // request_deadline starts AFTER SSL_accept: delay 260ms before handshake + 180ms after handshake
+        // (total 440ms > 400ms request_timeout, yet only 180ms < 400ms after SSL_accept -> succeeds!).
+        {
+            OpenSslPtr<SSL_CTX, SSL_CTX_free> ctx(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+            check(ctx != nullptr && SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION) == 1,
+                  "Failed to init post-handshake timing client ctx");
+            OpenSslPtr<BIO, BIO_free> ca_bio(
+                BIO_new_mem_buf(client_creds.ca_pem.data(), static_cast<int>(client_creds.ca_pem.size())), BIO_free);
+            OpenSslPtr<X509, X509_free> ca_cert(PEM_read_bio_X509(ca_bio.get(), nullptr, nullptr, nullptr), X509_free);
+            OpenSslPtr<X509_STORE, X509_STORE_free> store(X509_STORE_new(), X509_STORE_free);
+            check(X509_STORE_add_cert(store.get(), ca_cert.get()) == 1, "Failed to add CA");
+            SSL_CTX_set_cert_store(ctx.get(), store.release());
+            OpenSslPtr<BIO, BIO_free> cert_bio(
+                BIO_new_mem_buf(client_creds.cert_pem.data(), static_cast<int>(client_creds.cert_pem.size())), BIO_free);
+            OpenSslPtr<X509, X509_free> leaf(PEM_read_bio_X509(cert_bio.get(), nullptr, nullptr, nullptr), X509_free);
+            OpenSslPtr<BIO, BIO_free> key_bio(
+                BIO_new_mem_buf(client_creds.key_pem.data(), static_cast<int>(client_creds.key_pem.size())), BIO_free);
+            OpenSslPtr<EVP_PKEY, EVP_PKEY_free> key(
+                PEM_read_bio_PrivateKey(key_bio.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
+            check(SSL_CTX_use_certificate(ctx.get(), leaf.get()) == 1
+                      && SSL_CTX_use_PrivateKey(ctx.get(), key.get()) == 1,
+                  "Failed to configure timing client credentials");
+
+            TestSocket fd = open_stalled();
+            std::this_thread::sleep_for(260ms);
+            OpenSslPtr<SSL, SSL_free> ssl(SSL_new(ctx.get()), SSL_free);
+            check(ssl != nullptr && SSL_set_fd(ssl.get(), static_cast<int>(fd)) == 1
+                      && SSL_connect(ssl.get()) == 1,
+                  "Delayed TLS handshake failed");
+            std::this_thread::sleep_for(180ms);
+            const auto req = pyloros::remote_reader::format_challenge_request(
+                "reader.home.internal:8443", pyloros::piv::generate_challenge());
+            check(SSL_write(ssl.get(), req.data(), static_cast<int>(req.size())) == static_cast<int>(req.size()),
+                  "Delayed post-handshake write failed");
+            std::string reply;
+            std::array<char, 512> buf{};
+            for (;;) {
+                const int rd = SSL_read(ssl.get(), buf.data(), static_cast<int>(buf.size()));
+                if (rd <= 0) {
+                    break;
+                }
+                reply.append(buf.data(), static_cast<std::size_t>(rd));
+            }
+            static_cast<void>(SSL_shutdown(ssl.get()));
+            close_test_socket(fd);
+            check(reply.starts_with("HTTP/1.1 102 Processing\r\n")
+                      && reply.find("\r\n\r\nHTTP/1.1 200 OK\r\n") != std::string::npos,
+                  "request_deadline must start after SSL_accept completes");
+        }
+
+        k6_server.stop();
+
+        // Live server 102 write failure (deadline expires before on_reserved runs) -> returns false, 0 card calls!
+        ServerConfig exp102_cfg = k6_cfg;
+        exp102_cfg.request_timeout = 80ms;
+        std::atomic<bool> on_reserved_returned_false{false};
+        RemoteReaderServer exp102_server(
+            exp102_cfg, allowlist, pyloros::remote_transport::with_approval,
+            [&](const ApprovalRequest& req) -> ProxyResponse {
+                std::this_thread::sleep_for(120ms);
+                if (!req.on_reserved(0ms)) {
+                    on_reserved_returned_false.store(true);
+                    return {400, "Bad Request", std::nullopt};
+                }
+                return {500, "Unexpected", std::nullopt};
+            });
+        exp102_server.start();
+        PendingAttempt a_exp102("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5s);
+        expect_throws(
+            [&] {
+                static_cast<void>(pyloros::remote_transport::request_remote_proof(
+                    make_ep(exp102_server.bound_port(), prompts, captured), a_exp102));
+            },
+            "mTLS read",
+            "Expired 102 write must tear down connection fail-closed");
+        exp102_server.stop();
+        check(on_reserved_returned_false.load(),
+              "Server on_reserved must return false when request deadline expired before 102 write");
+    }
+}
+
 } // namespace
 
 int main()
@@ -1622,6 +2424,7 @@ int main()
     test_security_framing_validation_and_connection_cap();
     test_conscious_request_approval_two_hosts();
     test_dos_hardening_and_client_disconnect();
+    test_k1_protocol_framing_and_k6_preauth_cap();
     std::cout << "Remote transport mTLS tests passed.\n";
     return 0;
 }

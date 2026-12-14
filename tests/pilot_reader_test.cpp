@@ -866,21 +866,37 @@ void test_on_reserved_hook_and_immediate_cancel()
                 "Reader must be released cleanly after on_reserved cancel");
     }
 
-    // 3. check_disconnected returning false allows wait, returning true cancels cleanly.
+    // 3a. check_disconnected returning false both during wait and before signing allows signing.
     {
         int check_calls = 0;
         poll_count = 0;
-        auto req = make_request("hook-peer-gone", clock() + 1000ms);
+        auto req = make_request("hook-peer-alive", clock() + 1000ms);
+        req.check_disconnected = [&] {
+            ++check_calls;
+            return false;
+        };
+        const auto res = pilot.sign_fresh_presentation(req);
+        require(res.outcome == Outcome::signed_ok && check_calls == 2 && card_sessions == 2,
+                "check_disconnected false should allow wait and pre-sign check");
+    }
+
+    // 3b. Finding #5: check_disconnected flipping true after tap detection (before with_card_session) skips card!
+    {
+        int check_calls = 0;
+        poll_count = 0;
+        auto req = make_request("hook-peer-gone-pre-sign", clock() + 1000ms);
         req.check_disconnected = [&] {
             ++check_calls;
             return check_calls >= 2;
         };
         const auto res = pilot.sign_fresh_presentation(req);
-        // First poll is baseline (empty); wait iteration 1 sees false, polls present_usable -> signs!
-        // Wait — to test true on iteration 2, test a separate reader that returns unchanged on poll 2.
-        require(res.outcome == Outcome::signed_ok && check_calls == 1,
-                "check_disconnected false should allow signing");
+        require(res.outcome == Outcome::disconnected && check_calls == 2 && card_sessions == 2,
+                "Pre-sign check_disconnected true must cancel before opening card session");
+        require(!pilot.owner().has_value() && pilot.reader_available(),
+                "Reader must be released cleanly after pre-sign disconnect");
     }
+
+    // 3c. check_disconnected returning true during wait cancels cleanly.
     {
         int check_calls = 0;
         Dependencies disc_deps;

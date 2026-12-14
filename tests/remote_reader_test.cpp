@@ -377,6 +377,9 @@ void test_http_framing()
 {
     const auto challenge = pyloros::piv::generate_challenge();
     const auto request = pyloros::remote_reader::format_challenge_request("reader.home.internal:8443", challenge);
+    const std::string request_text(request.begin(), request.end());
+    check(request_text.find("X-Pyloros-Protocol: 2\r\n") != std::string::npos,
+          "Challenge request must declare X-Pyloros-Protocol: 2");
     const auto parsed = pyloros::remote_reader::parse_challenge_request(request, "reader.home.internal:8443");
     check(parsed == challenge, "HTTP challenge request round-trip mismatch");
 
@@ -671,6 +674,103 @@ void test_http_framing()
                 Bytes(127, 0xaa)));
         },
         "body length mismatch", "Truncated proof response body accepted");
+
+    // K1 HTTP 102 Processing reservation response formatting and strict parsing.
+    check(pyloros::remote_reader::parse_processing_response(
+              pyloros::remote_reader::format_processing_response(0ms)) == 0ms,
+          "102 Processing 0ms round-trip mismatch");
+    check(pyloros::remote_reader::parse_processing_response(
+              pyloros::remote_reader::format_processing_response(4500ms)) == 4500ms,
+          "102 Processing 4500ms round-trip mismatch");
+    check(pyloros::remote_reader::parse_processing_response(
+              pyloros::remote_reader::format_processing_response(
+                  pyloros::remote_reader::max_processing_remaining))
+              == pyloros::remote_reader::max_processing_remaining,
+          "102 Processing max remaining round-trip mismatch");
+    expect_rejection(
+        [] { static_cast<void>(pyloros::remote_reader::format_processing_response(-1ms)); },
+        "non-negative", "Negative 102 remaining time formatted");
+    expect_rejection(
+        [] {
+            static_cast<void>(pyloros::remote_reader::format_processing_response(
+                pyloros::remote_reader::max_processing_remaining + 1ms));
+        },
+        "exceeds limit", "Oversized 102 remaining time formatted");
+    expect_rejection(
+        [] {
+            static_cast<void>(pyloros::remote_reader::parse_processing_response(
+                to_bytes("HTTP/1.1 100 Continue\r\nX-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: 100\r\n\r\n")));
+        },
+        "informational status", "Non-102 status accepted by parse_processing_response");
+    expect_rejection(
+        [] {
+            static_cast<void>(pyloros::remote_reader::parse_processing_response(
+                to_bytes("HTTP/1.1 102 Processing\r\nTransfer-Encoding: chunked\r\n"
+                         "X-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: 100\r\n\r\n")));
+        },
+        "Transfer-Encoding", "102 with Transfer-Encoding accepted");
+    expect_rejection(
+        [] {
+            static_cast<void>(pyloros::remote_reader::parse_processing_response(
+                to_bytes("HTTP/1.1 102 Processing\r\nContent-Length: 0\r\n"
+                         "X-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: 100\r\n\r\n")));
+        },
+        "Content-Length", "102 with Content-Length accepted");
+    expect_rejection(
+        [] {
+            static_cast<void>(pyloros::remote_reader::parse_processing_response(
+                to_bytes("HTTP/1.1 102 Processing\r\n"
+                         "X-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: 100\r\n\r\nbody")));
+        },
+        "Unexpected body", "102 with body accepted");
+    expect_rejection(
+        [] {
+            static_cast<void>(pyloros::remote_reader::parse_processing_response(
+                to_bytes("HTTP/1.1 102 Processing\r\nX-Pyloros-Remaining-Ms: 100\r\n\r\n")));
+        },
+        "Missing required HTTP header", "102 without X-Pyloros-Reserved accepted");
+    expect_rejection(
+        [] {
+            static_cast<void>(pyloros::remote_reader::parse_processing_response(
+                to_bytes("HTTP/1.1 102 Processing\r\nX-Pyloros-Reserved: 0\r\nX-Pyloros-Remaining-Ms: 100\r\n\r\n")));
+        },
+        "reservation confirmation", "102 with X-Pyloros-Reserved: 0 accepted");
+    expect_rejection(
+        [] {
+            static_cast<void>(pyloros::remote_reader::parse_processing_response(
+                to_bytes("HTTP/1.1 102 Processing\r\nX-Pyloros-Reserved: 1\r\n\r\n")));
+        },
+        "Missing required HTTP header", "102 without X-Pyloros-Remaining-Ms accepted");
+    expect_rejection(
+        [] {
+            static_cast<void>(pyloros::remote_reader::parse_processing_response(
+                to_bytes("HTTP/1.1 102 Processing\r\nX-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: \r\n\r\n")));
+        },
+        "Empty X-Pyloros-Remaining-Ms", "102 with empty remaining ms accepted");
+    expect_rejection(
+        [] {
+            static_cast<void>(pyloros::remote_reader::parse_processing_response(
+                to_bytes("HTTP/1.1 102 Processing\r\nX-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: -5\r\n\r\n")));
+        },
+        "Invalid X-Pyloros-Remaining-Ms", "102 with negative remaining ms accepted");
+    expect_rejection(
+        [] {
+            static_cast<void>(pyloros::remote_reader::parse_processing_response(
+                to_bytes("HTTP/1.1 102 Processing\r\nX-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: abc\r\n\r\n")));
+        },
+        "Invalid X-Pyloros-Remaining-Ms", "102 with non-numeric remaining ms accepted");
+    expect_rejection(
+        [] {
+            static_cast<void>(pyloros::remote_reader::parse_processing_response(
+                to_bytes("HTTP/1.1 102 Processing\r\nX-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: 100ms\r\n\r\n")));
+        },
+        "Trailing characters in X-Pyloros-Remaining-Ms", "102 with trailing chars in remaining ms accepted");
+    expect_rejection(
+        [] {
+            static_cast<void>(pyloros::remote_reader::parse_processing_response(
+                to_bytes("HTTP/1.1 102 Processing\r\nX-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: 86400001\r\n\r\n")));
+        },
+        "exceeds limit", "102 with oversized remaining ms accepted");
 }
 
 void test_pending_attempt()
