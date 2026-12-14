@@ -18,6 +18,11 @@
 #include <thread>
 #include <utility>
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace pyloros {
 namespace {
 
@@ -168,6 +173,68 @@ private:
     std::thread thread_;
 };
 
+#ifndef _WIN32
+class PosixConsoleReader {
+public:
+    PosixConsoleReader() noexcept
+    {
+        if (original_flags_ >= 0) {
+            restore_flags_ = ::fcntl(STDIN_FILENO, F_SETFL, original_flags_ | O_NONBLOCK) == 0;
+            open_ = restore_flags_;
+        }
+    }
+    PosixConsoleReader(const PosixConsoleReader&) = delete;
+    PosixConsoleReader& operator=(const PosixConsoleReader&) = delete;
+    ~PosixConsoleReader() noexcept
+    {
+        if (restore_flags_) {
+            ::fcntl(STDIN_FILENO, F_SETFL, original_flags_);
+        }
+    }
+
+    bool pop_line(std::string& line)
+    {
+        if (pop_buffered_line(line)) {
+            return true;
+        }
+        if (!open_) {
+            return false;
+        }
+
+        char bytes[256];
+        const auto count = ::read(STDIN_FILENO, bytes, sizeof(bytes));
+        if (count < 0) {
+            return false;
+        }
+        if (count == 0) {
+            open_ = false;
+            line = std::move(buffer_);
+            buffer_.clear();
+            return !line.empty();
+        }
+        buffer_.append(bytes, static_cast<std::size_t>(count));
+        return pop_buffered_line(line);
+    }
+
+private:
+    bool pop_buffered_line(std::string& line)
+    {
+        const auto end = buffer_.find('\n');
+        if (end == std::string::npos) {
+            return false;
+        }
+        line = buffer_.substr(0, end);
+        buffer_.erase(0, end + 1);
+        return true;
+    }
+
+    const int original_flags_ = ::fcntl(STDIN_FILENO, F_GETFL);
+    bool open_ = false;
+    bool restore_flags_ = false;
+    std::string buffer_;
+};
+#endif
+
 bool handle_console_command(std::string_view trimmed,
                             remote_transport::ApprovalController& approval,
                             std::ostream& out,
@@ -193,6 +260,23 @@ bool handle_console_command(std::string_view trimmed,
     out << "Unknown command. Type 'r' + Enter to reject active request, or 'q' + Enter to stop.\n";
     out.flush();
     return false;
+}
+
+void wait_for_console_commands(remote_transport::ApprovalController& approval,
+                               std::ostream& out,
+                               std::mutex& out_mutex,
+                               const std::function<bool(std::string&)>& pop_line)
+{
+    while (g_shutdown_requested == 0) {
+        std::string line;
+        if (pop_line(line)) {
+            if (handle_console_command(trim_ascii(line), approval, out, out_mutex)) {
+                break;
+            }
+            continue;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
 }
 
 void write_approval_event(const remote_transport::ApprovalEvent& event,
@@ -292,19 +376,22 @@ void wait_for_proxy_shutdown(const remote_transport::RemoteReaderServer&,
     if (command_in != nullptr) {
         command_reader.emplace(std::move(command_in));
     }
-    while (g_shutdown_requested == 0) {
-        if (command_reader.has_value()) {
-            std::string line;
-            if (command_reader->pop_line(line)) {
-                if (handle_console_command(line, approval, out, out_mutex)) {
-                    break;
-                }
-                continue;
-            }
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    wait_for_console_commands(approval, out, out_mutex, [&command_reader](std::string& line) {
+        return command_reader.has_value() && command_reader->pop_line(line);
+    });
 }
+
+#ifndef _WIN32
+void wait_for_posix_proxy_console(const remote_transport::RemoteReaderServer&,
+                                 remote_transport::ApprovalController& approval,
+                                 std::ostream& out,
+                                 std::mutex& out_mutex)
+{
+    PosixConsoleReader input;
+    wait_for_console_commands(approval, out, out_mutex,
+                              [&input](std::string& line) { return input.pop_line(line); });
+}
+#endif
 
 int run_proxy_cli(std::span<const std::string_view> args,
                   std::ostream& out,
@@ -372,7 +459,11 @@ int run_proxy_cli(std::span<const std::string_view> args,
 int run_proxy_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
 {
     ProxyRuntime runtime;
+#ifdef _WIN32
     runtime.command_in = std::shared_ptr<std::istream>(&std::cin, [](std::istream*) {});
+#else
+    runtime.wait_until_stop = wait_for_posix_proxy_console;
+#endif
     return run_proxy_cli(args, out, err, std::move(runtime));
 }
 
