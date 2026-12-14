@@ -201,17 +201,27 @@ For random-UID Type A cards during legacy UID enrollment, see [ACS reader API §
 ## Troubleshooting
 
 - **Logs:** `pam_pyloros.so` writes one static line per failure to the auth log (`journalctl -t sudo`, `/var/log/auth.log`, or the log of the PAM service you tested). The supervisor logs under `journalctl -u pyloros-deadline`. Logs never contain account names, keys, challenges, signatures, or card data.
-- **What the user sees:**
+- **What the user sees** (exact texts; the log line goes to the auth log of the PAM service):
 
-  | Message | Meaning |
-  | --- | --- |
-  | `the reader is busy with another request` | Another request holds the reader, or less than 2 seconds have passed since a reservation that gave no signature (remote mode) or an attempt that did not succeed (`supervisor=`). Retry. |
-  | `the reader refused this request` | Rejected on the proxy console, or this host's certificate is not on the proxy's allowlist. |
-  | `no token was presented in time` | The deadline expired before a tap. |
-  | `cannot reach the reader` | The proxy is not running, the network or firewall blocks it, or the TLS handshake failed (for example an expired certificate). |
-  | `this token is not enrolled for this account` | The tapped token signed, but its key is not enrolled for this account. |
-  | `the reader service is not working` | The deadline supervisor failed or has a different version than the module; restart it. |
+  | Message to the user | Mode | Log line | Meaning and what to check |
+  | --- | --- | --- | --- |
+  | `the request was rejected at the reader.` | remote | `Pyloros remote reader rejected the request after reserving the reader` | The operator typed `r` on the proxy console, or the proxy could not print the code on its console. Check the reader server's output. |
+  | `this host is not allowed to use the reader.` | remote | `Pyloros remote reader refused this host's certificate` | This host's client certificate is not on the proxy's `allow_client` list. |
+  | `this host and the reader run different Pyloros versions. Upgrade both.` | remote | `Pyloros remote reader requires a different protocol version` | Upgrade the PAM module, `pylorosctl`, and the proxy to the same version. |
+  | `the reader is busy with another request. Try again.` | remote, `supervisor=` | `Pyloros remote reader is busy with another request` / `Pyloros reader supervisor is busy` | Another request holds the reader, or less than 2 seconds have passed since a reservation that gave no signature (remote) or an attempt that did not succeed (`supervisor=`). Retry. |
+  | `no token was presented in time.` | all | `Pyloros remote reader timed out waiting for the token` / `Pyloros reader supervisor deadline expired` / `Cannot read a card using the configured PC/SC readers` (direct local) | The deadline expired before a tap. In local modes, remember to lift a token already on the reader and present it again. |
+  | `the reader could not get a signature from the token.` | remote | `Pyloros remote reader could not get a signature from the token` | The token was tapped but did not sign (removed too early, unsupported token or slot). |
+  | `the reader is unavailable.` | remote, `supervisor=` | `Pyloros remote reader is unavailable` / `Pyloros reader supervisor reported reader unavailable` | No usable PC/SC reader on the reader host; check `pylorosctl readers` and `pcscd`. |
+  | `the reader returned an error.` | remote | `Cannot contact the Pyloros remote reader` | Any other proxy response, including an internal error (HTTP 500). Check the proxy's output. |
+  | `cannot reach the reader. Check that the reader service is running.` | remote | `Cannot contact the Pyloros remote reader` | The proxy is not running, the network or firewall blocks it, or the TLS handshake failed (for example an expired certificate). Check `pylorosctl remote verify`. |
+  | `this token is not enrolled for this account.` | remote, local | `Cannot verify the Pyloros token signature` | The tapped token signed, but its key is not enrolled for this account (`sudo pylorosctl list-keys <user>`). |
+  | `this account has no usable token enrollment.` | `supervisor=` | `Pyloros reader supervisor found no usable key binding for the user` | No binding, a legacy UID binding, or an unreadable or invalid binding. `sudo pylorosctl list-keys <user>` shows which. |
+  | `this account may not use the reader service.` | `supervisor=` | `Pyloros reader supervisor rejected caller authorization` | The calling process may not request this account (see [`docs/pam-binding-access.md`](docs/pam-binding-access.md)), or the supervisor socket is not owned by root. |
+  | `the reader service is not working.` | `supervisor=` | `Cannot complete authentication with the Pyloros reader supervisor` | The supervisor is not running, failed, or has a different version than the module; restart `pyloros-deadline.service`. |
+  | `the token could not be read.` | local | `Cannot read a card using the configured PC/SC readers` | Direct local mode could not read the token. |
+  | *(no message)* | remote, local | `No Pyloros account binding for the user`, `Remote Pyloros mode requires a cryptographic key binding`, or `Legacy Pyloros card UID binding requires the allow_legacy_uid option` | The account has no binding, or a binding this mode does not accept. Authentication fails before any reader access. |
 
+  Every message starts with `Pyloros: `. The tap prompts are `Pyloros: request code <XXXX-XXXX> via reader <name> (<N>s). Tap your token only if the reader shows the same code.` (remote) and `Pyloros: tap your token on the reader within <N>s.` (local).
 - **Renewing certificates:** issue new leaf certificates with `pylorosctl pki issue-server` / `issue-client --force`, replace the `allow_client` line for a renewed client, and restart the proxy. `pylorosctl doctor` warns before expiry.
 - **Uninstalling:** remove the Pyloros line from every file in `/etc/pam.d/`, then remove `/usr/local/lib/pyloros/`, `/usr/local/bin/pylorosctl`, `/etc/pyloros/`, and, once no PAM service uses them, the bindings in `/etc/security/pyloros/`.
 

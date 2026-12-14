@@ -71,14 +71,14 @@ succeeds.
 **A2. Reject.** Wait until both screens show the same code, then type `r` +
 Enter on the proxy console. Do not tap.
 Expected: proxy prints `Rejected: [<host-alias>] code <XXXX-XXXX>.`; the client
-prints `Pyloros: the reader refused this request (rejected at the reader, or this host is not allowed).`
+prints `Pyloros: the request was rejected at the reader.`
 and `Authentication failure`.
 `[ ] PASS / [ ] FAIL`
 
 **A3. Busy.** Start an attempt in terminal 1 and leave it waiting for a tap.
 Start a second one in terminal 2.
 Expected: proxy prints
-`Busy: rejected concurrent request from [<host-alias>] while another approval is active.`;
+`Busy: refused request from [<host-alias>] (reader reserved or in the 2 s pause).`;
 terminal 2 shows **no** code prompt, only
 `Pyloros: the reader is busy with another request. Try again.` and
 `Authentication failure`. Terminal 1 keeps its prompt. Finish terminal 1 with a
