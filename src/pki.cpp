@@ -3,6 +3,7 @@
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
 #include <openssl/bn.h>
+#include <openssl/crypto.h>
 #include <openssl/ec.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -128,6 +129,11 @@ OpenSslPtr<X509, X509_free> read_cert_pem(std::string_view pem)
     return cert;
 }
 
+int reject_encrypted_pem(char*, int, int, void*) noexcept
+{
+    return -1;
+}
+
 OpenSslPtr<EVP_PKEY, EVP_PKEY_free> read_private_key_pem(std::string_view pem)
 {
     require(!pem.empty(), "CA private key PEM is empty");
@@ -135,7 +141,7 @@ OpenSslPtr<EVP_PKEY, EVP_PKEY_free> read_private_key_pem(std::string_view pem)
     OpenSslPtr<BIO, BIO_free> bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())), BIO_free);
     require(bio != nullptr, "Could not allocate CA private key reader");
     OpenSslPtr<EVP_PKEY, EVP_PKEY_free> key(
-        PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
+        PEM_read_bio_PrivateKey(bio.get(), nullptr, &reject_encrypted_pem, nullptr), EVP_PKEY_free);
     require(key != nullptr, "Could not parse CA private key PEM");
     return key;
 }
@@ -157,10 +163,12 @@ std::string write_private_key_pem(EVP_PKEY* key)
     require(bio != nullptr, "Could not allocate private key PEM buffer");
     require(PEM_write_bio_PrivateKey(bio.get(), key, nullptr, nullptr, 0, nullptr, nullptr) == 1,
             "Could not serialize private key PEM");
-    const char* data = nullptr;
+    char* data = nullptr;
     const auto size = BIO_get_mem_data(bio.get(), &data);
     require(size > 0, "Serialized private key PEM is empty");
-    return {data, static_cast<std::size_t>(size)};
+    std::string pem(data, static_cast<std::size_t>(size));
+    OPENSSL_cleanse(data, static_cast<std::size_t>(size));
+    return pem;
 }
 
 void set_random_serial(X509* cert)

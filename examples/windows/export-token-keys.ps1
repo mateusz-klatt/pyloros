@@ -14,12 +14,49 @@ param(
     [string]$OutDir = '.\exported-keys',
     [string]$OutName = '',
     [string]$Reader = '',
+    [string]$CaKey = '',
     [string]$LinuxUser = 'alice',
     [switch]$AddToExisting
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+function Format-WindowsCommandLineArgument {
+    param([AllowEmptyString()][string]$Value)
+    if ($Value.Length -eq 0) {
+        return '""'
+    }
+    if ($Value -notmatch '[\s"]') {
+        return $Value
+    }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $backslashes = 0
+    for ($i = 0; $i -lt $Value.Length; $i++) {
+        $ch = $Value[$i]
+        if ($ch -eq '\') {
+            $backslashes++
+        } elseif ($ch -eq '"') {
+            if ($backslashes -gt 0) {
+                [void]$sb.Append('\', $backslashes * 2)
+                $backslashes = 0
+            }
+            [void]$sb.Append('\"')
+        } else {
+            if ($backslashes -gt 0) {
+                [void]$sb.Append('\', $backslashes)
+                $backslashes = 0
+            }
+            [void]$sb.Append($ch)
+        }
+    }
+    if ($backslashes -gt 0) {
+        [void]$sb.Append('\', $backslashes * 2)
+    }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
 
 if (-not (Test-Path -LiteralPath $Pylorosctl)) {
     throw "pylorosctl executable not found: $Pylorosctl"
@@ -30,9 +67,20 @@ New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 $resolvedOutDir = (Resolve-Path -LiteralPath $OutDir).Path
 
 $cliArgs = if ($Mode -eq 'piv') {
+    if (-not [string]::IsNullOrWhiteSpace($CaKey)) {
+        throw "-CaKey is only supported with -Mode emv."
+    }
     @('piv', 'export-key')
 } else {
-    @('emv', 'export-key', '--print-kind')
+    $argsList = @('emv', 'export-key', '--print-kind')
+    if (-not [string]::IsNullOrWhiteSpace($CaKey)) {
+        if (-not (Test-Path -LiteralPath $CaKey)) {
+            throw "CA public key file not found: $CaKey"
+        }
+        $resolvedCaKey = (Resolve-Path -LiteralPath $CaKey).Path
+        $argsList += @('--ca-key', $resolvedCaKey)
+    }
+    $argsList
 }
 if (-not [string]::IsNullOrWhiteSpace($Reader)) {
     $cliArgs += @('--reader', $Reader)
@@ -42,8 +90,9 @@ Write-Host "Hold your token on the Windows PC/SC contactless reader (mode: $Mode
 
 $stdoutFile = [System.IO.Path]::GetTempFileName()
 $stderrFile = [System.IO.Path]::GetTempFileName()
+$quotedArgs = ($cliArgs | ForEach-Object { Format-WindowsCommandLineArgument $_ }) -join ' '
 try {
-    $proc = Start-Process -FilePath $resolvedExe -ArgumentList $cliArgs -NoNewWindow -Wait -PassThru `
+    $proc = Start-Process -FilePath $resolvedExe -ArgumentList $quotedArgs -NoNewWindow -Wait -PassThru `
         -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
     $stdoutText = [System.IO.File]::ReadAllText($stdoutFile)
     $stderrText = [System.IO.File]::ReadAllText($stderrFile)
