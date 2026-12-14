@@ -206,10 +206,7 @@ jobs:
 
       - name: Install Linux build dependencies
         shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite-dev libssl-dev ninja-build
+        run: bash .github/scripts/install_ubuntu_dependencies.sh libpcsclite-dev libssl-dev ninja-build
 
       - name: Build and verify Linux CLI without credentials
         id: build
@@ -261,10 +258,7 @@ jobs:
 
       - name: Install Linux ARM64 build dependencies
         shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite-dev libssl-dev ninja-build
+        run: bash .github/scripts/install_ubuntu_dependencies.sh libpcsclite-dev libssl-dev ninja-build
 
       - name: Build and verify Linux ARM64 CLI without credentials
         id: build
@@ -748,9 +742,7 @@ jobs:
 
       - name: Install Linux PC/SC runtime library
         shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite1
+        run: bash .github/scripts/install_ubuntu_dependencies.sh libpcsclite1
 
       - name: Verify bundle, Linux amd64 links and execution from final archive
         id: verify
@@ -801,9 +793,7 @@ jobs:
 
       - name: Install Linux PC/SC runtime library
         shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite1
+        run: bash .github/scripts/install_ubuntu_dependencies.sh libpcsclite1
 
       - name: Verify bundle, Linux arm64 links and execution from final archive
         id: verify

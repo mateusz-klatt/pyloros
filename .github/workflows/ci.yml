@@ -57,8 +57,8 @@ jobs:
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite-dev libpam0g-dev libpam-modules libssl-dev ninja-build gcovr clang llvm libclang-rt-dev python3-cryptography
+          bash .github/scripts/install_ubuntu_dependencies.sh \
+            libpcsclite-dev libpam0g-dev libpam-modules libssl-dev ninja-build gcovr clang llvm libclang-rt-dev python3-cryptography
 
       - name: Test the loopback HTTP prototype
         if: runner.os == 'Linux'
@@ -210,8 +210,7 @@ jobs:
         env:
           BASE: ${{ github.base_ref || 'master' }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite-dev libpam0g-dev libssl-dev ninja-build
+          bash .github/scripts/install_ubuntu_dependencies.sh libpcsclite-dev libpam0g-dev libssl-dev ninja-build
           bash .github/scripts/sonar_checkout.sh "$GITHUB_WORKSPACE/scan" "$BASE"
           cmake -S scan -B scan/build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
