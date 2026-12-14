@@ -3,11 +3,13 @@
 #include "pyloros/pilot_reader.hpp"
 #include "pyloros/remote_reader.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -21,12 +23,23 @@ inline constexpr std::chrono::milliseconds default_request_timeout{10000};
 inline constexpr std::chrono::milliseconds default_accept_poll_interval{50};
 inline constexpr std::chrono::milliseconds max_accept_poll_interval{1000};
 
+// Short out-of-band comparison context derived from the negotiated TLS 1.3
+// session exporter secret and the full 32-byte authentication challenge.
+struct ApprovalPrompt {
+    std::string peer_host;
+    std::string comparison_code;
+    std::chrono::milliseconds remaining{0};
+};
+
+using ApprovalPromptObserver = std::function<void(const ApprovalPrompt&)>;
+
 struct ClientEndpoint {
     std::string connect_host;
     std::uint16_t port{0};
     std::string server_dns_name;
     std::string host_header;
     remote_reader::TlsCredentials credentials;
+    ApprovalPromptObserver on_approval_prompt{};
 };
 
 struct ProxyResponse {
@@ -35,9 +48,40 @@ struct ProxyResponse {
     std::optional<token::Proof> proof;
 };
 
+struct ApprovalRequest {
+    token::Challenge challenge{};
+    std::string authorized_client_host;
+    std::string comparison_code;
+    presentation::TimePoint deadline{};
+};
+
 using ChallengeHandler = std::function<ProxyResponse(const token::Challenge& challenge,
                                                      std::string_view authorized_client_host,
                                                      presentation::TimePoint deadline)>;
+
+using ApprovalChallengeHandler = std::function<ProxyResponse(const ApprovalRequest& request)>;
+
+enum class ApprovalEventKind {
+    requested,
+    approved,
+    rejected,
+    busy,
+    expired,
+    failed,
+};
+
+struct ApprovalEvent {
+    ApprovalEventKind kind{ApprovalEventKind::failed};
+    std::string authorized_client_host;
+    std::string comparison_code;
+    std::chrono::milliseconds remaining{0};
+};
+
+using ApprovalEventObserver = std::function<void(const ApprovalEvent&)>;
+
+// Tag selecting the conscious-approval RemoteReaderServer constructor.
+struct ApprovalTag {};
+inline constexpr ApprovalTag with_approval{};
 
 // Map a PilotReader::sign_fresh_presentation outcome onto the stateless proxy's
 // HTTP status code and optional multi-token proof.
@@ -46,6 +90,46 @@ using ChallengeHandler = std::function<ProxyResponse(const token::Challenge& cha
 // Build a thread-safe ChallengeHandler that delegates each remote challenge to
 // PilotReader::sign_fresh_presentation under a monotonic request identifier.
 [[nodiscard]] ChallengeHandler make_pilot_handler(pilot_reader::PilotReader& reader);
+
+// Coordinate conscious operator approval on a single PilotReader: announces the
+// authenticated requesting host and TLS-bound comparison code only after the
+// reader is reserved, keeps contending hosts from disturbing the active prompt,
+// and lets the operator explicitly reject the active request (HTTP 403).
+class ApprovalController {
+public:
+    explicit ApprovalController(pilot_reader::PilotReader& reader,
+                                ApprovalEventObserver observer = {});
+
+    ApprovalController(const ApprovalController&) = delete;
+    ApprovalController& operator=(const ApprovalController&) = delete;
+    ApprovalController(ApprovalController&&) = delete;
+    ApprovalController& operator=(ApprovalController&&) = delete;
+
+    [[nodiscard]] std::optional<ApprovalPrompt> active_request() const;
+    bool reject_active();
+    [[nodiscard]] ProxyResponse handle_request(const ApprovalRequest& request);
+
+private:
+    struct ActiveSlot {
+        std::string request_id;
+        ApprovalPrompt prompt;
+        presentation::TimePoint deadline{};
+        std::shared_ptr<std::atomic<bool>> rejected;
+    };
+
+    bool take_reject_target(std::string& target_id);
+    void clear_active_slot(std::string_view request_id);
+    void notify(const ApprovalEvent& event) const;
+
+    pilot_reader::PilotReader& reader_;
+    ApprovalEventObserver observer_;
+    mutable std::mutex mutex_;
+    std::uint64_t next_id_{0};
+    std::optional<ActiveSlot> active_;
+};
+
+// Build an ApprovalChallengeHandler backed by an ApprovalController.
+[[nodiscard]] ApprovalChallengeHandler make_approval_handler(ApprovalController& controller);
 
 // Execute one mTLS 1.3 /v1/pyloros/challenge exchange over a TCP socket within
 // attempt.deadline(), enforcing RFC 9525 exact DNS SAN verification, strict
@@ -75,10 +159,16 @@ public:
     RemoteReaderServer(ServerConfig config,
                        const remote_reader::ClientAllowlist& allowlist,
                        ChallengeHandler handler);
+    RemoteReaderServer(ServerConfig config,
+                       const remote_reader::ClientAllowlist& allowlist,
+                       ApprovalTag,
+                       ApprovalChallengeHandler handler);
     ~RemoteReaderServer();
 
     RemoteReaderServer(const RemoteReaderServer&) = delete;
     RemoteReaderServer& operator=(const RemoteReaderServer&) = delete;
+    RemoteReaderServer(RemoteReaderServer&&) = delete;
+    RemoteReaderServer& operator=(RemoteReaderServer&&) = delete;
 
     [[nodiscard]] std::uint16_t bound_port() const noexcept;
     [[nodiscard]] const std::string& expected_host_header() const noexcept;

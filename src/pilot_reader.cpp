@@ -161,6 +161,16 @@ std::chrono::milliseconds PilotReader::next_poll_timeout(presentation::TimePoint
     return std::min(remaining, poll_slice_);
 }
 
+std::optional<presentation::Outcome> PilotReader::check_cancelled_before_poll() const
+{
+    std::scoped_lock lock(mutex_);
+    const auto active = coordinator_.active_attempt().value();
+    if (active.phase == presentation::Phase::cleaning_up) {
+        return active.outcome;
+    }
+    return std::nullopt;
+}
+
 PilotReader::WatchStep PilotReader::apply_observation(const ReaderObservation& observation)
 {
     std::scoped_lock lock(mutex_);
@@ -254,8 +264,16 @@ std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignReq
                 early_result = make_failure(request.request_id, reserved.outcome);
                 return;
             }
+            if (request.on_reserved) {
+                request.on_reserved();
+            }
 
             for (;;) {
+                if (const auto cancelled = check_cancelled_before_poll(); cancelled.has_value()) {
+                    needs_cleanup = true;
+                    cleanup_outcome = *cancelled;
+                    return;
+                }
                 const auto timeout = next_poll_timeout(request.deadline);
                 const auto step = (timeout == std::chrono::milliseconds::zero())
                     ? expire_if_needed()

@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <functional>
 #include <iosfwd>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -17,14 +19,22 @@ namespace pyloros {
 inline constexpr std::string_view proxy_usage =
     "       pylorosctl serve-proxy --config <proxy.conf> [--reader <exact PC/SC name>] [--check-config]\n";
 
-// Wait until SIGINT or SIGTERM signals the proxy to shut down cleanly.
-void wait_for_proxy_shutdown(const remote_transport::RemoteReaderServer& server);
+// Wait until SIGINT/SIGTERM or an interactive 'q'/'quit' command stops the proxy,
+// routing 'r'/'reject' commands to the active ApprovalController when command_in is set.
+void wait_for_proxy_shutdown(const remote_transport::RemoteReaderServer& server,
+                             remote_transport::ApprovalController& approval,
+                             std::ostream& out,
+                             std::mutex& out_mutex,
+                             std::shared_ptr<std::istream> command_in = {});
 
 struct ProxyRuntime {
     std::function<std::vector<std::string>()> list_readers{&pyloros::list_readers};
     pilot_reader::Dependencies pilot_deps{};
-    std::function<void(const remote_transport::RemoteReaderServer&)> wait_until_stop{
-        &wait_for_proxy_shutdown};
+    std::function<void(const remote_transport::RemoteReaderServer&,
+                       remote_transport::ApprovalController&,
+                       std::ostream&,
+                       std::mutex&)> wait_until_stop{};
+    std::shared_ptr<std::istream> command_in{};
     std::optional<std::uint16_t> override_listen_port{};
 };
 

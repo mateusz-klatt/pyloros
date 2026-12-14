@@ -809,6 +809,75 @@ void test_multithreaded_busy_rejection_and_owner_continuity()
     require(!pilot.owner().has_value(), "Owner must be cleared after completion");
 }
 
+void test_on_reserved_hook_and_immediate_cancel()
+{
+    FakeClock clock;
+    const auto yubikey_evp = make_p256_key();
+    ReaderCardState baseline_state = ReaderCardState::empty;
+    int poll_count = 0;
+    int card_sessions = 0;
+
+    Dependencies deps;
+    deps.clock = clock.callable();
+    deps.watch_status = [&](const std::string&,
+                            const std::function<void(const ReaderStatusPoll&)>& observe) {
+        observe([&](std::chrono::milliseconds timeout) -> ReaderObservation {
+            ++poll_count;
+            if (poll_count == 1) {
+                require(timeout == 0ms, "Expected baseline 0ms poll");
+                return {baseline_state, false};
+            }
+            return {ReaderCardState::present_usable, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        ++card_sessions;
+        use(make_piv_exchange(yubikey_evp.get()));
+    };
+
+    PilotReader pilot(std::string(kReader), std::move(deps));
+
+    // 1. on_reserved runs once reserved and before tapping, then tap signs cleanly.
+    int reserved_calls = 0;
+    {
+        poll_count = 0;
+        auto req = make_request("hook-ok", clock() + 1000ms);
+        req.on_reserved = [&] {
+            ++reserved_calls;
+            require(pilot.owner() == "hook-ok", "Reader must be owned inside on_reserved");
+        };
+        const auto res = pilot.sign_fresh_presentation(req);
+        require(res.outcome == Outcome::signed_ok && reserved_calls == 1 && card_sessions == 1,
+                "on_reserved happy path failed");
+    }
+
+    // 2. Immediate disconnect inside on_reserved exits before entering wait poll and skips card session.
+    {
+        poll_count = 0;
+        auto req = make_request("hook-cancel", clock() + 1000ms);
+        req.on_reserved = [&] {
+            ++reserved_calls;
+            require(pilot.disconnect("hook-cancel"), "Disconnect inside on_reserved must succeed");
+        };
+        const auto res = pilot.sign_fresh_presentation(req);
+        require(res.outcome == Outcome::disconnected && poll_count == 1 && card_sessions == 1,
+                "Immediate cancel inside on_reserved must skip wait poll and signing");
+        require(!pilot.owner().has_value() && pilot.reader_available(),
+                "Reader must be released cleanly after on_reserved cancel");
+    }
+
+    // 3. Unavailable baseline never invokes on_reserved.
+    {
+        baseline_state = ReaderCardState::unavailable;
+        poll_count = 0;
+        auto req = make_request("hook-unavail", clock() + 1000ms);
+        req.on_reserved = [&] { ++reserved_calls; };
+        const auto res = pilot.sign_fresh_presentation(req);
+        require(res.outcome == Outcome::unavailable && reserved_calls == 2,
+                "Unavailable baseline must not invoke on_reserved");
+    }
+}
+
 } // namespace
 
 int main()
@@ -818,6 +887,7 @@ int main()
     test_baseline_and_unavailable_edges();
     test_deadlines_disconnect_signing_failure_and_quarantine();
     test_multithreaded_busy_rejection_and_owner_continuity();
+    test_on_reserved_hook_and_immediate_cancel();
     std::cout << "Pilot reader tests passed.\n";
     return 0;
 }

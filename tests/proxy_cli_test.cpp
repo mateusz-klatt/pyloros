@@ -14,20 +14,28 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace {
 
@@ -89,6 +97,9 @@ struct TempDir {
         out.exceptions(std::ios::failbit | std::ios::badbit);
         out << contents;
         out.close();
+#ifndef _WIN32
+        check(::chmod(file.c_str(), 0600) == 0, "Failed to tighten temporary file permissions");
+#endif
         return file.string();
     }
 };
@@ -343,6 +354,78 @@ void expect_usage(std::initializer_list<std::string_view> args)
           "Invalid serve-proxy options must return usage error");
 }
 
+struct StreamSync {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<char> queued;
+    bool blocking_started{false};
+    bool closed{false};
+    bool stream_destroyed{false};
+};
+
+class SyncStreamBuf : public std::streambuf {
+public:
+    explicit SyncStreamBuf(std::shared_ptr<StreamSync> sync) : sync_(std::move(sync)) {}
+
+protected:
+    int_type underflow() override
+    {
+        std::unique_lock lock(sync_->mutex);
+        sync_->blocking_started = true;
+        sync_->cv.notify_all();
+        sync_->cv.wait(lock, [&] { return !sync_->queued.empty() || sync_->closed; });
+        if (sync_->queued.empty()) {
+            return traits_type::eof();
+        }
+        ch_ = sync_->queued.front();
+        sync_->queued.pop_front();
+        setg(&ch_, &ch_, &ch_ + 1);
+        return traits_type::to_int_type(ch_);
+    }
+
+private:
+    std::shared_ptr<StreamSync> sync_;
+    char ch_{'\0'};
+};
+
+class SyncInputStream : public std::istream {
+public:
+    explicit SyncInputStream(std::shared_ptr<StreamSync> sync)
+        : std::istream(&buf_), sync_(std::move(sync)), buf_(sync_)
+    {
+    }
+    ~SyncInputStream() override
+    {
+        std::scoped_lock lock(sync_->mutex);
+        sync_->stream_destroyed = true;
+        sync_->cv.notify_all();
+    }
+
+private:
+    std::shared_ptr<StreamSync> sync_;
+    SyncStreamBuf buf_;
+};
+
+void push_stream_text(const std::shared_ptr<StreamSync>& sync, std::string_view text)
+{
+    {
+        std::scoped_lock lock(sync->mutex);
+        for (const char ch : text) {
+            sync->queued.push_back(ch);
+        }
+    }
+    sync->cv.notify_all();
+}
+
+void close_stream(const std::shared_ptr<StreamSync>& sync)
+{
+    {
+        std::scoped_lock lock(sync->mutex);
+        sync->closed = true;
+    }
+    sync->cv.notify_all();
+}
+
 } // namespace
 
 int main()
@@ -352,6 +435,7 @@ int main()
         auto ca = make_test_ca();
         const auto server_cert = issue_leaf(ca, "reader", "reader.home.internal", "serverAuth");
         const auto client_cert = issue_leaf(ca, "workstation", "ws.home.internal", "clientAuth");
+        const auto client2_cert = issue_leaf(ca, "workstation2", "ws2.home.internal", "clientAuth");
         const auto unenrolled_cert = issue_leaf(ca, "stranger", "stranger.home.internal", "clientAuth");
 
         const auto ca_path = dir.write("ca.pem", ca.cert_pem);
@@ -373,6 +457,15 @@ int main()
 
         const auto conf_path = make_proxy_conf("proxy.conf", 8443, "");
         const auto conf_with_reader = make_proxy_conf("proxy_reader.conf", 8443, "reader = " + kReaderA + "\n");
+        const auto conf_two_hosts = make_proxy_conf(
+            "proxy_two_hosts.conf", 8443,
+            "allow_client = " + rr::fingerprint_hex(client2_cert.fingerprint) + " workstation-2\n"
+            "poll_slice_ms = 20\n"
+            "request_timeout_ms = 3000\n");
+        const auto conf_short_timeout = make_proxy_conf(
+            "proxy_short.conf", 8443,
+            "poll_slice_ms = 20\n"
+            "request_timeout_ms = 120\n");
 
         // 1. CLI option parsing rejections (also covers default 3-arg overload + default ProxyRuntime).
         expect_usage({});
@@ -476,13 +569,20 @@ int main()
                 };
 
             std::thread signal_thread;
-            runtime.wait_until_stop = [&](const rt::RemoteReaderServer& server) {
+            std::vector<std::string> observed_codes;
+            runtime.wait_until_stop = [&](const rt::RemoteReaderServer& server,
+                                          rt::ApprovalController& approval,
+                                          std::ostream& proxy_out,
+                                          std::mutex& proxy_out_mutex) {
                 rt::ClientEndpoint endpoint;
                 endpoint.connect_host = "127.0.0.1";
                 endpoint.port = server.bound_port();
                 endpoint.server_dns_name = "reader.home.internal";
                 endpoint.host_header = "reader.home.internal:8443";
                 endpoint.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                endpoint.on_approval_prompt = [&](const rt::ApprovalPrompt& prompt) {
+                    observed_codes.push_back(prompt.comparison_code);
+                };
 
                 for (const auto& [mode, expected_kind] :
                      {std::pair{0, Kind::piv_p256}, std::pair{1, Kind::emv_mastercard_cda},
@@ -500,6 +600,7 @@ int main()
                 const auto sessions_before = card_sessions.load();
                 rt::ClientEndpoint stranger = endpoint;
                 stranger.credentials = {ca.cert_pem, unenrolled_cert.cert_pem, unenrolled_cert.key_pem};
+                stranger.on_approval_prompt = {};
                 rr::PendingAttempt stranger_attempt("reader.home.internal", "mateusz", account_keys,
                                                     pyloros::piv::generate_challenge(), 5s);
                 const auto denied = rt::request_remote_proof(stranger, stranger_attempt);
@@ -511,7 +612,7 @@ int main()
                     std::this_thread::sleep_for(25ms);
                     std::raise(SIGINT);
                 });
-                pyloros::wait_for_proxy_shutdown(server);
+                pyloros::wait_for_proxy_shutdown(server, approval, proxy_out, proxy_out_mutex);
             };
 
             const auto res = run_with_runtime(
@@ -520,18 +621,235 @@ int main()
                 signal_thread.join();
             }
             check(res.status == 0 && card_sessions.load() == 3 && res.err.empty()
+                      && observed_codes.size() == 3
                       && res.out.find("Listening on 127.0.0.1:") != std::string::npos
                       && res.out.find("for reader '" + kReaderB + "'") != std::string::npos
+                      && res.out.find("Approval requested: [workstation-1] code " + observed_codes[0])
+                             != std::string::npos
+                      && res.out.find("Approved: [workstation-1] code " + observed_codes[2] + ".\n")
+                             != std::string::npos
                       && res.out.find("Proxy stopped.\n") != std::string::npos,
                   "Live serve-proxy test output mismatch");
         }
 
-        // 5. Unwinding ServerStopGuard when wait_until_stop throws + missing reader + port conflict.
+        // 5. Interactive console approval UX: active Reject via 'reject', busy 2nd host,
+        //    unknown command, idle 'R', whitespace trimming, and clean 'q'/'QUIT' shutdown!
+        {
+            const auto piv_key = generate_p256_key();
+            const auto piv_pub = pyloros::piv::read_public_key_pem(write_pubkey_pem(piv_key.get()));
+            const std::vector<EnrolledKey> account_keys{EnrolledKey{Kind::piv_p256, piv_pub}};
+
+            std::mutex sim_mutex;
+            std::condition_variable sim_cv;
+            pyloros::ReaderCardState baseline = pyloros::ReaderCardState::empty;
+            bool allow_tap = false;
+            bool in_wait = false;
+
+            auto sync = std::make_shared<StreamSync>();
+            auto cmd_stream = std::make_shared<SyncInputStream>(sync);
+
+            pyloros::ProxyRuntime runtime;
+            runtime.override_listen_port = static_cast<std::uint16_t>(0);
+            runtime.list_readers = [] { return std::vector<std::string>{kReaderA}; };
+            runtime.command_in = cmd_stream;
+            runtime.pilot_deps.watch_status =
+                [&](const std::string&, const std::function<void(const pyloros::ReaderStatusPoll&)>& use) {
+                    int step = 0;
+                    use([&](std::chrono::milliseconds timeout) -> pyloros::ReaderObservation {
+                        ++step;
+                        std::unique_lock lock(sim_mutex);
+                        if (step == 1) {
+                            return {baseline, false};
+                        }
+                        in_wait = true;
+                        sim_cv.notify_all();
+                        if (!sim_cv.wait_for(lock, timeout, [&] { return allow_tap; })) {
+                            return {pyloros::ReaderCardState::unchanged, true};
+                        }
+                        return {pyloros::ReaderCardState::present_usable, false};
+                    });
+                };
+
+            std::thread client_driver;
+            runtime.wait_until_stop = [&](const rt::RemoteReaderServer& server,
+                                          rt::ApprovalController& approval,
+                                          std::ostream& proxy_out,
+                                          std::mutex& proxy_out_mutex) {
+                client_driver = std::thread([&] {
+                    // Drive interactive commands while idle: whitespace-only, uppercase R, unknown cmd (includes char < 'A').
+                    push_stream_text(sync, "   \r\n \t R \r\n?help\n");
+
+                    // Start workstation-1 request that waits on reader; contend with workstation-2 (busy);
+                    // then reject workstation-1 interactively via console 'reject'!
+                    rt::ClientEndpoint ep1;
+                    ep1.connect_host = "127.0.0.1";
+                    ep1.port = server.bound_port();
+                    ep1.server_dns_name = "reader.home.internal";
+                    ep1.host_header = "reader.home.internal:8443";
+                    ep1.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+
+                    rt::ClientEndpoint ep2 = ep1;
+                    ep2.credentials = {ca.cert_pem, client2_cert.cert_pem, client2_cert.key_pem};
+
+                    rr::PendingAttempt a1("reader.home.internal", "mateusz", account_keys,
+                                          pyloros::piv::generate_challenge(), 5s);
+                    rr::ExchangeResult r1;
+                    std::thread t1([&] { r1 = rt::request_remote_proof(ep1, a1); });
+
+                    {
+                        std::unique_lock lock(sim_mutex);
+                        sim_cv.wait(lock, [&] { return in_wait; });
+                    }
+
+                    // Contending workstation-2 gets 409 Conflict (emits Busy line).
+                    rr::PendingAttempt a2("reader.home.internal", "mateusz", account_keys,
+                                          pyloros::piv::generate_challenge(), 5s);
+                    const auto r2 = rt::request_remote_proof(ep2, a2);
+                    check(!r2.verified && r2.http_status == 409, "Contending workstation-2 must get 409");
+
+                    // Type 'reject' on proxy console -> workstation-1 cancelled with 403!
+                    push_stream_text(sync, "reject\n");
+                    t1.join();
+                    check(!r1.verified && r1.http_status == 403, "Console reject must return 403");
+
+                    // Unavailable baseline -> emits Failed line.
+                    {
+                        std::scoped_lock lock(sim_mutex);
+                        baseline = pyloros::ReaderCardState::unavailable;
+                    }
+                    rr::PendingAttempt a3("reader.home.internal", "mateusz", account_keys,
+                                          pyloros::piv::generate_challenge(), 5s);
+                    const auto r3 = rt::request_remote_proof(ep1, a3);
+                    check(!r3.verified && r3.http_status == 503, "Unavailable reader must return 503");
+
+                    // Type 'q' to stop cleanly (joins CommandReaderGuard!).
+                    push_stream_text(sync, "q\n");
+                });
+                pyloros::wait_for_proxy_shutdown(server, approval, proxy_out, proxy_out_mutex,
+                                                 cmd_stream);
+            };
+
+            const auto res = run_with_runtime({"--config", conf_two_hosts}, std::move(runtime));
+            if (client_driver.joinable()) {
+                client_driver.join();
+            }
+            check(res.status == 0 && res.err.empty()
+                      && res.out.find("No active approval request to reject.\n") != std::string::npos
+                      && res.out.find("Unknown command.") != std::string::npos
+                      && res.out.find("Busy: rejected concurrent request from [workstation-2]") != std::string::npos
+                      && res.out.find("Rejected: [workstation-1] code ") != std::string::npos
+                      && res.out.find("Failed: [workstation-1] code ") != std::string::npos
+                      && res.out.find("Proxy stopped.\n") != std::string::npos,
+                  "Interactive serve-proxy console output mismatch");
+        }
+
+        // 6. Default wait_until_stop path (unset): QUIT command, EOF (systemd /dev/null),
+        //    expired request output, and SIGINT while command stream is blocked (detach path).
+        {
+            const auto piv_key = generate_p256_key();
+            const auto piv_pub = pyloros::piv::read_public_key_pem(write_pubkey_pem(piv_key.get()));
+            const std::vector<EnrolledKey> account_keys{EnrolledKey{Kind::piv_p256, piv_pub}};
+
+            // 6a. Default wait_until_stop with 'QUIT' in an istringstream (exits cleanly without SIGINT).
+            {
+                pyloros::ProxyRuntime rt_quit;
+                rt_quit.override_listen_port = static_cast<std::uint16_t>(0);
+                rt_quit.list_readers = [] { return std::vector<std::string>{kReaderA}; };
+                rt_quit.command_in = std::make_shared<std::istringstream>("QUIT\n");
+                const auto res = run_with_runtime({"--config", conf_path}, std::move(rt_quit));
+                check(res.status == 0 && res.out.find("Proxy stopped.\n") != std::string::npos,
+                      "Default wait loop did not stop on QUIT");
+            }
+
+            // 6b. Headless EOF stream (like systemd /dev/null) + expired request output + SIGINT.
+            {
+                std::mutex exp_mutex;
+                std::condition_variable exp_cv;
+                pyloros::ProxyRuntime rt_eof;
+                rt_eof.override_listen_port = static_cast<std::uint16_t>(0);
+                rt_eof.list_readers = [] { return std::vector<std::string>{kReaderA}; };
+                rt_eof.pilot_deps.watch_status =
+                    [&](const std::string&, const std::function<void(const pyloros::ReaderStatusPoll&)>& use) {
+                        int step = 0;
+                        use([&](std::chrono::milliseconds timeout) -> pyloros::ReaderObservation {
+                            ++step;
+                            if (step == 1) {
+                                return {pyloros::ReaderCardState::empty, false};
+                            }
+                            std::unique_lock lock(exp_mutex);
+                            exp_cv.wait_for(lock, timeout, [] { return false; });
+                            return {pyloros::ReaderCardState::unchanged, true};
+                        });
+                    };
+                std::thread sig_thread;
+                rt_eof.wait_until_stop = [&](const rt::RemoteReaderServer& server,
+                                             rt::ApprovalController& approval,
+                                             std::ostream& proxy_out,
+                                             std::mutex& proxy_out_mutex) {
+                    rt::ClientEndpoint ep;
+                    ep.connect_host = "127.0.0.1";
+                    ep.port = server.bound_port();
+                    ep.server_dns_name = "reader.home.internal";
+                    ep.host_header = "reader.home.internal:8443";
+                    ep.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                    rr::PendingAttempt attempt("reader.home.internal", "mateusz", account_keys,
+                                               pyloros::piv::generate_challenge(), 5s);
+                    const auto res_exp = rt::request_remote_proof(ep, attempt);
+                    check(!res_exp.verified && res_exp.http_status == 504, "Expected 504 expired in serve-proxy");
+
+                    sig_thread = std::thread([] {
+                        std::this_thread::sleep_for(25ms);
+                        std::raise(SIGINT);
+                    });
+                    pyloros::wait_for_proxy_shutdown(server, approval, proxy_out, proxy_out_mutex,
+                                                     std::make_shared<std::istringstream>(""));
+                };
+                const auto res = run_with_runtime({"--config", conf_short_timeout}, std::move(rt_eof));
+                if (sig_thread.joinable()) {
+                    sig_thread.join();
+                }
+                check(res.status == 0
+                          && res.out.find("Expired: [workstation-1] code ") != std::string::npos
+                          && res.out.find("Proxy stopped.\n") != std::string::npos,
+                      "Expired/EOF serve-proxy test failed");
+            }
+
+            // 6c. SIGINT while interactive command stream is blocked -> detaches cleanly without hanging,
+            //     then unblocking with trailing line exits the detached thread cleanly before test exit.
+            {
+                auto sync = std::make_shared<StreamSync>();
+                std::thread sig_thread([sync] {
+                    {
+                        std::unique_lock lock(sync->mutex);
+                        sync->cv.wait(lock, [&] { return sync->blocking_started; });
+                    }
+                    std::raise(SIGINT);
+                });
+                {
+                    pyloros::ProxyRuntime rt_block;
+                    rt_block.override_listen_port = static_cast<std::uint16_t>(0);
+                    rt_block.list_readers = [] { return std::vector<std::string>{kReaderA}; };
+                    rt_block.command_in = std::make_shared<SyncInputStream>(sync);
+                    const auto res = run_with_runtime({"--config", conf_path}, std::move(rt_block));
+                    check(res.status == 0 && res.out.find("Proxy stopped.\n") != std::string::npos,
+                          "SIGINT with blocked stdin did not exit cleanly");
+                }
+                sig_thread.join();
+                // Unblock the detached reader thread with a trailing line so it hits stop_requested and drops stream.
+                push_stream_text(sync, "ignored\n");
+                close_stream(sync);
+                std::unique_lock lock(sync->mutex);
+                sync->cv.wait(lock, [&] { return sync->stream_destroyed; });
+            }
+        }
+
+        // 7. Unwinding ServerStopGuard when wait_until_stop throws + port conflict.
         {
             pyloros::ProxyRuntime rt_throw;
             rt_throw.override_listen_port = static_cast<std::uint16_t>(0);
             rt_throw.list_readers = [] { return std::vector<std::string>{kReaderA}; };
-            rt_throw.wait_until_stop = [](const rt::RemoteReaderServer&) {
+            rt_throw.wait_until_stop = [](const rt::RemoteReaderServer&, rt::ApprovalController&,
+                                          std::ostream&, std::mutex&) {
                 throw std::runtime_error("Simulated runtime stop failure");
             };
             expect_throws([&] { return run_with_runtime({"--config", conf_path}, std::move(rt_throw)); },
