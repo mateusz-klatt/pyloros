@@ -2551,6 +2551,80 @@ void test_k1_protocol_framing_and_k6_preauth_cap()
                       "Server must continue accepting connections cleanly after accept-loop fault");
             }
             resilient_server.stop();
+
+            // N4: a failed accept pauses the loop for accept_poll_interval instead of spinning.
+            // The pause starts after the faulted accept, so the next client cannot finish earlier.
+            ServerConfig pause_cfg = k6_cfg;
+            pause_cfg.accept_poll_interval = 600ms;
+            RemoteReaderServer pausing_server(
+                pause_cfg, allowlist, pyloros::remote_transport::with_approval,
+                [&](const ApprovalRequest& req) -> ProxyResponse {
+                    check(req.on_reserved(400ms), "Pausing server 102 write failed");
+                    const auto ex = make_piv_exchange(yubikey_evp.get());
+                    return {200, "OK", pyloros::token::sign_challenge(ex, req.challenge)};
+                });
+            pausing_server.start();
+            const auto pause_start = std::chrono::steady_clock::now();
+            arm_next_accept_fault_for_tests(AcceptFault::invalid_socket);
+            PendingAttempt paused_fail("reader.home.internal", "alice", keys,
+                                       pyloros::piv::generate_challenge(), 2s);
+            expect_throws(
+                [&] {
+                    static_cast<void>(pyloros::remote_transport::request_remote_proof(
+                        make_ep(pausing_server.bound_port(), prompts, captured), paused_fail));
+                },
+                "mTLS", "Injected invalid accept should drop only that connection");
+            PendingAttempt paused_ok("reader.home.internal", "alice", keys,
+                                     pyloros::piv::generate_challenge(), 5s);
+            const auto paused_r = pyloros::remote_transport::request_remote_proof(
+                make_ep(pausing_server.bound_port(), prompts, captured), paused_ok);
+            check(paused_r.verified && paused_r.http_status == 200,
+                  "Server must accept again after the post-failure pause");
+            check(std::chrono::steady_clock::now() - pause_start >= pause_cfg.accept_poll_interval,
+                  "A failed accept must pause the accept loop for accept_poll_interval");
+            // stop() during the pause must not wait for the whole interval.
+            arm_next_accept_fault_for_tests(AcceptFault::invalid_socket);
+            PendingAttempt paused_stop("reader.home.internal", "alice", keys,
+                                       pyloros::piv::generate_challenge(), 2s);
+            expect_throws(
+                [&] {
+                    static_cast<void>(pyloros::remote_transport::request_remote_proof(
+                        make_ep(pausing_server.bound_port(), prompts, captured), paused_stop));
+                },
+                "mTLS", "Second injected invalid accept should drop only that connection");
+            const auto stop_start = std::chrono::steady_clock::now();
+            pausing_server.stop();
+            check(std::chrono::steady_clock::now() - stop_start < pause_cfg.accept_poll_interval,
+                  "stop() must interrupt the post-failure accept pause");
+
+            // U1: an exception of a non-std type from the handler ends only that request with
+            // HTTP 500 before any reservation; the proxy keeps serving.
+            std::atomic<bool> throw_foreign{true};
+            RemoteReaderServer foreign_server(
+                k6_cfg, allowlist, pyloros::remote_transport::with_approval,
+                [&](const ApprovalRequest& req) -> ProxyResponse {
+                    if (throw_foreign.load()) {
+                        throw 42; // Deliberately not derived from std::exception.
+                    }
+                    check(req.on_reserved(400ms), "Foreign-exception server 102 write failed");
+                    const auto ex = make_piv_exchange(yubikey_evp.get());
+                    return {200, "OK", pyloros::token::sign_challenge(ex, req.challenge)};
+                });
+            foreign_server.start();
+            PendingAttempt foreign_a("reader.home.internal", "alice", keys,
+                                     pyloros::piv::generate_challenge(), 2s);
+            const auto foreign_r = pyloros::remote_transport::request_remote_proof(
+                make_ep(foreign_server.bound_port(), prompts, captured), foreign_a);
+            check(!foreign_r.verified && !foreign_r.reserved && foreign_r.http_status == 500,
+                  "A non-std handler exception must give HTTP 500 without a reservation");
+            throw_foreign.store(false);
+            PendingAttempt foreign_ok("reader.home.internal", "alice", keys,
+                                      pyloros::piv::generate_challenge(), 5s);
+            const auto foreign_ok_r = pyloros::remote_transport::request_remote_proof(
+                make_ep(foreign_server.bound_port(), prompts, captured), foreign_ok);
+            check(foreign_ok_r.verified && foreign_ok_r.http_status == 200,
+                  "Proxy must keep serving after a non-std handler exception");
+            foreign_server.stop();
         }
     }
 }
