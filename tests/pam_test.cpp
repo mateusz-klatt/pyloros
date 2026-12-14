@@ -616,7 +616,7 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
     constexpr auto token_verify_failure = "Cannot verify the Pyloros token signature";
     constexpr auto wrong_token_text = "Pyloros: this token is not enrolled for this account.";
     constexpr auto remote_prompt_failure = "Cannot show the Pyloros approval code to the user";
-    constexpr auto rejected_log = "Pyloros remote reader operator rejected the request";
+    constexpr auto rejected_log = "Pyloros remote reader rejected the reserved request";
     constexpr auto rejected_text = "Pyloros: the request was rejected at the reader.";
     constexpr auto host_refused_log = "Pyloros remote reader refused this host's certificate";
     constexpr auto host_refused_text = "Pyloros: this host is not allowed to use the reader.";
