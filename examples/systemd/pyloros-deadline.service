@@ -1,0 +1,63 @@
+# Hardened systemd service unit for the local Linux PC/SC deadline supervisor.
+#
+# This service runs `pylorosctl serve-deadline` so `pam_pyloros.so supervisor=/run/pyloros/reader.sock`
+# isolates each local PC/SC cryptographic authentication attempt in a supervised child worker with
+# hard SIGKILL timeout enforcement and recovery-probe quarantine.
+#
+# By default, RuntimeDirectoryMode=0700 and UMask=0077 restrict the Unix socket to root PAM hosts
+# (`sudo`, `login`, `su`). To authorize a specific non-root PAM host via `--delegate-uid`, adjust
+# RuntimeDirectoryMode/UMask (or socket group) as needed; caller UIDs are always enforced via SO_PEERCRED.
+#
+# Install and enable:
+#   sudo install -o root -g root -m 0644 examples/systemd/pyloros-deadline.service /etc/systemd/system/pyloros-deadline.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now pyloros-deadline.service
+
+[Unit]
+Description=Pyloros local PC/SC deadline supervisor for Linux-PAM
+Documentation=https://github.com/mateusz-klatt/pyloros
+After=pcscd.socket pcscd.service
+Wants=pcscd.socket
+
+[Service]
+Type=simple
+User=root
+Group=root
+RuntimeDirectory=pyloros
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStartPre=/usr/local/bin/pylorosctl serve-deadline --socket /run/pyloros/reader.sock --timeout-ms 15000 --check-config
+ExecStart=/usr/local/bin/pylorosctl serve-deadline --socket /run/pyloros/reader.sock --timeout-ms 15000
+Restart=on-failure
+RestartSec=2s
+KillSignal=SIGTERM
+TimeoutStopSec=10s
+SyslogIdentifier=pyloros-deadline
+
+# Sandboxing: only local AF_UNIX IPC (/run/pyloros/reader.sock and /run/pcscd/pcscd.comm)
+# and read-only access to /etc/security/pyloros are required.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,6 @@
+# Dedicated test service for remote Linux-PAM authentication over HTTPS mTLS 1.3.
+# Pair with `/etc/security/pyloros/remote.conf` (root:root, mode 0600) and offline-enrolled
+# cryptographic keys (`pylorosctl enroll-key <user> <kind> <key.pem> --offline`).
+# Always keep the Unix password check as the second factor when testing.
+auth required /usr/local/lib/pyloros/pam_pyloros.so remote=/etc/security/pyloros/remote.conf
+auth required pam_unix.so

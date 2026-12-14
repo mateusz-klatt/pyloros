@@ -97,6 +97,10 @@ jobs:
       - name: Test the card presentation prototype
         run: python3 -B examples/card-presentation/test_card_presentation.py
 
+      - name: Validate deployment templates
+        if: runner.os == 'macOS'
+        run: python3 -B examples/test_deployment_examples.py
+
       - name: Configure with GCC coverage
         if: runner.os != 'macOS'
         env:
@@ -110,6 +114,15 @@ jobs:
         run: |
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure --no-tests=error
+
+      - name: Validate deployment templates against compiled pylorosctl
+        if: runner.os != 'macOS'
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            /ucrt64/bin/python -B examples/test_deployment_examples.py --pylorosctl build/pylorosctl.exe
+          else
+            /usr/bin/python3 -B examples/test_deployment_examples.py --pylorosctl build/pylorosctl
+          fi
 
       - name: Test reader names in the Turkish locale
         if: runner.os == 'Linux'

@@ -1,0 +1,41 @@
+# Example configuration for the stateless HTTPS mTLS 1.3 reader proxy
+# (`pylorosctl serve-proxy --config /etc/pyloros/proxy.conf`).
+#
+# Recommended Linux file ownership and modes (with examples/systemd/pyloros-proxy.service):
+#   /etc/pyloros              root:pyloros-proxy  0750
+#   /etc/pyloros/proxy.conf   root:pyloros-proxy  0640
+#   /etc/pyloros/ca.pem       root:pyloros-proxy  0644
+#   /etc/pyloros/server.pem   root:pyloros-proxy  0644
+#   /etc/pyloros/server.key   root:pyloros-proxy  0640
+#
+# Validate offline before starting the service:
+#   pylorosctl serve-proxy --config /etc/pyloros/proxy.conf --check-config
+
+# Bind to loopback by default; replace with your private LAN or WireGuard/Tailscale
+# interface address before serving remote Linux hosts. Never expose on the public internet.
+listen_host = 127.0.0.1
+listen_port = 8443
+
+# Exact HTTP Host header expected from authorized clients (must match server_dns_name:port).
+expected_host_header = reader.home.internal:8443
+
+# Private CA anchor, server leaf certificate (with DNS SAN matching reader.home.internal
+# and serverAuth EKU), and server private key in PEM format.
+ca_cert = /etc/pyloros/ca.pem
+server_cert = /etc/pyloros/server.pem
+server_key = /etc/pyloros/server.key
+
+# Optional exact PC/SC reader name from `pylorosctl readers`. Omit to auto-select a single
+# ACR1252 contactless slot.
+# reader = ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC] 00 00
+
+# Allowlist of authorized remote PAM/CLI hosts: `<64-hex-sha256-leaf-fingerprint> <host_name>`.
+# Replace this synthetic placeholder with the real SHA-256 fingerprint of each client certificate
+# (repeat `allow_client` up to 64 times for multiple hosts).
+allow_client = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef workstation.home.internal
+
+# Bounded concurrency and deadline settings (milliseconds).
+max_connections = 8
+handshake_timeout_ms = 5000
+request_timeout_ms = 15000
+poll_slice_ms = 100
