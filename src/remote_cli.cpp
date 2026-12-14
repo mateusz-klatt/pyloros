@@ -1,4 +1,5 @@
 #include "remote_cli.hpp"
+#include "tls_credentials_guard.hpp"
 
 #include "pyloros/piv.hpp"
 #include "pyloros/remote_config.hpp"
@@ -12,7 +13,6 @@
 #include <ostream>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace pyloros {
@@ -125,15 +125,12 @@ void load_enrolled_keys(std::span<const KeySpec> specs, std::vector<token::Enrol
     }
 }
 
-void populate_client_endpoint(const remote_config::ClientConfig& config,
-                              remote_reader::TlsCredentials credentials,
-                              remote_transport::ClientEndpoint& endpoint_out)
+remote_reader::TlsCredentials load_client_credentials(const remote_config::ClientConfig& config)
 {
-    endpoint_out.connect_host = config.connect_host;
-    endpoint_out.port = config.port;
-    endpoint_out.server_dns_name = config.server_dns_name;
-    endpoint_out.host_header = config.host_header;
-    endpoint_out.credentials = std::move(credentials);
+    remote_config::require_absolute_client_paths(config);
+    return remote_config::load_tls_credentials(
+        config.ca_cert_path, config.client_cert_path, config.client_key_path,
+        remote_config::KeyFilePolicy::owner_only);
 }
 
 int run_remote_check_config(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
@@ -143,8 +140,8 @@ int run_remote_check_config(std::span<const std::string_view> args, std::ostream
         return remote_help(err);
     }
     const auto config = remote_config::load_client_config(config_path);
-    static_cast<void>(remote_config::load_tls_credentials(
-        config.ca_cert_path, config.client_cert_path, config.client_key_path));
+    auto credentials = load_client_credentials(config);
+    const detail::TlsCredentialsGuard wipe_key{credentials};
     out << "Remote client configuration OK (connect " << config.connect_host << ':' << config.port
         << ", server " << config.server_dns_name << ", timeout " << config.timeout.count() << " ms).\n";
     return 0;
@@ -160,16 +157,18 @@ int run_remote_verify(std::span<const std::string_view> args, std::ostream& out,
     load_enrolled_keys(options.keys, keys);
 
     const auto config = remote_config::load_client_config(options.config_path);
-    auto credentials = remote_config::load_tls_credentials(
-        config.ca_cert_path, config.client_cert_path, config.client_key_path);
-
     remote_transport::ClientEndpoint endpoint;
-    populate_client_endpoint(config, std::move(credentials), endpoint);
+    endpoint.connect_host = config.connect_host;
+    endpoint.port = config.port;
+    endpoint.server_dns_name = config.server_dns_name;
+    endpoint.host_header = config.host_header;
+    endpoint.credentials = load_client_credentials(config);
+    const detail::TlsCredentialsGuard wipe_key{endpoint.credentials};
     endpoint.on_approval_prompt = [&out](const remote_transport::ApprovalPrompt& prompt) {
         const auto seconds = std::max<long long>(1, (prompt.remaining.count() + 999) / 1000);
         out << "Approval code " << prompt.comparison_code
             << " for " << prompt.peer_host
-            << " (" << seconds << "s) - tap token to approve.\n";
+            << " (" << seconds << "s). Compare your host alias and this code at the proxy.\n";
         out.flush();
     };
 

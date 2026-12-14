@@ -424,6 +424,7 @@ int main()
 
         const auto conf_path = write_client_conf("remote.conf", cli_cert_path, cli_key_path);
         const auto stranger_conf_path = write_client_conf("stranger.conf", stranger_cert_path, stranger_key_path);
+        const auto relative_conf_path = write_client_conf("relative.conf", cli_cert_path, "client.key");
 
         // 1. Option parsing and usage rejections.
         expect_usage({});
@@ -466,6 +467,19 @@ int main()
                   "check-config valid output mismatch");
             expect_throws([&] { return run({"check-config", "--config", (dir.path / "nope.conf").string()}); },
                           "Could not open remote client", "Missing remote.conf did not throw");
+            expect_throws([&] { return run({"check-config", "--config", relative_conf_path}); },
+                          "Remote client_key path must be absolute", "Relative client key accepted");
+            expect_throws([&] { return run({"verify", "--config", relative_conf_path, "--key", piv_spec}); },
+                          "Remote client_key path must be absolute", "Relative client key accepted in verify");
+#ifndef _WIN32
+            const auto group_key_path = dir.write("group-client.key", client_cert.key_pem);
+            check(::chmod(group_key_path.c_str(), 0640) == 0, "Failed to make test key group-readable");
+            const auto group_conf_path = write_client_conf("group.conf", cli_cert_path, group_key_path);
+            expect_throws([&] { return run({"check-config", "--config", group_conf_path}); },
+                          "readable only by its owner", "Group-readable private key accepted");
+            expect_throws([&] { return run({"verify", "--config", group_conf_path, "--key", piv_spec}); },
+                          "readable only by its owner", "Group-readable private key accepted in verify");
+#endif
         }
 
         // 3. Key file and PEM loading errors.
@@ -492,6 +506,9 @@ int main()
             check(res_piv.status == 0 && res_piv.err.empty()
                       && res_piv.out.find("Approval code " + last_server_code
                                           + " for reader.home.internal (") != std::string::npos
+                      && res_piv.out.find("Compare your host alias and this code at the proxy.")
+                             != std::string::npos
+                      && res_piv.out.find("tap token to approve") == std::string::npos
                       && res_piv.out.ends_with("Remote proof verified (piv-p256).\n"),
                   "Live remote verify failed for PIV P-256");
 
