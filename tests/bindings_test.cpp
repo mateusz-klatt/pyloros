@@ -3,13 +3,17 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
@@ -28,6 +32,7 @@ using pyloros::detail::load_binding;
 using pyloros::detail::matches_binding;
 using pyloros::detail::remove_binding;
 using pyloros::detail::replace_key_binding;
+using pyloros::detail::revoke_key_binding;
 
 struct TestDirectory {
     char path[40] = "/tmp/pyloros-bindings-XXXXXX";
@@ -441,8 +446,325 @@ void test_piv_bindings(const BindingDirectory& store, const fs::path& directory)
     remove_binding(store, "load-uid10");
     check(load_binding(store, "load-uid10").kind == BindingKind::none,
           "Removed legacy UID binding still loaded");
+
+    // Atomic revoke_key_binding validation, multi-key reduction, and final-key removal.
+    const auto pick_first = [](std::span<const EnrolledKey>) -> std::size_t { return 0; };
+    expect_invalid_argument([&] { static_cast<void>(pyloros::revoke_key_binding("../root", pick_first)); },
+                            "Traversal revoked key through production API");
+    expect_invalid_argument([&] { static_cast<void>(revoke_key_binding(store, "../bad", pick_first)); },
+                            "Invalid account name revoked key");
+    expect_invalid_argument([&] { static_cast<void>(revoke_key_binding(store, "piv-user", {})); },
+                            "Empty selector revoked key");
+    expect_rejection([&] { static_cast<void>(revoke_key_binding(missing_store, "piv-user", pick_first)); },
+                     "Missing store revoked key");
+    expect_rejection([&] { static_cast<void>(revoke_key_binding(store, "never-enrolled-user", pick_first)); },
+                     "Absent account revoked key");
+    expect_rejection([&] { static_cast<void>(revoke_key_binding(store, "load-uid4", pick_first)); },
+                     "Legacy UID binding allowed selective key revocation");
+    try {
+        static_cast<void>(revoke_key_binding(
+            store, "piv-user", [](std::span<const EnrolledKey> keys) { return keys.size(); }));
+        throw std::runtime_error("Out-of-range key index was accepted");
+    } catch (const std::out_of_range&) {
+    }
+    check(revoke_key_binding(store, "piv-user", [](std::span<const EnrolledKey>) -> std::size_t { return 0; }) == 1,
+          "Revoking first key of 2-key binding did not leave 1 key");
+    const auto after_partial = load_binding(store, "piv-user");
+    check(after_partial.kind == BindingKind::keys && after_partial.keys.size() == 1
+              && after_partial.keys[0].kind == Kind::emv_mastercard_cda,
+          "Partial revoke did not retain the expected remaining key");
+    check(revoke_key_binding(store, "piv-user", pick_first) == 0,
+          "Revoking final key did not return 0 remaining keys");
+    check(load_binding(store, "piv-user").kind == BindingKind::none,
+          "Final key revocation did not remove binding file");
+
+    // remove_binding refuses non-binding files (e.g. client.key / remote.conf), symlinks, FIFOs,
+    // and non-0600 files, while still allowing --all cleanup of valid or damaged Pyloros bindings.
+    write_text("damaged-binding", "PYLOROSKEYS1\ncorrupted-line\n");
+    expect_rejection([&] { static_cast<void>(load_binding(store, "damaged-binding")); },
+                     "Damaged PYLOROSKEYS1 binding unexpectedly loaded");
+    remove_binding(store, "damaged-binding");
+    check(!fs::exists(directory / "damaged-binding"),
+          "remove_binding failed to remove damaged PYLOROSKEYS1 binding");
+
+    remove_binding(store, "bad-tag-piv");
+    check(!fs::exists(directory / "bad-tag-piv"),
+          "remove_binding failed to remove damaged PYLOROSPIV1 binding");
+
+    remove_binding(store, "load-uid7");
+    check(load_binding(store, "load-uid7").kind == BindingKind::none,
+          "Removed 7-byte legacy UID binding still loaded");
+
+    write_text("client.key", "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEH\n-----END PRIVATE KEY-----\n");
+    expect_rejection([&] { remove_binding(store, "client.key"); },
+                     "remove_binding deleted a PEM private key file");
+    check(fs::exists(directory / "client.key"), "Refused client.key was deleted");
+    fs::remove(directory / "client.key");
+
+    write_text("remote.conf", "connect_host = reader.home.internal\nport = 8443\n");
+    expect_rejection([&] { remove_binding(store, "remote.conf"); },
+                     "remove_binding deleted remote.conf");
+    check(fs::exists(directory / "remote.conf"), "Refused remote.conf was deleted");
+    fs::remove(directory / "remote.conf");
+
+    write_text("short-nonbinding", "12345");
+    expect_rejection([&] { remove_binding(store, "short-nonbinding"); },
+                     "remove_binding deleted a 5-byte non-binding file");
+    check(fs::exists(directory / "short-nonbinding"), "Refused 5-byte file was deleted");
+    fs::remove(directory / "short-nonbinding");
+
+    write_text("twelve-nonbinding", "NOTAPYLOROS!");
+    expect_rejection([&] { remove_binding(store, "twelve-nonbinding"); },
+                     "remove_binding deleted a 12-byte non-binding file");
+    check(fs::exists(directory / "twelve-nonbinding"), "Refused 12-byte file was deleted");
+    fs::remove(directory / "twelve-nonbinding");
+
+    expect_rejection([&] { remove_binding(store, "oversized-binding"); },
+                     "remove_binding deleted an oversized non-binding file");
+    check(fs::exists(directory / "oversized-binding"), "Refused oversized file was deleted");
+
+    enroll_key_binding(store, "sym-target", mc_entry, false);
+    fs::create_symlink("sym-target", directory / "sym-remove");
+    expect_rejection([&] { remove_binding(store, "sym-remove"); },
+                     "remove_binding unlinked a symlink");
+    check(fs::is_symlink(directory / "sym-remove") && fs::exists(directory / "sym-target"),
+          "Refused symlink removal modified symlink or target");
+    fs::remove(directory / "sym-remove");
+
+    const auto mode644 = directory / "mode644-file";
+    write_text("mode644-file", "not-0600\n");
+    check(::chmod(mode644.c_str(), 0644) == 0, "chmod 0644 failed");
+    expect_unsafe_storage([&] { remove_binding(store, "mode644-file"); },
+                          "remove_binding removed a 0644 file");
+    check(fs::exists(mode644), "Refused 0644 file was removed");
+    fs::remove(mode644);
+
+    const auto fifo_remove = directory / "fifo-remove";
+    check(::mkfifo(fifo_remove.c_str(), 0600) == 0 && ::chmod(fifo_remove.c_str(), 0600) == 0,
+          "Failed to create FIFO for remove_binding test");
+    expect_unsafe_storage([&] { remove_binding(store, "fifo-remove"); },
+                          "remove_binding removed a FIFO");
+    check(fs::exists(fifo_remove), "Refused FIFO was removed");
+    fs::remove(fifo_remove);
+
     check(pyloros::supervisor_owner_uid() == 0,
           "Production supervisor_owner_uid must enforce root (uid 0)");
+}
+
+void test_binding_concurrency(const BindingDirectory& store, const fs::path& directory)
+{
+    using pyloros::token::EnrolledKey;
+    using pyloros::token::Kind;
+
+    auto make_piv = [](std::uint8_t tag) {
+        pyloros::piv::P256PublicKey key{};
+        key[0] = 0x04;
+        for (std::size_t i = 1; i < key.size(); ++i) {
+            key[i] = static_cast<std::uint8_t>(tag ^ static_cast<std::uint8_t>(i));
+        }
+        return EnrolledKey{Kind::piv_p256, key};
+    };
+
+    // 1. Verify store directory flock physically blocks mutators until released.
+    {
+        const int hold_fd = ::open(store.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        check(hold_fd >= 0 && ::flock(hold_fd, LOCK_EX) == 0, "Failed to hold external store flock");
+        std::atomic<bool> completed{false};
+        std::thread writer([&] {
+            enroll_key_binding(store, "lock-blocked", make_piv(0x11), false);
+            completed.store(true);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        check(!completed.load(), "enroll_key_binding bypassed active exclusive store flock");
+        ::close(hold_fd);
+        writer.join();
+        check(completed.load() && load_binding(store, "lock-blocked").keys.size() == 1,
+              "Blocked enroll_key_binding did not complete after flock release");
+    }
+
+    // 1b. Verify store directory flock also serializes across separate OS processes.
+    {
+        const int hold_fd = ::open(store.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        check(hold_fd >= 0 && ::flock(hold_fd, LOCK_EX) == 0, "Failed to hold cross-process store flock");
+        const pid_t child = ::fork();
+        check(child >= 0, "fork failed in cross-process flock test");
+        if (child == 0) {
+            ::close(hold_fd);
+            try {
+                enroll_key_binding(store, "lock-cross-proc", make_piv(0x12), false);
+                ::_exit(0);
+            } catch (...) {
+                ::_exit(1);
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        int status = 0;
+        check(::waitpid(child, &status, WNOHANG) == 0,
+              "Child process bypassed active exclusive store flock");
+        ::close(hold_fd);
+        pid_t waited = -1;
+        do {
+            waited = ::waitpid(child, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        check(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "Child process enroll_key_binding failed after flock release");
+        check(load_binding(store, "lock-cross-proc").keys.size() == 1,
+              "Cross-process enroll_key_binding did not persist key");
+    }
+
+    // 2. Deterministic anti-resurrection race: enroll --add must wait for in-flight revoke_key_binding.
+    {
+        const auto k0 = make_piv(0x20);
+        const auto k1 = make_piv(0x21);
+        const auto k2 = make_piv(0x22);
+        enroll_key_binding(store, "race-resurrect", k0, false);
+        enroll_key_binding(store, "race-resurrect", k1, true);
+
+        std::atomic<bool> in_revoke{false};
+        std::thread revoker([&] {
+            const auto rem = revoke_key_binding(
+                store, "race-resurrect", [&](std::span<const EnrolledKey> keys) -> std::size_t {
+                    in_revoke.store(true);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                    for (std::size_t i = 0; i < keys.size(); ++i) {
+                        if (keys[i].public_key == k0.public_key) {
+                            return i;
+                        }
+                    }
+                    throw std::runtime_error("Expected k0 missing");
+                });
+            check(rem == 1, "Expected 1 key remaining during anti-resurrection race");
+        });
+        while (!in_revoke.load()) {
+            std::this_thread::yield();
+        }
+        std::thread adder([&] { enroll_key_binding(store, "race-resurrect", k2, true); });
+        revoker.join();
+        adder.join();
+
+        const auto final_binding = load_binding(store, "race-resurrect");
+        check(final_binding.kind == BindingKind::keys && final_binding.keys.size() == 2,
+              "Anti-resurrection race ended with unexpected key count");
+        const bool has_k0 = std::ranges::any_of(final_binding.keys, [&](const auto& k) {
+            return k.public_key == k0.public_key;
+        });
+        const bool has_k1 = std::ranges::any_of(final_binding.keys, [&](const auto& k) {
+            return k.public_key == k1.public_key;
+        });
+        const bool has_k2 = std::ranges::any_of(final_binding.keys, [&](const auto& k) {
+            return k.public_key == k2.public_key;
+        });
+        check(!has_k0 && has_k1 && has_k2,
+              "Revoked key was resurrected or added key was lost during concurrent revoke + enroll --add");
+    }
+
+    // 3. Final-key revoke racing with enroll --add must never resurrect the revoked final key.
+    {
+        const auto k0 = make_piv(0x30);
+        const auto k1 = make_piv(0x31);
+        enroll_key_binding(store, "race-final-revoke", k0, false);
+
+        std::atomic<bool> in_revoke{false};
+        std::thread revoker([&] {
+            const auto rem = revoke_key_binding(
+                store, "race-final-revoke", [&](std::span<const EnrolledKey>) -> std::size_t {
+                    in_revoke.store(true);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                    return 0;
+                });
+            check(rem == 0, "Expected final key revoke to remove binding");
+        });
+        while (!in_revoke.load()) {
+            std::this_thread::yield();
+        }
+        std::thread adder([&] { enroll_key_binding(store, "race-final-revoke", k1, true); });
+        revoker.join();
+        adder.join();
+
+        const auto final_binding = load_binding(store, "race-final-revoke");
+        check(final_binding.kind == BindingKind::keys && final_binding.keys.size() == 1
+                  && final_binding.keys[0].public_key == k1.public_key,
+              "Final-key revoke race resurrected old key or lost newly added key");
+    }
+
+    // 4. Two concurrent threads adding 8 disjoint keys each must produce all 16 distinct keys.
+    {
+        std::atomic<int> ready{0};
+        auto worker = [&](std::uint8_t base) {
+            ++ready;
+            while (ready.load() < 2) {
+                std::this_thread::yield();
+            }
+            for (std::uint8_t i = 0; i < 8; ++i) {
+                enroll_key_binding(store, "race-add-16", make_piv(static_cast<std::uint8_t>(base + i)), true);
+            }
+        };
+        std::thread t1(worker, 0x40);
+        std::thread t2(worker, 0x50);
+        t1.join();
+        t2.join();
+        const auto all16 = load_binding(store, "race-add-16");
+        check(all16.kind == BindingKind::keys && all16.keys.size() == pyloros::max_enrolled_keys,
+              "Concurrent enroll --add lost keys (expected all 16)");
+    }
+
+    // 5. Mixed concurrent enroll --add and selective revoke stress test.
+    {
+        for (std::uint8_t i = 0; i < 4; ++i) {
+            enroll_key_binding(store, "race-mixed", make_piv(static_cast<std::uint8_t>(0x60 + i)), i > 0);
+        }
+        std::atomic<int> ready{0};
+        std::thread adder([&] {
+            ++ready;
+            while (ready.load() < 2) {
+                std::this_thread::yield();
+            }
+            for (std::uint8_t i = 0; i < 4; ++i) {
+                enroll_key_binding(store, "race-mixed", make_piv(static_cast<std::uint8_t>(0x70 + i)), true);
+            }
+        });
+        std::thread revoker([&] {
+            ++ready;
+            while (ready.load() < 2) {
+                std::this_thread::yield();
+            }
+            for (std::uint8_t i = 0; i < 4; ++i) {
+                const auto target = make_piv(static_cast<std::uint8_t>(0x60 + i));
+                static_cast<void>(revoke_key_binding(
+                    store, "race-mixed", [&](std::span<const EnrolledKey> keys) -> std::size_t {
+                        for (std::size_t idx = 0; idx < keys.size(); ++idx) {
+                            if (keys[idx].public_key == target.public_key) {
+                                return idx;
+                            }
+                        }
+                        throw std::runtime_error("Target key missing in mixed stress test");
+                    }));
+            }
+        });
+        adder.join();
+        revoker.join();
+
+        const auto mixed = load_binding(store, "race-mixed");
+        check(mixed.kind == BindingKind::keys && mixed.keys.size() == 4,
+              "Mixed concurrent enroll + revoke ended with wrong key count");
+        for (std::uint8_t i = 0; i < 4; ++i) {
+            const auto revoked = make_piv(static_cast<std::uint8_t>(0x60 + i));
+            const auto added = make_piv(static_cast<std::uint8_t>(0x70 + i));
+            check(!std::ranges::any_of(mixed.keys, [&](const auto& k) {
+                      return k.public_key == revoked.public_key;
+                  }),
+                  "Revoked key survived mixed stress test");
+            check(std::ranges::any_of(mixed.keys, [&](const auto& k) {
+                      return k.public_key == added.public_key;
+                  }),
+                  "Added key lost in mixed stress test");
+        }
+    }
+
+    for (const auto& entry : fs::directory_iterator(directory)) {
+        check(!entry.path().filename().string().starts_with(".enroll-"),
+              "Concurrent binding operations left a pending temporary file behind");
+    }
 }
 
 void test_bindings()
@@ -543,6 +865,7 @@ void test_bindings()
     test_binding_comparison_and_lengths(store, directory);
     test_storage_metadata_checks(store, directory);
     test_piv_bindings(store, directory);
+    test_binding_concurrency(store, directory);
     test_binding_io(store);
 }
 

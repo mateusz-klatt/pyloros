@@ -1,4 +1,4 @@
-#include "pyloros/remote_config.hpp"
+#include "remote_config_internal.hpp"
 
 #include <charconv>
 #include <functional>
@@ -52,6 +52,38 @@ bool is_clean_token(std::string_view text) noexcept
     return !text.empty() && text.find_first_of(" \t") == std::string_view::npos;
 }
 
+constexpr std::string_view dns_label_characters =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-";
+
+bool is_dns_name(std::string_view name) noexcept
+{
+    if (name.size() > 253) {
+        return false;
+    }
+    for (;;) {
+        const auto dot = name.find('.');
+        const auto label = name.substr(0, dot);
+        if (label.empty() || label.size() > 63) {
+            return false;
+        }
+        if (label.front() == '-' || label.back() == '-'
+            || label.find_first_not_of(dns_label_characters) != std::string_view::npos) {
+            return false;
+        }
+        if (dot == std::string_view::npos) {
+            return true;
+        }
+        name.remove_prefix(dot + 1);
+    }
+}
+
+bool is_host_alias(std::string_view name) noexcept
+{
+    constexpr std::string_view alias_characters =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
+    return name.size() <= 64 && name.find_first_not_of(alias_characters) == std::string_view::npos;
+}
+
 std::uint64_t parse_decimal(std::string_view text, const char* error_message)
 {
     std::uint64_t value = 0;
@@ -103,20 +135,6 @@ struct ScopedFd {
     ScopedFd& operator=(ScopedFd&&) = delete;
 };
 
-void validate_posix_file(const struct stat& st, KeyFilePolicy policy)
-{
-    require(S_ISREG(st.st_mode), "Configuration or credential path must be a regular file");
-    require((st.st_mode & 0022) == 0,
-            "Refusing group- or world-writable configuration or credential file");
-    if (policy == KeyFilePolicy::owner_or_group_read) {
-        require((st.st_mode & 0027) == 0,
-                "Private key file must not be accessible to other users");
-    } else if (policy == KeyFilePolicy::owner_only) {
-        require((st.st_mode & 0077) == 0,
-                "Private key file must be readable only by its owner");
-    }
-}
-
 void read_bounded_file(const std::filesystem::path& path,
                        std::size_t max_bytes,
                        const char* open_error,
@@ -131,7 +149,7 @@ void read_bounded_file(const std::filesystem::path& path,
     }
     struct stat st{};
     require(::fstat(file.fd, &st) == 0, open_error);
-    validate_posix_file(st, policy);
+    detail::validate_posix_file(st, policy, ::geteuid());
 
     out.clear();
     std::array<char, 4096> chunk{};
@@ -236,7 +254,7 @@ void apply_client_entry(std::string_view key,
         return;
     }
     if (key == "server_dns_name") {
-        require(is_clean_token(value), "Invalid server_dns_name value");
+        require(is_dns_name(value), "Invalid server_dns_name value");
         config.server_dns_name = std::string(value);
         return;
     }
@@ -273,7 +291,7 @@ void parse_allow_client_entry(std::string_view value,
     require(sep != std::string_view::npos, "allow_client requires '<sha256_hex> <host_name>'");
     const auto fp_text = value.substr(0, sep);
     const auto host_name = trim_spaces(value.substr(sep + 1));
-    require(is_clean_token(host_name), "Invalid allow_client host name");
+    require(is_host_alias(host_name), "Invalid allow_client host name");
     const auto fingerprint = remote_reader::parse_fingerprint_hex(fp_text);
     const auto canonical = remote_reader::fingerprint_hex(fingerprint);
     require(seen_fingerprints.emplace(canonical).second, "Duplicate allow_client fingerprint");
@@ -359,6 +377,24 @@ void apply_proxy_entry(std::string_view key,
 }
 
 } // namespace
+
+#ifndef _WIN32
+void detail::validate_posix_file(const struct stat& st, KeyFilePolicy policy, uid_t effective_uid)
+{
+    require(S_ISREG(st.st_mode), "Configuration or credential path must be a regular file");
+    require(st.st_uid == 0 || st.st_uid == effective_uid,
+            "Configuration or credential file must be owned by root or the current user");
+    require((st.st_mode & 0022) == 0,
+            "Refusing group- or world-writable configuration or credential file");
+    if (policy == KeyFilePolicy::owner_or_group_read) {
+        require((st.st_mode & 0027) == 0,
+                "Private key file must not be accessible to other users");
+    } else if (policy == KeyFilePolicy::owner_only) {
+        require((st.st_mode & 0077) == 0,
+                "Private key file must be readable only by its owner");
+    }
+}
+#endif
 
 ClientConfig parse_client_config(std::string_view text)
 {

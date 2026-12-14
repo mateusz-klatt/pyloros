@@ -1,4 +1,5 @@
 #include "doctor_cli.hpp"
+#include "tls_credentials_guard.hpp"
 
 #include "pyloros/diagnostics.hpp"
 #include "pyloros/pcsc.hpp"
@@ -96,19 +97,6 @@ OpenSslPtr<X509, X509_free> parse_x509_pem(std::string_view pem, const char* lab
     require(raw != nullptr, label);
     return OpenSslPtr<X509, X509_free>(raw, X509_free);
 }
-
-struct KeyCleanser {
-    remote_reader::TlsCredentials& creds;
-    explicit KeyCleanser(remote_reader::TlsCredentials& target) noexcept : creds(target) {}
-    KeyCleanser(const KeyCleanser&) = delete;
-    KeyCleanser& operator=(const KeyCleanser&) = delete;
-    KeyCleanser(KeyCleanser&&) = delete;
-    KeyCleanser& operator=(KeyCleanser&&) = delete;
-    ~KeyCleanser() noexcept
-    {
-        remote_reader::cleanse_credentials(creds);
-    }
-};
 
 unsigned char ascii_lower(unsigned char ch) noexcept
 {
@@ -208,6 +196,30 @@ void check_certificate_window(X509* cert,
     out << "[OK]   " << label << ": valid (" << after_days << " day(s) remaining)\n";
 }
 
+void check_certificate_chain(X509* ca,
+                             X509* leaf,
+                             std::string_view role_prefix,
+                             std::time_t now_ts,
+                             std::ostream& out,
+                             CheckCounters& counts)
+{
+    const OpenSslPtr<X509_STORE, X509_STORE_free> store(X509_STORE_new(), X509_STORE_free);
+    require(store != nullptr, "Could not allocate certificate trust store");
+    const OpenSslPtr<X509_STORE_CTX, X509_STORE_CTX_free> ctx(X509_STORE_CTX_new(), X509_STORE_CTX_free);
+    require(ctx != nullptr, "Could not allocate certificate verifier");
+    require(X509_STORE_add_cert(store.get(), ca) == 1, "Could not configure trusted CA");
+    require(X509_STORE_CTX_init(ctx.get(), store.get(), leaf, nullptr) == 1,
+            "Could not initialize certificate verifier");
+    X509_STORE_CTX_set_time(ctx.get(), 0, now_ts);
+    if (X509_verify_cert(ctx.get()) == 1) {
+        out << "[OK]   " << role_prefix << " certificate chain: verified under configured CA\n";
+        return;
+    }
+    out << "[FAIL] " << role_prefix << " certificate chain: "
+        << X509_verify_cert_error_string(X509_STORE_CTX_get_error(ctx.get())) << '\n';
+    ++counts.errors;
+}
+
 void check_ca_and_leaf(const remote_reader::TlsCredentials& creds,
                        std::string_view role_prefix,
                        bool is_server,
@@ -228,14 +240,7 @@ void check_ca_and_leaf(const remote_reader::TlsCredentials& creds,
 
     check_certificate_window(leaf.get(), std::string(role_prefix) + " leaf certificate", now_ts, out, counts);
 
-    EVP_PKEY* ca_key = X509_get0_pubkey(ca.get());
-    require(ca_key != nullptr, "Could not extract CA public key");
-    if (X509_verify(leaf.get(), ca_key) != 1) {
-        out << "[FAIL] " << role_prefix << " leaf certificate: signature does not verify under CA\n";
-        ++counts.errors;
-    } else {
-        out << "[OK]   " << role_prefix << " certificate chain: leaf signed by CA\n";
-    }
+    check_certificate_chain(ca.get(), leaf.get(), role_prefix, now_ts, out, counts);
 
     const std::uint32_t required_eku = is_server ? XKU_SSL_SERVER : XKU_SSL_CLIENT;
     const char* eku_label = is_server ? "serverAuth" : "clientAuth";
@@ -287,7 +292,7 @@ std::optional<std::string> check_proxy_config(const std::string& path,
         auto creds = remote_config::load_tls_credentials(
             config.ca_cert_path, config.server_cert_path, config.server_key_path,
             remote_config::KeyFilePolicy::owner_or_group_read);
-        const KeyCleanser cleanser{creds};
+        const detail::TlsCredentialsGuard wipe_key{creds};
         out << "[OK]   Proxy config: listen " << config.listen_host << ':' << config.listen_port
             << ", " << config.allowed_clients.size() << " allowed client(s)\n";
         if (config.listen_host != "127.0.0.1" && config.listen_host != "::1") {
@@ -311,10 +316,11 @@ void check_remote_config(const std::string& path,
 {
     try {
         const auto config = remote_config::load_client_config(path);
+        remote_config::require_absolute_client_paths(config);
         auto creds = remote_config::load_tls_credentials(
             config.ca_cert_path, config.client_cert_path, config.client_key_path,
             remote_config::KeyFilePolicy::owner_only);
-        const KeyCleanser cleanser{creds};
+        const detail::TlsCredentialsGuard wipe_key{creds};
         require(host_from_header(config.host_header) == config.server_dns_name,
                 "Remote host_header host does not match server_dns_name");
         const auto fp = remote_reader::fingerprint_hex(remote_reader::certificate_sha256_pem(creds.cert_pem));
@@ -357,7 +363,9 @@ int run_doctor_cli(std::span<const std::string_view> args,
     if (opts.remote_config.has_value()) {
         check_remote_config(*opts.remote_config, now_ts, out, counts);
     }
-    check_readers(reader_lister, effective_reader, out, counts);
+    if (!opts.remote_config.has_value() || opts.proxy_config.has_value() || opts.reader.has_value()) {
+        check_readers(reader_lister, effective_reader, out, counts);
+    }
 
     if (counts.errors > 0) {
         out << "Doctor found " << counts.errors << " error(s) and " << counts.warnings << " warning(s).\n";

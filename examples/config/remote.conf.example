@@ -1,12 +1,13 @@
 # Example client configuration for remote Linux-PAM authentication over HTTPS mTLS 1.3
-# (`pam_pyloros.so remote=/etc/security/pyloros/remote.conf`).
+# (`pam_pyloros.so remote=/etc/pyloros/remote/remote.conf`).
 #
-# Recommended Linux file ownership and modes:
-#   /etc/security/pyloros              root:root  0700
-#   /etc/security/pyloros/remote.conf  root:root  0600
-#   /etc/security/pyloros/ca.pem       root:root  0600
-#   /etc/security/pyloros/client.pem   root:root  0600
-#   /etc/security/pyloros/client.key   root:root  0600
+# Keep client TLS files in `/etc/pyloros/remote/` — strictly separate from the account
+# binding store `/etc/security/pyloros/<user>` — with recommended ownership and modes:
+#   /etc/pyloros/remote              root:root  0700
+#   /etc/pyloros/remote/remote.conf  root:root  0600
+#   /etc/pyloros/remote/ca.pem       root:root  0600
+#   /etc/pyloros/remote/client.pem   root:root  0600
+#   /etc/pyloros/remote/client.key   root:root  0600
 #
 # The remote host performs all cryptographic signature verification locally against
 # `/etc/security/pyloros/<user>` (enrolled offline with `pylorosctl enroll-key ... --offline`).
@@ -22,9 +23,12 @@ server_dns_name = reader.home.internal
 host_header = reader.home.internal:8443
 
 # Private CA anchor, this host's client certificate (with clientAuth EKU), and private key.
-ca_cert = /etc/security/pyloros/ca.pem
-client_cert = /etc/security/pyloros/client.pem
-client_key = /etc/security/pyloros/client.key
+ca_cert = /etc/pyloros/remote/ca.pem
+client_cert = /etc/pyloros/remote/client.pem
+client_key = /etc/pyloros/remote/client.key
 
 # Per-request end-to-end deadline in milliseconds (allowed range: 100..60000).
-timeout_ms = 15000
+# Keep it longer than the proxy's handshake_timeout_ms + request_timeout_ms
+# (5000 + 15000 in proxy.conf.example), so an expired approval is reported as
+# a timeout from the proxy instead of a local read error.
+timeout_ms = 22000
