@@ -898,6 +898,8 @@ int main()
             };
             {
                 ScopedStdinPipe pipe;
+                const int flags = ::fcntl(STDIN_FILENO, F_GETFL);
+                check(flags >= 0 && (flags & O_NONBLOCK) == 0, "Regression test requires blocking stdin");
                 auto runtime = make_runtime();
                 runtime.wait_until_stop = [&](const rt::RemoteReaderServer& server,
                                               rt::ApprovalController& approval,
@@ -907,8 +909,10 @@ int main()
                     std::condition_variable cv;
                     bool returned = false;
                     bool needed_input = false;
+                    int flags_while_running = -1;
                     std::jthread signal_thread([&] {
                         std::this_thread::sleep_for(50ms);
+                        flags_while_running = ::fcntl(STDIN_FILENO, F_GETFL);
                         std::raise(SIGINT);
                         std::unique_lock lock(mutex);
                         if (!cv.wait_for(lock, 2s, [&] { return returned; })) {
@@ -924,8 +928,8 @@ int main()
                     cv.notify_one();
                     signal_thread.join();
                     check(!needed_input, "SIGINT required Enter with an open stdin pipe");
+                    check(flags_while_running == flags, "Proxy changed inherited stdin flags while running");
                 };
-                const int flags = ::fcntl(STDIN_FILENO, F_GETFL);
                 const auto res = run_with_runtime({"--config", conf_path}, std::move(runtime));
                 check(res.status == 0 && res.out.find("Proxy stopped.") != std::string::npos,
                       "POSIX stdin SIGINT did not stop the proxy");
@@ -944,16 +948,24 @@ int main()
                           && res.out.find("Proxy stopped.") != std::string::npos,
                       "POSIX stdin did not process complete commands and the final line at EOF");
             }
-            for (const bool stdin_open : {true, false}) {
+            enum class StdinState { eof, closed, unreadable };
+            const auto write_only_file = dir.write("stdin-write-only", "");
+            for (const auto stdin_state : {StdinState::eof, StdinState::closed, StdinState::unreadable}) {
                 ScopedStdinPipe pipe;
                 pipe.close_writer();
                 auto runtime = make_runtime();
-                runtime.wait_until_stop = [stdin_open](const rt::RemoteReaderServer& server,
-                                                        rt::ApprovalController& approval,
-                                                        std::ostream& out,
-                                                        std::mutex& out_mutex) {
-                    if (!stdin_open) {
+                runtime.wait_until_stop = [stdin_state, &write_only_file](const rt::RemoteReaderServer& server,
+                                                                          rt::ApprovalController& approval,
+                                                                          std::ostream& out,
+                                                                          std::mutex& out_mutex) {
+                    if (stdin_state == StdinState::closed) {
                         check(::close(STDIN_FILENO) == 0, "Could not close test stdin");
+                    } else if (stdin_state == StdinState::unreadable) {
+                        const int output_fd = ::open(write_only_file.c_str(), O_WRONLY);
+                        check(output_fd >= 0, "Could not open write-only stdin fixture");
+                        const auto result = ::dup2(output_fd, STDIN_FILENO);
+                        ::close(output_fd);
+                        check(result == STDIN_FILENO, "Could not redirect stdin to an unreadable input");
                     }
                     std::jthread signal_thread([] {
                         std::this_thread::sleep_for(50ms);
@@ -964,6 +976,12 @@ int main()
                 const auto res = run_with_runtime({"--config", conf_path}, std::move(runtime));
                 check(res.status == 0 && res.out.find("Proxy stopped.") != std::string::npos,
                       "POSIX proxy did not stop after stdin reached EOF or was unavailable");
+            }
+            {
+                ScopedStdinPipe pipe;
+                check(::close(STDIN_FILENO) == 0, "Could not close stdin before CLI startup");
+                const auto res = run_default({"--config", conf_path, "--check-config"});
+                check(res.status == 0, "CLI rejected a valid configuration with stdin closed");
             }
         }
 #endif

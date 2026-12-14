@@ -20,6 +20,7 @@
 
 #ifndef _WIN32
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #endif
 
@@ -176,22 +177,6 @@ private:
 #ifndef _WIN32
 class PosixConsoleReader {
 public:
-    PosixConsoleReader() noexcept
-    {
-        if (original_flags_ >= 0) {
-            restore_flags_ = ::fcntl(STDIN_FILENO, F_SETFL, original_flags_ | O_NONBLOCK) == 0;
-            open_ = restore_flags_;
-        }
-    }
-    PosixConsoleReader(const PosixConsoleReader&) = delete;
-    PosixConsoleReader& operator=(const PosixConsoleReader&) = delete;
-    ~PosixConsoleReader() noexcept
-    {
-        if (restore_flags_) {
-            ::fcntl(STDIN_FILENO, F_SETFL, original_flags_);
-        }
-    }
-
     bool pop_line(std::string& line)
     {
         if (pop_buffered_line(line)) {
@@ -201,9 +186,20 @@ public:
             return false;
         }
 
+        // The parent shell may share the same open file description as stdin.
+        // Check readiness without changing its file status flags.
+        pollfd input{STDIN_FILENO, POLLIN, 0};
+        if (::poll(&input, 1, 0) <= 0) {
+            return false;
+        }
+        if ((input.revents & (POLLIN | POLLHUP)) == 0) {
+            open_ = false;
+            return false;
+        }
         char bytes[256];
         const auto count = ::read(STDIN_FILENO, bytes, sizeof(bytes));
         if (count < 0) {
+            open_ = false;
             return false;
         }
         if (count == 0) {
@@ -228,9 +224,7 @@ private:
         return true;
     }
 
-    const int original_flags_ = ::fcntl(STDIN_FILENO, F_GETFL);
-    bool open_ = false;
-    bool restore_flags_ = false;
+    bool open_ = true;
     std::string buffer_;
 };
 #endif
@@ -462,7 +456,11 @@ int run_proxy_cli(std::span<const std::string_view> args, std::ostream& out, std
 #ifdef _WIN32
     runtime.command_in = std::shared_ptr<std::istream>(&std::cin, [](std::istream*) {});
 #else
-    runtime.wait_until_stop = wait_for_posix_proxy_console;
+    // Check before loading the configuration or opening the listener. If stdin
+    // was closed, either operation may otherwise reuse descriptor zero.
+    if (::fcntl(STDIN_FILENO, F_GETFD) >= 0) {
+        runtime.wait_until_stop = wait_for_posix_proxy_console;
+    }
 #endif
     return run_proxy_cli(args, out, err, std::move(runtime));
 }
