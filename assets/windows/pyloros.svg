@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="shield-bg" x1="48" y1="20" x2="208" y2="236" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#173a61"/>
+      <stop offset="55%" stop-color="#0f2744"/>
+      <stop offset="100%" stop-color="#091527"/>
+    </linearGradient>
+    <linearGradient id="shield-rim" x1="128" y1="16" x2="128" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="shield-sheen" x1="36" y1="16" x2="164" y2="160" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="keyhole-fill" x1="128" y1="126" x2="128" y2="198" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#e2e8f0"/>
+    </linearGradient>
+    <clipPath id="shield-clip">
+      <path d="M128 16L220 50V122C220 182 180 220 128 240C76 220 36 182 36 122V50L128 16Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- Shield body -->
+  <path d="M128 16L220 50V122C220 182 180 220 128 240C76 220 36 182 36 122V50L128 16Z"
+        fill="url(#shield-bg)"/>
+
+  <!-- Subtle diagonal upper-left sheen -->
+  <path d="M36 16H196L36 176Z" fill="url(#shield-sheen)" clip-path="url(#shield-clip)"/>
+
+  <!-- Shield outer rim -->
+  <path d="M128 16L220 50V122C220 182 180 220 128 240C76 220 36 182 36 122V50L128 16Z"
+        stroke="url(#shield-rim)" stroke-width="10" stroke-linejoin="round"/>
+
+  <!-- Contactless NFC arcs centered on the keyhole -->
+  <path d="M97.8 111.3A46 46 0 0 1 158.2 111.3"
+        stroke="#22d3ee" stroke-width="15.5" stroke-linecap="round"/>
+  <path d="M83.3 84.5A76 76 0 0 1 172.7 84.5"
+        stroke="#38bdf8" stroke-width="15.5" stroke-linecap="round"/>
+
+  <!-- Keyhole -->
+  <circle cx="128" cy="146" r="20" fill="url(#keyhole-fill)"/>
+  <path d="M117 156L111.5 193A4.5 4.5 0 0 0 116 198H140A4.5 4.5 0 0 0 144.5 193L139 156Z"
+        fill="url(#keyhole-fill)"/>
+</svg>

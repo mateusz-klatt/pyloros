@@ -65,6 +65,32 @@ endif()
 add_executable(pylorosctl src/main.cpp src/cli.cpp src/emv_cli.cpp src/piv_cli.cpp src/proxy_cli.cpp)
 target_link_libraries(pylorosctl PRIVATE pyloros_diagnostics pyloros_remote_config
                                          pyloros_remote_transport OpenSSL::Crypto)
+if(WIN32)
+    enable_language(RC)
+    set(PYLOROS_VERSION_TWEAK "${PROJECT_VERSION_TWEAK}")
+    if(PYLOROS_VERSION_TWEAK STREQUAL "")
+        set(PYLOROS_VERSION_TWEAK 0)
+    endif()
+    set(PYLOROS_WINRES_DIR "${CMAKE_CURRENT_BINARY_DIR}/winres")
+    set(PYLOROS_WINDOWS_ICON "${PYLOROS_WINRES_DIR}/pyloros.ico")
+    set(PYLOROS_WINDOWS_RC "${PYLOROS_WINRES_DIR}/pylorosctl.rc")
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/windows/pyloros.ico"
+        "${PYLOROS_WINDOWS_ICON}"
+        COPYONLY
+    )
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/windows/pylorosctl.rc.in"
+        "${PYLOROS_WINDOWS_RC}"
+        @ONLY
+    )
+    set_source_files_properties("${PYLOROS_WINDOWS_RC}" PROPERTIES
+        OBJECT_DEPENDS "${PYLOROS_WINDOWS_ICON}"
+        COMPILE_DEFINITIONS "$<$<CONFIG:Debug>:PYLOROS_DEBUG_BUILD>"
+    )
+    target_sources(pylorosctl PRIVATE "${PYLOROS_WINDOWS_RC}")
+    target_include_directories(pylorosctl PRIVATE "${PYLOROS_WINRES_DIR}")
+endif()
 install(TARGETS pylorosctl RUNTIME DESTINATION bin)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -163,6 +189,13 @@ if(BUILD_TESTING)
     add_test(NAME cli_help COMMAND ${CMAKE_COMMAND}
         -DEXECUTABLE=$<TARGET_FILE:pylorosctl>
         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_process.cmake)
+    if(WIN32)
+        add_test(NAME windows_resources COMMAND ${CMAKE_COMMAND}
+            -DEXECUTABLE=$<TARGET_FILE:pylorosctl>
+            -DEXPECTED_VERSION=${PROJECT_VERSION}
+            -DEXPECTED_CONFIG=$<CONFIG>
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/windows_resources.cmake)
+    endif()
 
     if(TARGET pyloros_bindings)
         target_link_libraries(cli_test PRIVATE pyloros_bindings pyloros_token)
