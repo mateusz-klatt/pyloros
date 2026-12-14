@@ -20,6 +20,7 @@ VALID_OS = ("linux", "darwin", "windows")
 VALID_ARCH = ("amd64", "arm64")
 RELEASE_TARGETS: tuple[tuple[str, str], ...] = (
     ("linux", "amd64"),
+    ("linux", "arm64"),
     ("darwin", "arm64"),
     ("windows", "amd64"),
 )
@@ -410,7 +411,11 @@ def sanitized_env(target_os: str) -> dict[str, str]:
     }
 
 
-def run_extracted_binary(binary: Path, target_os: str) -> None:
+def run_extracted_binary(
+    binary: Path,
+    target_os: str,
+    expected_version: str | None = None,
+) -> None:
     env = sanitized_env(target_os)
     with tempfile.TemporaryDirectory(prefix="pyloros-run-") as run_dir:
         help_res = subprocess.run(
@@ -426,6 +431,24 @@ def run_extracted_binary(binary: Path, target_os: str) -> None:
                 f"Extracted binary --help failed (rc={help_res.returncode}): "
                 f"stdout={help_res.stdout!r} stderr={help_res.stderr!r}"
             )
+
+        if expected_version is not None:
+            expected_base = expected_version.split("-", maxsplit=1)[0]
+            version_res = subprocess.run(
+                [str(binary), "--version"],
+                cwd=run_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            expected_line = f"pylorosctl {expected_base}"
+            if version_res.returncode != 0 or version_res.stdout.strip() != expected_line:
+                raise ValueError(
+                    f"Extracted binary --version failed (rc={version_res.returncode}, "
+                    f"expected {expected_line!r}): "
+                    f"stdout={version_res.stdout!r} stderr={version_res.stderr!r}"
+                )
 
         challenge_res = subprocess.run(
             [str(binary), "emv", "challenge"],
@@ -497,7 +520,7 @@ def verify_archive(
             for lib in libs:
                 print(f"linked: {lib}")
         if run_binary:
-            run_extracted_binary(extracted_bin, target_os)
+            run_extracted_binary(extracted_bin, target_os, expected_version=version)
         if extract_binary_to is not None:
             extract_binary_to.mkdir(parents=True, mode=0o700, exist_ok=True)
             out_bin = extract_binary_to / binary_name(target_os)
@@ -566,6 +589,8 @@ def verify_bundle(
 ) -> str:
     if not SEMVER_PATTERN.fullmatch(version):
         raise ValueError(f"Invalid release version: {version!r}")
+    if (check_links or run_binary) and extract_target is None:
+        raise ValueError("--check-links and --run-binary require --extract-target")
     if set(expected_binary_sha256.keys()) != set(RELEASE_TARGETS):
         raise ValueError(f"Expected binary SHA-256 digests for all targets {sorted(RELEASE_TARGETS)}")
 
@@ -649,6 +674,7 @@ def main(argv: list[str] | None = None) -> int:
     bin_p = subparsers.add_parser("verify-binary", help="Verify link policy and execution of a single binary")
     bin_p.add_argument("--binary", type=Path, required=True)
     bin_p.add_argument("--os", dest="target_os", choices=VALID_OS, required=True)
+    bin_p.add_argument("--expected-version", default=None)
 
     bundle_p = subparsers.add_parser("bundle", help="Package all release targets and unified checksums.txt")
     bundle_p.add_argument("--repo", type=Path, default=Path.cwd())
@@ -656,6 +682,8 @@ def main(argv: list[str] | None = None) -> int:
     bundle_p.add_argument("--out-dir", type=Path, required=True)
     bundle_p.add_argument("--linux-amd64-binary", type=Path, required=True)
     bundle_p.add_argument("--linux-amd64-sha256", required=True)
+    bundle_p.add_argument("--linux-arm64-binary", type=Path, required=True)
+    bundle_p.add_argument("--linux-arm64-sha256", required=True)
     bundle_p.add_argument("--darwin-arm64-binary", type=Path, required=True)
     bundle_p.add_argument("--darwin-arm64-sha256", required=True)
     bundle_p.add_argument("--windows-amd64-binary", type=Path, required=True)
@@ -666,6 +694,7 @@ def main(argv: list[str] | None = None) -> int:
     vbundle_p.add_argument("--version", required=True)
     vbundle_p.add_argument("--expected-checksums-sha256", required=True)
     vbundle_p.add_argument("--linux-amd64-sha256", required=True)
+    vbundle_p.add_argument("--linux-arm64-sha256", required=True)
     vbundle_p.add_argument("--darwin-arm64-sha256", required=True)
     vbundle_p.add_argument("--windows-amd64-sha256", required=True)
     vbundle_p.add_argument("--extract-target", default=None)
@@ -690,7 +719,7 @@ def main(argv: list[str] | None = None) -> int:
         _validate_regular_file(args.binary, "Binary")
         for lib in check_dynamic_links(args.binary, args.target_os):
             print(f"linked: {lib}")
-        run_extracted_binary(args.binary, args.target_os)
+        run_extracted_binary(args.binary, args.target_os, expected_version=args.expected_version)
         print(f"sha256={sha256_file(args.binary)}")
         return 0
 
@@ -700,11 +729,13 @@ def main(argv: list[str] | None = None) -> int:
             args.version,
             {
                 ("linux", "amd64"): args.linux_amd64_binary,
+                ("linux", "arm64"): args.linux_arm64_binary,
                 ("darwin", "arm64"): args.darwin_arm64_binary,
                 ("windows", "amd64"): args.windows_amd64_binary,
             },
             {
                 ("linux", "amd64"): args.linux_amd64_sha256,
+                ("linux", "arm64"): args.linux_arm64_sha256,
                 ("darwin", "arm64"): args.darwin_arm64_sha256,
                 ("windows", "amd64"): args.windows_amd64_sha256,
             },
@@ -721,6 +752,7 @@ def main(argv: list[str] | None = None) -> int:
             args.expected_checksums_sha256,
             {
                 ("linux", "amd64"): args.linux_amd64_sha256,
+                ("linux", "arm64"): args.linux_arm64_sha256,
                 ("darwin", "arm64"): args.darwin_arm64_sha256,
                 ("windows", "amd64"): args.windows_amd64_sha256,
             },

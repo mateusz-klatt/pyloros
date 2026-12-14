@@ -30,6 +30,10 @@ jobs:
             target_arch: amd64
             runner: ubuntu-24.04
             python: python3
+          - target_os: linux
+            target_arch: arm64
+            runner: ubuntu-24.04-arm
+            python: python3
           - target_os: windows
             target_arch: amd64
             runner: windows-2022
@@ -66,11 +70,24 @@ jobs:
       - name: Build unsigned Release CLI (Linux)
         if: matrix.target_os == 'linux'
         shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.target_arch }}
         run: |
+          set -euo pipefail
           build_dir="$RUNNER_TEMP/pyloros-release"
           cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DPYLOROS_BUILD_PAM=OFF -DBUILD_TESTING=OFF -DOPENSSL_USE_STATIC_LIBS=ON
+            -DCMAKE_SKIP_RPATH=ON -DPYLOROS_BUILD_PAM=OFF -DBUILD_TESTING=OFF \
+            -DOPENSSL_USE_STATIC_LIBS=ON
           cmake --build "$build_dir" --target pylorosctl --parallel
+          if [[ "$TARGET_ARCH" == "arm64" ]]; then
+            readelf -h "$build_dir/pylorosctl" | grep -q 'AArch64'
+          else
+            readelf -h "$build_dir/pylorosctl" | grep -q 'X86-64'
+          fi
+          if readelf -d "$build_dir/pylorosctl" | grep -Eq 'RPATH|RUNPATH'; then
+            echo "::error::Linux pylorosctl unexpectedly contains RPATH/RUNPATH"
+            exit 1
+          fi
           echo "BINARY_PATH=$build_dir/pylorosctl" >> "$GITHUB_ENV"
 
       - name: Build unsigned Release CLI (macOS)
@@ -89,12 +106,20 @@ jobs:
         env:
           OPENSSL_ROOT_DIR: C:/Program Files/OpenSSL
         run: |
+          set -euo pipefail
           build_dir="$RUNNER_TEMP/pyloros-release"
           cmake -S . -B "$build_dir" -G "Visual Studio 17 2022" -A x64 \
             -DBUILD_TESTING=OFF -DOPENSSL_USE_STATIC_LIBS=ON \
             -DOPENSSL_MSVC_STATIC_RT=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
           cmake --build "$build_dir" --config Release --target pylorosctl --parallel
-          echo "BINARY_PATH=$build_dir/Release/pylorosctl.exe" >> "$GITHUB_ENV"
+          bin="$build_dir/Release/pylorosctl.exe"
+          base_version="$(python -B -c 'from pathlib import Path; import sys; sys.path.insert(0, ".github/scripts"); import stage_prerelease; print(stage_prerelease.read_cmake_version(Path(".")))')"
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+            -File tests/verify_windows_resources.ps1 \
+            -Executable "$bin" \
+            -ExpectedVersion "$base_version" \
+            -ExpectedConfig Release
+          echo "BINARY_PATH=$bin" >> "$GITHUB_ENV"
 
       - name: Stage and verify final CLI archive
         shell: bash

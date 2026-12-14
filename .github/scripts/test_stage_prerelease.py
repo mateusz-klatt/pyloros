@@ -3,9 +3,11 @@
 import hashlib
 from pathlib import Path
 import struct
+import subprocess
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 from stage_prerelease import (
@@ -15,6 +17,7 @@ from stage_prerelease import (
     parse_pe_imports,
     read_cmake_version,
     resolve_release_version,
+    run_extracted_binary,
     sha256_file,
     stage_archive,
     verify_archive,
@@ -125,19 +128,23 @@ class StagePrereleaseTest(unittest.TestCase):
             make_fake_repo(root, "0.2.0")
 
             lin_dir = base / "in-linux"
+            arm_dir = base / "in-linux-arm64"
             mac_dir = base / "in-macos"
             win_dir = base / "in-windows"
-            for d in (lin_dir, mac_dir, win_dir):
+            for d in (lin_dir, arm_dir, mac_dir, win_dir):
                 d.mkdir()
             lin_bin = lin_dir / "pylorosctl"
+            arm_bin = arm_dir / "pylorosctl"
             mac_bin = mac_dir / "pylorosctl"
             win_bin = win_dir / "pylorosctl.exe"
-            lin_bin.write_bytes(b"\x7fELFlinux")
+            lin_bin.write_bytes(b"\x7fELFlinux-amd64")
+            arm_bin.write_bytes(b"\x7fELFlinux-arm64")
             mac_bin.write_bytes(b"\xcf\xfa\xed\xfemacos")
             win_bin.write_bytes(b"MZwindows")
 
             binaries = {
                 ("linux", "amd64"): lin_bin,
+                ("linux", "arm64"): arm_bin,
                 ("darwin", "arm64"): mac_bin,
                 ("windows", "amd64"): win_bin,
             }
@@ -148,7 +155,7 @@ class StagePrereleaseTest(unittest.TestCase):
                 root, "0.2.0-rc.1", binaries, digests, bundle_dir
             )
             self.assertTrue(checksums_path.is_file())
-            self.assertEqual(len(list(bundle_dir.iterdir())), 4)
+            self.assertEqual(len(list(bundle_dir.iterdir())), 5)
 
             extract_dir = base / "extracted"
             verified_sha = verify_bundle(
@@ -162,9 +169,14 @@ class StagePrereleaseTest(unittest.TestCase):
             self.assertEqual(verified_sha, manifest_sha)
             self.assertEqual((extract_dir / "pylorosctl.exe").read_bytes(), b"MZwindows")
 
+            with self.assertRaisesRegex(ValueError, "require --extract-target"):
+                verify_bundle(bundle_dir, "0.2.0-rc.1", manifest_sha, digests, check_links=True)
+            with self.assertRaisesRegex(ValueError, "require --extract-target"):
+                verify_bundle(bundle_dir, "0.2.0-rc.1", manifest_sha, digests, run_binary=True)
+
             # Tampered embedded binary digest must be rejected.
             bad_digests = dict(digests)
-            bad_digests[("darwin", "arm64")] = "0" * 64
+            bad_digests[("linux", "arm64")] = "0" * 64
             with self.assertRaisesRegex(ValueError, "Embedded binary SHA-256 mismatch"):
                 verify_bundle(bundle_dir, "0.2.0-rc.1", manifest_sha, bad_digests)
 
@@ -185,11 +197,13 @@ class StagePrereleaseTest(unittest.TestCase):
             win_bin.write_bytes(b"win")
             binaries = {
                 ("linux", "amd64"): lin_bin,
+                ("linux", "arm64"): lin_bin,
                 ("darwin", "arm64"): lin_bin,
                 ("windows", "amd64"): win_bin,
             }
             digests = {
                 ("linux", "amd64"): "a" * 64,
+                ("linux", "arm64"): sha256_file(lin_bin),
                 ("darwin", "arm64"): sha256_file(lin_bin),
                 ("windows", "amd64"): sha256_file(win_bin),
             }
@@ -260,17 +274,43 @@ class StagePrereleaseTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Disallowed dynamic Windows"):
                     check_pe_import_policy(parse_pe_imports(bad_pe))
 
-    def test_linux_ldd_policy_rejects_dynamic_libcrypto(self):
-        good = (
+    def test_linux_ldd_policy_rejects_dynamic_openssl_and_allows_arm64(self):
+        good_x64 = (
             "\tlinux-vdso.so.1 (0x00007fff)\n"
             "\tlibpcsclite.so.1 => /lib/x86_64-linux-gnu/libpcsclite.so.1 (0x00007f00)\n"
             "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f01)\n"
         )
-        self.assertEqual(len(check_linux_ldd_output(good)), 3)
+        self.assertEqual(len(check_linux_ldd_output(good_x64)), 3)
 
-        bad_crypto = good + "\tlibcrypto.so.3 => /lib/x86_64-linux-gnu/libcrypto.so.3 (0x00007f02)\n"
-        with self.assertRaisesRegex(ValueError, "Disallowed dynamic Linux OpenSSL"):
-            check_linux_ldd_output(bad_crypto)
+        good_arm64 = (
+            "\tlinux-vdso.so.1 (0x0000ffff)\n"
+            "\tlibpcsclite.so.1 => /lib/aarch64-linux-gnu/libpcsclite.so.1 (0x0000ff00)\n"
+            "\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000ff01)\n"
+        )
+        self.assertEqual(len(check_linux_ldd_output(good_arm64)), 3)
+
+        for bad_line in (
+            "\tlibcrypto.so.3 => /lib/x86_64-linux-gnu/libcrypto.so.3 (0x00007f02)\n",
+            "\tlibssl.so.3 => /lib/aarch64-linux-gnu/libssl.so.3 (0x0000ff02)\n",
+        ):
+            with self.subTest(line=bad_line.strip()):
+                with self.assertRaisesRegex(ValueError, "Disallowed dynamic Linux OpenSSL"):
+                    check_linux_ldd_output(good_x64 + bad_line)
+
+    def test_run_extracted_binary_verifies_version_when_expected(self):
+        def fake_run(cmd, **_kwargs):
+            if cmd[1:] == ["--help"]:
+                return subprocess.CompletedProcess(cmd, 0, "Usage: pylorosctl readers\n", "")
+            if cmd[1:] == ["--version"]:
+                return subprocess.CompletedProcess(cmd, 0, "pylorosctl 0.2.0\n", "")
+            if cmd[1:] == ["emv", "challenge"]:
+                return subprocess.CompletedProcess(cmd, 0, "0123abcd\n", "")
+            return subprocess.CompletedProcess(cmd, 2, "", "unexpected")
+
+        with mock.patch("stage_prerelease.subprocess.run", side_effect=fake_run):
+            run_extracted_binary(Path("/fake/pylorosctl"), "linux", expected_version="0.2.0-rc.1")
+            with self.assertRaisesRegex(ValueError, "--version failed"):
+                run_extracted_binary(Path("/fake/pylorosctl"), "linux", expected_version="1.0.0")
 
 
 if __name__ == "__main__":

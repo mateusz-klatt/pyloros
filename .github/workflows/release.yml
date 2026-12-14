@@ -198,6 +198,8 @@ jobs:
       - name: Build and verify Linux CLI without credentials
         id: build
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
         run: |
           set -euo pipefail
           build_dir="$RUNNER_TEMP/pyloros-linux-release"
@@ -211,7 +213,7 @@ jobs:
             exit 1
           fi
           python3 -B .github/scripts/stage_prerelease.py verify-binary \
-            --binary "$build_dir/pylorosctl" --os linux
+            --binary "$build_dir/pylorosctl" --os linux --expected-version "$RELEASE_VERSION"
           digest="$(sha256sum "$build_dir/pylorosctl" | awk '{print $1}')"
           echo "sha256=$digest" >> "$GITHUB_OUTPUT"
           echo "binary_path=$build_dir/pylorosctl" >> "$GITHUB_OUTPUT"
@@ -220,6 +222,62 @@ jobs:
         id: upload
         with:
           name: unsigned-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.build.outputs.binary_path }}
+          if-no-files-found: error
+          retention-days: 1
+
+  build-linux-arm64:
+    name: Build unsigned Linux ARM64 CLI (linux_arm64)
+    needs: check-release
+    if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install Linux ARM64 build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpcsclite-dev libssl-dev ninja-build
+
+      - name: Build and verify Linux ARM64 CLI without credentials
+        id: build
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          build_dir="$RUNNER_TEMP/pyloros-linux-arm64-release"
+          cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SKIP_RPATH=ON -DPYLOROS_BUILD_PAM=OFF -DBUILD_TESTING=OFF \
+            -DOPENSSL_USE_STATIC_LIBS=ON
+          cmake --build "$build_dir" --target pylorosctl --parallel
+          readelf -h "$build_dir/pylorosctl" | grep -q 'AArch64'
+          if readelf -d "$build_dir/pylorosctl" | grep -Eq 'RPATH|RUNPATH'; then
+            echo "::error::Linux ARM64 pylorosctl unexpectedly contains RPATH/RUNPATH"
+            exit 1
+          fi
+          python3 -B .github/scripts/stage_prerelease.py verify-binary \
+            --binary "$build_dir/pylorosctl" --os linux --expected-version "$RELEASE_VERSION"
+          digest="$(sha256sum "$build_dir/pylorosctl" | awk '{print $1}')"
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+          echo "binary_path=$build_dir/pylorosctl" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: unsigned-linux-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.build.outputs.binary_path }}
           if-no-files-found: error
           retention-days: 1
@@ -251,6 +309,8 @@ jobs:
       - name: Build and verify unsigned macOS CLI without credentials
         id: build
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
@@ -260,7 +320,7 @@ jobs:
           cmake --build "$build_dir" --target pylorosctl --parallel
           lipo -archs "$build_dir/pylorosctl" | grep -Fx 'arm64'
           python3 -B .github/scripts/stage_prerelease.py verify-binary \
-            --binary "$build_dir/pylorosctl" --os darwin
+            --binary "$build_dir/pylorosctl" --os darwin --expected-version "$RELEASE_VERSION"
           digest="$(shasum -a 256 "$build_dir/pylorosctl" | awk '{print $1}')"
           echo "sha256=$digest" >> "$GITHUB_OUTPUT"
           echo "binary_path=$build_dir/pylorosctl" >> "$GITHUB_OUTPUT"
@@ -295,6 +355,7 @@ jobs:
         shell: bash
         env:
           OPENSSL_ROOT_DIR: C:/Program Files/OpenSSL
+          RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
         run: |
           set -euo pipefail
           build_dir="$RUNNER_TEMP/pyloros-windows-release"
@@ -304,7 +365,13 @@ jobs:
           cmake --build "$build_dir" --config Release --target pylorosctl --parallel
           bin="$build_dir/Release/pylorosctl.exe"
           python -B .github/scripts/stage_prerelease.py verify-binary \
-            --binary "$bin" --os windows
+            --binary "$bin" --os windows --expected-version "$RELEASE_VERSION"
+          base_version="${RELEASE_VERSION%%-*}"
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+            -File tests/verify_windows_resources.ps1 \
+            -Executable "$bin" \
+            -ExpectedVersion "$base_version" \
+            -ExpectedConfig Release
           digest="$(sha256sum "$bin" | awk '{print $1}')"
           echo "sha256=$digest" >> "$GITHUB_OUTPUT"
           echo "binary_path=$bin" >> "$GITHUB_OUTPUT"
@@ -449,6 +516,7 @@ jobs:
         shell: bash
         env:
           EXPECTED_SHA256: ${{ needs.sign-macos.outputs.sha256 }}
+          RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
@@ -467,6 +535,7 @@ jobs:
           grep -Fx "$binary: accepted" "$RUNNER_TEMP/macos-assessment.txt"
           grep -Fx 'source=Notarized Developer ID' "$RUNNER_TEMP/macos-assessment.txt"
           "$binary" --help | grep -q 'Usage: pylorosctl'
+          test "$("$binary" --version)" = "pylorosctl ${RELEASE_VERSION%%-*}"
           "$binary" emv challenge | grep -Eq '^[0-9a-f]{8}$'
 
   sign-windows:
@@ -565,7 +634,7 @@ jobs:
 
   package:
     name: Package deterministic release archives and checksums.txt
-    needs: [check-release, build-linux, sign-macos, verify-macos, sign-windows]
+    needs: [check-release, build-linux, build-linux-arm64, sign-macos, verify-macos, sign-windows]
     if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -587,6 +656,11 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          artifact-ids: ${{ needs.build-linux-arm64.outputs.artifact-id }}
+          path: ${{ runner.temp }}/in-linux-arm64
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
           artifact-ids: ${{ needs.sign-macos.outputs.artifact-id }}
           path: ${{ runner.temp }}/in-macos
 
@@ -595,12 +669,13 @@ jobs:
           artifact-ids: ${{ needs.sign-windows.outputs.artifact-id }}
           path: ${{ runner.temp }}/in-windows
 
-      - name: Verify all three binary digests and create unified release bundle
+      - name: Verify all four binary digests and create unified release bundle
         id: pack
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
           LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
+          LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
           MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
           WINDOWS_SHA: ${{ needs.sign-windows.outputs.sha256 }}
         run: |
@@ -611,6 +686,8 @@ jobs:
             --out-dir "$RUNNER_TEMP/release-bundle" \
             --linux-amd64-binary "$RUNNER_TEMP/in-linux/pylorosctl" \
             --linux-amd64-sha256 "$LINUX_SHA" \
+            --linux-arm64-binary "$RUNNER_TEMP/in-linux-arm64/pylorosctl" \
+            --linux-arm64-sha256 "$LINUX_ARM64_SHA" \
             --darwin-arm64-binary "$RUNNER_TEMP/in-macos/pylorosctl" \
             --darwin-arm64-sha256 "$MACOS_SHA" \
             --windows-amd64-binary "$RUNNER_TEMP/in-windows/pylorosctl.exe" \
@@ -633,8 +710,8 @@ jobs:
           retention-days: 1
 
   verify-linux-archive:
-    name: Verify final Linux archive before publish
-    needs: [check-release, build-linux, sign-macos, sign-windows, package]
+    name: Verify final Linux amd64 archive before publish
+    needs: [check-release, build-linux, build-linux-arm64, sign-macos, sign-windows, package]
     if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -653,13 +730,14 @@ jobs:
           artifact-ids: ${{ needs.package.outputs.bundle-artifact-id }}
           path: ${{ runner.temp }}/release-bundle
 
-      - name: Verify bundle, Linux links and execution from final archive
+      - name: Verify bundle, Linux amd64 links and execution from final archive
         id: verify
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
           EXPECTED_CHECKSUMS_SHA256: ${{ needs.package.outputs.checksums-sha256 }}
           LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
+          LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
           MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
           WINDOWS_SHA: ${{ needs.sign-windows.outputs.sha256 }}
         run: |
@@ -669,6 +747,7 @@ jobs:
             --version "$RELEASE_VERSION" \
             --expected-checksums-sha256 "$EXPECTED_CHECKSUMS_SHA256" \
             --linux-amd64-sha256 "$LINUX_SHA" \
+            --linux-arm64-sha256 "$LINUX_ARM64_SHA" \
             --darwin-arm64-sha256 "$MACOS_SHA" \
             --windows-amd64-sha256 "$WINDOWS_SHA" \
             --extract-target linux_amd64 \
@@ -677,9 +756,57 @@ jobs:
           [[ "$out" == checksums_sha256=* ]]
           echo "checksums-sha256=${out#checksums_sha256=}" >> "$GITHUB_OUTPUT"
 
+  verify-linux-arm64-archive:
+    name: Verify final Linux arm64 archive before publish
+    needs: [check-release, build-linux, build-linux-arm64, sign-macos, sign-windows, package]
+    if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      checksums-sha256: ${{ steps.verify.outputs.checksums-sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.bundle-artifact-id }}
+          path: ${{ runner.temp }}/release-bundle
+
+      - name: Verify bundle, Linux arm64 links and execution from final archive
+        id: verify
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
+          EXPECTED_CHECKSUMS_SHA256: ${{ needs.package.outputs.checksums-sha256 }}
+          LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
+          LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
+          MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
+          WINDOWS_SHA: ${{ needs.sign-windows.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          out="$(python3 -B .github/scripts/stage_prerelease.py verify-bundle \
+            --bundle-dir "$RUNNER_TEMP/release-bundle" \
+            --version "$RELEASE_VERSION" \
+            --expected-checksums-sha256 "$EXPECTED_CHECKSUMS_SHA256" \
+            --linux-amd64-sha256 "$LINUX_SHA" \
+            --linux-arm64-sha256 "$LINUX_ARM64_SHA" \
+            --darwin-arm64-sha256 "$MACOS_SHA" \
+            --windows-amd64-sha256 "$WINDOWS_SHA" \
+            --extract-target linux_arm64 \
+            --check-links \
+            --run-binary | tail -n 1)"
+          [[ "$out" == checksums_sha256=* ]]
+          echo "checksums-sha256=${out#checksums_sha256=}" >> "$GITHUB_OUTPUT"
+
   verify-macos-archive:
     name: Verify final macOS archive and signature before publish
-    needs: [check-release, build-linux, sign-macos, sign-windows, package]
+    needs: [check-release, build-linux, build-linux-arm64, sign-macos, sign-windows, package]
     if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
     runs-on: macos-15
     timeout-minutes: 15
@@ -705,6 +832,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
           EXPECTED_CHECKSUMS_SHA256: ${{ needs.package.outputs.checksums-sha256 }}
           LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
+          LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
           MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
           WINDOWS_SHA: ${{ needs.sign-windows.outputs.sha256 }}
         run: |
@@ -715,6 +843,7 @@ jobs:
             --version "$RELEASE_VERSION" \
             --expected-checksums-sha256 "$EXPECTED_CHECKSUMS_SHA256" \
             --linux-amd64-sha256 "$LINUX_SHA" \
+            --linux-arm64-sha256 "$LINUX_ARM64_SHA" \
             --darwin-arm64-sha256 "$MACOS_SHA" \
             --windows-amd64-sha256 "$WINDOWS_SHA" \
             --extract-target darwin_arm64 \
@@ -737,7 +866,7 @@ jobs:
 
   verify-windows-archive:
     name: Verify final Windows archive and Authenticode before publish
-    needs: [check-release, build-linux, sign-macos, sign-windows, package]
+    needs: [check-release, build-linux, build-linux-arm64, sign-macos, sign-windows, package]
     if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
     runs-on: windows-2022
     timeout-minutes: 15
@@ -756,13 +885,14 @@ jobs:
           artifact-ids: ${{ needs.package.outputs.bundle-artifact-id }}
           path: ${{ runner.temp }}/release-bundle
 
-      - name: Verify bundle, PE import policy, execution and Certum Authenticode signature
+      - name: Verify bundle, PE import policy, resources, execution and Certum Authenticode signature
         id: verify
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
           EXPECTED_CHECKSUMS_SHA256: ${{ needs.package.outputs.checksums-sha256 }}
           LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
+          LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
           MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
           WINDOWS_SHA: ${{ needs.sign-windows.outputs.sha256 }}
         run: |
@@ -775,6 +905,7 @@ jobs:
             --version $env:RELEASE_VERSION `
             --expected-checksums-sha256 $env:EXPECTED_CHECKSUMS_SHA256 `
             --linux-amd64-sha256 $env:LINUX_SHA `
+            --linux-arm64-sha256 $env:LINUX_ARM64_SHA `
             --darwin-arm64-sha256 $env:MACOS_SHA `
             --windows-amd64-sha256 $env:WINDOWS_SHA `
             --extract-target windows_amd64 `
@@ -792,6 +923,14 @@ jobs:
           if (-not $signtool) { throw "Windows SDK signtool.exe was not found." }
 
           $file = Join-Path $outDir 'pylorosctl.exe'
+          $baseVersion = ($env:RELEASE_VERSION -split '-', 2)[0]
+          & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass `
+            -File tests/verify_windows_resources.ps1 `
+            -Executable $file `
+            -ExpectedVersion $baseVersion `
+            -ExpectedConfig Release
+          if ($LASTEXITCODE -ne 0) { throw "Windows PE resource verification failed (exit $LASTEXITCODE)." }
+
           & $signtool verify /pa /all /v /tw $file
           if ($LASTEXITCODE -ne 0) { throw "signtool verification failed (exit $LASTEXITCODE)." }
 
@@ -810,10 +949,12 @@ jobs:
     needs:
       - check-release
       - build-linux
+      - build-linux-arm64
       - sign-macos
       - sign-windows
       - package
       - verify-linux-archive
+      - verify-linux-arm64-archive
       - verify-macos-archive
       - verify-windows-archive
     if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
@@ -849,14 +990,17 @@ jobs:
           RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
           PACKAGE_SHA: ${{ needs.package.outputs.checksums-sha256 }}
           LINUX_VERIFIED_SHA: ${{ needs.verify-linux-archive.outputs.checksums-sha256 }}
+          LINUX_ARM64_VERIFIED_SHA: ${{ needs.verify-linux-arm64-archive.outputs.checksums-sha256 }}
           MACOS_VERIFIED_SHA: ${{ needs.verify-macos-archive.outputs.checksums-sha256 }}
           WINDOWS_VERIFIED_SHA: ${{ needs.verify-windows-archive.outputs.checksums-sha256 }}
           LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
+          LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
           MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
           WINDOWS_SHA: ${{ needs.sign-windows.outputs.sha256 }}
         run: |
           set -euo pipefail
           test "$PACKAGE_SHA" = "$LINUX_VERIFIED_SHA"
+          test "$PACKAGE_SHA" = "$LINUX_ARM64_VERIFIED_SHA"
           test "$PACKAGE_SHA" = "$MACOS_VERIFIED_SHA"
           test "$PACKAGE_SHA" = "$WINDOWS_VERIFIED_SHA"
           python3 -B .github/scripts/stage_prerelease.py verify-bundle \
@@ -864,6 +1008,7 @@ jobs:
             --version "$RELEASE_VERSION" \
             --expected-checksums-sha256 "$PACKAGE_SHA" \
             --linux-amd64-sha256 "$LINUX_SHA" \
+            --linux-arm64-sha256 "$LINUX_ARM64_SHA" \
             --darwin-arm64-sha256 "$MACOS_SHA" \
             --windows-amd64-sha256 "$WINDOWS_SHA"
 
@@ -940,7 +1085,7 @@ jobs:
         with:
           subject-checksums: ${{ runner.temp }}/release-bundle/checksums.txt
 
-      - name: Create verified draft GitHub release and upload all 5 assets
+      - name: Create verified draft GitHub release and upload all 6 assets
         id: draft
         shell: bash
         env:
@@ -973,6 +1118,7 @@ jobs:
           expected_names = sorted([
               f"pyloros_{version}_darwin_arm64.tar.gz",
               f"pyloros_{version}_linux_amd64.tar.gz",
+              f"pyloros_{version}_linux_arm64.tar.gz",
               f"pyloros_{version}_windows_amd64.zip",
               "checksums.txt",
               "checksums.txt.sigstore.json",
