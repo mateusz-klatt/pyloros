@@ -1084,6 +1084,10 @@ struct RemoteReaderServer::Impl {
             : config.expected_host_header;
         require(remote_reader::detail::is_clean_header_token(expected_host), "Invalid expected Host header");
         listener = std::make_unique<SocketHandle>(std::move(bound));
+        // accept_one_connection pushes a worker only while size < max_connections, so after this
+        // reservation push_back never reallocates and cannot destroy a joinable std::thread.
+        // workers.clear() in join_all_workers keeps the capacity across stop() and start().
+        workers.reserve(config.max_connections);
     }
 
     bool try_acquire_preauth_slot(const std::string& peer_ip)
@@ -1379,9 +1383,6 @@ void RemoteReaderServer::start()
     if (impl_->running.exchange(true)) {
         return;
     }
-    // accept_one_connection pushes a worker only while size < max_connections, so after this
-    // reservation push_back never reallocates and cannot destroy a joinable std::thread.
-    impl_->workers.reserve(impl_->config.max_connections);
     impl_->accept_thread = std::thread([this] { impl_->accept_loop(); });
 }
 
