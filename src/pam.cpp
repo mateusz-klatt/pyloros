@@ -30,12 +30,16 @@ namespace {
 constexpr std::chrono::milliseconds min_local_timeout{100};
 constexpr std::chrono::milliseconds max_local_timeout{60000};
 constexpr std::chrono::milliseconds default_local_timeout{15000};
+// Minimum delay libpam applies after a failed authentication, in microseconds.
+constexpr unsigned int failure_delay_usec = 2000000;
+constexpr int max_module_arguments = 3;
 
 struct ModuleOptions {
     std::optional<std::string> reader;
     std::optional<std::string> remote_config_path;
     std::optional<std::string> supervisor_socket_path;
     std::chrono::milliseconds local_timeout{default_local_timeout};
+    bool allow_legacy_uid = false;
 };
 
 void require_option(bool condition, const char* message)
@@ -64,7 +68,7 @@ ModuleOptions parse_module_options(int argc, const char** argv)
         return {};
     }
     require_option(argc > 0, "Invalid PAM module argument count");
-    require_option(argc <= 2, "Too many PAM module arguments");
+    require_option(argc <= max_module_arguments, "Too many PAM module arguments");
     require_option(argv != nullptr, "Missing PAM module argument vector");
 
     ModuleOptions options;
@@ -76,7 +80,11 @@ ModuleOptions parse_module_options(int argc, const char** argv)
         constexpr std::string_view remote_prefix = "remote=";
         constexpr std::string_view supervisor_prefix = "supervisor=";
         constexpr std::string_view timeout_prefix = "timeout_ms=";
-        if (argument.starts_with(reader_prefix)) {
+        constexpr std::string_view legacy_uid_flag = "allow_legacy_uid";
+        if (argument == legacy_uid_flag) {
+            require_option(!options.allow_legacy_uid, "Duplicate allow_legacy_uid PAM option");
+            options.allow_legacy_uid = true;
+        } else if (argument.starts_with(reader_prefix)) {
             const auto value = argument.substr(reader_prefix.size());
             require_option(!value.empty(), "Expected a nonempty reader option");
             require_option(!options.reader.has_value(), "Duplicate reader PAM option");
@@ -106,9 +114,11 @@ ModuleOptions parse_module_options(int argc, const char** argv)
         require_option(!options.supervisor_socket_path.has_value(),
                        "Cannot combine remote and supervisor PAM options");
         require_option(!has_timeout, "Cannot combine remote and timeout_ms PAM options");
+        require_option(!options.allow_legacy_uid, "Cannot combine remote and allow_legacy_uid PAM options");
     }
     if (options.supervisor_socket_path.has_value()) {
         require_option(!options.reader.has_value(), "Cannot combine supervisor and reader PAM options");
+        require_option(!options.allow_legacy_uid, "Cannot combine supervisor and allow_legacy_uid PAM options");
     }
     return options;
 }
@@ -142,8 +152,53 @@ private:
     pyloros::remote_reader::TlsCredentials& credentials_;
 };
 
+long long whole_seconds(std::chrono::milliseconds duration) noexcept
+{
+    return std::max<long long>(1, (duration.count() + 999) / 1000);
+}
+
+// Tap prompts and result messages are part of the token protocol, so they are
+// sent even under PAM_SILENT, which sudo sets by default (pam_u2f does the
+// same). A failing conversation does not change the local result.
+void show_tap_prompt(pam_handle_t* pamh, std::chrono::milliseconds timeout) noexcept
+{
+    static_cast<void>(pam_info(pamh, "Pyloros: tap your token on the reader within %llds.", whole_seconds(timeout)));
+}
+
+void show_result(pam_handle_t* pamh, const char* text) noexcept
+{
+    static_cast<void>(pam_error(pamh, "%s", text));
+}
+
+struct RemoteStatusText {
+    const char* log;
+    const char* user;
+};
+
+// Static texts only: neither may contain account names or card data.
+RemoteStatusText remote_status_text(int http_status) noexcept
+{
+    switch (http_status) {
+    case 403:
+        return {"Pyloros remote reader refused the request",
+                "Pyloros: the reader refused this request (rejected at the reader, or this host is not allowed)."};
+    case 409:
+        return {"Pyloros remote reader is busy with another request",
+                "Pyloros: the reader is busy with another request. Try again."};
+    case 502:
+        return {"Pyloros remote reader could not get a signature from the token",
+                "Pyloros: the reader could not get a signature from the token."};
+    case 503:
+        return {"Pyloros remote reader is unavailable", "Pyloros: the reader is unavailable."};
+    case 504:
+        return {"Pyloros remote reader timed out waiting for the token",
+                "Pyloros: no token was presented in time."};
+    default:
+        return {"Cannot contact the Pyloros remote reader", "Pyloros: the reader returned an error."};
+    }
+}
+
 int authenticate_remote_keys(pam_handle_t* pamh,
-                             int flags,
                              std::string_view user,
                              std::span<const pyloros::token::EnrolledKey> keys,
                              const std::string& config_path,
@@ -163,17 +218,21 @@ int authenticate_remote_keys(pam_handle_t* pamh,
     endpoint.host_header = config.host_header;
     endpoint.credentials = std::move(credentials);
     const CredentialsGuard cleanse_credentials(endpoint.credentials);
-    if ((flags & PAM_SILENT) == 0) {
-        endpoint.on_approval_prompt = [pamh](const pyloros::remote_transport::ApprovalPrompt& prompt) {
-            const auto seconds = std::max<long long>(1, (prompt.remaining.count() + 999) / 1000);
-            static_cast<void>(pam_info(
-                pamh,
-                "Pyloros: approval code %s for %s (%llds) - tap token to approve.",
-                prompt.comparison_code.c_str(),
-                prompt.peer_host.c_str(),
-                seconds));
-        };
-    }
+    // The user must see the code before tapping, so a request whose code cannot be shown is abandoned.
+    endpoint.on_approval_prompt = [pamh, &failure_message](const pyloros::remote_transport::ApprovalPrompt& prompt) {
+        const int shown = pam_info(
+            pamh,
+            "Pyloros: request code %s via reader %s (%llds). "
+            "Tap your token only if the reader shows the same code.",
+            prompt.comparison_code.c_str(),
+            prompt.peer_host.c_str(),
+            whole_seconds(prompt.remaining));
+        if (shown != PAM_SUCCESS) {
+            // Abandon the request: closing the connection releases the reader at the proxy.
+            failure_message = "Cannot show the Pyloros approval code to the user";
+            throw std::runtime_error("PAM conversation failed while showing the approval code");
+        }
+    };
 
     const auto challenge = pyloros::piv::generate_challenge();
     const std::string target_user(user);
@@ -184,6 +243,9 @@ int authenticate_remote_keys(pam_handle_t* pamh,
     failure_message = "Cannot contact the Pyloros remote reader";
     const auto result = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
     if (result.http_status != 200) {
+        const auto text = remote_status_text(result.http_status);
+        failure_message = text.log;
+        show_result(pamh, text.user);
         throw std::runtime_error("Remote reader returned non-200 status");
     }
     failure_message = "Cannot verify the Pyloros token signature";
@@ -204,25 +266,33 @@ void populate_attempt_id(std::string& out)
     }
 }
 
-const char* supervisor_failure_message(pyloros::deadline::Outcome outcome) noexcept
+struct SupervisorFailureText {
+    const char* log;
+    const char* user;
+};
+
+SupervisorFailureText supervisor_failure_text(pyloros::deadline::Outcome outcome) noexcept
 {
     using pyloros::deadline::Outcome;
     if (outcome == Outcome::deadline) {
-        return "Pyloros reader supervisor deadline expired";
+        return {"Pyloros reader supervisor deadline expired", "Pyloros: no token was presented in time."};
     }
     if (outcome == Outcome::busy) {
-        return "Pyloros reader supervisor is busy";
+        return {"Pyloros reader supervisor is busy", "Pyloros: the reader is busy with another request. Try again."};
     }
     if (outcome == Outcome::unavailable) {
-        return "Pyloros reader supervisor reported reader unavailable";
+        return {"Pyloros reader supervisor reported reader unavailable", "Pyloros: the reader is unavailable."};
     }
     if (outcome == Outcome::unauthorized) {
-        return "Pyloros reader supervisor rejected caller authorization";
+        return {"Pyloros reader supervisor rejected caller authorization",
+                "Pyloros: this account may not use the reader service."};
     }
-    return "Cannot complete authentication with the Pyloros reader supervisor";
+    return {"Cannot complete authentication with the Pyloros reader supervisor",
+            "Pyloros: the reader service is not working."};
 }
 
-int authenticate_supervised(std::string_view user,
+int authenticate_supervised(pam_handle_t* pamh,
+                            std::string_view user,
                             const std::string& socket_path,
                             std::chrono::milliseconds timeout,
                             const char*& failure_message)
@@ -232,17 +302,22 @@ int authenticate_supervised(std::string_view user,
     populate_attempt_id(request.attempt_id);
     request.account = std::string(user);
     request.deadline_ms = timeout.count();
+    // No tap prompt yet: the supervisor protocol does not confirm that it has
+    // reserved the reader, so a prompt now could lead to a tap meant for another request.
 
     const auto outcome = pyloros::deadline::request_operation(
         socket_path, request, timeout, {}, pyloros::supervisor_owner_uid());
     if (outcome == pyloros::deadline::Outcome::ok) {
         return PAM_SUCCESS;
     }
-    failure_message = supervisor_failure_message(outcome);
+    const auto text = supervisor_failure_text(outcome);
+    failure_message = text.log;
+    show_result(pamh, text.user);
     throw std::runtime_error("Supervised authentication did not succeed");
 }
 
-int authenticate_local_keys(std::span<const pyloros::token::EnrolledKey> keys,
+int authenticate_local_keys(pam_handle_t* pamh,
+                            std::span<const pyloros::token::EnrolledKey> keys,
                             const std::optional<std::string>& requested_reader,
                             std::chrono::milliseconds timeout,
                             const char*& failure_message)
@@ -258,10 +333,14 @@ int authenticate_local_keys(std::span<const pyloros::token::EnrolledKey> keys,
     pyloros::pilot_reader::SignRequest request;
     request.request_id = "pam-local";
     request.challenge = challenge;
+    show_tap_prompt(pamh, timeout);
     request.deadline = std::chrono::steady_clock::now() + timeout;
 
     const auto result = pilot.sign_fresh_presentation(request);
     if (result.outcome != pyloros::presentation::Outcome::signed_ok) {
+        show_result(pamh, result.outcome == pyloros::presentation::Outcome::deadline
+                              ? "Pyloros: no token was presented in time."
+                              : "Pyloros: the token could not be read.");
         throw std::runtime_error("Local token presentation or signing failed");
     }
     failure_message = "Cannot verify the Pyloros token signature";
@@ -273,11 +352,12 @@ int authenticate_local_keys(std::span<const pyloros::token::EnrolledKey> keys,
 
 } // namespace
 
-extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int flags, int argc, const char** argv)
+extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int, int argc, const char** argv)
 {
     if (pamh == nullptr) {
         return PAM_AUTH_ERR;
     }
+    static_cast<void>(pam_fail_delay(pamh, failure_delay_usec));
     const char* failure_message = "Invalid Pyloros PAM module options";
     try {
         const auto options = parse_module_options(argc, argv);
@@ -287,13 +367,14 @@ extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int flags, int argc, cons
             return PAM_AUTH_ERR;
         }
         if (options.supervisor_socket_path.has_value()) {
-            return authenticate_supervised(user, *options.supervisor_socket_path,
+            return authenticate_supervised(pamh, user, *options.supervisor_socket_path,
                                            options.local_timeout, failure_message);
         }
         failure_message = "Cannot verify the Pyloros account binding";
         const auto binding = pyloros::load_binding(user);
         if (binding.kind == pyloros::BindingKind::none) {
-            return PAM_AUTH_ERR;
+            failure_message = "No Pyloros account binding for the user";
+            throw std::runtime_error("No account binding");
         }
         if (options.remote_config_path.has_value()) {
             if (binding.kind != pyloros::BindingKind::keys) {
@@ -302,11 +383,16 @@ extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int flags, int argc, cons
             }
             validate_enrolled_keys(binding.keys);
             return authenticate_remote_keys(
-                pamh, flags, user, binding.keys, *options.remote_config_path, failure_message);
+                pamh, user, binding.keys, *options.remote_config_path, failure_message);
         }
         if (binding.kind == pyloros::BindingKind::keys) {
             validate_enrolled_keys(binding.keys);
-            return authenticate_local_keys(binding.keys, options.reader, options.local_timeout, failure_message);
+            return authenticate_local_keys(pamh, binding.keys, options.reader, options.local_timeout,
+                                           failure_message);
+        }
+        if (!options.allow_legacy_uid) {
+            failure_message = "Legacy Pyloros card UID binding requires the allow_legacy_uid option";
+            throw std::runtime_error("Legacy UID binding is disabled");
         }
         failure_message = "Cannot read a card using the configured PC/SC readers";
         const auto reader = pyloros::select_reader(pyloros::list_readers(), options.reader);
