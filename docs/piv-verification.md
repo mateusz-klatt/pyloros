@@ -27,8 +27,8 @@ public key.
   `7C`/`82`) in one short response.
 - **ECDSA P-384 (`0x14`)** (48-byte SHA-384 digest, ~104-byte DER signature)
   also fits in one short APDU exchange if preferred for a specific token.
-- **RSA-2048 (`0x07`)** `GENERAL AUTHENTICATE` (>255-byte command data and
-  >256-byte response) exceeds short APDU limits and requires command chaining
+- **RSA-2048 (`0x07`)** `GENERAL AUTHENTICATE` (`>255`-byte command data and
+  `>256`-byte response) exceeds short APDU limits and requires command chaining
   in `src/pcsc.cpp` before use. For read-only public-key export from slot `9E`,
   `pylorosctl piv export-key` (`src/piv.cpp`) already implements bounded
   `61 xx` `GET RESPONSE` chaining over `GET DATA` (`5FC101`) with automatic
