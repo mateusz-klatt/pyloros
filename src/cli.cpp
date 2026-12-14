@@ -1,6 +1,7 @@
 #include "cli.hpp"
 #include "emv_cli.hpp"
 #include "piv_cli.hpp"
+#include "pki_cli.hpp"
 #include "proxy_cli.hpp"
 #include "remote_cli.hpp"
 #include "pyloros/diagnostics.hpp"
@@ -176,6 +177,9 @@ std::optional<int> dispatch_subcommand(std::span<const std::string_view> args,
     if (cmd == "piv") {
         return run_piv_cli(rest, out, err);
     }
+    if (cmd == "pki") {
+        return run_pki_cli(rest, out, err);
+    }
     if (cmd == "serve-proxy") {
         return run_proxy_cli(rest, out, err);
     }
@@ -207,7 +211,7 @@ std::optional<int> dispatch_subcommand(std::span<const std::string_view> args,
 int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
 {
     if (args.size() == 1 && args.front() == "--help") {
-        out << usage << proxy_usage << remote_usage
+        out << usage << proxy_usage << remote_usage << pki_usage
 #ifdef __linux__
             << deadline_usage << list_keys_usage << revoke_key_usage
 #endif

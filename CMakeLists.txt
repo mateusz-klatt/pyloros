@@ -36,6 +36,10 @@ add_library(pyloros_remote_config STATIC src/remote_config.cpp)
 target_include_directories(pyloros_remote_config PUBLIC include)
 target_link_libraries(pyloros_remote_config PUBLIC pyloros_remote_reader)
 
+add_library(pyloros_pki STATIC src/pki.cpp)
+target_include_directories(pyloros_pki PUBLIC include)
+target_link_libraries(pyloros_pki PUBLIC pyloros_remote_reader PRIVATE OpenSSL::Crypto)
+
 add_library(pyloros_pcsc STATIC src/pcsc.cpp)
 target_include_directories(pyloros_pcsc PUBLIC include)
 if(WIN32)
@@ -62,9 +66,9 @@ if(WIN32)
     target_link_libraries(pyloros_remote_transport PRIVATE ws2_32)
 endif()
 
-add_executable(pylorosctl src/main.cpp src/cli.cpp src/emv_cli.cpp src/piv_cli.cpp src/proxy_cli.cpp src/remote_cli.cpp)
+add_executable(pylorosctl src/main.cpp src/cli.cpp src/emv_cli.cpp src/piv_cli.cpp src/pki_cli.cpp src/proxy_cli.cpp src/remote_cli.cpp)
 target_compile_definitions(pylorosctl PRIVATE PYLOROS_VERSION="${PROJECT_VERSION}")
-target_link_libraries(pylorosctl PRIVATE pyloros_diagnostics pyloros_remote_config
+target_link_libraries(pylorosctl PRIVATE pyloros_diagnostics pyloros_pki pyloros_remote_config
                                          pyloros_remote_transport OpenSSL::Crypto)
 if(WIN32)
     enable_language(RC)
@@ -179,6 +183,11 @@ if(BUILD_TESTING)
     target_include_directories(piv_cli_test PRIVATE src)
     target_link_libraries(piv_cli_test PRIVATE pyloros_diagnostics pyloros_piv OpenSSL::Crypto)
     add_test(NAME piv_cli_export COMMAND piv_cli_test)
+
+    add_executable(pki_test tests/pki_test.cpp src/pki_cli.cpp)
+    target_include_directories(pki_test PRIVATE src)
+    target_link_libraries(pki_test PRIVATE pyloros_pki OpenSSL::SSL OpenSSL::Crypto)
+    add_test(NAME pki_cli COMMAND pki_test)
 
     add_executable(proxy_cli_test tests/proxy_cli_test.cpp src/proxy_cli.cpp)
     target_include_directories(proxy_cli_test PRIVATE src)
