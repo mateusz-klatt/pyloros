@@ -18,6 +18,7 @@ inline constexpr std::size_t max_packet_bytes = 512;
 inline constexpr std::size_t max_attempt_id_length = 64;
 inline constexpr std::int64_t max_deadline_ms = 60'000;
 inline constexpr std::size_t max_pending_handshakes = 8;
+inline constexpr std::size_t max_accepts_per_step = max_pending_handshakes;
 inline constexpr int worker_exit_unavailable = 10;
 
 enum class Outcome {
@@ -120,12 +121,15 @@ std::optional<std::string> resolve_system_uid(uid_t uid);
 PeerCredentials read_peer_credentials(int socket_fd);
 bool authorize_caller(const PeerCredentials& peer, std::string_view account,
                       const CallerPolicy& policy);
+bool authorize_server(const PeerCredentials& peer, uid_t expected_uid) noexcept;
 
 // Bounded Linux SOCK_SEQPACKET client enforcing one monotonic deadline across
-// connect, send, receive, and attempt_id/account correlation.
+// connect, optional server SO_PEERCRED UID verification, send, receive, and
+// attempt_id/account correlation.
 Outcome request_operation(std::string_view socket_path, const Request& request,
                           std::chrono::milliseconds client_timeout,
-                          Clock clock = {});
+                          Clock clock = {},
+                          std::optional<uid_t> expected_server_uid = std::nullopt);
 
 // Single-slot non-blocking poll() supervisor for isolated Linux reader workers.
 class Supervisor {
@@ -148,7 +152,10 @@ private:
 };
 
 namespace detail {
+using WaitPidFn = pid_t (*)(pid_t, int*, int);
 std::optional<std::string> resolve_system_uid_with_buffer(uid_t uid, std::size_t buffer_size);
+bool valid_socket_directory_metadata(uid_t owner, mode_t mode, uid_t expected_uid) noexcept;
+pid_t waitpid_no_eintr(WaitPidFn fn, pid_t pid, int* wstatus, int options) noexcept;
 } // namespace detail
 
 } // namespace pyloros::deadline

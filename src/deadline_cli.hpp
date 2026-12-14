@@ -51,7 +51,26 @@ struct DeadlineServerRuntime {
     std::function<std::optional<std::string>(uid_t)> resolve_uid{};
     std::function<void(deadline::Supervisor&)> run_loop{&run_deadline_supervisor_loop};
     deadline::Clock clock{};
+    std::chrono::milliseconds recovery_probe_timeout{2000};
 };
+
+namespace detail {
+using ForkFn = pid_t (*)();
+using CloseRangeFn = int (*)(unsigned int, unsigned int, int);
+using CloseFn = int (*)(int);
+using ExitFn = void (*)(int);
+void close_inherited_fds(unsigned first_fd, CloseRangeFn close_range_fn, CloseFn close_fn,
+                         int fallback_limit) noexcept;
+pid_t spawn_isolated_child(ForkFn fork_fn, CloseRangeFn close_range_fn, CloseFn close_fn,
+                           ExitFn exit_fn, const std::function<int()>& task);
+pid_t fork_worker_attempt(ForkFn fork_fn, CloseRangeFn close_range_fn, ExitFn exit_fn,
+                          const deadline::Request& request,
+                          const std::optional<std::string>& requested_reader,
+                          const DeadlineWorkerRuntime& runtime);
+pid_t fork_recovery_probe(ForkFn fork_fn, CloseRangeFn close_range_fn, ExitFn exit_fn,
+                          const std::optional<std::string>& requested_reader,
+                          const DeadlineWorkerRuntime& runtime);
+} // namespace detail
 
 int run_deadline_cli(std::span<const std::string_view> args,
                      std::ostream& out,

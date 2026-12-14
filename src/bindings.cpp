@@ -605,4 +605,9 @@ void remove_binding(std::string_view user)
     detail::remove_binding(system_store, user);
 }
 
+uid_t supervisor_owner_uid() noexcept
+{
+    return system_store.owner;
+}
+
 } // namespace pyloros

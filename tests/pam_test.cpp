@@ -804,7 +804,21 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
     }
     check_supervised("Supervised PAM unauthorized", "other-user", sup_short, PAM_AUTH_ERR, unauthorized_log);
 
-    // 7. Missing/unreachable supervisor socket fails closed with service_error log.
+    // 7. Spoofed supervisor with wrong SO_PEERCRED server UID rejected before sending request (H-3).
+    {
+        std::scoped_lock lock(state_mutex);
+        last_request = {};
+    }
+    check(directory, "Supervised PAM rejects spoofed server UID", "supervisor-wrong-uid", "self-user",
+          sup_short, PAM_AUTH_ERR, unauthorized_log, 0, 0);
+    {
+        std::scoped_lock lock(state_mutex);
+        if (!last_request.attempt_id.empty()) {
+            throw std::runtime_error("PAM sent a request frame to an unverified supervisor UID");
+        }
+    }
+
+    // 8. Missing/unreachable supervisor socket fails closed with service_error log.
     check_supervised("Supervised PAM missing socket", "self-user",
                      auth + " supervisor=" + (directory / "missing.sock").string() + " timeout_ms=100\n",
                      PAM_AUTH_ERR, service_error_log);

@@ -12,6 +12,7 @@
 #include <set>
 #include <stdexcept>
 #include <sys/un.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 
@@ -22,6 +23,8 @@ constexpr std::chrono::milliseconds min_deadline_timeout{100};
 constexpr std::chrono::milliseconds max_deadline_timeout{deadline::max_deadline_ms};
 constexpr std::chrono::milliseconds default_deadline_timeout{15000};
 constexpr std::chrono::milliseconds supervisor_poll_slice{20};
+constexpr std::chrono::milliseconds recovery_poll_slice{10};
+constexpr int fallback_fd_limit = 1024;
 constexpr uid_t invalid_uid = static_cast<uid_t>(-1);
 
 volatile std::sig_atomic_t g_deadline_shutdown = 0;
@@ -226,20 +229,78 @@ std::unique_ptr<deadline::Worker> spawn_forked_worker(const deadline::Request& r
                                                       const std::optional<std::string>& requested_reader,
                                                       const DeadlineWorkerRuntime& runtime)
 {
+    const pid_t pid =
+        detail::fork_worker_attempt(&::fork, &::close_range, &::_exit, request, requested_reader, runtime);
+    return std::make_unique<deadline::PosixProcessWorker>(pid);
+}
+
+bool run_forked_recovery_probe(const std::optional<std::string>& requested_reader,
+                               const DeadlineWorkerRuntime& runtime,
+                               std::chrono::milliseconds timeout)
+{
+    const pid_t pid = detail::fork_recovery_probe(&::fork, &::close_range, &::_exit, requested_reader, runtime);
+    deadline::PosixProcessWorker worker(pid);
+    const auto deadline_at = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        const auto status = worker.poll();
+        if (status != deadline::WorkerStatus::running) {
+            return status == deadline::WorkerStatus::ok;
+        }
+        if (std::chrono::steady_clock::now() >= deadline_at) {
+            worker.stop();
+            return false;
+        }
+        std::this_thread::sleep_for(recovery_poll_slice);
+    }
+}
+
+} // namespace
+
+void detail::close_inherited_fds(unsigned first_fd, CloseRangeFn close_range_fn, CloseFn close_fn,
+                                 int fallback_limit) noexcept
+{
+    if (close_range_fn(first_fd, ~0U, 0) == 0) {
+        return;
+    }
+    for (int fd = static_cast<int>(first_fd); fd < fallback_limit; ++fd) {
+        static_cast<void>(close_fn(fd));
+    }
+}
+
+pid_t detail::spawn_isolated_child(ForkFn fork_fn, CloseRangeFn close_range_fn, CloseFn close_fn,
+                                   ExitFn exit_fn, const std::function<int()>& task)
+{
     std::fflush(nullptr);
-    const pid_t pid = ::fork();
+    const pid_t pid = fork_fn();
     require(pid >= 0, "Could not fork isolated deadline worker");
     if (pid == 0) {
         std::signal(SIGINT, SIG_DFL);
         std::signal(SIGTERM, SIG_DFL);
-        static_cast<void>(::close_range(3U, ~0U, 0));
-        const int code = run_deadline_worker_attempt(request, requested_reader, runtime);
-        std::exit(code);
+        close_inherited_fds(3U, close_range_fn, close_fn, fallback_fd_limit);
+        exit_fn(task());
+        return 0;
     }
-    return std::make_unique<deadline::PosixProcessWorker>(pid);
+    return pid;
 }
 
-} // namespace
+pid_t detail::fork_worker_attempt(ForkFn fork_fn, CloseRangeFn close_range_fn, ExitFn exit_fn,
+                                  const deadline::Request& request,
+                                  const std::optional<std::string>& requested_reader,
+                                  const DeadlineWorkerRuntime& runtime)
+{
+    return spawn_isolated_child(fork_fn, close_range_fn, &::close, exit_fn, [&] {
+        return run_deadline_worker_attempt(request, requested_reader, runtime);
+    });
+}
+
+pid_t detail::fork_recovery_probe(ForkFn fork_fn, CloseRangeFn close_range_fn, ExitFn exit_fn,
+                                  const std::optional<std::string>& requested_reader,
+                                  const DeadlineWorkerRuntime& runtime)
+{
+    return spawn_isolated_child(fork_fn, close_range_fn, &::close, exit_fn, [&] {
+        return probe_pcsc_reader_recovery(requested_reader, runtime) ? 0 : 1;
+    });
+}
 
 int run_deadline_worker_attempt(const deadline::Request& request,
                                 const std::optional<std::string>& requested_reader,
@@ -279,7 +340,7 @@ int run_deadline_worker_attempt(const deadline::Request& request,
             return 1;
         }
         return token::verify_any_key(binding.keys, challenge, *result.proof) ? 0 : 1;
-    } catch (const std::exception&) {
+    } catch (...) {
         return 1;
     }
 }
@@ -299,7 +360,7 @@ bool probe_pcsc_reader_recovery(const std::optional<std::string>& requested_read
             watch_reader_status(reader_name, observe);
         }
         return available;
-    } catch (const std::exception&) {
+    } catch (...) {
         return false;
     }
 }
@@ -344,8 +405,9 @@ int run_deadline_cli(std::span<const std::string_view> args,
     if (runtime.override_recovery_probe) {
         config.recovery_probe = std::move(runtime.override_recovery_probe);
     } else {
-        config.recovery_probe = [&] {
-            return probe_pcsc_reader_recovery(options.reader, runtime.worker);
+        const auto probe_timeout = std::min(options.timeout, runtime.recovery_probe_timeout);
+        config.recovery_probe = [reader = options.reader, worker_rt = runtime.worker, probe_timeout] {
+            return run_forked_recovery_probe(reader, worker_rt, probe_timeout);
         };
     }
 

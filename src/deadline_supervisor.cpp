@@ -8,10 +8,12 @@
 #include <charconv>
 #include <csignal>
 #include <cstring>
+#include <fcntl.h>
 #include <poll.h>
 #include <pwd.h>
 #include <stdexcept>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -76,13 +78,27 @@ std::chrono::steady_clock::time_point now_from(const Clock& clock)
 std::pair<sockaddr_un, socklen_t> make_unix_address(std::string_view socket_path)
 {
     sockaddr_un address{};
-    require(!socket_path.empty() && socket_path.size() < sizeof(address.sun_path),
+    require(!socket_path.empty() && socket_path.size() < sizeof(address.sun_path)
+                && socket_path.find('\0') == std::string_view::npos,
             "Invalid Unix socket path length");
     address.sun_family = AF_UNIX;
     std::memcpy(address.sun_path, socket_path.data(), socket_path.size());
     address.sun_path[socket_path.size()] = '\0';
     const auto length = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + socket_path.size() + 1);
     return {address, length};
+}
+
+void verify_socket_directory(std::string_view socket_path)
+{
+    require(socket_path.front() == '/', "Supervisor socket path must be absolute");
+    const auto last_slash = socket_path.rfind('/');
+    const std::string parent(last_slash == 0 ? std::string_view{"/"} : socket_path.substr(0, last_slash));
+    Fd dir{::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+    require(dir.valid(), "Could not open supervisor socket directory");
+    struct stat st{};
+    require(::fstat(dir.get(), &st) == 0, "Could not inspect supervisor socket directory");
+    require(detail::valid_socket_directory_metadata(st.st_uid, st.st_mode, ::geteuid()),
+            "Supervisor socket directory has unsafe ownership or permissions");
 }
 
 const sockaddr* as_sockaddr(const sockaddr_un& address)
@@ -402,6 +418,25 @@ bool authorize_caller(const PeerCredentials& peer, std::string_view account,
     return resolved.has_value() && *resolved == account;
 }
 
+bool authorize_server(const PeerCredentials& peer, uid_t expected_uid) noexcept
+{
+    return peer.pid > 0 && peer.uid == expected_uid && peer.gid != invalid_gid;
+}
+
+bool detail::valid_socket_directory_metadata(uid_t owner, mode_t mode, uid_t expected_uid) noexcept
+{
+    return owner == expected_uid && (mode & (S_IWGRP | S_IWOTH)) == 0;
+}
+
+pid_t detail::waitpid_no_eintr(WaitPidFn fn, pid_t pid, int* wstatus, int options) noexcept
+{
+    pid_t rc = -1;
+    do {
+        rc = fn(pid, wstatus, options);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
 PosixProcessWorker::PosixProcessWorker(pid_t pid) : pid_(pid)
 {
     require(pid > 0, "Invalid worker process ID");
@@ -411,7 +446,7 @@ PosixProcessWorker::~PosixProcessWorker()
 {
     if (!reaped_) {
         static_cast<void>(::kill(pid_, SIGKILL));
-        static_cast<void>(::waitpid(pid_, nullptr, 0));
+        static_cast<void>(detail::waitpid_no_eintr(&::waitpid, pid_, nullptr, 0));
         reaped_ = true;
     }
 }
@@ -422,7 +457,7 @@ WorkerStatus PosixProcessWorker::poll()
         return status_;
     }
     int wstatus = 0;
-    const pid_t rc = ::waitpid(pid_, &wstatus, WNOHANG);
+    const pid_t rc = detail::waitpid_no_eintr(&::waitpid, pid_, &wstatus, WNOHANG);
     if (rc == 0) {
         return WorkerStatus::running;
     }
@@ -450,7 +485,8 @@ void PosixProcessWorker::stop()
 }
 
 Outcome request_operation(std::string_view socket_path, const Request& request,
-                          std::chrono::milliseconds client_timeout, Clock clock)
+                          std::chrono::milliseconds client_timeout, Clock clock,
+                          std::optional<uid_t> expected_server_uid)
 {
     if (client_timeout.count() <= 0) {
         return Outcome::deadline;
@@ -465,6 +501,10 @@ Outcome request_operation(std::string_view socket_path, const Request& request,
 
         if (::connect(client.get(), as_sockaddr(address), address_len) < 0) {
             return errno == EAGAIN ? Outcome::busy : Outcome::service_error;
+        }
+        if (expected_server_uid.has_value()
+            && !authorize_server(read_peer_credentials(client.get()), *expected_server_uid)) {
+            return Outcome::unauthorized;
         }
         if (now_from(clock) >= deadline) {
             return Outcome::deadline;
@@ -508,6 +548,7 @@ struct Supervisor::Impl {
     static Fd open_listener(std::string_view socket_path)
     {
         const auto [address, address_len] = make_unix_address(socket_path);
+        verify_socket_directory(socket_path);
         Fd sock{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)};
         require(sock.valid(), "Could not create supervisor Unix socket");
         require(::bind(sock.get(), as_sockaddr(address), address_len) == 0,
@@ -546,7 +587,7 @@ struct Supervisor::Impl {
 
     void accept_incoming()
     {
-        for (;;) {
+        for (std::size_t accepted = 0; accepted < max_accepts_per_step; ++accepted) {
             const int client_fd = ::accept4(listen_socket.get(), nullptr, nullptr,
                                             SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (client_fd < 0) {
@@ -563,14 +604,15 @@ struct Supervisor::Impl {
     void admit_request(Fd client, std::string_view raw)
     {
         Request req;
+        PeerCredentials peer;
         try {
             req = decode_request(raw);
+            peer = read_peer_credentials(client.get());
         } catch (const std::exception&) {
             send_reply_and_close(client, "", "", Outcome::service_error);
             return;
         }
 
-        const auto peer = read_peer_credentials(client.get());
         if (!authorize_caller(peer, req.account, config.policy)) {
             send_reply_and_close(client, req.attempt_id, req.account, Outcome::unauthorized);
             return;
@@ -703,13 +745,13 @@ struct Supervisor::Impl {
         if (active.has_value()) {
             wait = std::min(wait, worker_poll_interval);
             if (!active->retiring) {
-                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
                     active->deadline - current_time);
                 wait = std::min(wait, std::max(std::chrono::milliseconds{0}, remaining));
             }
         }
         for (const auto& entry : pending) {
-            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
                 entry.read_deadline - current_time);
             wait = std::min(wait, std::max(std::chrono::milliseconds{0}, remaining));
         }
