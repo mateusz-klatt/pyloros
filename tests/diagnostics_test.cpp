@@ -56,14 +56,19 @@ void test_selection()
     const std::string sam = "ACS ACR1252U Dual PICC-SAM Reader [ACR1252 Dual Reader SAM] 01 00";
     const std::string windows = "ACS ACR1252 1S CL Reader PICC 0";
     const std::string compatible = "Test Contactless Reader 0";
+    const std::string omnikey = "OMNIKEY 5022 Smart Card Reader";
+    const std::string yubikey = "Yubico YubiKey OTP+FIDO+CCID 00 00";
     const auto select = pyloros::select_reader;
 
     check(select({sam, picc}, {}) == picc, "Linux PICC slot not selected");
     check(select({windows}, {}) == windows, "Windows PICC reader not selected");
     check(select({picc, windows, sam}, windows) == windows, "Exact name did not disambiguate");
     check(select({compatible}, compatible) == compatible, "Explicit contactless reader rejected");
+    check(select({windows, omnikey}, omnikey) == omnikey, "Explicit OMNIKEY reader rejected");
+    check(select({yubikey}, yubikey) == yubikey, "Explicit YubiKey CCID reader rejected");
     expect_rejection([&] { select({}, {}); }, "Empty device list accepted");
     expect_rejection([&] { select({compatible}, {}); }, "Unsupported model selected automatically");
+    expect_rejection([&] { select({omnikey, yubikey}, {}); }, "Unmarked readers selected automatically");
     expect_rejection([&] { select({sam, picc}, sam); }, "Explicit SAM selected");
     expect_rejection([&] { select({sam}, {}); }, "SAM selected automatically");
     expect_rejection([&] { select({windows, picc}, {}); }, "Ambiguous selection accepted");
@@ -89,10 +94,10 @@ void test_selection()
 
     // Distinct missing-reader diagnostics for explicit vs automatic selection.
     expect_rejection_message([&] { select({windows}, "Missing Reader"); },
-                             "Requested contactless reader is unavailable.",
+                             "Requested reader is unavailable.",
                              "Missing explicit reader produced wrong diagnostic");
     expect_rejection_message([&] { select({}, {}); },
-                             "No ACR1252 contactless reader found.",
+                             "No ACR1252 contactless reader found. Use --reader with an exact name from pylorosctl readers.",
                              "Missing automatic reader produced wrong diagnostic");
 }
 

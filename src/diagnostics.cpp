@@ -35,7 +35,7 @@ bool matches_reader(std::string_view name, bool explicit_name)
                         ? words(name.substr(open + 1, close - open - 1))
                         : words(name);
     return slot.find(" sam ") == std::string::npos
-        && (slot.find(" picc ") != std::string::npos
+        && (explicit_name || slot.find(" picc ") != std::string::npos
             || slot.find(" contactless ") != std::string::npos);
 }
 
@@ -59,13 +59,13 @@ std::string select_reader(const std::vector<std::string>& readers,
             continue;
         }
         if (selected) {
-            throw std::runtime_error("Multiple contactless readers match. Select a unique reader by its full name.");
+            throw std::runtime_error("Multiple readers match. Select a unique reader by its full name.");
         }
         selected = &reader;
     }
     if (!selected) {
-        throw std::runtime_error(requested ? "Requested contactless reader is unavailable."
-                                           : "No ACR1252 contactless reader found.");
+        throw std::runtime_error(requested ? "Requested reader is unavailable."
+                                           : "No ACR1252 contactless reader found. Use --reader with an exact name from pylorosctl readers.");
     }
     return *selected;
 }
