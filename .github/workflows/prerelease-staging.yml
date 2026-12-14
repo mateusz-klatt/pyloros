@@ -14,6 +14,7 @@ on:
       - .github/scripts/stage_prerelease.py
       - .github/scripts/test_stage_prerelease.py
       - .github/workflows/prerelease-staging.yml
+      - .github/workflows/release.yml
   workflow_dispatch:
 
 permissions:
@@ -141,6 +142,23 @@ jobs:
             --check-links \
             --run-binary
           cat "$stage_dir/checksums.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify pinned Cosign release tool digest from release.yml
+        if: matrix.target_os == 'linux' && matrix.target_arch == 'amd64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cosign_ver="$(awk -F': ' '/^  COSIGN_VERSION:/ {print $2}' .github/workflows/release.yml)"
+          cosign_sha="$(awk -F': ' '/^  COSIGN_SHA256_LINUX_AMD64:/ {print $2}' .github/workflows/release.yml)"
+          test -n "$cosign_ver" && test -n "$cosign_sha"
+          mkdir -p "$RUNNER_TEMP/tools"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 \
+            "https://github.com/sigstore/cosign/releases/download/${cosign_ver}/cosign-linux-amd64" \
+            -o "$RUNNER_TEMP/tools/cosign"
+          printf '%s  %s\n' "$cosign_sha" "$RUNNER_TEMP/tools/cosign" | sha256sum --check --strict
+          chmod 0755 "$RUNNER_TEMP/tools/cosign"
+          "$RUNNER_TEMP/tools/cosign" version
+          rm -f "$RUNNER_TEMP/tools/cosign"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
