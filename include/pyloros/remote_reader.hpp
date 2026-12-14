@@ -11,7 +11,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace pyloros::remote_reader {
@@ -35,6 +34,12 @@ struct TlsCredentials {
     std::string cert_pem;
     std::string key_pem;
 };
+
+// Wipe private key material from TlsCredentials in place using OPENSSL_cleanse.
+void cleanse_credentials(TlsCredentials& creds) noexcept;
+
+// Validate CA certificate, leaf certificate, private key PEM parsing, and leaf cert/key match.
+void validate_tls_credentials(const TlsCredentials& creds);
 
 struct ExchangeResult {
     bool verified = false;
@@ -68,8 +73,13 @@ public:
     std::optional<std::string> lookup(const Fingerprint& fingerprint) const;
 
 private:
+    struct Entry {
+        Fingerprint fingerprint{};
+        std::string host_name;
+    };
+
     mutable std::mutex mutex_;
-    std::unordered_map<std::string, std::string> entries_;
+    std::vector<Entry> entries_;
 };
 
 // Single-use, atomically consumed client verification attempt bound to server, account, enrolled keys and deadline.
