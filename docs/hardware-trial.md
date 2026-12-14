@@ -104,8 +104,13 @@ Expected: **no** code prompt; the client prints
 and `Authentication failure`. Start `serve-proxy` again.
 `[ ] PASS / [ ] FAIL`
 
-**A6. Token that is not enrolled.** Use only a token of your own that is not
-enrolled for `<user>`. Confirm the code, then tap it.
+**A6. Token that is not enrolled.** Use a token of your own of a supported kind
+(it must be able to sign) that is not enrolled for `<user>`. A token that
+cannot sign gives `Failed:` on the proxy and `the reader could not get a
+signature from the token.` on the client: correct behaviour, but not this test.
+With only one token, use the temporary account from
+[One token only](#one-token-only) instead of `<user>`, or mark A6 `SKIPPED`.
+Confirm the code, then tap it.
 Expected: proxy prints `Approved: [<host-alias>] code <XXXX-XXXX>.` (the proxy
 does not know the enrollments); the client prints
 `Pyloros: this token is not enrolled for this account.` and
@@ -125,10 +130,12 @@ Expected after 15 seconds: `Pyloros: no token was presented in time.` and
 `[ ] PASS / [ ] FAIL`
 
 **B3. Legacy UID binding without `allow_legacy_uid`.** No card is needed.
-Create a temporary account `<uiduser>` and, in the root shell, write a
+Create a temporary account `<uiduser>` with a password
+(`sudo useradd <uiduser> && sudo passwd <uiduser>`), because the test stack
+asks for the Unix password before the module runs. In the root shell, write a
 synthetic legacy binding: 4 random bytes in
 `/etc/security/pyloros/<uiduser>` (`root:root`, `0600`). Then run
-`sudo pamtester pyloros-test <uiduser> authenticate`.
+`sudo pamtester pyloros-test <uiduser> authenticate` and type that password.
 Expected: `Authentication failure` with **no** tap prompt; the auth log has
 `Legacy Pyloros card UID binding requires the allow_legacy_uid option`.
 Remove the file and the account afterwards.
@@ -151,8 +158,9 @@ Expected in terminal 2: no tap prompt, only
 `Authentication failure`.
 `[ ] PASS / [ ] FAIL`
 
-**C3. Token that is not enrolled.** Use only a token of your own that is not
-enrolled for `<user>`. Run `sudo pamtester pyloros-supervised-test <user> authenticate`
+**C3. Token that is not enrolled.** Use a token of your own that is not
+enrolled for `<user>` (with only one token, use the temporary account from
+[One token only](#one-token-only), or mark C3 `SKIPPED`). Run `sudo pamtester pyloros-supervised-test <user> authenticate`
 and tap it after the prompt.
 Expected: `Pyloros: the token was not accepted.` and `Authentication failure`
 (not `the reader service is not working.`).
@@ -187,6 +195,25 @@ shown before the tap. With `KbdInteractiveAuthentication yes` and
 `ssh -o PreferredAuthentications=keyboard-interactive <user>@<host>`.
 Expected: the code prompt appears before the tap; login succeeds after it.
 `[ ] PASS / [ ] FAIL / [ ] SKIPPED`
+
+## One token only
+
+A6 and C3 need a token that is not enrolled for the tested account. With only
+one token, create a temporary account enrolled with a throwaway key, and tap
+your own token for that account:
+
+```sh
+sudo useradd <tmpuser> && sudo passwd <tmpuser>
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out throwaway.key
+openssl pkey -in throwaway.key -pubout -out throwaway.pem
+sudo pylorosctl enroll-key <tmpuser> piv-p256 throwaway.pem --offline
+rm -f throwaway.key
+```
+
+Run A6 or C3 with `<tmpuser>` in place of `<user>` and type its password.
+Afterwards: `sudo pylorosctl list-keys <tmpuser>`, then remove the binding
+file `/etc/security/pyloros/<tmpuser>`, the account (`sudo userdel <tmpuser>`)
+and `throwaway.pem`.
 
 ## Result
 
