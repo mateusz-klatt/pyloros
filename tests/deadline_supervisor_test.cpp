@@ -416,10 +416,13 @@ void test_supervisor_lifecycle()
     TempDir dir;
     const std::string sock_path = (dir.path / "reader.sock").string();
     const uid_t self_uid = ::geteuid();
+    ManualClock clock;
+    std::chrono::milliseconds authorization_duration{0};
 
     auto make_policy = [&] {
         CallerPolicy policy;
-        policy.resolve_uid = [self_uid](uid_t uid) -> std::optional<std::string> {
+        policy.resolve_uid = [&](uid_t uid) -> std::optional<std::string> {
+            clock.advance(authorization_duration);
             return uid == self_uid ? std::optional<std::string>{"alice"} : std::nullopt;
         };
         return policy;
@@ -454,7 +457,6 @@ void test_supervisor_lifecycle()
         Supervisor s(std::move(cfg));
     }, "bind in missing dir");
 
-    ManualClock clock;
     FakeWorker* current_worker = nullptr;
     std::atomic<int> worker_stop_calls{0};
     Request last_worker_req;
@@ -463,6 +465,9 @@ void test_supervisor_lifecycle()
     bool next_finish_on_stop = true;
     int probe_calls = 0;
     bool probe_result = false;
+    std::chrono::milliseconds probe_duration{0};
+    std::chrono::milliseconds factory_duration{0};
+    TestSocket* disconnect_during_probe = nullptr;
 
     SupervisorConfig cfg;
     cfg.socket_path = sock_path;
@@ -472,10 +477,15 @@ void test_supervisor_lifecycle()
     cfg.clock = [&] { return clock(); };
     cfg.recovery_probe = [&] {
         ++probe_calls;
+        clock.advance(probe_duration);
+        if (disconnect_during_probe != nullptr) {
+            disconnect_during_probe->reset();
+        }
         return probe_result;
     };
     cfg.start_worker = [&](const Request& req) -> std::unique_ptr<Worker> {
         last_worker_req = req;
+        clock.advance(factory_duration);
         if (throw_in_factory) {
             throw std::runtime_error("spawn failed");
         }
@@ -549,6 +559,16 @@ void test_supervisor_lifecycle()
             sup.step(0ms); // timed out silent peers evicted
         }
 
+        {
+            auto c = connect_seqpacket(sock_path);
+            sup.step(0ms);
+            clock.advance(51ms);
+            send_frame(c, encode_request({"late-frame", "alice", 100}));
+            sup.step(0ms);
+            require(!sup.busy() && last_worker_req.attempt_id.empty(),
+                    "Frame arriving after the read deadline must not start a worker");
+        }
+
         // 6. Worker factory throw and null worker -> service_error.
         {
             throw_in_factory = true;
@@ -581,14 +601,29 @@ void test_supervisor_lifecycle()
 
             // Concurrent request sees busy.
             auto c_busy = connect_seqpacket(sock_path);
-            send_frame(c_busy, encode_request({"busy-1", "alice", 100}));
+            send_frame(c_busy, encode_request({"busy-1", "alice", 10}));
+            authorization_duration = 10ms;
             sup.step(0ms);
-            require(decode_reply(recv_frame(c_busy), "busy-1", "alice") == Outcome::busy, "busy reply");
+            authorization_duration = 0ms;
+            require(decode_reply(recv_frame(c_busy), "busy-1", "alice") == Outcome::busy,
+                    "occupied slot remains busy after authorization consumes the caller's budget");
 
             current_worker->status.store(wstat);
             sup.step(0ms);
             require(decode_reply(recv_frame(c), "run-1", "alice") == expected, "worker outcome");
             require(!sup.busy() && !sup.quarantined(), "clean finish leaves no quarantine");
+        }
+
+        {
+            auto c = connect_seqpacket(sock_path);
+            send_frame(c, encode_request({"authz-expired", "alice", 10}));
+            authorization_duration = 10ms;
+            sup.step(0ms);
+            authorization_duration = 0ms;
+            require(decode_reply(recv_frame(c), "authz-expired", "alice") == Outcome::deadline,
+                    "authorization time counts toward the operation deadline");
+            require(!sup.busy() && last_worker_req.attempt_id == "run-1",
+                    "request expiring during authorization must not start a worker");
         }
 
         // 8. Worker exits cleanly right at deadline -> deadline reply, NO quarantine!
@@ -645,6 +680,7 @@ void test_supervisor_lifecycle()
 
             // Failing recovery probe keeps quarantine and returns unavailable.
             probe_result = false;
+            probe_duration = 80ms;
             auto c_unavail = connect_seqpacket(sock_path);
             send_frame(c_unavail, encode_request({"q-fail", "alice", 80}));
             sup.step(0ms);
@@ -652,17 +688,33 @@ void test_supervisor_lifecycle()
                     "failing probe returns unavailable");
             require(probe_calls == 1 && sup.quarantined(), "quarantine preserved after failed probe");
 
-            // Passing recovery probe clears quarantine and starts worker.
+            // Recovery and factory time count toward the original deadline.
             probe_result = true;
+            probe_duration = 30ms;
+            factory_duration = 20ms;
             next_finish_on_stop = true;
             auto c_rec = connect_seqpacket(sock_path);
             send_frame(c_rec, encode_request({"q-pass", "alice", 80}));
             sup.step(0ms);
             require(probe_calls == 2 && !sup.quarantined() && sup.busy(), "probe cleared quarantine");
-            current_worker->status.store(WorkerStatus::ok);
+            require(last_worker_req.deadline_ms == 50, "worker budget excludes recovery time");
+            clock.advance(30ms);
             sup.step(0ms);
-            require(decode_reply(recv_frame(c_rec), "q-pass", "alice") == Outcome::ok,
-                    "recovered request succeeded");
+            require(decode_reply(recv_frame(c_rec), "q-pass", "alice") == Outcome::deadline,
+                    "original deadline includes recovery and factory time");
+            require(!sup.busy() && sup.quarantined(), "late running worker was stopped");
+            factory_duration = 0ms;
+
+            // Successful recovery clears quarantine even after the caller's budget is exhausted.
+            probe_duration = 80ms;
+            auto c_expired = connect_seqpacket(sock_path);
+            send_frame(c_expired, encode_request({"q-expired", "alice", 80}));
+            sup.step(0ms);
+            require(decode_reply(recv_frame(c_expired), "q-expired", "alice") == Outcome::deadline,
+                    "recovered request exhausted its entire budget in the probe");
+            require(!sup.busy() && !sup.quarantined() && last_worker_req.attempt_id == "q-pass",
+                    "expired request must keep the recovery without starting a worker");
+            probe_duration = 0ms;
         }
 
         // 11. Client disconnects while worker is running (synchronous stop) -> quarantined immediately.
@@ -676,6 +728,16 @@ void test_supervisor_lifecycle()
             sup.step(0ms);
             require(worker_stop_calls.load() == 1, "disconnect killed running worker");
             require(!sup.busy() && sup.quarantined(), "sync stop cleared busy and quarantined");
+        }
+
+        {
+            auto c = connect_seqpacket(sock_path);
+            send_frame(c, encode_request({"disc-probe", "alice", 100}));
+            disconnect_during_probe = &c;
+            sup.step(0ms);
+            disconnect_during_probe = nullptr;
+            require(!sup.busy() && !sup.quarantined() && last_worker_req.attempt_id == "disc-kill",
+                    "disconnected request must keep the recovery without starting a worker");
         }
 
         // 12. Leave an active worker when Supervisor is destroyed to verify destructor cleanup.
