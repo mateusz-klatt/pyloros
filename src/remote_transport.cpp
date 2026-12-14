@@ -580,7 +580,10 @@ std::string encode_hex_bytes(const std::uint8_t* data, std::size_t count)
 
 std::optional<std::string> try_peer_preauth_key(const sockaddr_storage& peer, SockLen peer_len)
 {
-    if (peer.ss_family == AF_INET6 && static_cast<std::size_t>(peer_len) >= sizeof(sockaddr_in6)) {
+    if (peer.ss_family == AF_INET6) {
+        if (static_cast<std::size_t>(peer_len) < sizeof(sockaddr_in6)) {
+            return std::nullopt;
+        }
         const auto* addr6 = static_cast<const sockaddr_in6*>(static_cast<const void*>(&peer));
         std::array<std::uint8_t, 16> bytes{};
         std::copy_n(addr6->sin6_addr.s6_addr, bytes.size(), bytes.begin());
