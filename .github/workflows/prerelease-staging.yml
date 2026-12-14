@@ -13,6 +13,9 @@ on:
       - src/**
       - .github/scripts/stage_prerelease.py
       - .github/scripts/test_stage_prerelease.py
+      - .github/scripts/release_assets.py
+      - .github/scripts/test_release_assets.py
+      - .github/scripts/install_ubuntu_dependencies.sh
       - .github/workflows/prerelease-staging.yml
       - .github/workflows/release.yml
   workflow_dispatch:
@@ -52,14 +55,14 @@ jobs:
 
       - name: Run staging script unit tests
         shell: bash
-        run: ${{ matrix.python }} -B .github/scripts/test_stage_prerelease.py -v
+        run: |
+          ${{ matrix.python }} -B .github/scripts/test_stage_prerelease.py -v
+          ${{ matrix.python }} -B .github/scripts/test_release_assets.py -v
 
       - name: Install Linux build dependencies
         if: matrix.target_os == 'linux'
         shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite-dev libssl-dev ninja-build
+        run: bash .github/scripts/install_ubuntu_dependencies.sh libpcsclite-dev libssl-dev ninja-build
 
       - name: Install macOS OpenSSL
         if: matrix.target_os == 'darwin'
