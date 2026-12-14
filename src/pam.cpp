@@ -9,6 +9,7 @@
 #include "pyloros/remote_transport.hpp"
 #include "pyloros/token.hpp"
 
+#include <openssl/crypto.h>
 #include <security/pam_ext.h>
 #include <security/pam_modules.h>
 #include <syslog.h>
@@ -123,6 +124,23 @@ void validate_enrolled_keys(std::span<const pyloros::token::EnrolledKey> keys)
     }
 }
 
+class SecretStringGuard {
+public:
+    explicit SecretStringGuard(std::string& value) noexcept : value_(value) {}
+    SecretStringGuard(const SecretStringGuard&) = delete;
+    SecretStringGuard& operator=(const SecretStringGuard&) = delete;
+    SecretStringGuard(SecretStringGuard&&) = delete;
+    SecretStringGuard& operator=(SecretStringGuard&&) = delete;
+    ~SecretStringGuard() noexcept
+    {
+        OPENSSL_cleanse(value_.data(), value_.size());
+        value_.clear();
+    }
+
+private:
+    std::string& value_;
+};
+
 int authenticate_remote_keys(std::string_view user,
                              std::span<const pyloros::token::EnrolledKey> keys,
                              const std::string& config_path,
@@ -130,7 +148,7 @@ int authenticate_remote_keys(std::string_view user,
 {
     failure_message = "Cannot load the Pyloros remote reader configuration";
     const auto config = pyloros::remote_config::load_client_config(config_path);
-    const auto credentials = pyloros::remote_config::load_tls_credentials(
+    auto credentials = pyloros::remote_config::load_tls_credentials(
         config.ca_cert_path, config.client_cert_path, config.client_key_path);
 
     pyloros::remote_transport::ClientEndpoint endpoint;
@@ -138,7 +156,8 @@ int authenticate_remote_keys(std::string_view user,
     endpoint.port = config.port;
     endpoint.server_dns_name = config.server_dns_name;
     endpoint.host_header = config.host_header;
-    endpoint.credentials = credentials;
+    endpoint.credentials = std::move(credentials);
+    const SecretStringGuard cleanse_key(endpoint.credentials.key_pem);
 
     const auto challenge = pyloros::piv::generate_challenge();
     const std::string target_user(user);
@@ -198,7 +217,8 @@ int authenticate_supervised(std::string_view user,
     request.account = std::string(user);
     request.deadline_ms = timeout.count();
 
-    const auto outcome = pyloros::deadline::request_operation(socket_path, request, timeout);
+    const auto outcome = pyloros::deadline::request_operation(
+        socket_path, request, timeout, {}, pyloros::supervisor_owner_uid());
     if (outcome == pyloros::deadline::Outcome::ok) {
         return PAM_SUCCESS;
     }

@@ -30,6 +30,7 @@ void enroll_piv_binding(std::string_view user, std::span<const std::uint8_t> pub
 void enroll_key_binding(std::string_view user, const token::EnrolledKey& key, bool add_to_existing = false);
 void replace_key_binding(std::string_view user, std::span<const token::EnrolledKey> keys);
 void remove_binding(std::string_view user);
+uid_t supervisor_owner_uid() noexcept;
 
 namespace detail {
 

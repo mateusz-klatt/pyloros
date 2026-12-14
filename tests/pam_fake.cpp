@@ -522,4 +522,13 @@ bool matches_binding(std::string_view user, std::span<const std::uint8_t> uid)
     return user == "enrolled-user" && std::ranges::equal(uid, enrolled_uid);
 }
 
+uid_t supervisor_owner_uid() noexcept
+{
+    const char* mode = std::getenv("PYLOROS_PAM_TEST_CASE");
+    if (mode && std::string_view(mode) == "supervisor-wrong-uid") {
+        return ::geteuid() == 0 ? static_cast<uid_t>(1) : static_cast<uid_t>(0);
+    }
+    return ::geteuid();
+}
+
 } // namespace pyloros

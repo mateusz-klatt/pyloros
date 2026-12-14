@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
@@ -289,6 +290,53 @@ void test_peer_credentials_and_policy()
     require(authorize_caller(peer, *self_name, system_policy), "system resolver self-auth");
     require(!authorize_caller(peer, "not-this-account-name-xyz", system_policy),
             "system resolver rejects other account");
+
+    // Server SO_PEERCRED authorization (H-3).
+    require(authorize_server(PeerCredentials{42, 0, 0}, 0), "valid root server authorized");
+    require(!authorize_server(PeerCredentials{0, 0, 0}, 0), "server pid <= 0 rejected");
+    require(!authorize_server(PeerCredentials{42, 1000, 1000}, 0), "server wrong uid rejected");
+    require(!authorize_server(PeerCredentials{42, 0, static_cast<gid_t>(-1)}, 0),
+            "server invalid gid rejected");
+
+    // Socket directory ownership/permission validator (H-3).
+    require(pyloros::deadline::detail::valid_socket_directory_metadata(1000, 0700, 1000),
+            "0700 owned directory allowed");
+    require(pyloros::deadline::detail::valid_socket_directory_metadata(0, 0755, 0),
+            "0755 root directory allowed");
+    require(!pyloros::deadline::detail::valid_socket_directory_metadata(0, 0700, 1000),
+            "wrong owner directory rejected");
+    require(!pyloros::deadline::detail::valid_socket_directory_metadata(1000, 0770, 1000),
+            "group-writable directory rejected");
+    require(!pyloros::deadline::detail::valid_socket_directory_metadata(1000, 0757, 1000),
+            "world-writable directory rejected");
+
+    // waitpid EINTR retry helper (M-5).
+    {
+        static int wait_attempts = 0;
+        wait_attempts = 0;
+        const auto fake_eintr = [](pid_t pid, int* status, int) -> pid_t {
+            ++wait_attempts;
+            if (wait_attempts < 3) {
+                errno = EINTR;
+                return -1;
+            }
+            if (status != nullptr) {
+                *status = 0;
+            }
+            return pid;
+        };
+        int st = -1;
+        require(pyloros::deadline::detail::waitpid_no_eintr(fake_eintr, 1234, &st, 0) == 1234
+                    && wait_attempts == 3 && st == 0,
+                "waitpid_no_eintr should retry on EINTR");
+
+        const auto fake_echild = [](pid_t, int*, int) -> pid_t {
+            errno = ECHILD;
+            return -1;
+        };
+        require(pyloros::deadline::detail::waitpid_no_eintr(fake_echild, 1234, nullptr, WNOHANG) == -1,
+                "waitpid_no_eintr should stop on non-EINTR error");
+    }
 }
 
 pid_t spawn_exit_child(int exit_code)
@@ -759,6 +807,13 @@ void test_client_and_eintr()
     // Normal OK request.
     require(request_operation(sock_path, {"live-ok", *self_name, 300}, 500ms) == Outcome::ok,
             "live client ok");
+    require(request_operation(sock_path, {"live-uid-ok", *self_name, 300}, 500ms, {}, ::geteuid())
+                == Outcome::ok,
+            "live client ok with verified server UID");
+    const uid_t wrong_server_uid = ::geteuid() == 0 ? static_cast<uid_t>(1) : static_cast<uid_t>(0);
+    require(request_operation(sock_path, {"live-uid-bad", *self_name, 300}, 500ms, {}, wrong_server_uid)
+                == Outcome::unauthorized,
+            "live client must reject mismatched server UID before sending request");
 
     // Client timeout while worker is held (poll returns 0).
     hold_worker.store(true);
@@ -881,6 +936,60 @@ void test_client_and_eintr()
         require(request_operation(bad_path, {"id-ok", *self_name, 200}, 200ms) == Outcome::service_error,
                 "eof reply rejected");
         responder.join();
+    }
+
+    // Listener security hardening: reject embedded NUL, relative path, symlink parent, and world-writable dir.
+    {
+        auto make_bad_cfg = [&](std::string path) {
+            SupervisorConfig bad_cfg;
+            bad_cfg.socket_path = std::move(path);
+            bad_cfg.start_worker = [](const Request&) { return std::make_unique<FakeWorker>(); };
+            return bad_cfg;
+        };
+        const std::string nul_path = (dir.path / "a").string() + std::string("\0b.sock", 7);
+        expect_throw([&] { Supervisor s(make_bad_cfg(nul_path)); }, "embedded NUL socket path rejected");
+        expect_throw([&] { Supervisor s(make_bad_cfg("relative.sock")); }, "relative socket path rejected");
+        expect_throw([&] { Supervisor s(make_bad_cfg("/pyloros-root-test.sock")); },
+                     "root-level or non-owned parent dir rejected");
+
+        const auto sym_parent = dir.path / "sym-parent";
+        fs::create_symlink(dir.path, sym_parent);
+        expect_throw([&] { Supervisor s(make_bad_cfg((sym_parent / "s.sock").string())); },
+                     "symlink parent directory rejected");
+
+        const auto open_dir = dir.path / "writable-dir";
+        fs::create_directory(open_dir);
+        require(::chmod(open_dir.c_str(), 0777) == 0, "chmod writable dir");
+        expect_throw([&] { Supervisor s(make_bad_cfg((open_dir / "s.sock").string())); },
+                     "world-writable parent directory rejected");
+
+        // Bounded accept_incoming burst (> max_accepts_per_step connections before step).
+        const auto burst_dir = dir.path / "burst";
+        fs::create_directory(burst_dir);
+        require(::chmod(burst_dir.c_str(), 0700) == 0, "chmod burst dir");
+        const std::string burst_sock = (burst_dir / "b.sock").string();
+        Supervisor burst_sup(make_bad_cfg(burst_sock));
+        expect_throw([&] { Supervisor dup(make_bad_cfg(burst_sock)); },
+                     "duplicate bind on existing socket path rejected");
+        std::vector<TestSocket> flood;
+        flood.reserve(max_accepts_per_step + 4);
+        for (std::size_t i = 0; i < max_accepts_per_step + 4; ++i) {
+            int fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            if (fd < 0) {
+                break;
+            }
+            TestSocket s{fd};
+            sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            std::memcpy(addr.sun_path, burst_sock.data(), burst_sock.size() + 1);
+            const auto len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + burst_sock.size() + 1);
+            if (::connect(s.get(), static_cast<const sockaddr*>(static_cast<const void*>(&addr)), len) == 0) {
+                flood.push_back(std::move(s));
+            }
+        }
+        // Drain bounded batch cleanly without starving the event loop.
+        burst_sup.step(1ms);
+        burst_sup.step(1ms);
     }
 }
 

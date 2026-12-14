@@ -441,6 +441,8 @@ void test_piv_bindings(const BindingDirectory& store, const fs::path& directory)
     remove_binding(store, "load-uid10");
     check(load_binding(store, "load-uid10").kind == BindingKind::none,
           "Removed legacy UID binding still loaded");
+    check(pyloros::supervisor_owner_uid() == 0,
+          "Production supervisor_owner_uid must enforce root (uid 0)");
 }
 
 void test_bindings()

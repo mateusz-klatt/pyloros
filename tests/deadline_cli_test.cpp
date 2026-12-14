@@ -329,6 +329,67 @@ void test_worker_attempt_and_recovery_probe()
 
         rt.list_readers = []() -> std::vector<std::string> { throw std::runtime_error("no service"); };
         require(!probe_pcsc_reader_recovery(std::nullopt, rt), "Throwing list_readers probe succeeded");
+
+        rt.list_readers = []() -> std::vector<std::string> { throw 42; };
+        require(!probe_pcsc_reader_recovery(std::nullopt, rt), "Non-std exception in probe unhandled");
+        require(run_deadline_worker_attempt(req, std::nullopt, rt) == 1,
+                "Non-std exception in worker unhandled");
+    }
+
+    // Inherited FD closing helper: both close_range success and fallback loop (M-5).
+    {
+        static int closed_count = 0;
+        closed_count = 0;
+        const auto ok_close_range = [](unsigned int, unsigned int, int) -> int { return 0; };
+        const auto fail_close_range = [](unsigned int, unsigned int, int) -> int { return -1; };
+        const auto count_close = [](int) -> int {
+            ++closed_count;
+            return 0;
+        };
+        pyloros::detail::close_inherited_fds(3U, ok_close_range, count_close, 8);
+        require(closed_count == 0, "close_range success should not run fallback loop");
+        pyloros::detail::close_inherited_fds(3U, fail_close_range, count_close, 8);
+        require(closed_count == 5, "close_range failure should close fds [3..7]");
+
+        static int captured_exit_code = -1;
+        captured_exit_code = -1;
+        const auto fake_fork_child = []() -> pid_t { return 0; };
+        const auto fake_fork_fail = []() -> pid_t { return -1; };
+        const auto fake_exit = [](int code) { captured_exit_code = code; };
+        require(pyloros::detail::spawn_isolated_child(
+                    fake_fork_child, ok_close_range, count_close, fake_exit, [] { return 7; })
+                    == 0
+                    && captured_exit_code == 7,
+                "spawn_isolated_child child path did not invoke task and exit_fn");
+        bool fork_threw = false;
+        try {
+            static_cast<void>(pyloros::detail::spawn_isolated_child(
+                fake_fork_fail, ok_close_range, count_close, fake_exit, [] { return 0; }));
+        } catch (const std::exception&) {
+            fork_threw = true;
+        }
+        require(fork_threw, "spawn_isolated_child must throw when fork fails");
+
+        auto ok_rt = make_valid_worker_runtime(key_a, key_a.pkey.get());
+        captured_exit_code = -1;
+        require(pyloros::detail::fork_worker_attempt(
+                    fake_fork_child, ok_close_range, fake_exit, req, std::nullopt, ok_rt)
+                        == 0
+                    && captured_exit_code == 0,
+                "fork_worker_attempt child path failed");
+        captured_exit_code = -1;
+        require(pyloros::detail::fork_recovery_probe(
+                    fake_fork_child, ok_close_range, fake_exit, std::nullopt, ok_rt)
+                        == 0
+                    && captured_exit_code == 0,
+                "fork_recovery_probe available child path failed");
+        ok_rt.list_readers = [] { return std::vector<std::string>{}; };
+        captured_exit_code = -1;
+        require(pyloros::detail::fork_recovery_probe(
+                    fake_fork_child, ok_close_range, fake_exit, std::nullopt, ok_rt)
+                        == 0
+                    && captured_exit_code == 1,
+                "fork_recovery_probe unavailable child path failed");
     }
 }
 
@@ -403,30 +464,117 @@ void test_default_recovery_probe_and_sigint_shutdown()
         void stop() override { stopped = true; }
     };
 
+    // Exercise forked recovery probe (M-2): success clears quarantine, unavailable keeps quarantine,
+    // and hanging probe is terminated by SIGKILL at recovery_probe_timeout.
+    {
+        struct HangingWorker final : deadline::Worker {
+            bool stopped{false};
+            deadline::WorkerStatus poll() override
+            {
+                return stopped ? deadline::WorkerStatus::service_error : deadline::WorkerStatus::running;
+            }
+            void stop() override { stopped = true; }
+        };
+
+        auto run_quarantine_probe_case = [&](const char* label,
+                                             std::function<void(const std::string&,
+                                                                const std::function<void(const ReaderStatusPoll&)>&)> watch_fn,
+                                             deadline::Outcome expected_second_outcome,
+                                             std::chrono::milliseconds probe_timeout) {
+            TempDir case_dir;
+            const std::string case_sock = (case_dir.path / "probe.sock").string();
+            DeadlineServerRuntime rt;
+            rt.worker = make_valid_worker_runtime(key_a, key_a.pkey.get());
+            rt.worker.pilot_deps.watch_status = std::move(watch_fn);
+            rt.override_worker_factory = [](const deadline::Request&) {
+                return std::make_unique<HangingWorker>();
+            };
+            rt.resolve_uid = [self_uid](uid_t uid) -> std::optional<std::string> {
+                return uid == self_uid ? std::optional<std::string>{"alice"} : std::nullopt;
+            };
+            rt.recovery_probe_timeout = probe_timeout;
+
+            std::optional<deadline::Outcome> got_outcome;
+            rt.run_loop = [&](deadline::Supervisor& sup) {
+                auto c1 = connect_raw(case_sock);
+                const auto f1 = deadline::encode_request({"q-1", "alice", 15});
+                static_cast<void>(::send(c1.get(), f1.data(), f1.size(), MSG_NOSIGNAL));
+                sup.step(5ms);
+                std::this_thread::sleep_for(25ms);
+                sup.step(5ms);
+                sup.step(5ms);
+
+                auto c2 = connect_raw(case_sock);
+                const auto f2 = deadline::encode_request({"q-2", "alice", 15});
+                static_cast<void>(::send(c2.get(), f2.data(), f2.size(), MSG_NOSIGNAL));
+                for (int i = 0; i < 40; ++i) {
+                    sup.step(10ms);
+                    char buf[512]{};
+                    const auto n = ::recv(c2.get(), buf, sizeof(buf), MSG_DONTWAIT);
+                    if (n > 0) {
+                        got_outcome = deadline::decode_reply(
+                            std::string_view(buf, static_cast<std::size_t>(n)), "q-2", "alice");
+                        break;
+                    }
+                }
+            };
+            const std::vector<std::string_view> case_args{"--socket", case_sock, "--timeout-ms", "100"};
+            std::ostringstream case_out, case_err;
+            const int rc = run_deadline_cli(case_args, case_out, case_err, std::move(rt));
+            if (rc != 0 || !got_outcome.has_value() || *got_outcome != expected_second_outcome) {
+                throw std::runtime_error(std::string("Forked recovery probe scenario failed (") + label
+                                         + ", rc=" + std::to_string(rc) + ", got="
+                                         + (got_outcome ? std::string(deadline::outcome_name(*got_outcome))
+                                                        : std::string("none"))
+                                         + ")");
+            }
+        };
+
+        // 1. Available reader -> clears quarantine -> worker runs and hits deadline.
+        run_quarantine_probe_case(
+            "available",
+            [](const std::string&, const std::function<void(const ReaderStatusPoll&)>& cb) {
+                cb([](std::chrono::milliseconds) { return ReaderObservation{ReaderCardState::empty, false}; });
+            },
+            deadline::Outcome::deadline, 500ms);
+
+        // 2. Unavailable reader -> probe exits 1 -> stays quarantined (unavailable).
+        run_quarantine_probe_case(
+            "unavailable",
+            [](const std::string&, const std::function<void(const ReaderStatusPoll&)>& cb) {
+                cb([](std::chrono::milliseconds) {
+                    return ReaderObservation{ReaderCardState::unavailable, false};
+                });
+            },
+            deadline::Outcome::unavailable, 500ms);
+
+        // 3. Hung recovery probe -> killed by SIGKILL at timeout -> stays quarantined (unavailable).
+        run_quarantine_probe_case(
+            "hung-sigkill",
+            [](const std::string&, const std::function<void(const ReaderStatusPoll&)>&) {
+                std::this_thread::sleep_for(5s);
+            },
+            deadline::Outcome::unavailable, 30ms);
+    }
+
+    // Exercise default run_deadline_supervisor_loop + SIGINT shutdown.
     int probe_calls = 0;
     DeadlineServerRuntime runtime;
-    runtime.worker = make_valid_worker_runtime(key_a, key_a.pkey.get());
-    runtime.worker.pilot_deps.watch_status = [&](const std::string&,
-                                                 const std::function<void(const ReaderStatusPoll&)>& cb) {
+    runtime.override_worker_factory = [](const deadline::Request&) {
+        return std::make_unique<HangingWorker>();
+    };
+    runtime.override_recovery_probe = [&] {
         ++probe_calls;
-        cb([](std::chrono::milliseconds) {
-            return ReaderObservation{ReaderCardState::empty, false};
-        });
+        return true;
     };
     runtime.resolve_uid = [self_uid](uid_t uid) -> std::optional<std::string> {
         return uid == self_uid ? std::optional<std::string>{"alice"} : std::nullopt;
     };
-    runtime.override_worker_factory = [](const deadline::Request&) {
-        return std::make_unique<HangingWorker>();
-    };
 
-    // Exercise default run_deadline_supervisor_loop + SIGINT + default recovery_probe.
     std::thread client_and_signal([&] {
         std::this_thread::sleep_for(15ms);
-        // First request hits timeout -> quarantines supervisor.
         const auto first = deadline::request_operation(sock_path, {"q1", "alice", 20}, 200ms);
         require(first == deadline::Outcome::deadline, "Expected deadline to trigger quarantine");
-        // Second request invokes default probe_pcsc_reader_recovery -> clears quarantine -> times out again.
         const auto second = deadline::request_operation(sock_path, {"q2", "alice", 20}, 200ms);
         require(second == deadline::Outcome::deadline, "Expected recovered request to run worker");
         ::raise(SIGINT);
@@ -436,7 +584,7 @@ void test_default_recovery_probe_and_sigint_shutdown()
     std::ostringstream out, err;
     require(run_deadline_cli(args, out, err, std::move(runtime)) == 0, "SIGINT shutdown failed");
     client_and_signal.join();
-    require(probe_calls >= 1, "Default recovery probe was not invoked after quarantine");
+    require(probe_calls >= 1, "Recovery probe was not invoked after quarantine");
 
     // Also exercise override_recovery_probe path cleanly.
     bool custom_probe_used = false;
