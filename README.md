@@ -70,7 +70,7 @@ sequenceDiagram
 - **Release archives** contain only `pylorosctl` and the license files. Linux archives need glibc 2.38 or newer and `libpcsclite.so.1` (for example Ubuntu 24.04 or newer; not Ubuntu 22.04, Debian 12, or RHEL 9 — build from source there). macOS archives need macOS 15 or newer.
 - **PAM module:** `pam_pyloros.so` is not in the release archives. Build and install it from source on each Linux host that authenticates; see [Build and install from source](#build-and-install-from-source).
 - **Displaying the code:** the module cannot tell whether the PAM application actually showed the code. It fails closed only when there is no conversation function or the conversation reports an error, not when the application queues or drops the message (some screen lockers, older `sshd`; see below).
-- **Upgrades:** Upgrade `pam_pyloros.so` together with the reader proxy (`serve-proxy`) and the deadline supervisor (`serve-deadline`), then restart those services. Mixed versions fail closed with an error and no tap prompt.
+- **Upgrades:** Upgrade `pam_pyloros.so` together with the reader proxy (`serve-proxy`) and the deadline supervisor (`serve-deadline`), then restart those services. Mixed versions fail closed with an error. A `remote=` client older than the proxy may still show the code and tap prompt before the proxy rejects it with `426`.
 
 ## Quickstart: remote Linux `sudo` via Windows, macOS, or Linux reader proxy
 
