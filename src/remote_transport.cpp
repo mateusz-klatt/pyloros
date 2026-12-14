@@ -227,16 +227,19 @@ void disable_socket_sigpipe(NativeSocket fd)
 class SocketHandle {
 public:
     explicit SocketHandle(NativeSocket fd = invalid_socket) noexcept : fd_(fd) {}
-    ~SocketHandle()
-    {
-        if (fd_ != invalid_socket) {
-            static_cast<void>(close_native_socket(fd_));
-        }
-    }
+    ~SocketHandle() { reset(); }
     SocketHandle(const SocketHandle&) = delete;
     SocketHandle& operator=(const SocketHandle&) = delete;
     SocketHandle(SocketHandle&& other) noexcept : fd_(std::exchange(other.fd_, invalid_socket)) {}
     SocketHandle& operator=(SocketHandle&&) = delete;
+
+    void reset() noexcept
+    {
+        if (fd_ != invalid_socket) {
+            static_cast<void>(close_native_socket(fd_));
+            fd_ = invalid_socket;
+        }
+    }
 
     [[nodiscard]] NativeSocket get() const noexcept { return fd_; }
 
@@ -538,13 +541,52 @@ SocketHandle connect_tcp(const std::string& host, std::uint16_t port, TimePoint 
     throw std::runtime_error("Could not connect to remote reader");
 }
 
-std::string query_peer_address(const sockaddr_storage& peer, SockLen peer_len)
+std::atomic<int> g_next_accept_fault{static_cast<int>(detail::AcceptFault::none)};
+
+detail::AcceptFault take_accept_fault() noexcept
 {
+    return static_cast<detail::AcceptFault>(
+        g_next_accept_fault.exchange(static_cast<int>(detail::AcceptFault::none)));
+}
+
+bool is_ipv4_mapped_ipv6(const std::array<std::uint8_t, 16>& bytes) noexcept
+{
+    for (std::size_t i = 0; i < 10; ++i) {
+        if (bytes[i] != 0) {
+            return false;
+        }
+    }
+    return bytes[10] == 0xff && bytes[11] == 0xff;
+}
+
+std::string encode_hex_bytes(const std::uint8_t* data, std::size_t count)
+{
+    constexpr std::string_view hex{"0123456789abcdef"};
+    std::string out(count * 2, '0');
+    for (std::size_t i = 0; i < count; ++i) {
+        out[i * 2] = hex[(data[i] >> 4U) & 0x0fU];
+        out[i * 2 + 1] = hex[data[i] & 0x0fU];
+    }
+    return out;
+}
+
+std::optional<std::string> try_peer_preauth_key(const sockaddr_storage& peer, SockLen peer_len)
+{
+    if (peer.ss_family == AF_INET6 && static_cast<std::size_t>(peer_len) >= sizeof(sockaddr_in6)) {
+        const auto* addr6 = static_cast<const sockaddr_in6*>(static_cast<const void*>(&peer));
+        std::array<std::uint8_t, 16> bytes{};
+        std::copy_n(addr6->sin6_addr.s6_addr, bytes.size(), bytes.begin());
+        if (is_ipv4_mapped_ipv6(bytes)) {
+            return "4:" + encode_hex_bytes(bytes.data() + 12, 4);
+        }
+        return "6:" + encode_hex_bytes(bytes.data(), 8);
+    }
     std::array<char, NI_MAXHOST> host{};
-    require(::getnameinfo(static_cast<const sockaddr*>(static_cast<const void*>(&peer)),
-                          peer_len, host.data(), static_cast<unsigned int>(host.size()),
-                          nullptr, 0, NI_NUMERICHOST) == 0,
-            "Could not format remote peer address");
+    if (::getnameinfo(static_cast<const sockaddr*>(static_cast<const void*>(&peer)),
+                      peer_len, host.data(), static_cast<unsigned int>(host.size()),
+                      nullptr, 0, NI_NUMERICHOST) != 0) {
+        return std::nullopt;
+    }
     return std::string(host.data());
 }
 
@@ -792,7 +834,7 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         notify(ApprovalEvent{
             ApprovalEventKind::busy,
             request.authorized_client_host,
-            request.comparison_code,
+            {},
             std::chrono::milliseconds::zero(),
             0,
         });
@@ -801,6 +843,7 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
 
     auto rejected_flag = std::make_shared<std::atomic<bool>>(false);
     bool reserved_entered = false;
+    bool signed_ok = false;
     pilot_reader::SignRequest sign_req;
     sign_req.request_id = request_id;
     sign_req.challenge = request.challenge;
@@ -835,20 +878,24 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
 
     struct SlotGuard {
         ApprovalController* self;
-        bool arm_cooldown{false};
-        explicit SlotGuard(ApprovalController* target) noexcept : self(target) {}
+        const bool& reserved;
+        const bool& succeeded;
+        SlotGuard(ApprovalController* target, const bool& res, const bool& ok) noexcept
+            : self(target), reserved(res), succeeded(ok)
+        {
+        }
         SlotGuard(const SlotGuard&) = delete;
         SlotGuard& operator=(const SlotGuard&) = delete;
         SlotGuard(SlotGuard&&) = delete;
         SlotGuard& operator=(SlotGuard&&) = delete;
-        ~SlotGuard() noexcept { self->clear_active_slot(arm_cooldown); }
+        ~SlotGuard() noexcept { self->clear_active_slot(reserved && !succeeded); }
     };
 
     pilot_reader::SignResult result;
     {
-        SlotGuard guard(this);
+        const SlotGuard guard(this, reserved_entered, signed_ok);
         result = reader_.sign_fresh_presentation(sign_req);
-        guard.arm_cooldown = reserved_entered && result.outcome != presentation::Outcome::signed_ok;
+        signed_ok = (result.outcome == presentation::Outcome::signed_ok);
     }
 
     if (rejected_flag->load()) {
@@ -1173,38 +1220,69 @@ struct RemoteReaderServer::Impl {
         }
     }
 
+    void accept_one_connection()
+    {
+        reap_finished_workers();
+        PollFd pfd{};
+        pfd.fd = listener->get();
+        pfd.events = POLLIN;
+        const int ready = poll_native_socket(
+            &pfd, 1, static_cast<int>(config.accept_poll_interval.count()));
+        if (ready <= 0) {
+            return;
+        }
+        sockaddr_storage peer_addr{};
+        SockLen peer_len = 0;
+        SocketHandle accepted(accept_client_socket(listener->get(), peer_addr, peer_len));
+        const auto fault = take_accept_fault();
+        if (fault == detail::AcceptFault::invalid_socket) {
+            accepted.reset();
+        }
+        if (accepted.get() == invalid_socket) {
+            return;
+        }
+        reap_finished_workers();
+        if (workers.size() >= config.max_connections) {
+            return;
+        }
+        if (fault == detail::AcceptFault::bad_peer_address) {
+            peer_addr = sockaddr_storage{};
+            peer_len = 0;
+        }
+        const auto peer_key = try_peer_preauth_key(peer_addr, peer_len);
+        if (!peer_key.has_value()) {
+            return;
+        }
+        if (!try_acquire_preauth_slot(*peer_key)) {
+            return;
+        }
+        PreauthSlotGuard preauth_guard(*this, *peer_key);
+        if (fault == detail::AcceptFault::throw_in_spawn) {
+            throw std::runtime_error("Simulated worker launch failure");
+        }
+        auto slot = std::make_unique<WorkerSlot>();
+        WorkerSlot* slot_ptr = slot.get();
+        slot->thread = std::thread(
+            [this, sock = std::move(accepted), guard = std::move(preauth_guard), slot_ptr]() mutable {
+                handle_connection(std::move(sock), std::move(guard));
+                slot_ptr->done.store(true);
+            });
+        workers.push_back(std::move(slot));
+    }
+
+    void run_accept_iteration()
+    {
+        try {
+            accept_one_connection();
+        } catch (...) {
+            // Fail closed on accept, address formatting, or thread-launch errors without terminating the proxy.
+        }
+    }
+
     void accept_loop()
     {
         while (running.load()) {
-            reap_finished_workers();
-            PollFd pfd{};
-            pfd.fd = listener->get();
-            pfd.events = POLLIN;
-            const int ready = poll_native_socket(
-                &pfd, 1, static_cast<int>(config.accept_poll_interval.count()));
-            if (ready <= 0) {
-                continue;
-            }
-            sockaddr_storage peer_addr{};
-            SockLen peer_len = 0;
-            SocketHandle accepted(accept_client_socket(listener->get(), peer_addr, peer_len));
-            reap_finished_workers();
-            if (workers.size() >= config.max_connections) {
-                continue;
-            }
-            std::string peer_ip = query_peer_address(peer_addr, peer_len);
-            if (!try_acquire_preauth_slot(peer_ip)) {
-                continue;
-            }
-            PreauthSlotGuard preauth_guard(*this, std::move(peer_ip));
-            auto slot = std::make_unique<WorkerSlot>();
-            WorkerSlot* slot_ptr = slot.get();
-            slot->thread = std::thread(
-                [this, sock = std::move(accepted), guard = std::move(preauth_guard), slot_ptr]() mutable {
-                    handle_connection(std::move(sock), std::move(guard));
-                    slot_ptr->done.store(true);
-                });
-            workers.push_back(std::move(slot));
+            run_accept_iteration();
         }
         join_all_workers();
     }
@@ -1275,5 +1353,23 @@ void RemoteReaderServer::stop()
         impl_->accept_thread.join();
     }
 }
+
+namespace detail {
+
+void arm_next_accept_fault_for_tests(AcceptFault fault) noexcept
+{
+    g_next_accept_fault.store(static_cast<int>(fault));
+}
+
+std::optional<std::string> peer_preauth_bucket_from_sockaddr(const void* addr, std::size_t addr_len)
+{
+    sockaddr_storage storage{};
+    const auto copy_len = (std::min)(addr_len, sizeof(storage));
+    std::copy_n(static_cast<const std::uint8_t*>(addr), copy_len,
+                static_cast<std::uint8_t*>(static_cast<void*>(&storage)));
+    return try_peer_preauth_key(storage, static_cast<SockLen>(copy_len));
+}
+
+} // namespace detail
 
 } // namespace pyloros::remote_transport

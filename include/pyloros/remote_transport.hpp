@@ -217,4 +217,19 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+namespace detail {
+
+enum class AcceptFault {
+    none,
+    invalid_socket,
+    bad_peer_address,
+    throw_in_spawn,
+};
+
+void arm_next_accept_fault_for_tests(AcceptFault fault) noexcept;
+[[nodiscard]] std::optional<std::string> peer_preauth_bucket_from_sockaddr(const void* addr,
+                                                                           std::size_t addr_len);
+
+} // namespace detail
+
 } // namespace pyloros::remote_transport

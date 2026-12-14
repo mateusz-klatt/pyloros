@@ -1339,9 +1339,11 @@ void test_conscious_request_approval_two_hosts()
         {
             std::scoped_lock lock(event_mutex);
             check(std::ranges::any_of(events, [](const ApprovalEvent& ev) {
-                      return ev.kind == ApprovalEventKind::busy && ev.authorized_client_host == "host-b";
+                      return ev.kind == ApprovalEventKind::busy
+                          && ev.authorized_client_host == "host-b"
+                          && ev.comparison_code.empty();
                   }),
-                  "Expected busy event for host-b");
+                  "Expected busy event for host-b with empty comparison_code");
             check(events.back().kind == ApprovalEventKind::approved
                       && events.back().authorized_client_host == "host-a"
                       && events.back().request_id == requested_a.request_id
@@ -1698,6 +1700,56 @@ void test_conscious_request_approval_two_hosts()
         direct_req.on_reserved = {};
         check(zero_controller.handle_request(direct_req).http_status == 200,
               "Zero-cooldown controller should not arm cooldown");
+
+        // S1: If an exception escapes after reservation (before signed_ok), ~SlotGuard MUST still
+        // clear active_slot/in_flight and arm the 2000ms post-cancel cooldown!
+        {
+            Dependencies exc_deps;
+            exc_deps.watch_status = [](const std::string&,
+                                       const std::function<void(const ReaderStatusPoll&)>& observe) {
+                int step = 0;
+                observe([&](std::chrono::milliseconds) -> ReaderObservation {
+                    return ++step == 1 ? ReaderObservation{ReaderCardState::empty, false}
+                                       : ReaderObservation{ReaderCardState::present_usable, false};
+                });
+            };
+            exc_deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+                use(make_piv_exchange(yubikey_evp.get()));
+            };
+            PilotReader exc_pilot(std::string(kReader), std::move(exc_deps));
+            std::mutex exc_clock_mutex;
+            auto exc_now = pyloros::presentation::TimePoint{900'000ms};
+            ApprovalControllerOptions exc_opts;
+            exc_opts.clock = [&]() {
+                std::scoped_lock lock(exc_clock_mutex);
+                return exc_now;
+            };
+            bool throw_on_requested = true;
+            ApprovalController exc_controller(
+                exc_pilot,
+                [&](const ApprovalEvent& ev) {
+                    if (throw_on_requested && ev.kind == ApprovalEventKind::requested) {
+                        throw 42; // Non-std::exception escapes sign_fresh_presentation directly into ~SlotGuard.
+                    }
+                },
+                std::move(exc_opts));
+            ApprovalRequest exc_req;
+            exc_req.challenge = pyloros::piv::generate_challenge();
+            exc_req.authorized_client_host = "host-a";
+            exc_req.comparison_code = "EXCE-PT01";
+            exc_req.deadline = std::chrono::steady_clock::now() + 5s;
+            bool caught_non_std = false;
+            try {
+                static_cast<void>(exc_controller.handle_request(exc_req));
+            } catch (int code) {
+                caught_non_std = (code == 42);
+            }
+            check(caught_non_std && !exc_controller.active_request().has_value(),
+                  "Escaping exception after reservation did not unwind SlotGuard cleanly");
+            throw_on_requested = false;
+            check(exc_controller.handle_request(exc_req).http_status == 409,
+                  "Escaping exception after reservation must still arm 2000ms cooldown");
+        }
     }
 }
 
@@ -2406,6 +2458,100 @@ void test_k1_protocol_framing_and_k6_preauth_cap()
         exp102_server.stop();
         check(on_reserved_returned_false.load(),
               "Server on_reserved must return false when request deadline expired before 102 write");
+
+        // 8. B1 accept_loop resilience (invalid_socket, getnameinfo failure, worker launch throw)
+        //    + S4 IPv6 /64 and IPv4-mapped IPv6 pre-auth peer bucketing!
+        {
+            // S4: Pre-auth peer bucket grouping (IPv6 /64, IPv4-mapped IPv6, IPv4, invalid/truncated).
+            auto make_in6 = [](const std::array<std::uint8_t, 16>& raw) {
+                sockaddr_in6 a{};
+                a.sin6_family = AF_INET6;
+                std::copy_n(raw.begin(), 16, a.sin6_addr.s6_addr);
+                return a;
+            };
+            const auto v6_a = make_in6({0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0x00, 0x12,
+                                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01});
+            const auto v6_b = make_in6({0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0x00, 0x12,
+                                        0xde, 0xad, 0xbe, 0xef, 0x12, 0x34, 0x56, 0x78});
+            const auto v6_other = make_in6({0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0x00, 0x13,
+                                            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01});
+            const auto v6_lo = make_in6({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1});
+            const auto v6_almost_mapped = make_in6({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0x00, 1, 2, 3, 4});
+            const auto v4_mapped_1 = make_in6({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 1});
+            const auto v4_mapped_2 = make_in6({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 2});
+
+            using pyloros::remote_transport::detail::peer_preauth_bucket_from_sockaddr;
+            check(peer_preauth_bucket_from_sockaddr(&v6_a, sizeof(v6_a))
+                      == std::optional<std::string>{"6:20010db8abcd0012"},
+                  "IPv6 /64 prefix bucket mismatch for v6_a");
+            check(peer_preauth_bucket_from_sockaddr(&v6_b, sizeof(v6_b))
+                      == peer_preauth_bucket_from_sockaddr(&v6_a, sizeof(v6_a)),
+                  "Two IPv6 hosts in the same /64 must share one pre-auth bucket");
+            check(peer_preauth_bucket_from_sockaddr(&v6_other, sizeof(v6_other))
+                      == std::optional<std::string>{"6:20010db8abcd0013"},
+                  "Different IPv6 /64 must get distinct pre-auth bucket");
+            check(peer_preauth_bucket_from_sockaddr(&v6_lo, sizeof(v6_lo))
+                      == std::optional<std::string>{"6:0000000000000000"},
+                  "IPv6 loopback bucket mismatch");
+            check(peer_preauth_bucket_from_sockaddr(&v6_almost_mapped, sizeof(v6_almost_mapped))
+                      == std::optional<std::string>{"6:0000000000000000"},
+                  "Non-mapped IPv6 prefix bucket mismatch");
+            check(peer_preauth_bucket_from_sockaddr(&v4_mapped_1, sizeof(v4_mapped_1))
+                      == std::optional<std::string>{"4:c0000201"},
+                  "IPv4-mapped IPv6 bucket 1 mismatch");
+            check(peer_preauth_bucket_from_sockaddr(&v4_mapped_2, sizeof(v4_mapped_2))
+                      == std::optional<std::string>{"4:c0000202"},
+                  "IPv4-mapped IPv6 bucket 2 mismatch");
+            check(!peer_preauth_bucket_from_sockaddr(&v6_a, sizeof(v6_a.sin6_family)).has_value(),
+                  "Truncated sockaddr_in6 must return nullopt");
+            sockaddr_storage invalid_addr{};
+            check(!peer_preauth_bucket_from_sockaddr(&invalid_addr, 0).has_value(),
+                  "AF_UNSPEC sockaddr must return nullopt");
+            sockaddr_in v4_addr{};
+            v4_addr.sin_family = AF_INET;
+            check(::inet_pton(AF_INET, kLoopback, &v4_addr.sin_addr) == 1, "inet_pton failed");
+            check(peer_preauth_bucket_from_sockaddr(&v4_addr, sizeof(v4_addr))
+                      == std::optional<std::string>{"127.0.0.1"},
+                  "IPv4 peer bucket mismatch");
+
+            // B1: Server with max_preauth_connections_per_peer = 1 survives all 3 accept-loop faults
+            //     (invalid_socket, bad_peer_address / EAI_FAMILY, throw_in_spawn) without crashing or leaking slots!
+            ServerConfig res_cfg = k6_cfg;
+            res_cfg.max_preauth_connections_per_peer = 1;
+            RemoteReaderServer resilient_server(
+                res_cfg, allowlist, pyloros::remote_transport::with_approval,
+                [&](const ApprovalRequest& req) -> ProxyResponse {
+                    check(req.on_reserved(400ms), "Resilient server 102 write failed");
+                    const auto ex = make_piv_exchange(yubikey_evp.get());
+                    return {200, "OK", pyloros::token::sign_challenge(ex, req.challenge)};
+                });
+            resilient_server.start();
+
+            using pyloros::remote_transport::detail::AcceptFault;
+            using pyloros::remote_transport::detail::arm_next_accept_fault_for_tests;
+            for (const AcceptFault fault : {AcceptFault::invalid_socket,
+                                            AcceptFault::bad_peer_address,
+                                            AcceptFault::throw_in_spawn}) {
+                arm_next_accept_fault_for_tests(fault);
+                PendingAttempt fail_a("reader.home.internal", "alice", keys,
+                                      pyloros::piv::generate_challenge(), 2s);
+                expect_throws(
+                    [&] {
+                        static_cast<void>(pyloros::remote_transport::request_remote_proof(
+                            make_ep(resilient_server.bound_port(), prompts, captured), fail_a));
+                    },
+                    "mTLS", "Injected accept fault should drop only that connection");
+
+                // Immediately afterward, the server MUST still accept and succeed (0 leaked pre-auth slots)!
+                PendingAttempt ok_a("reader.home.internal", "alice", keys,
+                                    pyloros::piv::generate_challenge(), 5s);
+                const auto ok_r = pyloros::remote_transport::request_remote_proof(
+                    make_ep(resilient_server.bound_port(), prompts, captured), ok_a);
+                check(ok_r.verified && ok_r.reserved && ok_r.http_status == 200,
+                      "Server must continue accepting connections cleanly after accept-loop fault");
+            }
+            resilient_server.stop();
+        }
     }
 }
 
