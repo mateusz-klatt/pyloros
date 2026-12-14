@@ -53,6 +53,7 @@ struct ApprovalRequest {
     std::string authorized_client_host;
     std::string comparison_code;
     presentation::TimePoint deadline{};
+    std::function<bool()> check_disconnected{};
 };
 
 using ChallengeHandler = std::function<ProxyResponse(const token::Challenge& challenge,

@@ -269,6 +269,9 @@ std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignReq
             }
 
             for (;;) {
+                if (request.check_disconnected && request.check_disconnected()) {
+                    static_cast<void>(disconnect(request.request_id));
+                }
                 if (const auto cancelled = check_cancelled_before_poll(); cancelled.has_value()) {
                     needs_cleanup = true;
                     cleanup_outcome = *cancelled;

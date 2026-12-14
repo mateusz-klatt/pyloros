@@ -866,7 +866,49 @@ void test_on_reserved_hook_and_immediate_cancel()
                 "Reader must be released cleanly after on_reserved cancel");
     }
 
-    // 3. Unavailable baseline never invokes on_reserved.
+    // 3. check_disconnected returning false allows wait, returning true cancels cleanly.
+    {
+        int check_calls = 0;
+        poll_count = 0;
+        auto req = make_request("hook-peer-gone", clock() + 1000ms);
+        req.check_disconnected = [&] {
+            ++check_calls;
+            return check_calls >= 2;
+        };
+        const auto res = pilot.sign_fresh_presentation(req);
+        // First poll is baseline (empty); wait iteration 1 sees false, polls present_usable -> signs!
+        // Wait — to test true on iteration 2, test a separate reader that returns unchanged on poll 2.
+        require(res.outcome == Outcome::signed_ok && check_calls == 1,
+                "check_disconnected false should allow signing");
+    }
+    {
+        int check_calls = 0;
+        Dependencies disc_deps;
+        disc_deps.clock = clock.callable();
+        disc_deps.watch_status = [&](const std::string&,
+                                     const std::function<void(const ReaderStatusPoll&)>& observe) {
+            int polls = 0;
+            observe([&](std::chrono::milliseconds) -> ReaderObservation {
+                ++polls;
+                if (polls == 1) {
+                    return {ReaderCardState::empty, false};
+                }
+                return {ReaderCardState::unchanged, true};
+            });
+        };
+        PilotReader disc_pilot(std::string(kReader), std::move(disc_deps));
+        auto req = make_request("hook-peer-cancel", clock() + 1000ms);
+        req.check_disconnected = [&] {
+            ++check_calls;
+            return check_calls >= 2;
+        };
+        const auto res = disc_pilot.sign_fresh_presentation(req);
+        require(res.outcome == Outcome::disconnected && check_calls == 2
+                    && !disc_pilot.owner().has_value() && disc_pilot.reader_available(),
+                "check_disconnected returning true must cancel and free reader");
+    }
+
+    // 4. Unavailable baseline never invokes on_reserved.
     {
         baseline_state = ReaderCardState::unavailable;
         poll_count = 0;

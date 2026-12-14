@@ -38,6 +38,9 @@ struct SignRequest {
     // Optional callback invoked once the reader is confirmed available and
     // reserved for this request, immediately before waiting for a fresh tap.
     std::function<void()> on_reserved{};
+    // Optional predicate polled between wait slices; returning true cancels the
+    // active reservation as disconnected (e.g. when a remote peer closes TCP).
+    std::function<bool()> check_disconnected{};
 };
 
 struct SignResult {
