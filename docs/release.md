@@ -1,8 +1,8 @@
 # Verifiable signed releases
 
 Pyloros publishes signed CLI archives (`pylorosctl` / `pylorosctl.exe`) for
-`linux_amd64`, `darwin_arm64`, and `windows_amd64` together with `LICENSE`,
-`NOTICE`, `THIRD_PARTY_NOTICES.md`, a Cosign-signed SHA-256 manifest
+`linux_amd64`, `linux_arm64`, `darwin_arm64`, and `windows_amd64` together with
+`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, a Cosign-signed SHA-256 manifest
 (`checksums.txt` + `checksums.txt.sigstore.json`), and GitHub build provenance
 attestations.
 
@@ -36,20 +36,23 @@ follows the same isolated draft-release model used by Proxenos and Iris:
   - Windows Certum Authenticode: `CERTUM_EMAIL`, `CERTUM_OTP` (pinned
     thumbprint `9C837C68415187A72D88612BDF14FCB0D6623D67`, renew before
     `2027-11-10`).
-- **Zero-secret compilation & transit integrity:** `build-linux`, `build-macos`,
-  `build-windows`, and the pinned `Le-Syl21/ssign` builder run without signing
-  credentials and pass SHA-256 digests between jobs. Signing jobs verify every
-  incoming binary digest before signing. `verify-macos` checks the signed macOS
-  binary before `sign-windows` runs.
+- **Zero-secret compilation & transit integrity:** `build-linux`,
+  `build-linux-arm64`, `build-macos`, `build-windows`, and the pinned
+  `Le-Syl21/ssign` builder run without signing credentials and pass SHA-256
+  digests between jobs. Signing jobs verify every incoming binary digest before
+  signing. `verify-macos` checks the signed macOS binary before `sign-windows`
+  runs.
 - **Native verification on final archives:** `verify-linux-archive`,
-  `verify-macos-archive`, and `verify-windows-archive` independently check the
-  packaged release bundle inventory, `checksums.txt`, embedded binary digests,
-  dynamic link policy, execution (`--help` and `emv challenge`), `codesign` +
-  `spctl` (`source=Notarized Developer ID`), and Windows SDK `signtool` +
-  `Get-AuthenticodeSignature` before `publish` signs `checksums.txt` with
-  pinned Cosign (`v3.1.4`) and attests build provenance.
+  `verify-linux-arm64-archive`, `verify-macos-archive`, and
+  `verify-windows-archive` independently check the packaged release bundle
+  inventory, `checksums.txt`, embedded binary digests, dynamic link policy,
+  execution (`--help`, `--version`, and `emv challenge`), `codesign` + `spctl`
+  (`source=Notarized Developer ID`), Windows SDK `signtool` +
+  `Get-AuthenticodeSignature`, and Windows PE icon + `VS_VERSION_INFO` resources
+  (`tests/verify_windows_resources.ps1`) before `publish` signs `checksums.txt`
+  with pinned Cosign (`v3.1.4`) and attests build provenance.
 - **Draft-first publication:** `publish` never pushes a git tag; it uploads all
-  5 verified assets to a draft GitHub release targeting the exact dispatched
+  6 verified assets to a draft GitHub release targeting the exact dispatched
   `master` commit SHA and prints exact `gh api` verification and publish
   commands in the workflow summary.
 
