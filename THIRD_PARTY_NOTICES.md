@@ -5,7 +5,7 @@ the following third-party projects.
 
 ## OpenSSL
 
-- Project: OpenSSL 3.0 or newer (`libcrypto`)
+- Project: OpenSSL 3.0 or newer (`libcrypto`, `libssl`)
 - Homepage: https://www.openssl.org/
 - License: Apache License 2.0 (https://www.openssl.org/source/license.html)
 

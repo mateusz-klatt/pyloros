@@ -1,0 +1,58 @@
+# Hardened systemd service unit for the stateless Pyloros HTTPS mTLS 1.3 reader proxy.
+#
+# Prerequisites on the reader host:
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin pyloros-proxy
+#   sudo install -d -o root -g pyloros-proxy -m 0750 /etc/pyloros
+#   sudo install -o root -g pyloros-proxy -m 0640 examples/config/proxy.conf.example /etc/pyloros/proxy.conf
+#   # Install /etc/pyloros/{ca.pem,server.pem} (0644) and server.key (0640 root:pyloros-proxy).
+#   # If pcsc-lite uses polkit on your distribution, grant `pyloros-proxy` access to pcscd.
+#
+# Install and enable:
+#   sudo install -o root -g root -m 0644 examples/systemd/pyloros-proxy.service /etc/systemd/system/pyloros-proxy.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now pyloros-proxy.service
+
+[Unit]
+Description=Pyloros stateless HTTPS mTLS NFC reader proxy
+Documentation=https://github.com/mateusz-klatt/pyloros
+After=network-online.target pcscd.socket pcscd.service
+Wants=network-online.target pcscd.socket
+
+[Service]
+Type=simple
+User=pyloros-proxy
+Group=pyloros-proxy
+UMask=0077
+ExecStartPre=/usr/local/bin/pylorosctl serve-proxy --config /etc/pyloros/proxy.conf --check-config
+ExecStart=/usr/local/bin/pylorosctl serve-proxy --config /etc/pyloros/proxy.conf
+Restart=on-failure
+RestartSec=2s
+KillSignal=SIGTERM
+TimeoutStopSec=10s
+SyslogIdentifier=pyloros-proxy
+
+# Sandboxing and privilege isolation (the proxy holds no account bindings or token keys).
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
