@@ -644,6 +644,8 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
     std::mutex approval_mutex;
     std::vector<pyloros::remote_transport::ApprovalEvent> approval_events;
     bool reject_next_request = false;
+    // Keep PAM scenarios independent of the cooldown covered by the transport tests.
+    const pyloros::remote_transport::ApprovalControllerOptions approval_options{.post_cancel_cooldown = 0ms};
     std::unique_ptr<pyloros::remote_transport::ApprovalController> approval_controller;
     approval_controller = std::make_unique<pyloros::remote_transport::ApprovalController>(
         pilot, [&](const pyloros::remote_transport::ApprovalEvent& event) {
@@ -659,7 +661,7 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
             if (do_reject) {
                 static_cast<void>(approval_controller->reject_active());
             }
-        });
+        }, approval_options);
 
     const auto remote_conf_path = directory / "remote.conf";
     const auto unenrolled_conf_path = directory / "remote-unenrolled.conf";
@@ -808,7 +810,7 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
 
         // 3c. A failing conversation (PAM_CONV_ERR) abandons the request before any tap.
         clear_approval_events();
-        arm_tap("piv-valid", {});
+        arm_tap("piv-valid", {{pyloros::ReaderCardState::empty, false}});
         write_policy_and_case(directory, "present", remote_both);
         RejectedConversation failing_state;
         const pam_conv failing_conv{reject_prompt, &failing_state};
@@ -818,8 +820,8 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
         if (failing_state.messages != 1 || failing_state.prompted) {
             throw std::runtime_error("Remote PAM did not try exactly one PAM_TEXT_INFO before failing");
         }
-        // Before K1 the request is already on the wire when the prompt fails, so
-        // wait until the proxy has finished it before the next scenario starts.
+        // The proxy has already reserved the reader when the PAM prompt fails.
+        // Wait until it releases the reader before the next scenario starts.
         const auto abandoned_deadline = std::chrono::steady_clock::now() + 20s;
         for (;;) {
             {
@@ -896,10 +898,10 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
         // 6. Proxy returns non-200: 403 Forbidden (unenrolled client cert) and 503 Unavailable.
         static_cast<void>(check_remote_info("Remote PAM unenrolled client cert 403", multi_user,
                                             auth + " remote=" + unenrolled_conf_path.string() + "\n",
-                                            PAM_AUTH_ERR, refused_log, true, refused_text));
+                                            PAM_AUTH_ERR, refused_log, false, refused_text));
         arm_tap("piv-valid", {{pyloros::ReaderCardState::unavailable, false}});
         static_cast<void>(check_remote_info("Remote PAM reader unavailable 503", multi_user,
-                                            remote_required, PAM_AUTH_ERR, unavailable_log, true,
+                                            remote_required, PAM_AUTH_ERR, unavailable_log, false,
                                             unavailable_text));
 
         // 7. Strict H-2 config & binding validation fails closed before contacting network or PC/SC.
@@ -920,6 +922,7 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
         // 6b. Each remaining proxy status gets its own static log and user message.
         {
             std::atomic<int> scripted_status{409};
+            const auto reserves_reader = [](int status) { return status == 502 || status == 504; };
             pyloros::remote_transport::ServerConfig status_cfg;
             status_cfg.listen_host = "127.0.0.1";
             status_cfg.listen_port = 0;
@@ -927,9 +930,13 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
             status_cfg.credentials = {pki.ca_pem, pki.server_cert_pem, pki.server_key_pem};
             status_cfg.accept_poll_interval = 20ms;
             pyloros::remote_transport::RemoteReaderServer status_server(
-                status_cfg, allowlist,
-                [&](const pyloros::token::Challenge&, std::string_view, pyloros::presentation::TimePoint) {
-                    return pyloros::remote_transport::ProxyResponse{scripted_status.load(), "Scripted", std::nullopt};
+                status_cfg, allowlist, pyloros::remote_transport::with_approval,
+                [&](const pyloros::remote_transport::ApprovalRequest& request) {
+                    const int status = scripted_status.load();
+                    if (reserves_reader(status) && !request.on_reserved(1s)) {
+                        throw std::runtime_error("Could not confirm the scripted reader reservation");
+                    }
+                    return pyloros::remote_transport::ProxyResponse{status, "Scripted", std::nullopt};
                 });
             status_server.start();
             const auto status_conf_path = directory / "remote-status.conf";
@@ -952,7 +959,7 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
                 scripted_status.store(c.status);
                 const std::string label = "Remote PAM proxy status " + std::to_string(c.status);
                 static_cast<void>(check_remote_info(label.c_str(), multi_user, status_stack, PAM_AUTH_ERR,
-                                                    c.log, true, c.text));
+                                                    c.log, reserves_reader(c.status), c.text));
             }
             status_server.stop();
         }

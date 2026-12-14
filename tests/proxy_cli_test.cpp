@@ -699,7 +699,7 @@ int main()
 
             std::mutex sim_mutex;
             std::condition_variable sim_cv;
-            pyloros::ReaderCardState baseline = pyloros::ReaderCardState::empty;
+            pyloros::ReaderCardState baseline = pyloros::ReaderCardState::unavailable;
             bool allow_tap = false;
             bool in_wait = false;
 
@@ -737,8 +737,6 @@ int main()
                     // Drive interactive commands while idle: whitespace-only, uppercase R, unknown cmd (includes char < 'A').
                     push_stream_text(sync, "   \r\n \t R \r\n?help\n");
 
-                    // Start workstation-1 request that waits on reader; contend with workstation-2 (busy);
-                    // then reject workstation-1 interactively via console 'reject'!
                     rt::ClientEndpoint ep1;
                     ep1.connect_host = "127.0.0.1";
                     ep1.port = server.bound_port();
@@ -748,6 +746,16 @@ int main()
 
                     rt::ClientEndpoint ep2 = ep1;
                     ep2.credentials = {ca.cert_pem, client2_cert.cert_pem, client2_cert.key_pem};
+
+                    // Exercise reader failure before the console rejection starts the cooldown.
+                    rr::PendingAttempt unavailable("reader.home.internal", "mateusz", account_keys,
+                                                   pyloros::piv::generate_challenge(), 5s);
+                    const auto failed = rt::request_remote_proof(ep1, unavailable);
+                    check(!failed.verified && failed.http_status == 503, "Unavailable reader must return 503");
+                    {
+                        std::scoped_lock lock(sim_mutex);
+                        baseline = pyloros::ReaderCardState::empty;
+                    }
 
                     rr::PendingAttempt a1("reader.home.internal", "mateusz", account_keys,
                                           pyloros::piv::generate_challenge(), 5s);
@@ -769,16 +777,6 @@ int main()
                     push_stream_text(sync, "reject\n");
                     t1.join();
                     check(!r1.verified && r1.http_status == 403, "Console reject must return 403");
-
-                    // Unavailable baseline -> emits Failed line.
-                    {
-                        std::scoped_lock lock(sim_mutex);
-                        baseline = pyloros::ReaderCardState::unavailable;
-                    }
-                    rr::PendingAttempt a3("reader.home.internal", "mateusz", account_keys,
-                                          pyloros::piv::generate_challenge(), 5s);
-                    const auto r3 = rt::request_remote_proof(ep1, a3);
-                    check(!r3.verified && r3.http_status == 503, "Unavailable reader must return 503");
 
                     // Type 'q' to stop cleanly (joins CommandReaderGuard!).
                     push_stream_text(sync, "q\n");

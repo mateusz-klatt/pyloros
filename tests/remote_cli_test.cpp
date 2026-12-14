@@ -23,6 +23,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -377,7 +378,12 @@ int main()
 
         // Spin up a real loopback mTLS 1.3 RemoteReaderServer.
         std::atomic<int> mode{0}; // 0=PIV, 1=Mastercard, 2=Visa, 3=Rogue MC, 4=HTTP 503
+        std::mutex server_code_mutex;
         std::string last_server_code;
+        const auto server_code = [&] {
+            std::scoped_lock lock(server_code_mutex);
+            return last_server_code;
+        };
         rr::ClientAllowlist allowlist;
         allowlist.enroll(client_cert.fingerprint, "workstation-1");
         rt::ServerConfig srv_cfg;
@@ -390,8 +396,17 @@ int main()
         rt::RemoteReaderServer server(
             std::move(srv_cfg), allowlist, rt::with_approval,
             [&](const rt::ApprovalRequest& request) -> rt::ProxyResponse {
-                last_server_code = request.comparison_code;
                 const int m = mode.load();
+                if (m == 4) {
+                    return {503, "Service Unavailable", std::nullopt};
+                }
+                {
+                    std::scoped_lock lock(server_code_mutex);
+                    last_server_code = request.comparison_code;
+                }
+                const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+                    request.deadline - std::chrono::steady_clock::now());
+                check(remaining > 0ms && request.on_reserved(remaining), "Could not confirm reservation");
                 if (m == 0) {
                     return {200, "OK", Proof{Kind::piv_p256, sign_piv_challenge(piv_key.get(), request.challenge), {}}};
                 }
@@ -404,7 +419,7 @@ int main()
                 if (m == 3) {
                     return {200, "OK", rogue_mc.mastercard_proof(request.challenge)};
                 }
-                return {503, "Service Unavailable", std::nullopt};
+                throw std::logic_error("Unknown remote CLI test mode");
             });
         server.start();
 
@@ -504,7 +519,7 @@ int main()
             const auto res_piv = run({"verify", "--config", conf_path, "--key", piv_spec,
                                       "--key", mc_spec, "--key", visa_spec, "--user", "mateusz"});
             check(res_piv.status == 0 && res_piv.err.empty()
-                      && res_piv.out.find("Approval code " + last_server_code
+                      && res_piv.out.find("Approval code " + server_code()
                                           + " for reader.home.internal (") != std::string::npos
                       && res_piv.out.find("Compare your host alias and this code at the proxy.")
                              != std::string::npos
@@ -516,7 +531,7 @@ int main()
             const auto res_mc = run({"verify", "--config", conf_path, "--key", piv_spec,
                                      "--key", mc_spec, "--key", visa_spec});
             check(res_mc.status == 0 && res_mc.err.empty()
-                      && res_mc.out.find("Approval code " + last_server_code
+                      && res_mc.out.find("Approval code " + server_code()
                                          + " for reader.home.internal (") != std::string::npos
                       && res_mc.out.ends_with("Remote proof verified (emv-mastercard-cda).\n"),
                   "Live remote verify failed for Walletmor Mastercard CDA");
@@ -525,7 +540,7 @@ int main()
             const auto res_visa = run({"verify", "--config", conf_path, "--key", piv_spec,
                                        "--key", mc_spec, "--key", visa_spec});
             check(res_visa.status == 0 && res_visa.err.empty()
-                      && res_visa.out.find("Approval code " + last_server_code
+                      && res_visa.out.find("Approval code " + server_code()
                                            + " for reader.home.internal (") != std::string::npos
                       && res_visa.out.ends_with("Remote proof verified (emv-visa-fdda).\n"),
                   "Live remote verify failed for Visa fDDA");
@@ -534,22 +549,22 @@ int main()
             mode.store(3);
             const auto res_rogue = run({"verify", "--config", conf_path, "--key", mc_spec});
             check(res_rogue.status == 1
-                      && res_rogue.out.find("Approval code " + last_server_code) != std::string::npos
+                      && res_rogue.out.find("Approval code " + server_code()) != std::string::npos
                       && res_rogue.err == "pylorosctl: Remote token signature verification failed.\n",
                   "Rogue Mastercard must fail local verification");
 
-            // Proxy returns HTTP 503 -> clean non-200 error.
+            // An unavailable reader returns 503 before confirming a reservation.
             mode.store(4);
             const auto res_503 = run({"verify", "--config", conf_path, "--key", mc_spec});
             check(res_503.status == 1
-                      && res_503.out.find("Approval code " + last_server_code) != std::string::npos
+                      && res_503.out.empty()
                       && res_503.err == "pylorosctl: Remote reader returned HTTP 503.\n",
                   "HTTP 503 should return exit 1");
 
             // Unenrolled client cert -> HTTP 403 Forbidden.
             mode.store(0);
             const auto res_403 = run({"verify", "--config", stranger_conf_path, "--key", piv_spec});
-            check(res_403.status == 1 && res_403.out.find("Approval code ") != std::string::npos
+            check(res_403.status == 1 && res_403.out.empty()
                       && res_403.err == "pylorosctl: Remote reader returned HTTP 403.\n",
                   "HTTP 403 should return exit 1");
         }
