@@ -1,4 +1,4 @@
-"""Unit tests for Pyloros prerelease archive staging and verification."""
+"""Unit tests for Pyloros prerelease/release archive staging, bundling and verification."""
 
 import hashlib
 from pathlib import Path
@@ -9,12 +9,16 @@ import unittest
 import zipfile
 
 from stage_prerelease import (
+    bundle_release,
     check_linux_ldd_output,
     check_pe_import_policy,
     parse_pe_imports,
     read_cmake_version,
+    resolve_release_version,
+    sha256_file,
     stage_archive,
     verify_archive,
+    verify_bundle,
 )
 
 
@@ -65,11 +69,18 @@ def make_fake_repo(root: Path, version: str = "0.2.0") -> None:
 
 
 class StagePrereleaseTest(unittest.TestCase):
-    def test_reads_cmake_version(self):
+    def test_reads_cmake_version_and_validates_prerelease_semver(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             make_fake_repo(root, "0.2.0")
             self.assertEqual(read_cmake_version(root), "0.2.0")
+            self.assertEqual(resolve_release_version(root, None), "0.2.0")
+            self.assertEqual(resolve_release_version(root, "0.2.0"), "0.2.0")
+            self.assertEqual(resolve_release_version(root, "0.2.0-rc.1"), "0.2.0-rc.1")
+            for bad in ("v0.2.0", "0.2.1", "0.2.1-rc.1", "0.2.0-", "0.2.0+meta", "0.2.0-rc..1"):
+                with self.subTest(version=bad):
+                    with self.assertRaises(ValueError):
+                        resolve_release_version(root, bad)
 
     def test_stage_and_verify_unix_archive_is_deterministic(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -81,12 +92,16 @@ class StagePrereleaseTest(unittest.TestCase):
 
             out1 = Path(tmp) / "out1"
             out2 = Path(tmp) / "out2"
-            a1, c1 = stage_archive(root, binary, "darwin", "arm64", out1, "0.2.0")
-            a2, c2 = stage_archive(root, binary, "darwin", "arm64", out2, "0.2.0")
+            a1, c1 = stage_archive(root, binary, "darwin", "arm64", out1, "0.2.0-rc.1")
+            a2, c2 = stage_archive(root, binary, "darwin", "arm64", out2, "0.2.0-rc.1")
 
+            self.assertEqual(a1.name, "pyloros_0.2.0-rc.1_darwin_arm64.tar.gz")
             self.assertEqual(a1.read_bytes(), a2.read_bytes())
             self.assertEqual(c1.read_text(encoding="utf-8"), c2.read_text(encoding="utf-8"))
-            verify_archive(a1, c1, "0.2.0", "darwin", "arm64")
+            bin_sha = verify_archive(
+                a1, c1, "0.2.0-rc.1", "darwin", "arm64", expected_binary_sha256=sha256_file(binary)
+            )
+            self.assertEqual(bin_sha, sha256_file(binary))
 
     def test_stage_and_verify_windows_archive(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -98,7 +113,88 @@ class StagePrereleaseTest(unittest.TestCase):
 
             out = Path(tmp) / "out"
             archive, checksums = stage_archive(root, binary, "windows", "amd64", out, "0.2.0")
-            verify_archive(archive, checksums, "0.2.0", "windows", "amd64")
+            verify_archive(
+                archive, checksums, "0.2.0", "windows", "amd64", expected_binary_sha256=sha256_file(binary)
+            )
+
+    def test_bundle_and_verify_bundle_full_matrix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            make_fake_repo(root, "0.2.0")
+
+            lin_dir = base / "in-linux"
+            mac_dir = base / "in-macos"
+            win_dir = base / "in-windows"
+            for d in (lin_dir, mac_dir, win_dir):
+                d.mkdir()
+            lin_bin = lin_dir / "pylorosctl"
+            mac_bin = mac_dir / "pylorosctl"
+            win_bin = win_dir / "pylorosctl.exe"
+            lin_bin.write_bytes(b"\x7fELFlinux")
+            mac_bin.write_bytes(b"\xcf\xfa\xed\xfemacos")
+            win_bin.write_bytes(b"MZwindows")
+
+            binaries = {
+                ("linux", "amd64"): lin_bin,
+                ("darwin", "arm64"): mac_bin,
+                ("windows", "amd64"): win_bin,
+            }
+            digests = {k: sha256_file(v) for k, v in binaries.items()}
+
+            bundle_dir = base / "bundle"
+            checksums_path, manifest_sha = bundle_release(
+                root, "0.2.0-rc.1", binaries, digests, bundle_dir
+            )
+            self.assertTrue(checksums_path.is_file())
+            self.assertEqual(len(list(bundle_dir.iterdir())), 4)
+
+            extract_dir = base / "extracted"
+            verified_sha = verify_bundle(
+                bundle_dir,
+                "0.2.0-rc.1",
+                manifest_sha,
+                digests,
+                extract_target=("windows", "amd64"),
+                extract_out=extract_dir,
+            )
+            self.assertEqual(verified_sha, manifest_sha)
+            self.assertEqual((extract_dir / "pylorosctl.exe").read_bytes(), b"MZwindows")
+
+            # Tampered embedded binary digest must be rejected.
+            bad_digests = dict(digests)
+            bad_digests[("darwin", "arm64")] = "0" * 64
+            with self.assertRaisesRegex(ValueError, "Embedded binary SHA-256 mismatch"):
+                verify_bundle(bundle_dir, "0.2.0-rc.1", manifest_sha, bad_digests)
+
+            # Extra unexpected file in bundle directory must be rejected.
+            (bundle_dir / "stray.txt").write_text("oops", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Unexpected release bundle inventory"):
+                verify_bundle(bundle_dir, "0.2.0-rc.1", manifest_sha, digests)
+
+    def test_bundle_rejects_transit_digest_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            make_fake_repo(root, "0.2.0")
+            lin_bin = base / "pylorosctl"
+            lin_bin.write_bytes(b"lin")
+            win_bin = base / "pylorosctl.exe"
+            win_bin.write_bytes(b"win")
+            binaries = {
+                ("linux", "amd64"): lin_bin,
+                ("darwin", "arm64"): lin_bin,
+                ("windows", "amd64"): win_bin,
+            }
+            digests = {
+                ("linux", "amd64"): "a" * 64,
+                ("darwin", "arm64"): sha256_file(lin_bin),
+                ("windows", "amd64"): sha256_file(win_bin),
+            }
+            with self.assertRaisesRegex(ValueError, "Transit digest mismatch"):
+                bundle_release(root, "0.2.0", binaries, digests, base / "out")
 
     def test_verify_rejects_checksum_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
