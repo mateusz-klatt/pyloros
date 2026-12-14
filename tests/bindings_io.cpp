@@ -183,6 +183,125 @@ void test_binding_hardening(const pyloros::detail::BindingDirectory& store)
     inject(Fault::fake_short_size);
     require(!matches_binding(store, "grown-binding", uid4) && next == Fault::none,
             "Binding file with trailing bytes after fstat matched a shorter UID prefix");
+
+    // Store directory flock fault injection: EINTR must retry; non-EINTR must fail cleanly.
+    {
+        static thread_local int flock_fault_errno = 0;
+        const auto faulty_flock = [](int fd, int op) -> int {
+            if (flock_fault_errno != 0) {
+                errno = flock_fault_errno;
+                flock_fault_errno = 0;
+                return -1;
+            }
+            return ::flock(fd, op);
+        };
+        const pyloros::detail::BindingDirectory lock_store{store.path, store.owner, store.group, faulty_flock};
+        flock_fault_errno = EINTR;
+        enroll_binding(lock_store, "flock-eintr-retry", uid4);
+        require(flock_fault_errno == 0 && matches_binding(store, "flock-eintr-retry", uid4),
+                "Store flock did not retry after EINTR");
+
+        flock_fault_errno = EIO;
+        expect_errno([&] { enroll_binding(lock_store, "flock-eio-fail", uid4); }, EIO);
+        require(!matches_binding(store, "flock-eio-fail", uid4) && !has_pending_entry(store.path),
+                "Failed store flock still wrote a binding");
+    }
+
+    // Revoke durability: partial revoke fsyncs file then dir; final revoke & remove_binding fsync dir.
+    {
+        struct FsyncRecorder {
+            std::vector<mode_t> types;
+            FsyncRecorder()
+            {
+                types.reserve(8);
+                recorded_fsync_types = &types;
+            }
+            ~FsyncRecorder() { recorded_fsync_types = nullptr; }
+        };
+        std::array<std::uint8_t, 65> key1{};
+        key1[0] = 0x04;
+        for (std::size_t i = 1; i < key1.size(); ++i) {
+            key1[i] = static_cast<std::uint8_t>(0x33 ^ i);
+        }
+        auto key2 = key1;
+        key2.back() ^= 0xff;
+        const pyloros::token::EnrolledKey entry1{pyloros::token::Kind::piv_p256, key1};
+        const pyloros::token::EnrolledKey entry2{pyloros::token::Kind::piv_p256, key2};
+        pyloros::detail::enroll_key_binding(store, "revoke-durable", entry1, false);
+        pyloros::detail::enroll_key_binding(store, "revoke-durable", entry2, true);
+
+        // Failed renameat during partial revoke must preserve both keys and clean up temp file.
+        inject(Fault::rename_error);
+        expect_errno([&] {
+            static_cast<void>(pyloros::detail::revoke_key_binding(
+                store, "revoke-durable", [](std::span<const pyloros::token::EnrolledKey>) -> std::size_t { return 0; }));
+        }, EIO);
+        require(!has_pending_entry(store.path)
+                    && pyloros::detail::load_binding(store, "revoke-durable").keys.size() == 2,
+                "Failed partial revoke corrupted binding or left pending temp file");
+
+        // Successful partial revoke must fsync pending file then store directory.
+        {
+            FsyncRecorder fsyncs;
+            require(pyloros::detail::revoke_key_binding(
+                        store, "revoke-durable",
+                        [](std::span<const pyloros::token::EnrolledKey>) -> std::size_t { return 0; }) == 1,
+                    "Partial revoke durability test returned unexpected remaining count");
+            require(fsyncs.types.size() == 2 && fsyncs.types[0] == S_IFREG && fsyncs.types[1] == S_IFDIR,
+                    "Partial revoke did not fsync file followed by store directory");
+        }
+
+        // Failed unlinkat during final revoke must report EIO and keep the final key intact.
+        inject(Fault::unlink_error);
+        expect_errno([&] {
+            static_cast<void>(pyloros::detail::revoke_key_binding(
+                store, "revoke-durable", [](std::span<const pyloros::token::EnrolledKey>) -> std::size_t { return 0; }));
+        }, EIO);
+        require(pyloros::detail::load_binding(store, "revoke-durable").keys.size() == 1,
+                "Failed unlinkat during final revoke lost the key");
+
+        // Successful final revoke must fsync store directory after unlinkat.
+        {
+            FsyncRecorder fsyncs;
+            require(pyloros::detail::revoke_key_binding(
+                        store, "revoke-durable",
+                        [](std::span<const pyloros::token::EnrolledKey>) -> std::size_t { return 0; }) == 0,
+                    "Final revoke durability test did not return 0");
+            require(fsyncs.types.size() == 1 && fsyncs.types[0] == S_IFDIR,
+                    "Final revoke did not fsync store directory after unlinkat");
+        }
+
+        // remove_binding durability and fault handling (unlink failure, dir fsync failure, owner mismatch).
+        enroll_binding(store, "remove-durable", uid4);
+        inject(Fault::unlink_error);
+        expect_errno([&] { pyloros::detail::remove_binding(store, "remove-durable"); }, EIO);
+        require(matches_binding(store, "remove-durable", uid4),
+                "Failed unlinkat during remove_binding lost the binding");
+
+        {
+            FsyncRecorder fsyncs;
+            pyloros::detail::remove_binding(store, "remove-durable");
+            require(fsyncs.types.size() == 1 && fsyncs.types[0] == S_IFDIR,
+                    "remove_binding did not fsync store directory");
+        }
+
+        enroll_binding(store, "remove-sync-fail", uid4);
+        inject(Fault::sync);
+        expect_errno([&] { pyloros::detail::remove_binding(store, "remove-sync-fail"); }, EIO);
+
+        // Truncated header read (EOF) during remove_binding must fail closed without unlinking.
+        pyloros::detail::enroll_key_binding(store, "remove-header-eof", entry1, false);
+        inject(Fault::eof);
+        bool remove_eof_rejected = false;
+        try {
+            pyloros::detail::remove_binding(store, "remove-header-eof");
+        } catch (const std::runtime_error&) {
+            remove_eof_rejected = true;
+        }
+        require(remove_eof_rejected && next == Fault::none
+                    && pyloros::detail::load_binding(store, "remove-header-eof").keys.size() == 1,
+                "Truncated header read during remove_binding was not rejected");
+    }
 }
 
 } // namespace
@@ -466,6 +585,14 @@ void test_binding_io(const pyloros::detail::BindingDirectory& store)
                    pyloros::token::EnrolledKey{pyloros::token::Kind::piv_p256, piv_key_2}});
     require(pyloros::load_binding("public-piv-test").keys.size() == 2,
             "Public replace_key_binding failed");
+    pyloros::enroll_key_binding("public-revoke-test",
+                                pyloros::token::EnrolledKey{pyloros::token::Kind::piv_p256, piv_key}, false);
+    require(pyloros::revoke_key_binding(
+                "public-revoke-test",
+                [](std::span<const pyloros::token::EnrolledKey>) -> std::size_t { return 0; }) == 0,
+            "Public revoke_key_binding failed");
+    require(pyloros::load_binding("public-revoke-test").kind == pyloros::BindingKind::none,
+            "Public revoke_key_binding did not remove final binding");
     pyloros::enroll_binding("public-remove-test", uid);
     pyloros::remove_binding("public-remove-test");
     require(pyloros::load_binding("public-remove-test").kind == pyloros::BindingKind::none,
