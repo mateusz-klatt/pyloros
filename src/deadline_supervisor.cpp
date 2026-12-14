@@ -603,6 +603,7 @@ struct Supervisor::Impl {
 
     void admit_request(Fd client, std::string_view raw)
     {
+        const auto admitted_at = now();
         Request req;
         PeerCredentials peer;
         try {
@@ -622,6 +623,9 @@ struct Supervisor::Impl {
             return;
         }
 
+        const auto budget = std::min(config.operation_timeout, std::chrono::milliseconds(req.deadline_ms));
+        const auto op_deadline = admitted_at + budget;
+
         advance_active();
         if (active.has_value()) {
             send_reply_and_close(client, req.attempt_id, req.account, Outcome::busy);
@@ -636,8 +640,16 @@ struct Supervisor::Impl {
             quarantined = false;
         }
 
-        const auto budget = std::min(config.operation_timeout, std::chrono::milliseconds(req.deadline_ms));
-        const Request worker_request{req.attempt_id, req.account, budget.count()};
+        if (!peer_is_waiting(client.get())) {
+            return;
+        }
+        // Preserve a positive sub-millisecond budget for the worker. The supervisor enforces the exact cutoff.
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(op_deadline - now());
+        if (remaining <= std::chrono::milliseconds{0}) {
+            send_reply_and_close(client, req.attempt_id, req.account, Outcome::deadline);
+            return;
+        }
+        const Request worker_request{req.attempt_id, req.account, remaining.count()};
         std::unique_ptr<Worker> worker;
         try {
             worker = config.start_worker(worker_request);
@@ -649,7 +661,6 @@ struct Supervisor::Impl {
             return;
         }
 
-        const auto op_deadline = now() + budget;
         active = ActiveOperation{std::move(client), std::move(worker), std::move(req.attempt_id), std::move(req.account), op_deadline, false};
     }
 
@@ -671,15 +682,15 @@ struct Supervisor::Impl {
 
     void poll_pending()
     {
-        const auto current_time = now();
         std::size_t index = 0;
         while (index < pending.size()) {
-            if (peer_is_waiting(pending[index].socket.get())) {
-                if (current_time >= pending[index].read_deadline) {
-                    pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(index));
-                } else {
-                    ++index;
-                }
+            const bool waiting = peer_is_waiting(pending[index].socket.get());
+            if (now() >= pending[index].read_deadline) {
+                pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(index));
+                continue;
+            }
+            if (waiting) {
+                ++index;
                 continue;
             }
             Fd client = std::move(pending[index].socket);

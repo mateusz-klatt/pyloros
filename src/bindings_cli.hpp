@@ -22,8 +22,8 @@ inline constexpr std::string_view revoke_key_usage =
 
 struct BindingsCliRuntime {
     std::function<AccountBinding(std::string_view)> load_binding{&pyloros::load_binding};
-    std::function<void(std::string_view, std::span<const token::EnrolledKey>)> replace_key_binding{
-        &pyloros::replace_key_binding};
+    std::function<std::size_t(std::string_view, const KeyIndexSelector&)> revoke_key_binding{
+        &pyloros::revoke_key_binding};
     std::function<void(std::string_view)> remove_binding{&pyloros::remove_binding};
 };
 

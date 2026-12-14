@@ -21,7 +21,17 @@
 #include <string_view>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
+#else
 #include <sys/stat.h>
 #endif
 
@@ -195,6 +205,22 @@ void test_pki_library()
         "too large", "Oversized CA key accepted");
     expect_throws([&] { static_cast<void>(pki::issue_server_certificate(ca.cert_pem, "not-a-key", "reader.local")); },
                   "parse CA private key", "Malformed CA key accepted");
+    // Encrypted PKCS#8 private key must fail closed without prompting for a passphrase.
+    {
+        OpenSslPtr<BIO, BIO_free> enc_bio(BIO_new(BIO_s_mem()), BIO_free);
+        OpenSslPtr<EVP_PKEY, EVP_PKEY_free> tmp_key(EVP_EC_gen("prime256v1"), EVP_PKEY_free);
+        check(enc_bio != nullptr && tmp_key != nullptr, "Failed to allocate encrypted test key");
+        const char pass[] = "test-passphrase";
+        check(PEM_write_bio_PrivateKey(enc_bio.get(), tmp_key.get(), EVP_aes_256_cbc(),
+                                       const_cast<unsigned char*>(reinterpret_cast<const unsigned char*>(pass)),
+                                       static_cast<int>(sizeof(pass) - 1), nullptr, nullptr) == 1,
+              "Failed to serialize encrypted test key");
+        const char* enc_data = nullptr;
+        const auto enc_len = BIO_get_mem_data(enc_bio.get(), &enc_data);
+        const std::string enc_pem(enc_data, static_cast<std::size_t>(enc_len));
+        expect_throws([&] { static_cast<void>(pki::issue_server_certificate(ca.cert_pem, enc_pem, "reader.local")); },
+                      "parse CA private key", "Encrypted CA key accepted or prompted");
+    }
     expect_throws([&] { static_cast<void>(pki::issue_server_certificate(server.cert_pem, server.key_pem, "a.local")); },
                   "not a valid CA", "Non-CA leaf cert accepted as signing CA");
     expect_throws([&] { static_cast<void>(pki::issue_server_certificate(ca.cert_pem, ca2.key_pem, "a.local")); },
@@ -248,6 +274,65 @@ void test_pki_library()
         "mTLS client handshake failed", "Issued clientAuth cert accepted as server certificate");
 }
 
+#ifdef _WIN32
+void verify_windows_protected_key_acl(const fs::path& path, const char* context)
+{
+    HANDLE raw_token = nullptr;
+    check(::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &raw_token) != 0,
+          "OpenProcessToken failed in Windows ACL check");
+    std::unique_ptr<void, decltype(&::CloseHandle)> token(raw_token, &::CloseHandle);
+    DWORD needed = 0;
+    static_cast<void>(::GetTokenInformation(token.get(), TokenUser, nullptr, 0, &needed));
+    std::vector<std::uint8_t> token_buf(needed);
+    check(::GetTokenInformation(token.get(), TokenUser, token_buf.data(), needed, &needed) != 0,
+          "GetTokenInformation failed in Windows ACL check");
+    PSID current_sid = reinterpret_cast<const TOKEN_USER*>(token_buf.data())->User.Sid;
+
+    PSID system_sid = nullptr;
+    check(::ConvertStringSidToSidW(L"S-1-5-18", &system_sid) != 0, "ConvertStringSidToSidW failed");
+    std::unique_ptr<void, decltype(&::LocalFree)> system_sid_guard(system_sid, &::LocalFree);
+
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    check(::GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                  nullptr, nullptr, &dacl, nullptr, &sd) == ERROR_SUCCESS,
+          context);
+    std::unique_ptr<void, decltype(&::LocalFree)> sd_guard(sd, &::LocalFree);
+
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    check(::GetSecurityDescriptorControl(sd, &control, &revision) != 0, "GetSecurityDescriptorControl failed");
+    check((control & SE_DACL_PROTECTED) != 0, "Private key DACL must disable inheritance (SE_DACL_PROTECTED)");
+    check(dacl != nullptr, "Private key missing DACL");
+
+    ACL_SIZE_INFORMATION size_info{};
+    check(::GetAclInformation(dacl, &size_info, sizeof(size_info), AclSizeInformation) != 0,
+          "GetAclInformation failed");
+    check(size_info.AceCount >= 1 && size_info.AceCount <= 2,
+          "Private key DACL has unexpected ACE count");
+
+    bool saw_current = false;
+    bool saw_system = false;
+    for (DWORD i = 0; i < size_info.AceCount; ++i) {
+        LPVOID raw_ace = nullptr;
+        check(::GetAce(dacl, i, &raw_ace) != 0, "GetAce failed");
+        const auto* header = static_cast<const ACE_HEADER*>(raw_ace);
+        check(header->AceType == ACCESS_ALLOWED_ACE_TYPE, "Unexpected ACE type on private key");
+        check((header->AceFlags & INHERITED_ACE) == 0, "Private key DACL contains inherited ACE");
+        const auto* allowed = static_cast<const ACCESS_ALLOWED_ACE*>(raw_ace);
+        auto* sid = reinterpret_cast<PSID>(const_cast<DWORD*>(&allowed->SidStart));
+        if (::EqualSid(sid, current_sid) != 0) {
+            saw_current = true;
+        } else if (::EqualSid(sid, system_sid) != 0) {
+            saw_system = true;
+        } else {
+            throw std::runtime_error(std::string("Unexpected trustee SID on private key: ") + context);
+        }
+    }
+    check(saw_current && saw_system, "Private key DACL must grant access to current user and SYSTEM");
+}
+#endif
+
 void test_pki_cli()
 {
     const TempDir temp;
@@ -285,7 +370,12 @@ void test_pki_cli()
               && init_ok.out.find("CA fingerprint (SHA-256):") != std::string::npos,
           "init-ca happy path failed");
     check(fs::exists(ca_cert) && fs::exists(ca_key), "init-ca did not create ca.pem and ca.key");
-#ifndef _WIN32
+#ifdef _WIN32
+    verify_windows_protected_key_acl(ca_key, "init-ca ca.key ACL");
+#else
+    struct stat dir_stat{};
+    check(::stat(ca_dir.c_str(), &dir_stat) == 0 && (dir_stat.st_mode & 0777) == 0700,
+          "Newly created CA directory does not have 0700 permissions");
     struct stat key_stat{};
     check(::stat(ca_key.c_str(), &key_stat) == 0 && (key_stat.st_mode & 0777) == 0600,
           "CA private key does not have 0600 permissions");
@@ -360,6 +450,21 @@ void test_pki_cli()
                                     "--dns", "reader.home.internal", "--out-cert", srv_cert.string(),
                                     "--out-key", srv_key.string(), "--force"});
     check(srv_force.status == 0 && srv_force.err.empty(), "issue-server --force failed");
+#ifdef _WIN32
+    verify_windows_protected_key_acl(srv_key, "issue-server srv_key ACL");
+    // Pre-create a key file with default inherited ACLs and verify --force tightens its DACL before writing.
+    const auto loose_key = temp.path / "loose-overwrite.key";
+    const auto loose_cert = temp.path / "loose-overwrite.pem";
+    {
+        std::ofstream f(loose_key, std::ios::binary);
+        f << "placeholder";
+    }
+    const auto overwrite_res = run_pki({"issue-server", "--ca-cert", ca_cert.string(), "--ca-key", ca_key.string(),
+                                        "--dns", "reader.home.internal", "--out-cert", loose_cert.string(),
+                                        "--out-key", loose_key.string(), "--force"});
+    check(overwrite_res.status == 0 && overwrite_res.err.empty(), "issue-server --force on loose file failed");
+    verify_windows_protected_key_acl(loose_key, "issue-server --force tightened existing key ACL");
+#endif
 
     // issue-client happy path + allow_client line matching pki fingerprint.
     const auto cli_ok = run_pki({"issue-client", "--ca-cert", ca_cert.string(), "--ca-key", ca_key.string(),
@@ -369,6 +474,43 @@ void test_pki_cli()
               && cli_ok.out.find("Client certificate written:") != std::string::npos
               && cli_ok.out.find("allow_client = ") != std::string::npos,
           "issue-client happy path failed");
+#ifdef _WIN32
+    verify_windows_protected_key_acl(cli_key, "issue-client cli_key ACL");
+#else
+    // POSIX input handling: reject non-regular files and overly open --ca-key,
+    // while allowing public certificates with 0664 (umask 0002) or via symlinks.
+    expect_throws([&] { static_cast<void>(run_pki({"fingerprint", ca_dir.string()})); },
+                  "must be a regular file", "fingerprint accepted directory path");
+    const auto public_cert_copy = temp.path / "public-ca-0664.pem";
+    fs::copy_file(ca_cert, public_cert_copy);
+    check(::chmod(public_cert_copy.c_str(), 0664) == 0, "chmod public_cert_copy failed");
+    const auto public_cert_link = temp.path / "public-ca-link.pem";
+    fs::create_symlink(public_cert_copy, public_cert_link);
+    const auto link_fp = run_pki({"fingerprint", public_cert_link.string()});
+    check(link_fp.status == 0 && link_fp.err.empty() && link_fp.out.size() == 65,
+          "fingerprint should allow symlinked / 0664 public certificate");
+    const auto loose_ca_key = temp.path / "loose-ca.key";
+    fs::copy_file(ca_key, loose_ca_key);
+    check(::chmod(loose_ca_key.c_str(), 0644) == 0, "chmod loose_ca_key failed");
+    expect_throws(
+        [&] {
+            static_cast<void>(run_pki({"issue-client", "--ca-cert", ca_cert.string(),
+                                       "--ca-key", loose_ca_key.string(), "--name", "holzera",
+                                       "--out-cert", (temp.path / "bad.pem").string(),
+                                       "--out-key", (temp.path / "bad.key").string()}));
+        },
+        "readable only by its owner", "issue-client accepted 0644 CA private key");
+    const auto key_symlink = temp.path / "ca-key-link.key";
+    fs::create_symlink(ca_key, key_symlink);
+    expect_throws(
+        [&] {
+            static_cast<void>(run_pki({"issue-client", "--ca-cert", ca_cert.string(),
+                                       "--ca-key", key_symlink.string(), "--name", "holzera",
+                                       "--out-cert", (temp.path / "bad2.pem").string(),
+                                       "--out-key", (temp.path / "bad2.key").string()}));
+        },
+        "Could not open", "issue-client followed symlink for --ca-key");
+#endif
 
     const auto fp_res = run_pki({"fingerprint", cli_cert.string()});
     check(fp_res.status == 0 && fp_res.err.empty() && fp_res.out.size() == 65 && fp_res.out.back() == '\n',
@@ -390,11 +532,81 @@ void test_pki_cli()
         std::ofstream f(huge_file, std::ios::binary);
         f << std::string(rr::max_pem_size + 1, 'X');
     }
+#ifndef _WIN32
+    check(::chmod(huge_file.c_str(), 0644) == 0, "chmod huge_file failed");
+#endif
     expect_throws([&] { static_cast<void>(run_pki({"fingerprint", huge_file.string()})); },
                   "exceeds maximum size", "Oversized PEM file did not fail");
 
-    // Unwritable output target (non-existent parent directory).
+    // Identical certificate and private key paths must be rejected (including case-only / hardlink aliases).
+    const auto same_path = temp.path / "same.pem";
+    expect_throws(
+        [&] {
+            static_cast<void>(run_pki({"issue-client", "--ca-cert", ca_cert.string(), "--ca-key", ca_key.string(),
+                                       "--name", "holzera", "--out-cert", same_path.string(),
+                                       "--out-key", same_path.string()}));
+        },
+        "must be distinct", "Identical cert and key paths accepted");
+
+    // Failed cert write must roll back staged key and leave any existing pair untouched.
+    const auto keep_key = temp.path / "keep.key";
+    const auto keep_cert = temp.path / "keep.pem";
+    const auto keep_res = run_pki({"issue-client", "--ca-cert", ca_cert.string(), "--ca-key", ca_key.string(),
+                                   "--name", "holzera", "--out-cert", keep_cert.string(),
+                                   "--out-key", keep_key.string()});
+    check(keep_res.status == 0, "Initial keep pair issuance failed");
+    const std::string original_key_contents = [&] {
+        std::ifstream f(keep_key, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }();
     const auto missing_parent = temp.path / "no-such-dir" / "out.pem";
+    expect_throws(
+        [&] {
+            static_cast<void>(run_pki({"issue-client", "--ca-cert", ca_cert.string(), "--ca-key", ca_key.string(),
+                                       "--name", "holzera", "--out-cert", missing_parent.string(),
+                                       "--out-key", keep_key.string(), "--force"}));
+        },
+        "Could not", "Issuing cert into missing parent directory succeeded");
+    const std::string preserved_key_contents = [&] {
+        std::ifstream f(keep_key, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }();
+    check(preserved_key_contents == original_key_contents,
+          "Failed cert write corrupted existing key before rollback");
+
+    // Hard-linked target must NOT be overwritten in-place under --force (rename replaces entry instead).
+    const auto hardlink_alias = temp.path / "keep-hardlink.key";
+    fs::create_hard_link(keep_key, hardlink_alias);
+    expect_throws(
+        [&] {
+            static_cast<void>(run_pki({"issue-client", "--ca-cert", ca_cert.string(), "--ca-key", ca_key.string(),
+                                       "--name", "holzera", "--out-cert", hardlink_alias.string(),
+                                       "--out-key", keep_key.string(), "--force"}));
+        },
+        "must be distinct", "Hard-linked cert and key paths accepted as distinct");
+    const auto rotate_res = run_pki({"issue-client", "--ca-cert", ca_cert.string(), "--ca-key", ca_key.string(),
+                                     "--name", "holzera", "--out-cert", keep_cert.string(),
+                                     "--out-key", keep_key.string(), "--force"});
+    check(rotate_res.status == 0, "Force rotation over hard-linked key failed");
+    const std::string hardlink_contents = [&] {
+        std::ifstream f(hardlink_alias, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }();
+    check(hardlink_contents == original_key_contents,
+          "--force mutated hard-linked file in-place instead of atomic replacement");
+
+    // Non-regular destination (directory) must be rejected even under --force.
+    const auto dest_dir = temp.path / "dest-is-dir";
+    fs::create_directories(dest_dir);
+    expect_throws(
+        [&] {
+            static_cast<void>(run_pki({"issue-client", "--ca-cert", ca_cert.string(), "--ca-key", ca_key.string(),
+                                       "--name", "holzera", "--out-cert", (temp.path / "dir-test.pem").string(),
+                                       "--out-key", dest_dir.string(), "--force"}));
+        },
+        "Refusing", "Issuing key onto directory path succeeded under --force");
+
+    // Unwritable output target (non-existent parent directory for key).
     const auto missing_parent_key = temp.path / "no-such-dir" / "out.key";
     expect_throws(
         [&] {

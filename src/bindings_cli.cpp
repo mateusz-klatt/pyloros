@@ -187,31 +187,22 @@ int run_revoke_key_cli(std::span<const std::string_view> args,
         return 2;
     }
 
-    const auto binding = runtime.load_binding(args[0]);
-    require(binding.kind != BindingKind::none, "No binding exists for this account.");
-    require(binding.kind != BindingKind::uid,
-            "Account uses a legacy UID binding. Pass --all to revoke it.");
-
+    token::Kind revoked_kind = token::Kind::piv_p256;
     KeyMatch match;
-    find_unique_key_match(binding.keys, prefix, match);
-    const auto kind = token::kind_name(binding.keys[match.index].kind);
-    if (binding.keys.size() == 1) {
-        runtime.remove_binding(args[0]);
+    const auto remaining = runtime.revoke_key_binding(
+        args[0], [&](std::span<const token::EnrolledKey> keys) -> std::size_t {
+            find_unique_key_match(keys, prefix, match);
+            revoked_kind = keys[match.index].kind;
+            return match.index;
+        });
+    const auto kind = token::kind_name(revoked_kind);
+    if (remaining == 0) {
         out << "Revoked final key (" << kind << ' ' << sha256_label << match.fingerprint
             << "); account binding removed.\n";
         return 0;
     }
-
-    std::vector<token::EnrolledKey> remaining;
-    remaining.reserve(binding.keys.size() - 1);
-    for (std::size_t i = 0; i < binding.keys.size(); ++i) {
-        if (i != match.index) {
-            remaining.push_back(binding.keys[i]);
-        }
-    }
-    runtime.replace_key_binding(args[0], remaining);
     out << "Revoked key (" << kind << ' ' << sha256_label << match.fingerprint
-        << "); " << remaining.size() << " key(s) remaining.\n";
+        << "); " << remaining << " key(s) remaining.\n";
     return 0;
 }
 
