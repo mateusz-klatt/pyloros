@@ -170,6 +170,8 @@ void show_result(pam_handle_t* pamh, const char* text) noexcept
     static_cast<void>(pam_error(pamh, "%s", text));
 }
 
+constexpr auto wrong_token_text = "Pyloros: this token is not enrolled for this account.";
+
 struct RemoteStatusText {
     const char* log;
     const char* user;
@@ -240,8 +242,20 @@ int authenticate_remote_keys(pam_handle_t* pamh,
     pyloros::remote_reader::PendingAttempt attempt(
         config.server_dns_name, target_user, enrolled_keys, challenge, config.timeout);
 
-    failure_message = "Cannot contact the Pyloros remote reader";
-    const auto result = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
+    constexpr auto contact_failure = "Cannot contact the Pyloros remote reader";
+    failure_message = contact_failure;
+    const auto result = [&] {
+        try {
+            return pyloros::remote_transport::request_remote_proof(endpoint, attempt);
+        } catch (...) {
+            // A failed prompt already set its own message; anything else means the
+            // reader could not be reached (proxy down, TLS or certificate failure).
+            if (failure_message == contact_failure) {
+                show_result(pamh, "Pyloros: cannot reach the reader. Check that the reader service is running.");
+            }
+            throw;
+        }
+    }();
     if (result.http_status != 200) {
         const auto text = remote_status_text(result.http_status);
         failure_message = text.log;
@@ -250,6 +264,7 @@ int authenticate_remote_keys(pam_handle_t* pamh,
     }
     failure_message = "Cannot verify the Pyloros token signature";
     if (!result.verified) {
+        show_result(pamh, wrong_token_text);
         throw std::runtime_error("Remote token signature verification failed");
     }
     return PAM_SUCCESS;
@@ -345,6 +360,7 @@ int authenticate_local_keys(pam_handle_t* pamh,
     }
     failure_message = "Cannot verify the Pyloros token signature";
     if (!pyloros::token::verify_any_key(keys, challenge, *result.proof)) {
+        show_result(pamh, wrong_token_text);
         throw std::runtime_error("Token signature verification failed");
     }
     return PAM_SUCCESS;

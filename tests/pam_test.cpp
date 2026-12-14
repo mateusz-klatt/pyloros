@@ -298,6 +298,9 @@ void test_piv_stack(const fs::path& directory, const std::string& auth, const st
                    {"Pyloros: no token was presented in time."});
     check_messages(directory, "Local tap prompt shows the default timeout", "piv-valid", piv_user, required,
                    PAM_SUCCESS, {}, {"Pyloros: tap your token on the reader within 15s."});
+    check_messages(directory, "Local wrong token tells the user", "piv-wrong-key", piv_user, required, PAM_AUTH_ERR,
+                   token_verify_failure, {"Pyloros: tap your token on the reader within 15s."},
+                   {"Pyloros: this token is not enrolled for this account."});
     // sudo passes PAM_SILENT by default; the tap prompt must still reach the user.
     check_messages(directory, "Local tap prompt under PAM_SILENT", "piv-valid", piv_user, required,
                    PAM_SUCCESS, {}, {"Pyloros: tap your token on the reader within 15s."}, {}, PAM_SILENT);
@@ -576,6 +579,7 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
     constexpr auto remote_config_failure = "Cannot load the Pyloros remote reader configuration";
     constexpr auto remote_contact_failure = "Cannot contact the Pyloros remote reader";
     constexpr auto token_verify_failure = "Cannot verify the Pyloros token signature";
+    constexpr auto wrong_token_text = "Pyloros: this token is not enrolled for this account.";
     constexpr auto remote_prompt_failure = "Cannot show the Pyloros approval code to the user";
     constexpr auto refused_log = "Pyloros remote reader refused the request";
     constexpr auto refused_text =
@@ -881,12 +885,13 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
             arm_tap(rogue_mode, {{pyloros::ReaderCardState::empty, false},
                                  {pyloros::ReaderCardState::present_usable, false}});
             static_cast<void>(check_remote_info(rogue_mode, multi_user, remote_both,
-                                                PAM_AUTH_ERR, token_verify_failure));
+                                                PAM_AUTH_ERR, token_verify_failure, true, wrong_token_text));
         }
         arm_tap("emv-mc-valid", {{pyloros::ReaderCardState::empty, false},
                                  {pyloros::ReaderCardState::present_usable, false}});
         static_cast<void>(check_remote_info("Remote PAM PIV-only account rejects Mastercard", piv_user,
-                                            remote_both, PAM_AUTH_ERR, token_verify_failure));
+                                            remote_both, PAM_AUTH_ERR, token_verify_failure, true,
+                                            wrong_token_text));
 
         // 6. Proxy returns non-200: 403 Forbidden (unenrolled client cert) and 503 Unavailable.
         static_cast<void>(check_remote_info("Remote PAM unenrolled client cert 403", multi_user,
@@ -959,6 +964,9 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
     write_remote_conf(remote_conf_path, stopped_port, cli_cert_path, cli_key_path);
     check(directory, "Remote PAM unreachable proxy", "present", multi_user,
           remote_required, PAM_AUTH_ERR, remote_contact_failure, 0, 0);
+    check_messages(directory, "Remote PAM unreachable proxy tells the user", "present", multi_user, remote_required,
+                   PAM_AUTH_ERR, remote_contact_failure, {},
+                   {"Pyloros: cannot reach the reader. Check that the reader service is running."});
 }
 
 void test_supervised_stack(const fs::path& directory, const std::string& auth,
