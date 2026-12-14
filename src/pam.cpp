@@ -9,7 +9,6 @@
 #include "pyloros/remote_transport.hpp"
 #include "pyloros/token.hpp"
 
-#include <openssl/crypto.h>
 #include <security/pam_ext.h>
 #include <security/pam_modules.h>
 #include <syslog.h>
@@ -124,32 +123,38 @@ void validate_enrolled_keys(std::span<const pyloros::token::EnrolledKey> keys)
     }
 }
 
-class SecretStringGuard {
+class CredentialsGuard {
 public:
-    explicit SecretStringGuard(std::string& value) noexcept : value_(value) {}
-    SecretStringGuard(const SecretStringGuard&) = delete;
-    SecretStringGuard& operator=(const SecretStringGuard&) = delete;
-    SecretStringGuard(SecretStringGuard&&) = delete;
-    SecretStringGuard& operator=(SecretStringGuard&&) = delete;
-    ~SecretStringGuard() noexcept
+    explicit CredentialsGuard(pyloros::remote_reader::TlsCredentials& credentials) noexcept
+        : credentials_(credentials)
     {
-        OPENSSL_cleanse(value_.data(), value_.size());
-        value_.clear();
+    }
+    CredentialsGuard(const CredentialsGuard&) = delete;
+    CredentialsGuard& operator=(const CredentialsGuard&) = delete;
+    CredentialsGuard(CredentialsGuard&&) = delete;
+    CredentialsGuard& operator=(CredentialsGuard&&) = delete;
+    ~CredentialsGuard() noexcept
+    {
+        pyloros::remote_reader::cleanse_credentials(credentials_);
     }
 
 private:
-    std::string& value_;
+    pyloros::remote_reader::TlsCredentials& credentials_;
 };
 
-int authenticate_remote_keys(std::string_view user,
+int authenticate_remote_keys(pam_handle_t* pamh,
+                             int flags,
+                             std::string_view user,
                              std::span<const pyloros::token::EnrolledKey> keys,
                              const std::string& config_path,
                              const char*& failure_message)
 {
     failure_message = "Cannot load the Pyloros remote reader configuration";
     const auto config = pyloros::remote_config::load_client_config(config_path);
+    pyloros::remote_config::require_absolute_client_paths(config);
     auto credentials = pyloros::remote_config::load_tls_credentials(
-        config.ca_cert_path, config.client_cert_path, config.client_key_path);
+        config.ca_cert_path, config.client_cert_path, config.client_key_path,
+        pyloros::remote_config::KeyFilePolicy::owner_only);
 
     pyloros::remote_transport::ClientEndpoint endpoint;
     endpoint.connect_host = config.connect_host;
@@ -157,7 +162,18 @@ int authenticate_remote_keys(std::string_view user,
     endpoint.server_dns_name = config.server_dns_name;
     endpoint.host_header = config.host_header;
     endpoint.credentials = std::move(credentials);
-    const SecretStringGuard cleanse_key(endpoint.credentials.key_pem);
+    const CredentialsGuard cleanse_credentials(endpoint.credentials);
+    if ((flags & PAM_SILENT) == 0) {
+        endpoint.on_approval_prompt = [pamh](const pyloros::remote_transport::ApprovalPrompt& prompt) {
+            const auto seconds = std::max<long long>(1, (prompt.remaining.count() + 999) / 1000);
+            static_cast<void>(pam_info(
+                pamh,
+                "Pyloros: approval code %s for %s (%llds) - tap token to approve.",
+                prompt.comparison_code.c_str(),
+                prompt.peer_host.c_str(),
+                seconds));
+        };
+    }
 
     const auto challenge = pyloros::piv::generate_challenge();
     const std::string target_user(user);
@@ -257,7 +273,7 @@ int authenticate_local_keys(std::span<const pyloros::token::EnrolledKey> keys,
 
 } // namespace
 
-extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int, int argc, const char** argv)
+extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int flags, int argc, const char** argv)
 {
     if (pamh == nullptr) {
         return PAM_AUTH_ERR;
@@ -285,7 +301,8 @@ extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int, int argc, const char
                 throw std::runtime_error("Legacy UID binding is not allowed in remote mode");
             }
             validate_enrolled_keys(binding.keys);
-            return authenticate_remote_keys(user, binding.keys, *options.remote_config_path, failure_message);
+            return authenticate_remote_keys(
+                pamh, flags, user, binding.keys, *options.remote_config_path, failure_message);
         }
         if (binding.kind == pyloros::BindingKind::keys) {
             validate_enrolled_keys(binding.keys);
