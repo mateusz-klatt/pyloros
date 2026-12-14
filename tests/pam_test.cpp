@@ -1105,6 +1105,9 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
         if (mode == "service_error") {
             return std::make_unique<ScriptedWorker>(WorkerStatus::service_error, nullptr);
         }
+        if (mode == "no-worker") {
+            return nullptr;
+        }
         if (mode == "hold") {
             hold_started.store(true);
             return std::make_unique<ScriptedWorker>(WorkerStatus::running, &hold_release);
@@ -1249,6 +1252,15 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
     check_supervised("Supervised PAM busy during post-error cooldown", "self-user", sup_reversed,
                      PAM_AUTH_ERR, busy_log, false);
     clock_offset_ms.fetch_add(pyloros::deadline::default_post_cancel_cooldown.count());
+
+    // A worker that fails to start gives service_error without "accepted": no prompt,
+    // and the user still hears that the service is not working.
+    {
+        std::scoped_lock lock(state_mutex);
+        worker_mode = "no-worker";
+    }
+    check_messages(directory, "Supervised PAM service_error before accepted", "binding-error", "self-user",
+                   sup_short, PAM_AUTH_ERR, service_error_log, {}, {"Pyloros: the reader service is not working."});
 
     // 4. Deadline expiry kills hanging worker, returns static deadline log, and arms the default 2s cooldown.
     {
