@@ -30,7 +30,8 @@ namespace {
 constexpr std::chrono::milliseconds min_local_timeout{100};
 constexpr std::chrono::milliseconds max_local_timeout{60000};
 constexpr std::chrono::milliseconds default_local_timeout{15000};
-// Minimum delay libpam applies after a failed authentication, in microseconds.
+// Base delay requested after a failed authentication, in microseconds; libpam
+// randomizes the actual delay to between 1 and 3 seconds.
 constexpr unsigned int failure_delay_usec = 2000000;
 constexpr int max_module_arguments = 3;
 
