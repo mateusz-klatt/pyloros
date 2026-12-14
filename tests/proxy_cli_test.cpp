@@ -20,6 +20,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
@@ -34,7 +35,10 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -425,6 +429,48 @@ void close_stream(const std::shared_ptr<StreamSync>& sync)
     }
     sync->cv.notify_all();
 }
+
+#ifndef _WIN32
+class ScopedStdinPipe {
+public:
+    ScopedStdinPipe()
+    {
+        check(saved_stdin_ >= 0, "Could not save stdin");
+        int fds[2];
+        check(::pipe(fds) == 0, "Could not create stdin pipe");
+        write_end_ = fds[1];
+        const auto result = ::dup2(fds[0], STDIN_FILENO);
+        ::close(fds[0]);
+        check(result == STDIN_FILENO, "Could not redirect stdin to pipe");
+    }
+    ScopedStdinPipe(const ScopedStdinPipe&) = delete;
+    ScopedStdinPipe& operator=(const ScopedStdinPipe&) = delete;
+    ~ScopedStdinPipe()
+    {
+        ::dup2(saved_stdin_, STDIN_FILENO);
+        ::close(saved_stdin_);
+        close_writer();
+    }
+
+    void write(std::string_view text) const
+    {
+        check(::write(write_end_, text.data(), text.size()) == static_cast<ssize_t>(text.size()),
+              "Could not feed proxy stdin");
+    }
+
+    void close_writer()
+    {
+        if (write_end_ >= 0) {
+            ::close(write_end_);
+            write_end_ = -1;
+        }
+    }
+
+private:
+    int saved_stdin_ = ::dup(STDIN_FILENO);
+    int write_end_ = -1;
+};
+#endif
 
 } // namespace
 
@@ -854,6 +900,133 @@ int main()
                 sync->cv.wait(lock, [&] { return sync->stream_destroyed; });
             }
         }
+
+#ifndef _WIN32
+        // The POSIX CLI reads fd 0 directly. Keep the pipe open across a signal.
+        {
+            const auto make_runtime = [] {
+                pyloros::ProxyRuntime runtime;
+                runtime.override_listen_port = static_cast<std::uint16_t>(0);
+                runtime.list_readers = [] { return std::vector<std::string>{kReaderA}; };
+                return runtime;
+            };
+            {
+                ScopedStdinPipe pipe;
+                const int flags = ::fcntl(STDIN_FILENO, F_GETFL);
+                check(flags >= 0 && (flags & O_NONBLOCK) == 0, "Regression test requires blocking stdin");
+                auto runtime = make_runtime();
+                runtime.wait_until_stop = [&](const rt::RemoteReaderServer& server,
+                                              rt::ApprovalController& approval,
+                                              std::ostream& out,
+                                              std::mutex& out_mutex) {
+                    std::mutex mutex;
+                    std::condition_variable cv;
+                    bool returned = false;
+                    bool needed_input = false;
+                    int flags_while_running = -1;
+                    auto signal_thread = std::async(std::launch::async, [&] {
+                        std::this_thread::sleep_for(50ms);
+                        flags_while_running = ::fcntl(STDIN_FILENO, F_GETFL);
+                        std::raise(SIGINT);
+                        std::unique_lock lock(mutex);
+                        if (!cv.wait_for(lock, 2s, [&] { return returned; })) {
+                            needed_input = true;
+                            pipe.write("q\n");
+                        }
+                    });
+                    pyloros::wait_for_posix_proxy_console(server, approval, out, out_mutex);
+                    {
+                        std::scoped_lock lock(mutex);
+                        returned = true;
+                    }
+                    cv.notify_one();
+                    signal_thread.get();
+                    check(!needed_input, "SIGINT required Enter with an open stdin pipe");
+                    check(flags_while_running == flags, "Proxy changed inherited stdin flags while running");
+                };
+                const auto res = run_with_runtime({"--config", conf_path}, std::move(runtime));
+                check(res.status == 0 && res.out.find("Proxy stopped.") != std::string::npos,
+                      "POSIX stdin SIGINT did not stop the proxy");
+                check(::fcntl(STDIN_FILENO, F_GETFL) == flags, "Proxy changed stdin flags after exit");
+            }
+            for (const std::size_t long_line_size : {0U, 4096U, 4352U}) {
+                ScopedStdinPipe pipe;
+                const auto prefix = long_line_size == 0 ? std::string()
+                                                        : std::string(long_line_size, ' ') + "q\n";
+                pipe.write(prefix + "r\nunknown\nQUIT");
+                pipe.close_writer();
+                auto runtime = make_runtime();
+                runtime.wait_until_stop = pyloros::wait_for_posix_proxy_console;
+                const auto res = run_with_runtime({"--config", conf_path}, std::move(runtime));
+                check(res.status == 0
+                          && res.out.find("No active approval request to reject.") != std::string::npos
+                          && res.out.find("Unknown command.") != std::string::npos
+                          && res.out.find("Proxy stopped.") != std::string::npos,
+                      "POSIX stdin did not process complete commands and the final line at EOF");
+            }
+            enum class StdinState { eof, closed, write_only, directory, oversized_tail };
+            const auto write_only_file = dir.write("stdin-write-only", "");
+            for (const auto stdin_state : {StdinState::eof, StdinState::closed, StdinState::write_only,
+                                           StdinState::directory,
+                                           StdinState::oversized_tail}) {
+                ScopedStdinPipe pipe;
+                if (stdin_state == StdinState::oversized_tail) {
+                    pipe.write(std::string(4352, ' ') + "q");
+                }
+                pipe.close_writer();
+                auto runtime = make_runtime();
+                runtime.wait_until_stop = [stdin_state, &write_only_file](const rt::RemoteReaderServer& server,
+                                                                          rt::ApprovalController& approval,
+                                                                          std::ostream& out,
+                                                                          std::mutex& out_mutex) {
+                    if (stdin_state == StdinState::closed) {
+                        check(::close(STDIN_FILENO) == 0, "Could not close test stdin");
+                    } else if (stdin_state == StdinState::write_only || stdin_state == StdinState::directory) {
+                        const int input_fd = stdin_state == StdinState::write_only
+                            ? ::open(write_only_file.c_str(), O_WRONLY) : ::open(".", O_RDONLY);
+                        check(input_fd >= 0, "Could not open unreadable stdin fixture");
+                        const auto result = ::dup2(input_fd, STDIN_FILENO);
+                        ::close(input_fd);
+                        check(result == STDIN_FILENO, "Could not redirect stdin to an unreadable input");
+                    }
+                    std::atomic<bool> signal_sent = false;
+                    bool pipe_drained = false;
+                    auto signal_thread = std::async(std::launch::async, [&] {
+                        if (stdin_state == StdinState::oversized_tail) {
+                            const auto deadline = std::chrono::steady_clock::now() + 2s;
+                            do {
+                                int remaining = 0;
+                                if (::ioctl(STDIN_FILENO, FIONREAD, &remaining) == 0 && remaining == 0) {
+                                    pipe_drained = true;
+                                    break;
+                                }
+                                std::this_thread::sleep_for(10ms);
+                            } while (std::chrono::steady_clock::now() < deadline);
+                        }
+                        std::this_thread::sleep_for(50ms);
+                        signal_sent = true;
+                        std::raise(SIGINT);
+                    });
+                    pyloros::wait_for_posix_proxy_console(server, approval, out, out_mutex);
+                    const bool signaled_before_return = signal_sent;
+                    signal_thread.get();
+                    check(signaled_before_return, "POSIX stdin stopped before SIGINT on EOF or an oversized command");
+                    if (stdin_state == StdinState::oversized_tail) {
+                        check(pipe_drained, "POSIX stdin did not consume the oversized command before SIGINT");
+                    }
+                };
+                const auto res = run_with_runtime({"--config", conf_path}, std::move(runtime));
+                check(res.status == 0 && res.out.find("Proxy stopped.") != std::string::npos,
+                      "POSIX proxy did not stop after stdin reached EOF or was unavailable");
+            }
+            {
+                ScopedStdinPipe pipe;
+                check(::close(STDIN_FILENO) == 0, "Could not close stdin before CLI startup");
+                const auto res = run_default({"--config", conf_path, "--check-config"});
+                check(res.status == 0, "CLI rejected a valid configuration with stdin closed");
+            }
+        }
+#endif
 
         // 7. Unwinding ServerStopGuard when wait_until_stop throws + port conflict.
         {
