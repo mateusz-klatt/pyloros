@@ -6,11 +6,19 @@ Pyloros publishes signed CLI archives (`pylorosctl` / `pylorosctl.exe`) for
 (`checksums.txt` + `checksums.txt.sigstore.json`), and GitHub build provenance
 attestations.
 
-The experimental Linux PAM module (`pam_pyloros.so`) is intentionally excluded
-from generic CLI release archives because PAM modules couple to the host
-distribution's `libpam0g` ABI and root-owned `/etc/pam.d/` configuration; build
-and install `pam_pyloros.so` from source or distribution-specific packages
-instead.
+The Linux PAM module (`pam_pyloros.so`) is intentionally excluded from the CLI
+release archives because PAM modules couple to the host distribution's
+`libpam0g` ABI and root-owned `/etc/pam.d/` configuration. Build and install it
+from source with `sudo cmake --install build` (see the
+[README](../README.md#build-and-install-from-source)).
+
+Runtime requirements of the archives:
+
+- `linux_amd64` / `linux_arm64`: glibc 2.38 or newer and `libpcsclite.so.1`
+  (for example Ubuntu 24.04 or newer). Ubuntu 22.04, Debian 12, and RHEL 9 are
+  too old; build from source there.
+- `darwin_arm64`: macOS 15 or newer.
+- `windows_amd64`: Windows 10 or newer on x64 (static OpenSSL and MSVC runtime).
 
 ## Supply-chain security model
 
@@ -51,24 +59,52 @@ follows the same isolated draft-release model used by Proxenos and Iris:
   `Get-AuthenticodeSignature`, and Windows PE icon + `VS_VERSION_INFO` resources
   (`tests/verify_windows_resources.ps1`) before `publish` signs `checksums.txt`
   with pinned Cosign (`v3.1.4`) and attests build provenance.
-- **Draft-first publication:** `publish` never pushes a git tag; it uploads all
-  6 verified assets to a draft GitHub release targeting the exact dispatched
-  `master` commit SHA and prints exact `gh api` verification and publish
-  commands in the workflow summary.
+- **`publish` has no environment:** it holds no signing secrets, uses only the
+  workflow's OIDC identity for Cosign and the attestation, and runs only after
+  the approved signing jobs and all verification jobs succeed. It verifies its
+  own Cosign signature and attestations before handing over the bundle.
+- **Draft-first publication:** no job pushes a git tag. `Upload the verified
+  GitHub release draft` uploads all 6 verified assets to a draft GitHub release
+  targeting the exact dispatched `master` commit SHA, checks every uploaded
+  digest, and prints the verification and publish commands in the workflow
+  summary.
 
-## Triggering a signed draft prerelease
+Until a draft is published, the workflow artifacts (unsigned and signed
+binaries, the verified bundle) can be downloaded by anyone who can see the
+repository's Actions runs. They are kept for 1 day.
+
+## Triggering a signed draft release
+
+Trial the pipeline with a release candidate before the first final release.
+`prerelease` defaults to `false`; a version with a hyphen is always marked as a
+prerelease.
 
 ```sh
-gh workflow run release.yml --ref master -f version=0.2.0-rc.1 -f prerelease=true
+gh workflow run release.yml --ref master -f version=1.0.0-rc.1
 ```
 
 Approve the `release` environment deployment when prompted (`sign-macos` and
-`sign-windows`), then review the workflow summary and run its printed `gh api`
-check and publish commands.
+`sign-windows`). When the run finishes, its summary shows the draft ID, the
+dispatched commit, whether the draft is a prerelease (yes/no), a check block
+(`git ls-remote` for the tag, the draft metadata, and a `diff` of the uploaded
+asset digests against the verified bundle), and one explicit publish command.
+Run the check block, confirm that `git ls-remote` prints nothing and `diff`
+prints no differences, then run the publish command.
+
+### Resuming an interrupted draft upload
+
+If `Upload the verified GitHub release draft` fails after the draft was
+created, rerun **only that job** in the same workflow run (`Re-run failed
+jobs`) while the verified bundle artifact still exists (1 day). The job finds
+the draft by tag, run, and bundle digest, uploads only missing assets, and
+refuses to continue if an existing asset has a different digest; it never
+overwrites one. A rerun of this job does not sign again. If the artifact has
+expired, or the job reports a mismatch, delete the draft and dispatch a new
+run.
 
 ## Verifying downloaded release assets
 
-1. **Verify `checksums.txt` Sigstore signature (Cosign):**
+1. **Verify `checksums.txt` Sigstore signature (Cosign v3.1.4 or newer):**
 
    ```sh
    cosign verify-blob \
@@ -82,16 +118,21 @@ check and publish commands.
 
    ```sh
    sha256sum --check --strict --ignore-missing checksums.txt
-   gh attestation verify pyloros_0.2.0-rc.1_linux_amd64.tar.gz --repo mateusz-klatt/pyloros
+   gh attestation verify pyloros_<version>_linux_amd64.tar.gz --repo mateusz-klatt/pyloros \
+     --signer-workflow mateusz-klatt/pyloros/.github/workflows/release.yml \
+     --source-ref refs/heads/master
    ```
 
 3. **Verify native platform signatures after extracting:**
    - **macOS (`darwin_arm64`):**
      ```sh
      codesign --verify --strict --verbose=2 pylorosctl
+     codesign -dv pylorosctl 2>&1 | grep -Fx 'TeamIdentifier=26MP7QQP95'
      spctl -a -vvv -t install pylorosctl
      ```
    - **Windows (`windows_amd64`):**
      ```powershell
-     Get-AuthenticodeSignature .\pylorosctl.exe | Format-List Status, SignerCertificate, TimeStamperCertificate
+     $sig = Get-AuthenticodeSignature .\pylorosctl.exe
+     $sig.Status                       # Valid
+     $sig.SignerCertificate.Thumbprint # 9C837C68415187A72D88612BDF14FCB0D6623D67
      ```
