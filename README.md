@@ -32,12 +32,12 @@ sequenceDiagram
     Linux->>Proxy: POST /v1/pyloros/challenge (32-byte CSPRNG challenge)
     Note over Linux,Proxy: Both derive identical code XXXX-XXXX via RFC 8446 §7.5 EKM + challenge_32
     Linux-->>User: PAM terminal prompt: tap token on reader [code XXXX-XXXX, TTL]
-    Proxy-->>User: Console prompt: [host-alias] code XXXX-XXXX (TTL) — tap token or type 'r' to reject
-    User->>Token: Consciously compares host + XXXX-XXXX, taps NFC token (or rejects -> HTTP 403)
-    Proxy->>Token: Exclusive PC/SC session (auto-detects PIV P-256 -> Mastercard CDA -> Visa fDDA)
-    Token-->>Proxy: Hardware signature (DER ECDSA or EMV 9F4B RSA; zero PAN/cardholder data)
+    Proxy-->>User: Console prompt: [host-alias] code XXXX-XXXX (TTL) - tap token or type 'r' to reject
+    User->>Token: Consciously compares host + XXXX-XXXX, taps NFC token (or rejects for HTTP 403)
+    Proxy->>Token: Exclusive PC/SC session (auto-detects PIV P-256, Mastercard CDA, or Visa fDDA)
+    Token-->>Proxy: Hardware signature (DER ECDSA or EMV 9F4B RSA, zero PAN/cardholder data)
     Proxy-->>Linux: HTTP 200 (X-Pyloros-Token-Kind + raw signature)
-    Linux->>Linux: Atomic single-use PendingAttempt verification against /etc/security/pyloros/<user>
+    Linux->>Linux: Atomic single-use PendingAttempt verification against /etc/security/pyloros/{user}
     Linux-->>User: PAM factor approved (paired with pam_unix.so password)
 ```
 
