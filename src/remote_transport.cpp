@@ -838,7 +838,6 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
             cooldown_until_.reset();
             in_flight_ = true;
             numeric_id = ++next_id_;
-            request_id = "proxy-" + std::to_string(numeric_id);
         }
     }
     if (numeric_id == 0) {
@@ -875,6 +874,7 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         // Created right after the gate, so a failure while preparing the request
         // still clears in_flight_ instead of leaving the reader busy.
         const SlotGuard guard(this, reserved_entered, signed_ok);
+        request_id = "proxy-" + std::to_string(numeric_id);
         rejected_flag = std::make_shared<std::atomic<bool>>(false);
         pilot_reader::SignRequest sign_req;
         sign_req.request_id = request_id;
@@ -1084,9 +1084,6 @@ struct RemoteReaderServer::Impl {
             : config.expected_host_header;
         require(remote_reader::detail::is_clean_header_token(expected_host), "Invalid expected Host header");
         listener = std::make_unique<SocketHandle>(std::move(bound));
-        // accept_one_connection pushes a worker only while size < max_connections, so after this
-        // reservation push_back never reallocates and cannot destroy a joinable std::thread.
-        workers.reserve(config.max_connections);
     }
 
     bool try_acquire_preauth_slot(const std::string& peer_ip)
@@ -1239,6 +1236,20 @@ struct RemoteReaderServer::Impl {
         }
     }
 
+    // Sleeps at most accept_poll_interval, in short slices, so stop() is not delayed.
+    void pause_after_failed_accept() const
+    {
+        const auto until = std::chrono::steady_clock::now() + config.accept_poll_interval;
+        while (running.load()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= until) {
+                return;
+            }
+            std::this_thread::sleep_for((std::min)(
+                until - now, std::chrono::steady_clock::duration(std::chrono::milliseconds(io_poll_slice_ms))));
+        }
+    }
+
     void accept_one_connection()
     {
         reap_finished_workers();
@@ -1260,7 +1271,7 @@ struct RemoteReaderServer::Impl {
         if (accepted.get() == invalid_socket) {
             // A persistent accept error (EMFILE, ENFILE) keeps the listener readable;
             // pause instead of spinning until descriptors are freed.
-            std::this_thread::sleep_for(config.accept_poll_interval);
+            pause_after_failed_accept();
             return;
         }
         reap_finished_workers();
@@ -1368,6 +1379,9 @@ void RemoteReaderServer::start()
     if (impl_->running.exchange(true)) {
         return;
     }
+    // accept_one_connection pushes a worker only while size < max_connections, so after this
+    // reservation push_back never reallocates and cannot destroy a joinable std::thread.
+    impl_->workers.reserve(impl_->config.max_connections);
     impl_->accept_thread = std::thread([this] { impl_->accept_loop(); });
 }
 

@@ -2582,7 +2582,20 @@ void test_k1_protocol_framing_and_k6_preauth_cap()
                   "Server must accept again after the post-failure pause");
             check(std::chrono::steady_clock::now() - pause_start >= pause_cfg.accept_poll_interval,
                   "A failed accept must pause the accept loop for accept_poll_interval");
+            // stop() during the pause must not wait for the whole interval.
+            arm_next_accept_fault_for_tests(AcceptFault::invalid_socket);
+            PendingAttempt paused_stop("reader.home.internal", "alice", keys,
+                                       pyloros::piv::generate_challenge(), 2s);
+            expect_throws(
+                [&] {
+                    static_cast<void>(pyloros::remote_transport::request_remote_proof(
+                        make_ep(pausing_server.bound_port(), prompts, captured), paused_stop));
+                },
+                "mTLS", "Second injected invalid accept should drop only that connection");
+            const auto stop_start = std::chrono::steady_clock::now();
             pausing_server.stop();
+            check(std::chrono::steady_clock::now() - stop_start < pause_cfg.accept_poll_interval,
+                  "stop() must interrupt the post-failure accept pause");
 
             // U1: an exception of a non-std type from the handler ends only that request with
             // HTTP 500 before any reservation; the proxy keeps serving.
