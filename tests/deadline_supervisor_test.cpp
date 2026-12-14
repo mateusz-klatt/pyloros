@@ -141,6 +141,12 @@ std::string recv_frame(const TestSocket& sock)
     return std::string(buf, static_cast<std::size_t>(count));
 }
 
+void require_accepted(const TestSocket& sock, std::string_view attempt_id, std::string_view account)
+{
+    require(!decode_packet(recv_frame(sock), attempt_id, account).has_value(),
+            "Expected intermediate accepted packet");
+}
+
 void test_protocol_and_validation()
 {
     require(outcome_name(Outcome::ok) == "ok", "ok name");
@@ -148,6 +154,7 @@ void test_protocol_and_validation()
     require(outcome_name(Outcome::deadline) == "deadline", "deadline name");
     require(outcome_name(Outcome::busy) == "busy", "busy name");
     require(outcome_name(Outcome::unauthorized) == "unauthorized", "unauthorized name");
+    require(outcome_name(Outcome::not_enrolled) == "not_enrolled", "not_enrolled name");
     require(outcome_name(Outcome::service_error) == "service_error", "service_error name");
     require(outcome_name(static_cast<Outcome>(99)) == "service_error", "fallback name");
 
@@ -156,6 +163,7 @@ void test_protocol_and_validation()
     require(parse_outcome("deadline") == Outcome::deadline, "parse deadline");
     require(parse_outcome("busy") == Outcome::busy, "parse busy");
     require(parse_outcome("unauthorized") == Outcome::unauthorized, "parse unauthorized");
+    require(parse_outcome("not_enrolled") == Outcome::not_enrolled, "parse not_enrolled");
     require(parse_outcome("service_error") == Outcome::service_error, "parse service_error");
     require(!parse_outcome("bogus").has_value(), "reject unknown outcome");
 
@@ -216,6 +224,16 @@ void test_protocol_and_validation()
 
     const auto reply_frame = encode_reply({"attempt-1", "alice", Outcome::ok});
     require(decode_reply(reply_frame, "attempt-1", "alice") == Outcome::ok, "reply round-trip");
+    require(decode_packet(reply_frame, "attempt-1", "alice") == Outcome::ok, "packet final round-trip");
+
+    const auto accepted_frame = encode_accepted("attempt-1", "alice");
+    require(!decode_packet(accepted_frame, "attempt-1", "alice").has_value(), "accepted packet round-trip");
+    expect_throw([&] { static_cast<void>(decode_reply(accepted_frame, "attempt-1", "alice")); },
+                 "decode_reply must reject intermediate accepted packet");
+    expect_throw([&] { static_cast<void>(decode_packet(accepted_frame, "other", "alice")); },
+                 "accepted packet mismatched attempt_id rejected");
+    expect_throw([&] { static_cast<void>(decode_packet(accepted_frame, "attempt-1", "bob")); },
+                 "accepted packet mismatched account rejected");
 
     const std::vector<std::string> bad_replies{
         "",
@@ -452,6 +470,10 @@ void test_supervisor_lifecycle()
         Supervisor s(std::move(cfg));
     }, "oversized socket path");
     expect_throw([&] {
+        SupervisorConfig cfg{sock_path, make_policy(), dummy_factory, {}, 100ms, 50ms, {}, -1ms};
+        Supervisor s(std::move(cfg));
+    }, "negative post_cancel_cooldown");
+    expect_throw([&] {
         SupervisorConfig cfg{(dir.path / "missing" / "reader.sock").string(),
                              make_policy(), dummy_factory, {}, 100ms, 50ms, {}};
         Supervisor s(std::move(cfg));
@@ -465,9 +487,15 @@ void test_supervisor_lifecycle()
     bool next_finish_on_stop = true;
     int probe_calls = 0;
     bool probe_result = false;
+    bool throw_in_probe = false;
+    int enrolled_calls = 0;
+    bool account_is_enrolled = true;
+    bool throw_in_enrolled = false;
+    std::chrono::milliseconds enrolled_duration{0};
     std::chrono::milliseconds probe_duration{0};
     std::chrono::milliseconds factory_duration{0};
     TestSocket* disconnect_during_probe = nullptr;
+    TestSocket* disconnect_during_factory = nullptr;
 
     SupervisorConfig cfg;
     cfg.socket_path = sock_path;
@@ -475,9 +503,20 @@ void test_supervisor_lifecycle()
     cfg.operation_timeout = 200ms;
     cfg.request_read_timeout = 50ms;
     cfg.clock = [&] { return clock(); };
+    cfg.account_enrolled = [&](std::string_view) {
+        ++enrolled_calls;
+        clock.advance(enrolled_duration);
+        if (throw_in_enrolled) {
+            throw std::runtime_error("binding read failed");
+        }
+        return account_is_enrolled;
+    };
     cfg.recovery_probe = [&] {
         ++probe_calls;
         clock.advance(probe_duration);
+        if (throw_in_probe) {
+            throw std::runtime_error("probe failed");
+        }
         if (disconnect_during_probe != nullptr) {
             disconnect_during_probe->reset();
         }
@@ -486,6 +525,9 @@ void test_supervisor_lifecycle()
     cfg.start_worker = [&](const Request& req) -> std::unique_ptr<Worker> {
         last_worker_req = req;
         clock.advance(factory_duration);
+        if (disconnect_during_factory != nullptr) {
+            disconnect_during_factory->reset();
+        }
         if (throw_in_factory) {
             throw std::runtime_error("spawn failed");
         }
@@ -525,22 +567,63 @@ void test_supervisor_lifecycle()
             require(decode_reply(recv_frame(c), "", "") == Outcome::service_error, "oversized frame");
         }
 
-        // 3. Unauthorized caller rejected before deadline/slot/probe.
+        // 3. Unauthorized caller rejected before deadline/account_enrolled/slot/probe (no oracle!).
         {
+            enrolled_calls = 0;
             auto c = connect_seqpacket(sock_path);
             send_frame(c, encode_request({"authz-1", "bob", 0}));
             sup.step(0ms);
             require(decode_reply(recv_frame(c), "authz-1", "bob") == Outcome::unauthorized,
                     "unauthorized rejected before deadline");
+            require(enrolled_calls == 0, "unauthorized caller must never invoke account_enrolled");
         }
 
-        // 4. Non-positive caller deadline rejected pre-slot.
+        // 4. Non-positive caller deadline rejected before account_enrolled/slot.
         {
+            enrolled_calls = 0;
             auto c = connect_seqpacket(sock_path);
             send_frame(c, encode_request({"exp-1", "alice", 0}));
             sup.step(0ms);
             require(decode_reply(recv_frame(c), "exp-1", "alice") == Outcome::deadline,
                     "zero deadline rejected");
+            require(enrolled_calls == 0, "zero deadline must not invoke account_enrolled");
+        }
+
+        // 4b. Unenrolled or throwing account_enrolled -> not_enrolled without accepted, worker, or cooldown.
+        {
+            enrolled_calls = 0;
+            account_is_enrolled = false;
+            auto c = connect_seqpacket(sock_path);
+            send_frame(c, encode_request({"unenr-1", "alice", 100}));
+            sup.step(0ms);
+            require(decode_reply(recv_frame(c), "unenr-1", "alice") == Outcome::not_enrolled,
+                    "unenrolled account returns not_enrolled without accepted");
+            require(enrolled_calls == 1 && !sup.busy() && !sup.quarantined()
+                        && last_worker_req.attempt_id.empty(),
+                    "not_enrolled must not start worker or quarantine");
+
+            throw_in_enrolled = true;
+            auto c_throw = connect_seqpacket(sock_path);
+            send_frame(c_throw, encode_request({"unenr-throw", "alice", 100}));
+            sup.step(0ms);
+            require(decode_reply(recv_frame(c_throw), "unenr-throw", "alice") == Outcome::not_enrolled,
+                    "throwing account_enrolled treated as not_enrolled");
+            require(enrolled_calls == 2 && !sup.busy() && !sup.quarantined()
+                        && last_worker_req.attempt_id.empty(),
+                    "throwing account_enrolled must not start worker or arm cooldown");
+            throw_in_enrolled = false;
+            account_is_enrolled = true;
+
+            // Time spent in account_enrolled counts toward the caller's deadline budget.
+            enrolled_duration = 100ms;
+            auto c_exp = connect_seqpacket(sock_path);
+            send_frame(c_exp, encode_request({"enr-exp", "alice", 100}));
+            sup.step(0ms);
+            enrolled_duration = 0ms;
+            require(decode_reply(recv_frame(c_exp), "enr-exp", "alice") == Outcome::deadline,
+                    "account_enrolled time counts toward the request deadline");
+            require(!sup.busy() && last_worker_req.attempt_id.empty(),
+                    "request expiring during account_enrolled must not start worker");
         }
 
         // 5. Silent peers beyond cap and read_timeout never block valid requests.
@@ -588,7 +671,7 @@ void test_supervisor_lifecycle()
             null_in_factory = false;
         }
 
-        // 7. Successful outcomes (ok, unavailable, service_error) + budget clamping + busy.
+        // 7. Accepted outcomes (ok, unavailable, service_error) + budget clamping + busy + 2s cooldown.
         for (const auto [wstat, expected] : {
                  std::pair{WorkerStatus::ok, Outcome::ok},
                  std::pair{WorkerStatus::unavailable, Outcome::unavailable},
@@ -598,8 +681,9 @@ void test_supervisor_lifecycle()
             send_frame(c, encode_request({"run-1", "alice", 5000}));
             sup.step(0ms);
             require(sup.busy() && last_worker_req.deadline_ms == 200, "budget clamped to operation_timeout");
+            require_accepted(c, "run-1", "alice");
 
-            // Concurrent request sees busy.
+            // Concurrent request sees busy without an accepted packet.
             auto c_busy = connect_seqpacket(sock_path);
             send_frame(c_busy, encode_request({"busy-1", "alice", 10}));
             authorization_duration = 10ms;
@@ -612,6 +696,46 @@ void test_supervisor_lifecycle()
             sup.step(0ms);
             require(decode_reply(recv_frame(c), "run-1", "alice") == expected, "worker outcome");
             require(!sup.busy() && !sup.quarantined(), "clean finish leaves no quarantine");
+
+            if (expected != Outcome::ok) {
+                // Non-ok accepted outcome arms the 2s post-cancel cooldown (busy without accepted).
+                auto c_cool0 = connect_seqpacket(sock_path);
+                send_frame(c_cool0, encode_request({"cool-0", "alice", 100}));
+                sup.step(0ms);
+                require(decode_reply(recv_frame(c_cool0), "cool-0", "alice") == Outcome::busy,
+                        "immediate request during post-cancel cooldown must return busy");
+                require(!sup.busy() && last_worker_req.attempt_id == "run-1",
+                        "cooldown rejection must not start a worker");
+
+                // Authorization, non-positive deadline, and not_enrolled checks precede cooldown busy.
+                auto c_cool_authz = connect_seqpacket(sock_path);
+                send_frame(c_cool_authz, encode_request({"cool-authz", "bob", 100}));
+                sup.step(0ms);
+                require(decode_reply(recv_frame(c_cool_authz), "cool-authz", "bob") == Outcome::unauthorized,
+                        "unauthorized rejected even during cooldown");
+
+                auto c_cool_zero = connect_seqpacket(sock_path);
+                send_frame(c_cool_zero, encode_request({"cool-zero", "alice", 0}));
+                sup.step(0ms);
+                require(decode_reply(recv_frame(c_cool_zero), "cool-zero", "alice") == Outcome::deadline,
+                        "non-positive deadline rejected even during cooldown");
+
+                account_is_enrolled = false;
+                auto c_cool_unenr = connect_seqpacket(sock_path);
+                send_frame(c_cool_unenr, encode_request({"cool-unenr", "alice", 100}));
+                sup.step(0ms);
+                require(decode_reply(recv_frame(c_cool_unenr), "cool-unenr", "alice") == Outcome::not_enrolled,
+                        "not_enrolled rejected before busy even during cooldown");
+                account_is_enrolled = true;
+
+                clock.advance(default_post_cancel_cooldown - 1ms);
+                auto c_cool_edge = connect_seqpacket(sock_path);
+                send_frame(c_cool_edge, encode_request({"cool-edge", "alice", 100}));
+                sup.step(0ms);
+                require(decode_reply(recv_frame(c_cool_edge), "cool-edge", "alice") == Outcome::busy,
+                        "cooldown still active 1ms before expiry");
+                clock.advance(1ms);
+            }
         }
 
         {
@@ -626,37 +750,56 @@ void test_supervisor_lifecycle()
                     "request expiring during authorization must not start a worker");
         }
 
-        // 8. Worker exits cleanly right at deadline -> deadline reply, NO quarantine!
+        // 8. Worker exits cleanly right at deadline -> deadline reply, NO quarantine, 2s cooldown!
         {
             auto c = connect_seqpacket(sock_path);
             send_frame(c, encode_request({"late-clean", "alice", 50}));
             sup.step(0ms);
             require(last_worker_req.deadline_ms == 50, "caller smaller deadline respected");
+            require_accepted(c, "late-clean", "alice");
             current_worker->status.store(WorkerStatus::ok);
             clock.advance(50ms);
             sup.step(0ms);
             require(decode_reply(recv_frame(c), "late-clean", "alice") == Outcome::deadline,
                     "late clean exit discarded as deadline");
             require(!sup.busy() && !sup.quarantined(), "clean late exit must not quarantine");
+
+            clock.advance(default_post_cancel_cooldown - 1ms);
+            auto c_cool = connect_seqpacket(sock_path);
+            send_frame(c_cool, encode_request({"late-cool", "alice", 50}));
+            sup.step(0ms);
+            require(decode_reply(recv_frame(c_cool), "late-cool", "alice") == Outcome::busy,
+                    "late clean deadline must enforce 2s cooldown");
+            clock.advance(1ms);
         }
 
-        // 9. Worker exits cleanly after client disconnects -> discarded, NO quarantine!
+        // 9. Worker exits cleanly after client disconnects -> discarded, NO quarantine, 2s cooldown!
         {
             auto c = connect_seqpacket(sock_path);
             send_frame(c, encode_request({"disc-clean", "alice", 100}));
             sup.step(0ms);
+            require_accepted(c, "disc-clean", "alice");
             current_worker->status.store(WorkerStatus::ok);
             c.reset();
             sup.step(0ms);
             require(!sup.busy() && !sup.quarantined(), "clean exit after disconnect must not quarantine");
+
+            clock.advance(default_post_cancel_cooldown - 1ms);
+            auto c_cool = connect_seqpacket(sock_path);
+            send_frame(c_cool, encode_request({"disc-cool", "alice", 100}));
+            sup.step(0ms);
+            require(decode_reply(recv_frame(c_cool), "disc-cool", "alice") == Outcome::busy,
+                    "clean exit after disconnect must enforce 2s cooldown");
+            clock.advance(1ms);
         }
 
-        // 10. Running worker hits deadline with async reap -> stays busy until reaped, then quarantined!
+        // 10. Running worker hits deadline with async reap -> stays busy until reaped + 2s cooldown, then quarantined!
         {
             next_finish_on_stop = false;
             auto c = connect_seqpacket(sock_path);
             send_frame(c, encode_request({"retire-1", "alice", 80}));
             sup.step(0ms);
+            require_accepted(c, "retire-1", "alice");
             worker_stop_calls.store(0);
             clock.advance(80ms);
             sup.step(0ms);
@@ -673,12 +816,22 @@ void test_supervisor_lifecycle()
                     "retiring slot returns busy");
             require(probe_calls == 0, "probe not called while retiring");
 
-            // Reap worker -> no longer busy, still quarantined.
+            // Reap worker -> no longer busy, still quarantined, 2s cooldown armed from reap time.
             current_worker->status.store(WorkerStatus::service_error);
             sup.step(0ms);
             require(!sup.busy() && sup.quarantined(), "reaped worker stays quarantined");
 
-            // Failing recovery probe keeps quarantine and returns unavailable.
+            // During the 2s cooldown after reap, requests return busy without invoking recovery_probe.
+            clock.advance(default_post_cancel_cooldown - 1ms);
+            auto c_reap_cool = connect_seqpacket(sock_path);
+            send_frame(c_reap_cool, encode_request({"reap-cool", "alice", 80}));
+            sup.step(0ms);
+            require(decode_reply(recv_frame(c_reap_cool), "reap-cool", "alice") == Outcome::busy,
+                    "cooldown after retiring reap returns busy");
+            require(probe_calls == 0, "recovery probe must not run during post-cancel cooldown");
+            clock.advance(1ms);
+
+            // Failing recovery probe keeps quarantine and returns unavailable without arming cooldown.
             probe_result = false;
             probe_duration = 80ms;
             auto c_unavail = connect_seqpacket(sock_path);
@@ -688,6 +841,17 @@ void test_supervisor_lifecycle()
                     "failing probe returns unavailable");
             require(probe_calls == 1 && sup.quarantined(), "quarantine preserved after failed probe");
 
+            throw_in_probe = true;
+            auto c_probe_error = connect_seqpacket(sock_path);
+            send_frame(c_probe_error, encode_request({"q-throw", "alice", 100}));
+            sup.step(0ms);
+            require(decode_reply(recv_frame(c_probe_error), "q-throw", "alice") == Outcome::unavailable,
+                    "throwing probe returns unavailable");
+            require(probe_calls == 2 && sup.quarantined() && !sup.busy()
+                        && last_worker_req.attempt_id == "retire-1",
+                    "throwing probe preserves quarantine without starting a worker");
+            throw_in_probe = false;
+
             // Recovery and factory time count toward the original deadline.
             probe_result = true;
             probe_duration = 30ms;
@@ -696,14 +860,16 @@ void test_supervisor_lifecycle()
             auto c_rec = connect_seqpacket(sock_path);
             send_frame(c_rec, encode_request({"q-pass", "alice", 80}));
             sup.step(0ms);
-            require(probe_calls == 2 && !sup.quarantined() && sup.busy(), "probe cleared quarantine");
+            require(probe_calls == 3 && !sup.quarantined() && sup.busy(), "probe cleared quarantine");
             require(last_worker_req.deadline_ms == 50, "worker budget excludes recovery time");
+            require_accepted(c_rec, "q-pass", "alice");
             clock.advance(30ms);
             sup.step(0ms);
             require(decode_reply(recv_frame(c_rec), "q-pass", "alice") == Outcome::deadline,
                     "original deadline includes recovery and factory time");
             require(!sup.busy() && sup.quarantined(), "late running worker was stopped");
             factory_duration = 0ms;
+            clock.advance(default_post_cancel_cooldown);
 
             // Successful recovery clears quarantine even after the caller's budget is exhausted.
             probe_duration = 80ms;
@@ -717,17 +883,26 @@ void test_supervisor_lifecycle()
             probe_duration = 0ms;
         }
 
-        // 11. Client disconnects while worker is running (synchronous stop) -> quarantined immediately.
+        // 11. Client disconnects while worker is running (synchronous stop) -> quarantined + 2s cooldown.
         {
             next_finish_on_stop = true;
             auto c = connect_seqpacket(sock_path);
             send_frame(c, encode_request({"disc-kill", "alice", 100}));
             sup.step(0ms);
+            require_accepted(c, "disc-kill", "alice");
             worker_stop_calls.store(0);
             c.reset();
             sup.step(0ms);
             require(worker_stop_calls.load() == 1, "disconnect killed running worker");
             require(!sup.busy() && sup.quarantined(), "sync stop cleared busy and quarantined");
+
+            clock.advance(default_post_cancel_cooldown - 1ms);
+            auto c_cool = connect_seqpacket(sock_path);
+            send_frame(c_cool, encode_request({"disc-kill-cool", "alice", 100}));
+            sup.step(0ms);
+            require(decode_reply(recv_frame(c_cool), "disc-kill-cool", "alice") == Outcome::busy,
+                    "sync disconnect stop must enforce 2s cooldown");
+            clock.advance(1ms);
         }
 
         {
@@ -740,6 +915,26 @@ void test_supervisor_lifecycle()
                     "disconnected request must keep the recovery without starting a worker");
         }
 
+        // 11b. Client disconnects while worker factory runs -> failed accepted send stops worker & arms cooldown.
+        {
+            next_finish_on_stop = true;
+            worker_stop_calls.store(0);
+            auto c = connect_seqpacket(sock_path);
+            send_frame(c, encode_request({"disc-accept", "alice", 100}));
+            disconnect_during_factory = &c;
+            sup.step(0ms);
+            disconnect_during_factory = nullptr;
+            require(worker_stop_calls.load() == 1, "failed accepted send must stop started worker");
+            require(!sup.busy() && sup.quarantined(), "failed accepted send must quarantine worker");
+
+            auto c_cool = connect_seqpacket(sock_path);
+            send_frame(c_cool, encode_request({"disc-accept-cool", "alice", 100}));
+            sup.step(0ms);
+            require(decode_reply(recv_frame(c_cool), "disc-accept-cool", "alice") == Outcome::busy,
+                    "failed accepted send must arm post-cancel cooldown");
+            clock.advance(default_post_cancel_cooldown);
+        }
+
         // 12. Leave an active worker when Supervisor is destroyed to verify destructor cleanup.
         {
             probe_result = true;
@@ -747,6 +942,7 @@ void test_supervisor_lifecycle()
             send_frame(c, encode_request({"dtor-active", "alice", 100}));
             sup.step(0ms);
             require(sup.busy(), "active worker before supervisor dtor");
+            require_accepted(c, "dtor-active", "alice");
         }
     }
     require(!fs::exists(sock_path), "supervisor destructor must unlink socket");
@@ -768,10 +964,12 @@ void test_supervisor_lifecycle()
         auto c = connect_seqpacket(sock_path);
         send_frame(c, encode_request({"no-probe-1", "alice", 40}));
         sup.step(0ms);
+        require_accepted(c, "no-probe-1", "alice");
         clock.advance(40ms);
         sup.step(0ms);
         require(decode_reply(recv_frame(c), "no-probe-1", "alice") == Outcome::deadline,
                 "no-probe timeout");
+        clock.advance(default_post_cancel_cooldown);
 
         auto c2 = connect_seqpacket(sock_path);
         send_frame(c2, encode_request({"no-probe-2", "alice", 40}));
@@ -838,24 +1036,32 @@ void test_client_and_eintr()
         require(saw_busy, "full Unix backlog must yield Outcome::busy");
     }
 
-    // End-to-end multithreaded supervisor + client (including EINTR during client poll and client timeout).
+    // End-to-end multithreaded supervisor + client (including on_accepted, EINTR, and client timeout).
     std::atomic<bool> stop_server{false};
     std::atomic<bool> hold_worker{false};
     std::atomic<bool> worker_started{false};
+    std::atomic<int> live_stop_calls{0};
 
     SupervisorConfig cfg;
     cfg.socket_path = sock_path;
     cfg.operation_timeout = 500ms;
     cfg.request_read_timeout = 100ms;
+    cfg.post_cancel_cooldown = 0ms;
     cfg.start_worker = [&](const Request&) -> std::unique_ptr<Worker> {
         worker_started.store(true);
         struct HeldWorker final : Worker {
             std::atomic<bool>& hold;
-            explicit HeldWorker(std::atomic<bool>& flag) : hold(flag) {}
+            std::atomic<int>& stops;
+            HeldWorker(std::atomic<bool>& flag, std::atomic<int>& stop_counter)
+                : hold(flag), stops(stop_counter) {}
             WorkerStatus poll() override { return hold.load() ? WorkerStatus::running : WorkerStatus::ok; }
-            void stop() override { hold.store(false); }
+            void stop() override
+            {
+                stops.fetch_add(1);
+                hold.store(false);
+            }
         };
-        return std::make_unique<HeldWorker>(hold_worker);
+        return std::make_unique<HeldWorker>(hold_worker, live_stop_calls);
     };
     cfg.recovery_probe = [] { return true; };
 
@@ -866,21 +1072,79 @@ void test_client_and_eintr()
         }
     });
 
-    // Normal OK request.
+    // Normal OK request without and with on_accepted callback.
     require(request_operation(sock_path, {"live-ok", *self_name, 300}, 500ms) == Outcome::ok,
             "live client ok");
-    require(request_operation(sock_path, {"live-uid-ok", *self_name, 300}, 500ms, {}, ::geteuid())
-                == Outcome::ok,
-            "live client ok with verified server UID");
+    int accepted_calls = 0;
+    require(request_operation(sock_path, {"live-uid-ok", *self_name, 300}, 500ms, {}, ::geteuid(),
+                              [&] { ++accepted_calls; })
+                == Outcome::ok
+                && accepted_calls == 1,
+            "live client ok with verified server UID and on_accepted");
     const uid_t wrong_server_uid = ::geteuid() == 0 ? static_cast<uid_t>(1) : static_cast<uid_t>(0);
-    require(request_operation(sock_path, {"live-uid-bad", *self_name, 300}, 500ms, {}, wrong_server_uid)
-                == Outcome::unauthorized,
+    accepted_calls = 0;
+    require(request_operation(sock_path, {"live-uid-bad", *self_name, 300}, 500ms, {}, wrong_server_uid,
+                              [&] { ++accepted_calls; })
+                == Outcome::unauthorized
+                && accepted_calls == 0,
             "live client must reject mismatched server UID before sending request");
+
+    // Pre-acceptance rejection (unauthorized/deadline) must not invoke on_accepted.
+    accepted_calls = 0;
+    require(request_operation(sock_path, {"live-unauth", "not-this-account-name-xyz", 300}, 500ms, {},
+                              ::geteuid(), [&] { ++accepted_calls; })
+                == Outcome::unauthorized
+                && accepted_calls == 0,
+            "unauthorized reply must not invoke on_accepted");
+    require(request_operation(sock_path, {"live-zero", *self_name, 0}, 500ms, {}, ::geteuid(),
+                              [&] { ++accepted_calls; })
+                == Outcome::deadline
+                && accepted_calls == 0,
+            "pre-acceptance deadline must not invoke on_accepted");
+
+    // Throwing std::exception or non-std::exception in on_accepted closes socket and stops worker.
+    hold_worker.store(true);
+    live_stop_calls.store(0);
+    accepted_calls = 0;
+    require(request_operation(sock_path, {"live-conv-err", *self_name, 500}, 500ms, {}, ::geteuid(),
+                              [&] {
+                                  ++accepted_calls;
+                                  throw std::runtime_error("PAM conversation failed");
+                              })
+                == Outcome::service_error
+                && accepted_calls == 1,
+            "throwing on_accepted must abort with service_error");
+    for (int i = 0; i < 100 && (live_stop_calls.load() == 0 || sup.busy()); ++i) {
+        std::this_thread::sleep_for(5ms);
+    }
+    require(live_stop_calls.load() == 1 && !sup.busy() && sup.quarantined(),
+            "throwing on_accepted must close client socket so supervisor kills worker");
+
+    hold_worker.store(true);
+    live_stop_calls.store(0);
+    accepted_calls = 0;
+    require(request_operation(sock_path, {"live-nonstd-err", *self_name, 500}, 500ms, {}, ::geteuid(),
+                              [&] {
+                                  ++accepted_calls;
+                                  throw 42;
+                              })
+                == Outcome::service_error
+                && accepted_calls == 1,
+            "non-std exception in on_accepted must abort with service_error");
+    for (int i = 0; i < 100 && (live_stop_calls.load() == 0 || sup.busy()); ++i) {
+        std::this_thread::sleep_for(5ms);
+    }
+    require(live_stop_calls.load() == 1 && !sup.busy() && sup.quarantined(),
+            "non-std exception in on_accepted must close client socket so supervisor kills worker");
 
     // Client timeout while worker is held (poll returns 0).
     hold_worker.store(true);
-    require(request_operation(sock_path, {"live-to", *self_name, 500}, 40ms) == Outcome::deadline,
-            "live client timeout");
+    accepted_calls = 0;
+    require(request_operation(sock_path, {"live-to", *self_name, 500}, 40ms, {}, std::nullopt,
+                              [&] { ++accepted_calls; })
+                == Outcome::deadline
+                && accepted_calls == 1,
+            "live client timeout after accepted");
     hold_worker.store(false);
 
     // Wait briefly for supervisor to finish cleanup/reap before next test.
@@ -954,10 +1218,25 @@ void test_client_and_eintr()
                 "pre-poll deadline expiry");
     }
 
+    // Deadline expiry caused while on_accepted runs.
+    {
+        ManualClock step_clock;
+        int cb_calls = 0;
+        require(request_operation(sock_path, {"step-accepted", *self_name, 200}, 50ms,
+                                  [&] { return step_clock(); }, std::nullopt,
+                                  [&] {
+                                      ++cb_calls;
+                                      step_clock.advance(50ms);
+                                  })
+                    == Outcome::deadline
+                    && cb_calls == 1,
+                "deadline exhausted in on_accepted must return deadline");
+    }
+
     stop_server.store(true);
     server_thread.join();
 
-    // Custom bad-reply server tests (mismatched attempt_id, oversized reply, EOF reply).
+    // Custom bad-reply server tests (protocol violations, mismatched attempt_id, oversized reply, EOF).
     {
         const std::string bad_path = (dir.path / "bad.sock").string();
         int lfd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
@@ -968,11 +1247,11 @@ void test_client_and_eintr()
         std::memcpy(addr.sun_path, bad_path.data(), bad_path.size() + 1);
         const auto len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + bad_path.size() + 1);
         require(::bind(listener.get(), static_cast<const sockaddr*>(static_cast<const void*>(&addr)), len) == 0
-                    && ::listen(listener.get(), 4) == 0,
+                    && ::listen(listener.get(), 8) == 0,
                 "bad server bind/listen");
 
         std::thread responder([&] {
-            for (int mode = 0; mode < 3; ++mode) {
+            for (int mode = 0; mode < 7; ++mode) {
                 int cfd = ::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC);
                 if (cfd < 0) {
                     return;
@@ -981,21 +1260,74 @@ void test_client_and_eintr()
                 char buf[512]{};
                 static_cast<void>(::recv(client.get(), buf, sizeof(buf), 0));
                 if (mode == 0) {
-                    const auto wrong = encode_reply({"wrong-id", *self_name, Outcome::ok});
-                    static_cast<void>(::send(client.get(), wrong.data(), wrong.size(), MSG_NOSIGNAL));
+                    // "ok" without prior "accepted".
+                    const auto ok = encode_reply({"id-ok", *self_name, Outcome::ok});
+                    static_cast<void>(::send(client.get(), ok.data(), ok.size(), MSG_NOSIGNAL));
                 } else if (mode == 1) {
+                    // Duplicate "accepted".
+                    const auto acc = encode_accepted("id-ok", *self_name);
+                    static_cast<void>(::send(client.get(), acc.data(), acc.size(), MSG_NOSIGNAL));
+                    static_cast<void>(::send(client.get(), acc.data(), acc.size(), MSG_NOSIGNAL));
+                } else if (mode == 2) {
+                    // Mismatched attempt_id in "accepted".
+                    const auto wrong_acc = encode_accepted("wrong-id", *self_name);
+                    static_cast<void>(::send(client.get(), wrong_acc.data(), wrong_acc.size(), MSG_NOSIGNAL));
+                } else if (mode == 3) {
+                    // Valid "accepted" then mismatched attempt_id in final reply.
+                    const auto acc = encode_accepted("id-ok", *self_name);
+                    const auto wrong = encode_reply({"wrong-id", *self_name, Outcome::ok});
+                    static_cast<void>(::send(client.get(), acc.data(), acc.size(), MSG_NOSIGNAL));
+                    static_cast<void>(::send(client.get(), wrong.data(), wrong.size(), MSG_NOSIGNAL));
+                } else if (mode == 4) {
                     const std::string huge(max_packet_bytes + 5, 'z');
                     static_cast<void>(::send(client.get(), huge.data(), huge.size(), MSG_NOSIGNAL));
+                } else if (mode == 5) {
+                    // Valid "accepted" then close without final reply (EOF).
+                    const auto acc = encode_accepted("id-ok", *self_name);
+                    static_cast<void>(::send(client.get(), acc.data(), acc.size(), MSG_NOSIGNAL));
                 }
-                // mode == 2: close without reply (EOF)
+                // mode == 6: close immediately without reply (EOF)
             }
         });
 
-        require(request_operation(bad_path, {"id-ok", *self_name, 200}, 200ms) == Outcome::service_error,
-                "mismatched reply id rejected");
-        require(request_operation(bad_path, {"id-ok", *self_name, 200}, 200ms) == Outcome::service_error,
+        int bad_accepted = 0;
+        require(request_operation(bad_path, {"id-ok", *self_name, 200}, 200ms, {}, std::nullopt,
+                                  [&] { ++bad_accepted; })
+                    == Outcome::service_error
+                    && bad_accepted == 0,
+                "ok without prior accepted rejected");
+        require(request_operation(bad_path, {"id-ok", *self_name, 200}, 200ms, {}, std::nullopt,
+                                  [&] { ++bad_accepted; })
+                    == Outcome::service_error
+                    && bad_accepted == 1,
+                "duplicate accepted rejected");
+        bad_accepted = 0;
+        require(request_operation(bad_path, {"id-ok", *self_name, 200}, 200ms, {}, std::nullopt,
+                                  [&] { ++bad_accepted; })
+                    == Outcome::service_error
+                    && bad_accepted == 0,
+                "mismatched accepted id rejected");
+        require(request_operation(bad_path, {"id-ok", *self_name, 200}, 200ms, {}, std::nullopt,
+                                  [&] { ++bad_accepted; })
+                    == Outcome::service_error
+                    && bad_accepted == 1,
+                "mismatched final reply id rejected");
+        bad_accepted = 0;
+        require(request_operation(bad_path, {"id-ok", *self_name, 200}, 200ms, {}, std::nullopt,
+                                  [&] { ++bad_accepted; })
+                    == Outcome::service_error
+                    && bad_accepted == 0,
                 "oversized reply rejected");
-        require(request_operation(bad_path, {"id-ok", *self_name, 200}, 200ms) == Outcome::service_error,
+        require(request_operation(bad_path, {"id-ok", *self_name, 200}, 200ms, {}, std::nullopt,
+                                  [&] { ++bad_accepted; })
+                    == Outcome::service_error
+                    && bad_accepted == 1,
+                "eof after accepted rejected");
+        bad_accepted = 0;
+        require(request_operation(bad_path, {"id-ok", *self_name, 200}, 200ms, {}, std::nullopt,
+                                  [&] { ++bad_accepted; })
+                    == Outcome::service_error
+                    && bad_accepted == 0,
                 "eof reply rejected");
         responder.join();
     }

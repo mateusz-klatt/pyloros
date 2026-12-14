@@ -1022,12 +1022,16 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
     pyloros::deadline::Request last_request{};
     std::atomic<bool> hold_started{false};
     std::atomic<bool> hold_release{false};
+    std::atomic<std::int64_t> clock_offset_ms{0};
 
     const auto sock_path = (directory / "reader.sock").string();
     pyloros::deadline::SupervisorConfig cfg;
     cfg.socket_path = sock_path;
     cfg.operation_timeout = 20000ms;
     cfg.request_read_timeout = 200ms;
+    cfg.clock = [&clock_offset_ms] {
+        return std::chrono::steady_clock::now() + std::chrono::milliseconds(clock_offset_ms.load());
+    };
     cfg.policy.resolve_uid = [](uid_t) -> std::optional<std::string> { return std::string("self-user"); };
     cfg.recovery_probe = [] { return true; };
     cfg.start_worker = [&](const pyloros::deadline::Request& req) -> std::unique_ptr<pyloros::deadline::Worker> {
@@ -1115,25 +1119,34 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
     check_messages(directory, "Supervised mode shows no tap prompt", "binding-error", "self-user", sup_reversed,
                    PAM_SUCCESS, {}, {});
 
-    // 3. Unavailable and service_error outcomes.
+    // 3. Unavailable and service_error outcomes, verifying the default 2s post-cancel cooldown.
     {
         std::scoped_lock lock(state_mutex);
         worker_mode = "unavailable";
     }
     check_supervised("Supervised PAM unavailable", "self-user", sup_short, PAM_AUTH_ERR, unavailable_log);
+    check_supervised("Supervised PAM busy during post-unavailable cooldown", "self-user", sup_reversed,
+                     PAM_AUTH_ERR, busy_log);
+    clock_offset_ms.fetch_add(pyloros::deadline::default_post_cancel_cooldown.count());
 
     {
         std::scoped_lock lock(state_mutex);
         worker_mode = "service_error";
     }
     check_supervised("Supervised PAM service_error", "self-user", sup_short, PAM_AUTH_ERR, service_error_log);
+    check_supervised("Supervised PAM busy during post-error cooldown", "self-user", sup_reversed,
+                     PAM_AUTH_ERR, busy_log);
+    clock_offset_ms.fetch_add(pyloros::deadline::default_post_cancel_cooldown.count());
 
-    // 4. Deadline expiry kills hanging worker and returns static deadline log.
+    // 4. Deadline expiry kills hanging worker, returns static deadline log, and arms the default 2s cooldown.
     {
         std::scoped_lock lock(state_mutex);
         worker_mode = "hang";
     }
     check_supervised("Supervised PAM deadline", "self-user", sup_short, PAM_AUTH_ERR, deadline_log);
+    check_supervised("Supervised PAM busy during post-deadline cooldown", "self-user", sup_reversed,
+                     PAM_AUTH_ERR, busy_log);
+    clock_offset_ms.fetch_add(pyloros::deadline::default_post_cancel_cooldown.count());
 
     // 5. Busy rejection while another operation holds the single worker slot.
     hold_started.store(false);
