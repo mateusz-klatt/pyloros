@@ -838,7 +838,6 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
             cooldown_until_.reset();
             in_flight_ = true;
             numeric_id = ++next_id_;
-            request_id = "proxy-" + std::to_string(numeric_id);
         }
     }
     if (numeric_id == 0) {
@@ -851,41 +850,6 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         });
         return {409, "Conflict", std::nullopt};
     }
-
-    auto rejected_flag = std::make_shared<std::atomic<bool>>(false);
-    bool reserved_entered = false;
-    bool signed_ok = false;
-    pilot_reader::SignRequest sign_req;
-    sign_req.request_id = request_id;
-    sign_req.challenge = request.challenge;
-    sign_req.deadline = request.deadline;
-    sign_req.connected = true;
-    sign_req.check_disconnected = request.check_disconnected;
-    sign_req.on_reserved = [this, &request, numeric_id, &request_id, &reserved_entered, rejected_flag] {
-        reserved_entered = true;
-        const auto remaining = remaining_until(request.deadline);
-        if (request.on_reserved && !request.on_reserved(remaining)) {
-            static_cast<void>(reader_.disconnect(request_id));
-            return;
-        }
-        {
-            std::scoped_lock lock(mutex_);
-            active_ = ActiveSlot{
-                numeric_id,
-                request_id,
-                ApprovalPrompt{request.authorized_client_host, request.comparison_code, remaining, numeric_id},
-                request.deadline,
-                rejected_flag,
-            };
-        }
-        notify(ApprovalEvent{
-            ApprovalEventKind::requested,
-            request.authorized_client_host,
-            request.comparison_code,
-            remaining,
-            numeric_id,
-        });
-    };
 
     struct SlotGuard {
         ApprovalController* self;
@@ -902,9 +866,47 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         ~SlotGuard() noexcept { self->clear_active_slot(reserved && !succeeded); }
     };
 
+    bool reserved_entered = false;
+    bool signed_ok = false;
+    std::shared_ptr<std::atomic<bool>> rejected_flag;
     pilot_reader::SignResult result;
     {
+        // Created right after the gate, so a failure while preparing the request
+        // still clears in_flight_ instead of leaving the reader busy.
         const SlotGuard guard(this, reserved_entered, signed_ok);
+        request_id = "proxy-" + std::to_string(numeric_id);
+        rejected_flag = std::make_shared<std::atomic<bool>>(false);
+        pilot_reader::SignRequest sign_req;
+        sign_req.request_id = request_id;
+        sign_req.challenge = request.challenge;
+        sign_req.deadline = request.deadline;
+        sign_req.connected = true;
+        sign_req.check_disconnected = request.check_disconnected;
+        sign_req.on_reserved = [this, &request, numeric_id, &request_id, &reserved_entered, rejected_flag] {
+            reserved_entered = true;
+            const auto remaining = remaining_until(request.deadline);
+            if (request.on_reserved && !request.on_reserved(remaining)) {
+                static_cast<void>(reader_.disconnect(request_id));
+                return;
+            }
+            {
+                std::scoped_lock lock(mutex_);
+                active_ = ActiveSlot{
+                    numeric_id,
+                    request_id,
+                    ApprovalPrompt{request.authorized_client_host, request.comparison_code, remaining, numeric_id},
+                    request.deadline,
+                    rejected_flag,
+                };
+            }
+            notify(ApprovalEvent{
+                ApprovalEventKind::requested,
+                request.authorized_client_host,
+                request.comparison_code,
+                remaining,
+                numeric_id,
+            });
+        };
         result = reader_.sign_fresh_presentation(sign_req);
         signed_ok = (result.outcome == presentation::Outcome::signed_ok);
     }
@@ -1082,6 +1084,10 @@ struct RemoteReaderServer::Impl {
             : config.expected_host_header;
         require(remote_reader::detail::is_clean_header_token(expected_host), "Invalid expected Host header");
         listener = std::make_unique<SocketHandle>(std::move(bound));
+        // accept_one_connection pushes a worker only while size < max_connections, so after this
+        // reservation push_back never reallocates and cannot destroy a joinable std::thread.
+        // workers.clear() in join_all_workers keeps the capacity across stop() and start().
+        workers.reserve(config.max_connections);
     }
 
     bool try_acquire_preauth_slot(const std::string& peer_ip)
@@ -1178,8 +1184,9 @@ struct RemoteReaderServer::Impl {
             write_tls_message(ssl.get(), response_bytes);
             static_cast<void>(SSL_shutdown(ssl.get()));
             shutdown_socket_write(client_socket.get());
-        } catch (const std::exception&) {
+        } catch (...) {
             // Fail closed by tearing down the TLS session and TCP socket without leaking secrets.
+            // Any exception type ends only this connection, never the proxy process.
         }
     }
 
@@ -1228,8 +1235,22 @@ struct RemoteReaderServer::Impl {
                 };
             req.on_reserved = confirm_reservation;
             return build_proxy_response(handler(req));
-        } catch (const std::exception&) {
+        } catch (...) {
             return remote_reader::format_error_response(500, "Internal Server Error");
+        }
+    }
+
+    // Sleeps at most accept_poll_interval, in short slices, so stop() is not delayed.
+    void pause_after_failed_accept() const
+    {
+        const auto until = std::chrono::steady_clock::now() + config.accept_poll_interval;
+        while (running.load()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= until) {
+                return;
+            }
+            std::this_thread::sleep_for((std::min)(
+                until - now, std::chrono::steady_clock::duration(std::chrono::milliseconds(io_poll_slice_ms))));
         }
     }
 
@@ -1252,6 +1273,9 @@ struct RemoteReaderServer::Impl {
             accepted.reset();
         }
         if (accepted.get() == invalid_socket) {
+            // A persistent accept error (EMFILE, ENFILE) keeps the listener readable;
+            // pause instead of spinning until descriptors are freed.
+            pause_after_failed_accept();
             return;
         }
         reap_finished_workers();
@@ -1262,14 +1286,15 @@ struct RemoteReaderServer::Impl {
             peer_addr = sockaddr_storage{};
             peer_len = 0;
         }
-        const auto peer_key = try_peer_preauth_key(peer_addr, peer_len);
+        auto peer_key = try_peer_preauth_key(peer_addr, peer_len);
         if (!peer_key.has_value()) {
             return;
         }
         if (!try_acquire_preauth_slot(*peer_key)) {
             return;
         }
-        PreauthSlotGuard preauth_guard(*this, *peer_key);
+        // Move, not copy: nothing that can throw may run between taking the slot and guarding it.
+        PreauthSlotGuard preauth_guard(*this, std::move(*peer_key));
         if (fault == detail::AcceptFault::throw_in_spawn) {
             throw std::runtime_error("Simulated worker launch failure");
         }
