@@ -99,7 +99,9 @@ jobs:
 
       - name: Validate deployment templates
         if: runner.os == 'macOS'
-        run: python3 -B examples/test_deployment_examples.py
+        run: |
+          python3 -B examples/test_deployment_examples.py
+          python3 -B examples/windows/test_windows_examples.py
 
       - name: Configure with GCC coverage
         if: runner.os != 'macOS'
@@ -120,8 +122,10 @@ jobs:
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then
             /ucrt64/bin/python -B examples/test_deployment_examples.py --pylorosctl build/pylorosctl.exe
+            /ucrt64/bin/python -B examples/windows/test_windows_examples.py --pylorosctl build/pylorosctl.exe
           else
             /usr/bin/python3 -B examples/test_deployment_examples.py --pylorosctl build/pylorosctl
+            /usr/bin/python3 -B examples/windows/test_windows_examples.py
           fi
 
       - name: Test reader names in the Turkish locale
