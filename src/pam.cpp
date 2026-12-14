@@ -187,7 +187,7 @@ RemoteStatusText remote_status_text(int http_status, bool reserved) noexcept
     case 403:
         if (reserved) {
             // The operator rejected it, or the proxy could not show the approval code.
-            return {"Pyloros remote reader rejected the reserved request",
+            return {"Pyloros remote reader rejected the request after reserving the reader",
                     "Pyloros: the request was rejected at the reader."};
         }
         return {"Pyloros remote reader refused this host's certificate",
