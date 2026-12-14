@@ -1,0 +1,1081 @@
+name: release
+
+# Signed release & prerelease pipeline (#15), modeled on proxenos D11 / iris D15:
+# - No tag-push trigger: real signed releases run ONLY via workflow_dispatch on
+#   protected `master` with an explicit SemVer `version` input matching the base
+#   CMakeLists.txt version (e.g. `0.2.0-rc.1` or `0.2.0`).
+# - Unsigned compilation jobs (`build-linux`, `build-macos`, `build-windows`,
+#   and pinned `Le-Syl21/ssign`) run without signing credentials and read-only
+#   tokens.
+# - Platform signing jobs (`sign-macos`, `sign-windows`) run in the protected
+#   `release` GitHub environment (owner approval + `master` branch policy).
+# - Native post-packaging verifiers check archives, links, execution, Apple
+#   Developer ID + notarization, and Windows Certum Authenticode before `publish`
+#   signs `checksums.txt` keylessly with pinned Cosign, attests GitHub build
+#   provenance, and creates a DRAFT GitHub release without pushing any git tag.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 0.2.0-rc.1 or 0.2.0); base X.Y.Z must match CMakeLists.txt.'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark draft GitHub release as a prerelease (always true when version contains a hyphen).'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: certum-signing
+  cancel-in-progress: false
+
+env:
+  # Repository-pinned Cosign binary digest (verified before keyless signing).
+  COSIGN_VERSION: v3.1.4
+  COSIGN_SHA256_LINUX_AMD64: 424e2c97d0b45fd7a6b608a87f909f35633f4c23ece5f092d48bba11aaf4bbfa
+  # Pinned signing identities (update when certificates are renewed):
+  # - Apple Developer ID Application valid until 2027-02-01.
+  # - Certum Open Source Code Signing valid until 2027-11-10.
+  EXPECTED_MACOS_IDENTITY: 'Developer ID Application: Mateusz Klatt (26MP7QQP95)'
+  EXPECTED_MACOS_TEAM_ID: '26MP7QQP95'
+  EXPECTED_WINDOWS_THUMBPRINT: '9C837C68415187A72D88612BDF14FCB0D6623D67'
+
+jobs:
+  check-release:
+    name: Verify master ref, CMake version and unused tag
+    if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Run release script unit tests
+        shell: bash
+        run: python3 -B .github/scripts/test_stage_prerelease.py -v
+
+      - name: Verify exact master ref, CMakeLists.txt version and no existing tag or release
+        id: check
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "mateusz-klatt/pyloros"
+          test "$GITHUB_REF" = "refs/heads/master"
+          python3 -I - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          sys.path.insert(0, str(Path(".github/scripts").resolve()))
+          from stage_prerelease import resolve_release_version
+
+          repo = "mateusz-klatt/pyloros"
+          version = resolve_release_version(Path("."), os.environ["INPUT_VERSION"])
+          tag = f"v{version}"
+          is_prerelease = ("-" in version) or (os.environ.get("INPUT_PRERELEASE", "").lower() == "true")
+          token = os.environ["GITHUB_TOKEN"]
+          api_base = "https://api.github.com"
+
+          def api_get(url: str) -> tuple[int, dict | list | None]:
+              req = urllib.request.Request(url, method="GET")
+              req.add_header("Authorization", f"Bearer {token}")
+              req.add_header("Accept", "application/vnd.github+json")
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              try:
+                  with urllib.request.urlopen(req) as resp:
+                      return resp.status, json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as err:
+                  if err.code == 404:
+                      return 404, None
+                  raise
+
+          status, _ = api_get(f"{api_base}/repos/{repo}/git/ref/tags/{urllib.parse.quote(tag, safe='')}")
+          if status != 404:
+              raise SystemExit(f"Tag {tag} already exists in {repo}")
+
+          page = 1
+          while True:
+              status, batch = api_get(f"{api_base}/repos/{repo}/releases?per_page=100&page={page}")
+              assert status == 200 and isinstance(batch, list)
+              if not batch:
+                  break
+              matches = [r for r in batch if r.get("tag_name") == tag]
+              if matches:
+                  raise SystemExit(f"Release(s) already exist for {tag}: {[r.get('id') for r in matches]}")
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"version={version}\n")
+              out.write(f"prerelease={'true' if is_prerelease else 'false'}\n")
+          PY
+
+  signer:
+    name: Build pinned Certum signer
+    needs: check-release
+    if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Le-Syl21/ssign
+          ref: f7ba7b2360a3e40bb8aa062d244d95c62a743b90 # v0.1.8, MIT
+          path: ssign
+          persist-credentials: false
+
+      - name: Build ssign without credentials
+        id: build
+        working-directory: ssign
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.99.1 --profile minimal
+          cargo +1.99.1 build --release --locked
+          digest="$(sha256sum target/release/ssign | awk '{print $1}')"
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+          printf '`ssign` build SHA-256 (for transit integrity): `%s`\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: certum-signer-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ssign/target/release/ssign
+          if-no-files-found: error
+          retention-days: 1
+
+  build-linux:
+    name: Build unsigned Linux CLI (linux_amd64)
+    needs: check-release
+    if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpcsclite-dev libssl-dev ninja-build
+
+      - name: Build and verify Linux CLI without credentials
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_dir="$RUNNER_TEMP/pyloros-linux-release"
+          cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SKIP_RPATH=ON -DPYLOROS_BUILD_PAM=OFF -DBUILD_TESTING=OFF \
+            -DOPENSSL_USE_STATIC_LIBS=ON
+          cmake --build "$build_dir" --target pylorosctl --parallel
+          readelf -h "$build_dir/pylorosctl" | grep -q 'X86-64'
+          if readelf -d "$build_dir/pylorosctl" | grep -Eq 'RPATH|RUNPATH'; then
+            echo "::error::Linux pylorosctl unexpectedly contains RPATH/RUNPATH"
+            exit 1
+          fi
+          python3 -B .github/scripts/stage_prerelease.py verify-binary \
+            --binary "$build_dir/pylorosctl" --os linux
+          digest="$(sha256sum "$build_dir/pylorosctl" | awk '{print $1}')"
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+          echo "binary_path=$build_dir/pylorosctl" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: unsigned-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.build.outputs.binary_path }}
+          if-no-files-found: error
+          retention-days: 1
+
+  build-macos:
+    name: Build unsigned macOS CLI (darwin_arm64)
+    needs: check-release
+    if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: macos-15
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install macOS OpenSSL
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install openssl@3
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+
+      - name: Build and verify unsigned macOS CLI without credentials
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          build_dir="$RUNNER_TEMP/pyloros-macos-release"
+          cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF -DOPENSSL_USE_STATIC_LIBS=ON
+          cmake --build "$build_dir" --target pylorosctl --parallel
+          lipo -archs "$build_dir/pylorosctl" | grep -Fx 'arm64'
+          python3 -B .github/scripts/stage_prerelease.py verify-binary \
+            --binary "$build_dir/pylorosctl" --os darwin
+          digest="$(shasum -a 256 "$build_dir/pylorosctl" | awk '{print $1}')"
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+          echo "binary_path=$build_dir/pylorosctl" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: unsigned-macos-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.build.outputs.binary_path }}
+          if-no-files-found: error
+          retention-days: 1
+
+  build-windows:
+    name: Build unsigned Windows CLI (windows_amd64)
+    needs: check-release
+    if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: windows-2022
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Build and verify unsigned Windows CLI without credentials
+        id: build
+        shell: bash
+        env:
+          OPENSSL_ROOT_DIR: C:/Program Files/OpenSSL
+        run: |
+          set -euo pipefail
+          build_dir="$RUNNER_TEMP/pyloros-windows-release"
+          cmake -S . -B "$build_dir" -G "Visual Studio 17 2022" -A x64 \
+            -DBUILD_TESTING=OFF -DOPENSSL_USE_STATIC_LIBS=ON \
+            -DOPENSSL_MSVC_STATIC_RT=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          cmake --build "$build_dir" --config Release --target pylorosctl --parallel
+          bin="$build_dir/Release/pylorosctl.exe"
+          python -B .github/scripts/stage_prerelease.py verify-binary \
+            --binary "$bin" --os windows
+          digest="$(sha256sum "$bin" | awk '{print $1}')"
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+          echo "binary_path=$bin" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: unsigned-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.build.outputs.binary_path }}
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-macos:
+    name: Sign and notarize macOS CLI
+    needs: [check-release, build-macos]
+    if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: macos-15
+    environment: release
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.sign.outputs.sha256 }}
+    steps:
+      - name: Verify exact repository and master ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "mateusz-klatt/pyloros"
+          test "$GITHUB_REF" = "refs/heads/master"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-macos.outputs.artifact-id }}
+          path: ${{ runner.temp }}/macos-unsigned
+
+      - name: Verify unsigned digest, sign with Developer ID and notarize via Apple notarytool
+        id: sign
+        shell: bash
+        env:
+          EXPECTED_SHA256: ${{ needs.build-macos.outputs.sha256 }}
+          MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+          MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+        run: |
+          set -euo pipefail
+          for credential in MACOS_SIGN_P12 MACOS_SIGN_PASSWORD MACOS_NOTARY_ISSUER_ID MACOS_NOTARY_KEY_ID MACOS_NOTARY_KEY; do
+            if [ -z "${!credential}" ]; then
+              echo "::error::$credential is empty"
+              exit 1
+            fi
+          done
+
+          binary="$RUNNER_TEMP/macos-unsigned/pylorosctl"
+          test "$(find "$RUNNER_TEMP/macos-unsigned" ! -type d | LC_ALL=C sort)" = "$binary"
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$binary" | shasum -a 256 -c -
+
+          KEYCHAIN="$RUNNER_TEMP/pyloros-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          trap 'security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true; rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/notarize.zip" "$RUNNER_TEMP/notary.json"' EXIT
+
+          python3 -I - <<'PY'
+          import base64
+          import os
+          from pathlib import Path
+
+          def write_owner_only(path: Path, data: bytes) -> None:
+              fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+              try:
+                  os.fchmod(fd, 0o600)
+                  os.write(fd, data)
+              finally:
+                  os.close(fd)
+
+          rt = Path(os.environ["RUNNER_TEMP"])
+          write_owner_only(rt / "developer-id.p12", base64.b64decode(os.environ["MACOS_SIGN_P12"]))
+          write_owner_only(rt / "AuthKey.p8", base64.b64decode(os.environ["MACOS_NOTARY_KEY"]))
+          PY
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/developer-id.p12" -P "$MACOS_SIGN_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN"
+          security find-identity -v -p codesigning "$KEYCHAIN" | grep -F "$EXPECTED_MACOS_IDENTITY"
+
+          chmod +x "$binary"
+          codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" --sign "$EXPECTED_MACOS_IDENTITY" "$binary"
+          codesign --verify --strict --verbose=2 "$binary"
+          ditto -c -k --keepParent "$binary" "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+            --key "$RUNNER_TEMP/AuthKey.p8" \
+            --key-id "$MACOS_NOTARY_KEY_ID" \
+            --issuer "$MACOS_NOTARY_ISSUER_ID" \
+            --wait \
+            --timeout 20m \
+            --output-format json > "$RUNNER_TEMP/notary.json"
+
+          python3 -I - "$RUNNER_TEMP/notary.json" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          status = data.get("status")
+          sub_id = data.get("id", "<unknown>")
+          if status != "Accepted":
+              raise SystemExit(f"Apple notarization did not accept darwin_arm64: status={status!r}, id={sub_id!r}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"Apple accepted notarization for `darwin_arm64` (submission `{sub_id}`)\n\n")
+          PY
+
+          echo "sha256=$(shasum -a 256 "$binary" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: signed-macos-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/macos-unsigned/pylorosctl
+          if-no-files-found: error
+          retention-days: 1
+
+  verify-macos:
+    name: Verify signed macOS CLI before Windows signing
+    needs: [check-release, sign-macos]
+    if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-macos.outputs.artifact-id }}
+          path: ${{ runner.temp }}/macos-signed
+
+      - name: Verify signed digest, codesign, notarization and arm64 execution
+        shell: bash
+        env:
+          EXPECTED_SHA256: ${{ needs.sign-macos.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          binary="$RUNNER_TEMP/macos-signed/pylorosctl"
+          test "$(find "$RUNNER_TEMP/macos-signed" ! -type d | LC_ALL=C sort)" = "$binary"
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$binary" | shasum -a 256 -c -
+          chmod +x "$binary"
+          lipo -archs "$binary" | grep -Fx 'arm64'
+          codesign --verify --strict --verbose=2 "$binary"
+          codesign -dv --verbose=4 "$binary" 2>&1 | tee "$RUNNER_TEMP/macos-signature.txt"
+          grep -Fx "Authority=${EXPECTED_MACOS_IDENTITY}" "$RUNNER_TEMP/macos-signature.txt"
+          grep -Fx "TeamIdentifier=${EXPECTED_MACOS_TEAM_ID}" "$RUNNER_TEMP/macos-signature.txt"
+          grep -E '^CodeDirectory .*flags=.*\(.*runtime.*\)' "$RUNNER_TEMP/macos-signature.txt"
+          grep -E '^Timestamp=.+$' "$RUNNER_TEMP/macos-signature.txt"
+          spctl -a -vvv -t install "$binary" 2>&1 | tee "$RUNNER_TEMP/macos-assessment.txt"
+          grep -Fx "$binary: accepted" "$RUNNER_TEMP/macos-assessment.txt"
+          grep -Fx 'source=Notarized Developer ID' "$RUNNER_TEMP/macos-assessment.txt"
+          "$binary" --help | grep -q 'Usage: pylorosctl'
+          "$binary" emv challenge | grep -Eq '^[0-9a-f]{8}$'
+
+  sign-windows:
+    name: Sign Windows CLI with Certum Authenticode
+    needs: [check-release, signer, build-windows, verify-macos]
+    if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.sign.outputs.sha256 }}
+    steps:
+      - name: Verify exact repository and master ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "mateusz-klatt/pyloros"
+          test "$GITHUB_REF" = "refs/heads/master"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.signer.outputs.artifact-id }}
+          path: ${{ runner.temp }}/signer
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-windows.outputs.artifact-id }}
+          path: ${{ runner.temp }}/windows-unsigned
+
+      - name: Verify transit digests and sign pylorosctl.exe with pinned ssign
+        id: sign
+        shell: bash
+        env:
+          EXPECTED_SIGNER_SHA256: ${{ needs.signer.outputs.sha256 }}
+          EXPECTED_WINDOWS_SHA256: ${{ needs.build-windows.outputs.sha256 }}
+          PYLOROS_WINDOWS_SIGNER: ${{ runner.temp }}/signer/ssign
+          XDG_RUNTIME_DIR: ${{ runner.temp }}/certum-signing-step
+          CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+          CERTUM_OTP: ${{ secrets.CERTUM_OTP }}
+        run: |
+          set -euo pipefail
+          trap 'test -n "${RUNNER_TEMP:-}" && rm -rf "$RUNNER_TEMP/certum-signing-step"' EXIT
+          win_bin="$RUNNER_TEMP/windows-unsigned/pylorosctl.exe"
+          printf '%s  %s\n' "$EXPECTED_SIGNER_SHA256" "$PYLOROS_WINDOWS_SIGNER" | sha256sum --check --strict
+          test "$(find "$RUNNER_TEMP/windows-unsigned" ! -type d | LC_ALL=C sort)" = "$win_bin"
+          printf '%s  %s\n' "$EXPECTED_WINDOWS_SHA256" "$win_bin" | sha256sum --check --strict
+          python3 -I - <<'PY'
+          import os
+          import stat
+          import subprocess
+          import sys
+
+          signer = os.environ.get("PYLOROS_WINDOWS_SIGNER", "")
+          runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+          if not (os.path.isabs(signer) and os.path.isabs(runtime_dir) and os.environ.get("CERTUM_EMAIL") and os.environ.get("CERTUM_OTP")):
+              sys.exit("Windows signing configuration is incomplete")
+          if os.path.islink(signer) or not stat.S_ISREG(os.stat(signer).st_mode):
+              sys.exit("Windows signer executable is unavailable")
+          os.chmod(signer, 0o700)
+          os.makedirs(runtime_dir, mode=0o700, exist_ok=True)
+          os.chmod(runtime_dir, 0o700)
+          cache_dir = os.path.join(runtime_dir, "ssign")
+          os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+          os.chmod(cache_dir, 0o700)
+          env = {k: os.environ.get(k, "") for k in ("CERTUM_EMAIL", "CERTUM_OTP", "XDG_RUNTIME_DIR", "HOME", "PATH")}
+
+          target_path = os.path.join(os.environ["RUNNER_TEMP"], "windows-unsigned", "pylorosctl.exe")
+          if os.path.islink(target_path) or not stat.S_ISREG(os.stat(target_path).st_mode):
+              sys.exit("Windows binary missing")
+          try:
+              res = subprocess.run(
+                  [signer, target_path],
+                  env=env,
+                  stdin=subprocess.DEVNULL,
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                  timeout=300,
+              )
+          except subprocess.TimeoutExpired:
+              sys.exit("Windows signing deadline exceeded")
+          if res.returncode != 0:
+              sys.exit("Windows signing failed")
+          PY
+          echo "sha256=$(sha256sum "$win_bin" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: signed-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-unsigned/pylorosctl.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    name: Package deterministic release archives and checksums.txt
+    needs: [check-release, build-linux, sign-macos, verify-macos, sign-windows]
+    if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      bundle-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      checksums-sha256: ${{ steps.pack.outputs.checksums-sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-linux.outputs.artifact-id }}
+          path: ${{ runner.temp }}/in-linux
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-macos.outputs.artifact-id }}
+          path: ${{ runner.temp }}/in-macos
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-windows.outputs.artifact-id }}
+          path: ${{ runner.temp }}/in-windows
+
+      - name: Verify all three binary digests and create unified release bundle
+        id: pack
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
+          LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
+          MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
+          WINDOWS_SHA: ${{ needs.sign-windows.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          out="$(python3 -B .github/scripts/stage_prerelease.py bundle \
+            --repo . \
+            --version "$RELEASE_VERSION" \
+            --out-dir "$RUNNER_TEMP/release-bundle" \
+            --linux-amd64-binary "$RUNNER_TEMP/in-linux/pylorosctl" \
+            --linux-amd64-sha256 "$LINUX_SHA" \
+            --darwin-arm64-binary "$RUNNER_TEMP/in-macos/pylorosctl" \
+            --darwin-arm64-sha256 "$MACOS_SHA" \
+            --windows-amd64-binary "$RUNNER_TEMP/in-windows/pylorosctl.exe" \
+            --windows-amd64-sha256 "$WINDOWS_SHA")"
+          [[ "$out" == checksums_sha256=* ]]
+          manifest_sha="${out#checksums_sha256=}"
+          echo "checksums-sha256=$manifest_sha" >> "$GITHUB_OUTPUT"
+          {
+            printf '### Packaged release checksums (`checksums.txt` SHA-256 `%s`)\n\n```text\n' "$manifest_sha"
+            cat "$RUNNER_TEMP/release-bundle/checksums.txt"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: release-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-bundle
+          if-no-files-found: error
+          retention-days: 1
+
+  verify-linux-archive:
+    name: Verify final Linux archive before publish
+    needs: [check-release, build-linux, sign-macos, sign-windows, package]
+    if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      checksums-sha256: ${{ steps.verify.outputs.checksums-sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.bundle-artifact-id }}
+          path: ${{ runner.temp }}/release-bundle
+
+      - name: Verify bundle, Linux links and execution from final archive
+        id: verify
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
+          EXPECTED_CHECKSUMS_SHA256: ${{ needs.package.outputs.checksums-sha256 }}
+          LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
+          MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
+          WINDOWS_SHA: ${{ needs.sign-windows.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          out="$(python3 -B .github/scripts/stage_prerelease.py verify-bundle \
+            --bundle-dir "$RUNNER_TEMP/release-bundle" \
+            --version "$RELEASE_VERSION" \
+            --expected-checksums-sha256 "$EXPECTED_CHECKSUMS_SHA256" \
+            --linux-amd64-sha256 "$LINUX_SHA" \
+            --darwin-arm64-sha256 "$MACOS_SHA" \
+            --windows-amd64-sha256 "$WINDOWS_SHA" \
+            --extract-target linux_amd64 \
+            --check-links \
+            --run-binary | tail -n 1)"
+          [[ "$out" == checksums_sha256=* ]]
+          echo "checksums-sha256=${out#checksums_sha256=}" >> "$GITHUB_OUTPUT"
+
+  verify-macos-archive:
+    name: Verify final macOS archive and signature before publish
+    needs: [check-release, build-linux, sign-macos, sign-windows, package]
+    if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      checksums-sha256: ${{ steps.verify.outputs.checksums-sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.bundle-artifact-id }}
+          path: ${{ runner.temp }}/release-bundle
+
+      - name: Verify bundle, links, execution, codesign and notarization on final macOS archive
+        id: verify
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
+          EXPECTED_CHECKSUMS_SHA256: ${{ needs.package.outputs.checksums-sha256 }}
+          LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
+          MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
+          WINDOWS_SHA: ${{ needs.sign-windows.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          out="$(python3 -B .github/scripts/stage_prerelease.py verify-bundle \
+            --bundle-dir "$RUNNER_TEMP/release-bundle" \
+            --version "$RELEASE_VERSION" \
+            --expected-checksums-sha256 "$EXPECTED_CHECKSUMS_SHA256" \
+            --linux-amd64-sha256 "$LINUX_SHA" \
+            --darwin-arm64-sha256 "$MACOS_SHA" \
+            --windows-amd64-sha256 "$WINDOWS_SHA" \
+            --extract-target darwin_arm64 \
+            --extract-out "$RUNNER_TEMP/macos-verified" \
+            --check-links \
+            --run-binary | tail -n 1)"
+          [[ "$out" == checksums_sha256=* ]]
+          binary="$RUNNER_TEMP/macos-verified/pylorosctl"
+          lipo -archs "$binary" | grep -Fx 'arm64'
+          codesign --verify --strict --verbose=2 "$binary"
+          codesign -dv --verbose=4 "$binary" 2>&1 | tee "$RUNNER_TEMP/macos-signature.txt"
+          grep -Fx "Authority=${EXPECTED_MACOS_IDENTITY}" "$RUNNER_TEMP/macos-signature.txt"
+          grep -Fx "TeamIdentifier=${EXPECTED_MACOS_TEAM_ID}" "$RUNNER_TEMP/macos-signature.txt"
+          grep -E '^CodeDirectory .*flags=.*\(.*runtime.*\)' "$RUNNER_TEMP/macos-signature.txt"
+          grep -E '^Timestamp=.+$' "$RUNNER_TEMP/macos-signature.txt"
+          spctl -a -vvv -t install "$binary" 2>&1 | tee "$RUNNER_TEMP/macos-assessment.txt"
+          grep -Fx "$binary: accepted" "$RUNNER_TEMP/macos-assessment.txt"
+          grep -Fx 'source=Notarized Developer ID' "$RUNNER_TEMP/macos-assessment.txt"
+          echo "checksums-sha256=${out#checksums_sha256=}" >> "$GITHUB_OUTPUT"
+
+  verify-windows-archive:
+    name: Verify final Windows archive and Authenticode before publish
+    needs: [check-release, build-linux, sign-macos, sign-windows, package]
+    if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: windows-2022
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      checksums-sha256: ${{ steps.verify.outputs.checksums-sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.bundle-artifact-id }}
+          path: ${{ runner.temp }}/release-bundle
+
+      - name: Verify bundle, PE import policy, execution and Certum Authenticode signature
+        id: verify
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
+          EXPECTED_CHECKSUMS_SHA256: ${{ needs.package.outputs.checksums-sha256 }}
+          LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
+          MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
+          WINDOWS_SHA: ${{ needs.sign-windows.outputs.sha256 }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $outDir = Join-Path $env:RUNNER_TEMP 'windows-verified'
+          $lines = @(python -B .github/scripts/stage_prerelease.py verify-bundle `
+            --bundle-dir (Join-Path $env:RUNNER_TEMP 'release-bundle') `
+            --version $env:RELEASE_VERSION `
+            --expected-checksums-sha256 $env:EXPECTED_CHECKSUMS_SHA256 `
+            --linux-amd64-sha256 $env:LINUX_SHA `
+            --darwin-arm64-sha256 $env:MACOS_SHA `
+            --windows-amd64-sha256 $env:WINDOWS_SHA `
+            --extract-target windows_amd64 `
+            --extract-out $outDir `
+            --check-links `
+            --run-binary)
+          if ($LASTEXITCODE -ne 0) { throw "verify-bundle failed (exit $LASTEXITCODE)." }
+          $last = $lines[-1].Trim()
+          if (-not $last.StartsWith('checksums_sha256=')) { throw "Unexpected verify-bundle output: $last" }
+          $manifestSha = $last.Substring('checksums_sha256='.Length)
+
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/signtool.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "Windows SDK signtool.exe was not found." }
+
+          $file = Join-Path $outDir 'pylorosctl.exe'
+          & $signtool verify /pa /all /v /tw $file
+          if ($LASTEXITCODE -ne 0) { throw "signtool verification failed (exit $LASTEXITCODE)." }
+
+          $signature = Get-AuthenticodeSignature -FilePath $file
+          if ($signature.Status -ne 'Valid' -or
+              $null -eq $signature.TimeStamperCertificate -or
+              $signature.SignerCertificate.Thumbprint -ne $env:EXPECTED_WINDOWS_THUMBPRINT) {
+            throw "Authenticode verification failed: expected a valid, timestamped signature from pinned thumbprint $($env:EXPECTED_WINDOWS_THUMBPRINT)."
+          }
+
+          "windows_amd64: valid timestamped signature; signer $($signature.SignerCertificate.Thumbprint); timestamp signer $($signature.TimeStamperCertificate.Subject)" >> $env:GITHUB_STEP_SUMMARY
+          "checksums-sha256=$manifestSha" >> $env:GITHUB_OUTPUT
+
+  publish:
+    name: Sign checksums, attest provenance and create draft release
+    needs:
+      - check-release
+      - build-linux
+      - sign-macos
+      - sign-windows
+      - package
+      - verify-linux-archive
+      - verify-macos-archive
+      - verify-windows-archive
+    if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # check drafts, create draft GitHub release and upload verified assets
+      id-token: write # keyless cosign signing and build provenance attestation
+      attestations: write
+    outputs:
+      release-id: ${{ steps.draft.outputs.release-id }}
+    steps:
+      - name: Verify exact repository and master ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "mateusz-klatt/pyloros"
+          test "$GITHUB_REF" = "refs/heads/master"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.bundle-artifact-id }}
+          path: ${{ runner.temp }}/release-bundle
+
+      - name: Cross-check all verifier manifest digests and re-verify release bundle
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
+          PACKAGE_SHA: ${{ needs.package.outputs.checksums-sha256 }}
+          LINUX_VERIFIED_SHA: ${{ needs.verify-linux-archive.outputs.checksums-sha256 }}
+          MACOS_VERIFIED_SHA: ${{ needs.verify-macos-archive.outputs.checksums-sha256 }}
+          WINDOWS_VERIFIED_SHA: ${{ needs.verify-windows-archive.outputs.checksums-sha256 }}
+          LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
+          MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
+          WINDOWS_SHA: ${{ needs.sign-windows.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          test "$PACKAGE_SHA" = "$LINUX_VERIFIED_SHA"
+          test "$PACKAGE_SHA" = "$MACOS_VERIFIED_SHA"
+          test "$PACKAGE_SHA" = "$WINDOWS_VERIFIED_SHA"
+          python3 -B .github/scripts/stage_prerelease.py verify-bundle \
+            --bundle-dir "$RUNNER_TEMP/release-bundle" \
+            --version "$RELEASE_VERSION" \
+            --expected-checksums-sha256 "$PACKAGE_SHA" \
+            --linux-amd64-sha256 "$LINUX_SHA" \
+            --darwin-arm64-sha256 "$MACOS_SHA" \
+            --windows-amd64-sha256 "$WINDOWS_SHA"
+
+      - name: Verify no tag or release (draft or published) exists before permanent signing
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.check-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          repo = "mateusz-klatt/pyloros"
+          tag = os.environ["RELEASE_TAG"]
+          token = os.environ["GITHUB_TOKEN"]
+          api_base = "https://api.github.com"
+
+          def api_get(url: str) -> tuple[int, dict | list | None]:
+              req = urllib.request.Request(url, method="GET")
+              req.add_header("Authorization", f"Bearer {token}")
+              req.add_header("Accept", "application/vnd.github+json")
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              try:
+                  with urllib.request.urlopen(req) as resp:
+                      return resp.status, json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as err:
+                  if err.code == 404:
+                      return 404, None
+                  raise
+
+          status, _ = api_get(f"{api_base}/repos/{repo}/git/ref/tags/{urllib.parse.quote(tag, safe='')}")
+          if status != 404:
+              raise SystemExit(f"Refusing to sign or publish: tag {tag} already exists")
+
+          page = 1
+          existing = []
+          while True:
+              status, batch = api_get(f"{api_base}/repos/{repo}/releases?per_page=100&page={page}")
+              assert status == 200 and isinstance(batch, list)
+              if not batch:
+                  break
+              existing.extend(r for r in batch if r.get("tag_name") == tag)
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          if existing:
+              ids = [r.get("id") for r in existing]
+              raise SystemExit(f"Refusing to sign or publish: release(s) {ids} already exist for {tag}")
+          PY
+
+      - name: Install pinned Cosign and sign checksums.txt keylessly
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64" \
+            -o "$RUNNER_TEMP/tools/cosign"
+          printf '%s  %s\n' "$COSIGN_SHA256_LINUX_AMD64" "$RUNNER_TEMP/tools/cosign" | sha256sum --check --strict
+          chmod 0755 "$RUNNER_TEMP/tools/cosign"
+          "$RUNNER_TEMP/tools/cosign" version
+          "$RUNNER_TEMP/tools/cosign" sign-blob \
+            --bundle="$RUNNER_TEMP/release-bundle/checksums.txt.sigstore.json" \
+            "$RUNNER_TEMP/release-bundle/checksums.txt" \
+            --yes
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/release-bundle/checksums.txt
+
+      - name: Create verified draft GitHub release and upload all 5 assets
+        id: draft
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.check-release.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
+          RELEASE_PRERELEASE: ${{ needs.check-release.outputs.prerelease }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 -I - "$RUNNER_TEMP/release-bundle" <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          repo = "mateusz-klatt/pyloros"
+          tag = os.environ["RELEASE_TAG"]
+          version = os.environ["RELEASE_VERSION"]
+          is_prerelease = os.environ["RELEASE_PRERELEASE"] == "true"
+          commit = os.environ["RELEASE_COMMIT"]
+          token = os.environ["GITHUB_TOKEN"]
+          bundle = Path(sys.argv[1])
+          api_base = "https://api.github.com"
+
+          expected_names = sorted([
+              f"pyloros_{version}_darwin_arm64.tar.gz",
+              f"pyloros_{version}_linux_amd64.tar.gz",
+              f"pyloros_{version}_windows_amd64.zip",
+              "checksums.txt",
+              "checksums.txt.sigstore.json",
+          ])
+          entries = list(bundle.iterdir())
+          if (
+              len(entries) != len(expected_names)
+              or any(p.is_symlink() or not p.is_file() for p in entries)
+              or sorted(p.name for p in entries) != expected_names
+          ):
+              raise SystemExit(f"Unexpected release bundle contents before upload: {[p.name for p in entries]}")
+
+          def api_request(method: str, url: str, data: bytes | None = None, content_type: str = "application/json") -> dict | list:
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("Authorization", f"Bearer {token}")
+              req.add_header("Accept", "application/vnd.github+json")
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              if data is not None:
+                  req.add_header("Content-Type", content_type)
+              with urllib.request.urlopen(req) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          try:
+              api_request("GET", f"{api_base}/repos/{repo}/git/ref/tags/{urllib.parse.quote(tag, safe='')}")
+              raise SystemExit(f"Refusing to upload: tag {tag} now exists")
+          except urllib.error.HTTPError as err:
+              if err.code != 404:
+                  raise
+
+          page = 1
+          existing = []
+          while True:
+              batch = api_request("GET", f"{api_base}/repos/{repo}/releases?per_page=100&page={page}")
+              if not batch:
+                  break
+              existing.extend(r for r in batch if r.get("tag_name") == tag)
+              if len(batch) < 100:
+                  break
+              page += 1
+          if existing:
+              ids = [r.get("id") for r in existing]
+              raise SystemExit(f"Refusing to upload: release(s) {ids} already exist for {tag}")
+
+          payload = json.dumps({
+              "tag_name": tag,
+              "target_commitish": commit,
+              "name": tag,
+              "draft": True,
+              "prerelease": is_prerelease,
+              "generate_release_notes": True,
+          }).encode("utf-8")
+          created = api_request("POST", f"{api_base}/repos/{repo}/releases", data=payload)
+          release_id = created["id"]
+          if created.get("draft") is not True or created.get("tag_name") != tag:
+              raise SystemExit(f"Created release {release_id} is not a draft for {tag}")
+
+          checked = api_request("GET", f"{api_base}/repos/{repo}/releases/{release_id}")
+          if checked.get("draft") is not True or checked.get("tag_name") != tag or len(checked.get("assets", [])) != 0:
+              raise SystemExit(f"Release {release_id} failed pre-upload draft verification")
+
+          expected_digests = {}
+          for name in expected_names:
+              data = (bundle / name).read_bytes()
+              expected_digests[name] = f"sha256:{hashlib.sha256(data).hexdigest()}"
+              upload_url = f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets?name={urllib.parse.quote(name)}"
+              api_request("POST", upload_url, data=data, content_type="application/octet-stream")
+
+          final = api_request("GET", f"{api_base}/repos/{repo}/releases/{release_id}")
+          final_assets = final.get("assets", [])
+          actual_digests = {a.get("name"): a.get("digest") for a in final_assets}
+          if (
+              final.get("draft") is not True
+              or final.get("prerelease") is not is_prerelease
+              or len(final_assets) != len(expected_names)
+              or actual_digests != expected_digests
+          ):
+              raise SystemExit(f"Release {release_id} failed post-upload draft verification")
+
+          prerelease_flag = "true" if is_prerelease else "false"
+          expected_asset_lines = "\n".join(f"{name}  {expected_digests[name]}" for name in expected_names)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(
+                  f"### Verified draft release created (ID `{release_id}`)\n\n"
+                  f"- Tag: `{tag}`\n"
+                  f"- Dispatched commit SHA: `{commit}`\n"
+                  f"- Prerelease: `{prerelease_flag}`\n"
+                  f"- Verified assets uploaded: `{len(expected_names)}`\n\n"
+                  f"Expected remote assets (`name  sha256:<digest>`):\n\n"
+                  f"```text\n{expected_asset_lines}\n```\n\n"
+                  f"Verify tag absence, draft metadata and asset digests before publishing:\n\n"
+                  f"```sh\n"
+                  f"git ls-remote origin 'refs/tags/{tag}'\n"
+                  f"gh api repos/{repo}/releases/{release_id} --jq '{{draft, prerelease, tag_name, target_commitish, assets: (.assets | length)}}'\n"
+                  f"diff -u - <(gh api --paginate repos/{repo}/releases/{release_id}/assets --jq '.[] | \"\\(.name)  \\(.digest)\"' | LC_ALL=C sort) <<'EOF'\n"
+                  f"{expected_asset_lines}\n"
+                  f"EOF\n"
+                  f"```\n\n"
+                  f"Publish with one explicit API call:\n\n"
+                  f"```sh\n"
+                  f"gh api -X PATCH repos/{repo}/releases/{release_id} -F draft=false -F prerelease={prerelease_flag} -f tag_name={tag} -f target_commitish={commit}\n"
+                  f"```\n"
+              )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"release-id={release_id}\n")
+          PY
