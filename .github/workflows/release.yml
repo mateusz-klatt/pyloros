@@ -1175,4 +1175,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
           RELEASE_PRERELEASE: ${{ needs.check-release.outputs.prerelease }}
           RELEASE_BUNDLE_SHA256: ${{ needs.publish.outputs.bundle-sha256 }}
-        run: python3 -B .github/scripts/release_assets.py "$RUNNER_TEMP/verified-release"
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          python3 -B .github/scripts/release_assets.py "$RUNNER_TEMP/verified-release"

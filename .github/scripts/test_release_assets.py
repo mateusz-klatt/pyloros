@@ -1,7 +1,9 @@
 """Exercise draft uploads and retries against an in-memory GitHub API."""
 
+from contextlib import redirect_stdout
 import copy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -31,6 +33,7 @@ class FakeGitHub:
         self.creates = 0
         self.fail_next_upload = None
         self.fail_create_response = False
+        self.strip_notes_separator = False
 
     def request(self, method, url, data=None, content_type="application/json"):
         if method == "GET" and url == f"{API_ROOT}/git/ref/tags/{self.tag}":
@@ -44,7 +47,9 @@ class FakeGitHub:
             self.creates += 1
             self.release = json.loads(data)
             self.release["id"] = 42
-            self.release["body"] += "\n\nGenerated notes"
+            if self.strip_notes_separator:
+                self.release["body"] = self.release["body"].rstrip()
+            self.release["body"] += "## What's Changed"
             if self.fail_create_response:
                 raise TimeoutError("GitHub created the draft but the connection ended")
             return copy.deepcopy(self.release)
@@ -96,12 +101,28 @@ class ReleaseAssetsTest(unittest.TestCase):
         with patch("release_assets.time.sleep"):
             return upload_draft(self.api, self.intent, self.assets)
 
+    def release_environment(self, **overrides):
+        return {
+            "GITHUB_REPOSITORY": REPOSITORY,
+            "GITHUB_REF": "refs/heads/master",
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_SHA": COMMIT,
+            "GITHUB_RUN_ID": "123",
+            "GITHUB_TOKEN": "fake-test-token",
+            "RELEASE_TAG": f"v{VERSION}",
+            "RELEASE_VERSION": VERSION,
+            "RELEASE_PRERELEASE": "true",
+            "RELEASE_BUNDLE_SHA256": self.intent.digest,
+            **overrides,
+        }
+
     def test_create_and_resume_a_verified_draft(self):
         self.assertEqual(self.upload(), 42)
         self.assertEqual(self.api.uploads, list(self.assets))
         self.assertEqual(self.api.release["target_commitish"], COMMIT)
         self.assertTrue(self.api.release["draft"])
         self.assertTrue(self.api.release["prerelease"])
+        self.assertEqual(self.api.release["body"], f"{self.intent.marker}\n\n## What's Changed")
         self.assertEqual(self.upload(), 42)
         self.assertEqual(self.api.creates, 1)
         self.assertEqual(self.api.uploads, list(self.assets))
@@ -134,6 +155,13 @@ class ReleaseAssetsTest(unittest.TestCase):
         self.api.fail_create_response = True
         with self.assertRaises(TimeoutError):
             self.upload()
+        self.assertEqual(self.upload(), 42)
+        self.assertEqual(self.api.creates, 1)
+
+    def test_creation_and_resume_tolerate_notes_joined_to_marker(self):
+        self.api.strip_notes_separator = True
+        self.assertEqual(self.upload(), 42)
+        self.assertEqual(self.api.release["body"], f"{self.intent.marker}## What's Changed")
         self.assertEqual(self.upload(), 42)
         self.assertEqual(self.api.creates, 1)
 
@@ -188,21 +216,48 @@ class ReleaseAssetsTest(unittest.TestCase):
             load_assets(self.bundle, VERSION)
 
     def test_unverified_bundle_never_opens_the_release_api(self):
-        environment = {
-            "GITHUB_REPOSITORY": REPOSITORY,
-            "GITHUB_REF": "refs/heads/master",
-            "GITHUB_EVENT_NAME": "workflow_dispatch",
-            "GITHUB_SHA": COMMIT,
-            "GITHUB_RUN_ID": "123",
-            "RELEASE_TAG": f"v{VERSION}",
-            "RELEASE_VERSION": VERSION,
-            "RELEASE_PRERELEASE": "true",
-            "RELEASE_BUNDLE_SHA256": "0" * 64,
-        }
+        environment = self.release_environment(RELEASE_BUNDLE_SHA256="0" * 64)
         with patch.dict(os.environ, environment, clear=True), patch.object(sys, "argv", ["draft", str(self.bundle)]):
             with patch("release_assets.GitHub") as api, self.assertRaisesRegex(ValueError, "bundle digest"):
                 main()
             api.assert_not_called()
+
+    def test_digest_only_prints_verified_bundle_digest_without_github_api(self):
+        output = io.StringIO()
+        with patch.dict(os.environ, {"RELEASE_VERSION": VERSION}, clear=True), redirect_stdout(output):
+            with patch.object(sys, "argv", ["draft", "--digest-only", str(self.bundle)]):
+                with patch("release_assets.GitHub") as api:
+                    main()
+                api.assert_not_called()
+        self.assertEqual(output.getvalue().strip(), self.intent.digest)
+
+    def test_upload_reports_exact_sha1_and_sha256_commits(self):
+        for commit in ("a" * 40, COMMIT):
+            with self.subTest(commit=commit), tempfile.TemporaryDirectory() as output_dir:
+                output = Path(output_dir) / "output"
+                summary = Path(output_dir) / "summary"
+                environment = self.release_environment(GITHUB_SHA=commit, GITHUB_OUTPUT=str(output),
+                                                       GITHUB_STEP_SUMMARY=str(summary))
+                git_hub = FakeGitHub()
+                with patch.dict(os.environ, environment, clear=True):
+                    with patch.object(sys, "argv", ["draft", str(self.bundle)]):
+                        with patch("release_assets.GitHub", return_value=git_hub):
+                            main()
+                self.assertEqual(git_hub.release["target_commitish"], commit)
+                self.assertEqual(output.read_text(), "release-id=42\n")
+                self.assertIn(commit, summary.read_text())
+                self.assertIn("Draft is a prerelease: **yes**", summary.read_text())
+                self.assertIn(f"gh api -X PATCH repos/{REPOSITORY}/releases/42 -F draft=false "
+                              f"-F prerelease=true -f tag_name=v{VERSION} -f target_commitish={commit}",
+                              summary.read_text())
+
+    def test_invalid_commit_never_opens_the_release_api(self):
+        for commit in ("a" * 39, "a" * 63, "g" * 64):
+            with self.subTest(commit=commit), patch.dict(os.environ, self.release_environment(GITHUB_SHA=commit), clear=True):
+                with patch.object(sys, "argv", ["draft", str(self.bundle)]):
+                    with patch("release_assets.GitHub") as api, self.assertRaisesRegex(ValueError, "Invalid release context"):
+                        main()
+                    api.assert_not_called()
 
 
 if __name__ == "__main__":

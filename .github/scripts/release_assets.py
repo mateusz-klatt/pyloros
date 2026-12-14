@@ -6,19 +6,21 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from stage_prerelease import RELEASE_TARGETS, SEMVER_PATTERN, SHA256_PATTERN, archive_name, sha256_file
+from stage_prerelease import RELEASE_TARGETS, SEMVER_PATTERN, archive_name, sha256_file
 
 
 REPOSITORY = "mateusz-klatt/pyloros"
 API_ROOT = f"https://api.github.com/repos/{REPOSITORY}"
 UPLOAD_ROOT = f"https://uploads.github.com/repos/{REPOSITORY}"
 RETRYABLE_UPLOAD_ERRORS = {408, 500, 502, 503, 504}
+GIT_COMMIT_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 
 
 class RejectRedirects(HTTPRedirectHandler):
@@ -98,7 +100,7 @@ def matching_releases(api: GitHub, tag: str) -> list[dict]:
     page = 1
     while True:
         batch = api.request("GET", f"{API_ROOT}/releases?per_page=100&page={page}")
-        releases.extend(release for release in batch if release["tag_name"] == tag)
+        releases.extend(release for release in batch if release.get("tag_name") == tag)
         if len(batch) < 100:
             return releases
         page += 1
@@ -109,7 +111,7 @@ def verify_draft(release: dict, intent: DraftIntent) -> int:
     if (type(release_id) is not int or release_id <= 0 or release.get("draft") is not True
             or release.get("tag_name") != intent.tag or release.get("target_commitish") != intent.commit
             or release.get("prerelease") is not intent.prerelease
-            or intent.marker not in (release.get("body") or "").splitlines()):
+            or intent.marker not in (release.get("body") or "")):
         raise ValueError(f"Release {release_id} does not match the intended draft, run and bundle")
     return release_id
 
@@ -126,7 +128,7 @@ def open_draft(api: GitHub, intent: DraftIntent) -> int:
         "tag_name": intent.tag,
         "target_commitish": intent.commit,
         "name": intent.tag,
-        "body": intent.marker,
+        "body": f"{intent.marker}\n\n",
         "draft": True,
         "prerelease": intent.prerelease,
         "generate_release_notes": True,
@@ -207,15 +209,29 @@ def report_draft(release_id: int, intent: DraftIntent, assets: dict[str, Asset])
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write(f"release-id={release_id}\n")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+        expected_assets = "\n".join(f"{name}  {asset.digest}" for name, asset in sorted(assets.items()))
+        prerelease = "true" if intent.prerelease else "false"
         summary.write(f"### Verified draft release {intent.tag}\n\n"
                       f"- Draft ID: `{release_id}`\n"
                       f"- Dispatched commit: `{intent.commit}`\n"
                       f"- Draft is a prerelease: **{'yes' if intent.prerelease else 'no'}**\n"
                       f"- Verified assets: {len(assets)}\n\n"
-                      "```text\n")
-        for name, asset in assets.items():
-            summary.write(f"{name}  {asset.digest}\n")
-        summary.write("```\n")
+                      "Before publishing, check that the tag is absent, the metadata still matches "
+                      "this draft, and the digest comparison produces no differences.\n\n"
+                      "```sh\n"
+                      f"git ls-remote origin 'refs/tags/{intent.tag}'\n"
+                      f"gh api repos/{REPOSITORY}/releases/{release_id} "
+                      "--jq '{draft, prerelease, tag_name, target_commitish}'\n"
+                      f"diff -u - <(gh api --paginate repos/{REPOSITORY}/releases/{release_id}/assets "
+                      "--jq '.[] | \"\\(.name)  \\(.digest)\"' | LC_ALL=C sort) <<'EOF'\n"
+                      f"{expected_assets}\n"
+                      "EOF\n"
+                      "```\n\n"
+                      "Publish the verified draft when ready.\n\n"
+                      "```sh\n"
+                      f"gh api -X PATCH repos/{REPOSITORY}/releases/{release_id} -F draft=false "
+                      f"-F prerelease={prerelease} -f tag_name={intent.tag} -f target_commitish={intent.commit}\n"
+                      "```\n")
 
 
 def main() -> None:
@@ -238,7 +254,7 @@ def main() -> None:
     run_id = os.environ["GITHUB_RUN_ID"]
     if (os.environ["GITHUB_REPOSITORY"] != REPOSITORY or os.environ["GITHUB_REF"] != "refs/heads/master"
             or os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch" or tag != f"v{version}"
-            or not SHA256_PATTERN.fullmatch(commit) or not run_id.isascii() or not run_id.isdecimal()
+            or not GIT_COMMIT_PATTERN.fullmatch(commit) or not run_id.isascii() or not run_id.isdecimal()
             or prerelease not in {"true", "false"} or ("-" in version and prerelease != "true")):
         raise ValueError("Invalid release context")
     if digest != os.environ["RELEASE_BUNDLE_SHA256"]:
