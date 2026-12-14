@@ -399,6 +399,7 @@ int run_deadline_cli(std::span<const std::string_view> args,
     config.policy.resolve_uid = std::move(runtime.resolve_uid);
     config.operation_timeout = options.timeout;
     config.clock = std::move(runtime.clock);
+    config.post_cancel_cooldown = runtime.post_cancel_cooldown;
     if (runtime.override_worker_factory) {
         config.start_worker = std::move(runtime.override_worker_factory);
     } else {

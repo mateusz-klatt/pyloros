@@ -20,6 +20,7 @@ inline constexpr std::int64_t max_deadline_ms = 60'000;
 inline constexpr std::size_t max_pending_handshakes = 8;
 inline constexpr std::size_t max_accepts_per_step = max_pending_handshakes;
 inline constexpr int worker_exit_unavailable = 10;
+inline constexpr std::chrono::milliseconds default_post_cancel_cooldown{2000};
 
 enum class Outcome {
     ok,
@@ -96,6 +97,7 @@ private:
 using Clock = std::function<std::chrono::steady_clock::time_point()>;
 using WorkerFactory = std::function<std::unique_ptr<Worker>(const Request&)>;
 using RecoveryProbe = std::function<bool()>;
+using AcceptedCallback = std::function<void()>;
 
 struct SupervisorConfig {
     std::string socket_path;
@@ -105,6 +107,7 @@ struct SupervisorConfig {
     std::chrono::milliseconds operation_timeout{500};
     std::chrono::milliseconds request_read_timeout{50};
     Clock clock;
+    std::chrono::milliseconds post_cancel_cooldown{default_post_cancel_cooldown};
 };
 
 std::string_view outcome_name(Outcome outcome);
@@ -113,7 +116,11 @@ bool valid_attempt_id(std::string_view attempt_id);
 
 std::string encode_request(const Request& request);
 Request decode_request(std::string_view raw);
+std::string encode_accepted(std::string_view attempt_id, std::string_view account);
 std::string encode_reply(const Reply& reply);
+// Returns std::nullopt for an intermediate "accepted" packet or the final Outcome.
+std::optional<Outcome> decode_packet(std::string_view raw, std::string_view expected_attempt_id,
+                                     std::string_view expected_account);
 Outcome decode_reply(std::string_view raw, std::string_view expected_attempt_id,
                      std::string_view expected_account);
 
@@ -124,12 +131,13 @@ bool authorize_caller(const PeerCredentials& peer, std::string_view account,
 bool authorize_server(const PeerCredentials& peer, uid_t expected_uid) noexcept;
 
 // Bounded Linux SOCK_SEQPACKET client enforcing one monotonic deadline across
-// connect, optional server SO_PEERCRED UID verification, send, receive, and
-// attempt_id/account correlation.
+// connect, optional server SO_PEERCRED UID verification, send, intermediate
+// "accepted" notification, final receive, and attempt_id/account correlation.
 Outcome request_operation(std::string_view socket_path, const Request& request,
                           std::chrono::milliseconds client_timeout,
                           Clock clock = {},
-                          std::optional<uid_t> expected_server_uid = std::nullopt);
+                          std::optional<uid_t> expected_server_uid = std::nullopt,
+                          AcceptedCallback on_accepted = {});
 
 // Single-slot non-blocking poll() supervisor for isolated Linux reader workers.
 class Supervisor {

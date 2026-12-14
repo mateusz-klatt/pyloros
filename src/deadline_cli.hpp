@@ -52,6 +52,7 @@ struct DeadlineServerRuntime {
     std::function<void(deadline::Supervisor&)> run_loop{&run_deadline_supervisor_loop};
     deadline::Clock clock{};
     std::chrono::milliseconds recovery_probe_timeout{2000};
+    std::chrono::milliseconds post_cancel_cooldown{deadline::default_post_cancel_cooldown};
 };
 
 namespace detail {

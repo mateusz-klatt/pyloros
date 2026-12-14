@@ -416,6 +416,7 @@ void test_single_threaded_forked_worker_and_recovery()
         return uid == self_uid ? std::optional<std::string>{"alice"} : std::nullopt;
     };
 
+    bool saw_accepted = false;
     bool saw_ok = false;
     bool saw_recovered = false;
     runtime.run_loop = [&](deadline::Supervisor& sup) {
@@ -430,10 +431,15 @@ void test_single_threaded_forked_worker_and_recovery()
             char buf[512]{};
             const auto n = ::recv(client.get(), buf, sizeof(buf), MSG_DONTWAIT);
             if (n > 0) {
-                saw_ok = deadline::decode_reply(
-                             std::string_view(buf, static_cast<std::size_t>(n)), "fork-ok", "alice")
-                    == deadline::Outcome::ok;
-                break;
+                const auto packet = deadline::decode_packet(
+                    std::string_view(buf, static_cast<std::size_t>(n)), "fork-ok", "alice");
+                if (!packet.has_value()) {
+                    require(!saw_accepted, "Duplicate accepted packet from forked supervisor");
+                    saw_accepted = true;
+                } else {
+                    saw_ok = saw_accepted && *packet == deadline::Outcome::ok;
+                    break;
+                }
             }
         }
 
@@ -503,6 +509,7 @@ void test_default_recovery_probe_and_sigint_shutdown()
                 return uid == self_uid ? std::optional<std::string>{"alice"} : std::nullopt;
             };
             rt.recovery_probe_timeout = probe_timeout;
+            rt.post_cancel_cooldown = 0ms;
 
             std::optional<deadline::Outcome> got_outcome;
             rt.run_loop = [&](deadline::Supervisor& sup) {
@@ -522,9 +529,12 @@ void test_default_recovery_probe_and_sigint_shutdown()
                     char buf[512]{};
                     const auto n = ::recv(c2.get(), buf, sizeof(buf), MSG_DONTWAIT);
                     if (n > 0) {
-                        got_outcome = deadline::decode_reply(
+                        const auto packet = deadline::decode_packet(
                             std::string_view(buf, static_cast<std::size_t>(n)), "q-2", "alice");
-                        break;
+                        if (packet.has_value()) {
+                            got_outcome = *packet;
+                            break;
+                        }
                     }
                 }
             };
@@ -567,9 +577,69 @@ void test_default_recovery_probe_and_sigint_shutdown()
             deadline::Outcome::unavailable, 30ms);
     }
 
+    // Verify serve-deadline wires the default 2s post-cancel cooldown using an injectable clock.
+    {
+        TempDir cool_dir;
+        const std::string cool_sock = (cool_dir.path / "cooldown.sock").string();
+        auto now = std::chrono::steady_clock::time_point{1000ms};
+        int cool_probes = 0;
+        DeadlineServerRuntime cool_rt;
+        cool_rt.clock = [&] { return now; };
+        cool_rt.override_worker_factory = [](const deadline::Request&) {
+            return std::make_unique<HangingWorker>();
+        };
+        cool_rt.override_recovery_probe = [&] {
+            ++cool_probes;
+            return true;
+        };
+        cool_rt.resolve_uid = [self_uid](uid_t uid) -> std::optional<std::string> {
+            return uid == self_uid ? std::optional<std::string>{"alice"} : std::nullopt;
+        };
+        cool_rt.run_loop = [&](deadline::Supervisor& sup) {
+            auto c1 = connect_raw(cool_sock);
+            const auto f1 = deadline::encode_request({"cd-1", "alice", 20});
+            static_cast<void>(::send(c1.get(), f1.data(), f1.size(), MSG_NOSIGNAL));
+            sup.step(0ms);
+            now += 20ms;
+            sup.step(0ms);
+
+            now += deadline::default_post_cancel_cooldown - 1ms;
+            auto c2 = connect_raw(cool_sock);
+            const auto f2 = deadline::encode_request({"cd-2", "alice", 20});
+            static_cast<void>(::send(c2.get(), f2.data(), f2.size(), MSG_NOSIGNAL));
+            sup.step(0ms);
+            char buf[512]{};
+            const auto n2 = ::recv(c2.get(), buf, sizeof(buf), MSG_DONTWAIT);
+            require(n2 > 0
+                        && deadline::decode_reply(std::string_view(buf, static_cast<std::size_t>(n2)),
+                                                  "cd-2", "alice")
+                            == deadline::Outcome::busy
+                        && cool_probes == 0,
+                    "serve-deadline must enforce default 2s cooldown before probing");
+
+            now += 1ms;
+            auto c3 = connect_raw(cool_sock);
+            const auto f3 = deadline::encode_request({"cd-3", "alice", 20});
+            static_cast<void>(::send(c3.get(), f3.data(), f3.size(), MSG_NOSIGNAL));
+            sup.step(0ms);
+            const auto n3 = ::recv(c3.get(), buf, sizeof(buf), MSG_DONTWAIT);
+            require(n3 > 0
+                        && !deadline::decode_packet(std::string_view(buf, static_cast<std::size_t>(n3)),
+                                                    "cd-3", "alice")
+                                .has_value()
+                        && cool_probes == 1,
+                    "serve-deadline must accept after default 2s cooldown expires");
+        };
+        const std::vector<std::string_view> cool_args{"--socket", cool_sock, "--timeout-ms", "100"};
+        std::ostringstream cool_out, cool_err;
+        require(run_deadline_cli(cool_args, cool_out, cool_err, std::move(cool_rt)) == 0,
+                "serve-deadline cooldown check failed");
+    }
+
     // Exercise default run_deadline_supervisor_loop + SIGINT shutdown.
     int probe_calls = 0;
     DeadlineServerRuntime runtime;
+    runtime.post_cancel_cooldown = 0ms;
     runtime.override_worker_factory = [](const deadline::Request&) {
         return std::make_unique<HangingWorker>();
     };
@@ -583,10 +653,16 @@ void test_default_recovery_probe_and_sigint_shutdown()
 
     std::thread client_and_signal([&] {
         std::this_thread::sleep_for(15ms);
-        const auto first = deadline::request_operation(sock_path, {"q1", "alice", 20}, 200ms);
-        require(first == deadline::Outcome::deadline, "Expected deadline to trigger quarantine");
-        const auto second = deadline::request_operation(sock_path, {"q2", "alice", 20}, 200ms);
-        require(second == deadline::Outcome::deadline, "Expected recovered request to run worker");
+        int accepted_first = 0;
+        const auto first = deadline::request_operation(
+            sock_path, {"q1", "alice", 20}, 200ms, {}, std::nullopt, [&] { ++accepted_first; });
+        require(first == deadline::Outcome::deadline && accepted_first == 1,
+                "Expected accepted then deadline to trigger quarantine");
+        int accepted_second = 0;
+        const auto second = deadline::request_operation(
+            sock_path, {"q2", "alice", 20}, 200ms, {}, std::nullopt, [&] { ++accepted_second; });
+        require(second == deadline::Outcome::deadline && accepted_second == 1,
+                "Expected recovered request to accept and run worker");
         ::raise(SIGINT);
     });
 
@@ -599,6 +675,7 @@ void test_default_recovery_probe_and_sigint_shutdown()
     // Also exercise override_recovery_probe path cleanly.
     bool custom_probe_used = false;
     DeadlineServerRuntime override_rt;
+    override_rt.post_cancel_cooldown = 0ms;
     override_rt.override_worker_factory = [](const deadline::Request&) {
         return std::make_unique<HangingWorker>();
     };
