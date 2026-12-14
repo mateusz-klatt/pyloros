@@ -62,6 +62,8 @@ void test_selection()
 
     check(select({sam, picc}, {}) == picc, "Linux PICC slot not selected");
     check(select({windows}, {}) == windows, "Windows PICC reader not selected");
+    const std::string contactless_acr = "ACS ACR1252 Contactless Reader 0";
+    check(select({contactless_acr}, {}) == contactless_acr, "Automatic selection missed the contactless slot label");
     check(select({picc, windows, sam}, windows) == windows, "Exact name did not disambiguate");
     check(select({compatible}, compatible) == compatible, "Explicit contactless reader rejected");
     check(select({windows, omnikey}, omnikey) == omnikey, "Explicit OMNIKEY reader rejected");
