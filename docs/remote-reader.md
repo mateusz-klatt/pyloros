@@ -154,8 +154,8 @@ Before presenting a contactless token or hand implant, the operator must be able
   new reservation for 2 seconds, so a late tap cannot satisfy someone else's request. Typing `q` or `quit`
   (+ Enter) stops the proxy.
 - **Pre-authentication limit:** Before the client certificate is checked, the proxy
-  allows by default 2 connections per IPv4 address or IPv6 /64 and 3 seconds for the
-  TLS handshake. Hosts in one IPv6 /64, including all link-local addresses on a
+  allows 2 connections per IPv4 address or IPv6 /64 (fixed), and the TLS handshake
+  must finish within `handshake_timeout_ms` (5000 ms by default). Hosts in one IPv6 /64, including all link-local addresses on a
   segment, share the limit. It limits resources and is not access control: restrict
   the port with a firewall.
 
