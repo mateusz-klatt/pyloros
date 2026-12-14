@@ -334,10 +334,11 @@ int run_proxy_cli(std::span<const std::string_view> args,
     pilot_reader::PilotReader pilot(selected_reader, std::move(runtime.pilot_deps));
 
     std::mutex out_mutex;
-    remote_transport::ApprovalController approval(
-        pilot, [&](const remote_transport::ApprovalEvent& event) {
+    remote_transport::ApprovalEventObserver observer =
+        [&out, &out_mutex](const remote_transport::ApprovalEvent& event) {
             write_approval_event(event, out, out_mutex);
-        });
+        };
+    remote_transport::ApprovalController approval(pilot, std::move(observer));
 
     remote_transport::ServerConfig server_config;
     populate_server_config(config, std::move(credentials), runtime.override_listen_port, server_config);

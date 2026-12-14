@@ -437,8 +437,8 @@ std::string derive_comparison_code(SSL* ssl, const token::Challenge& challenge)
 std::chrono::milliseconds remaining_until(TimePoint deadline) noexcept
 {
     const auto now = std::chrono::steady_clock::now();
-    return std::max(std::chrono::milliseconds::zero(),
-                    std::chrono::ceil<std::chrono::milliseconds>(deadline - now));
+    return (std::max)(std::chrono::milliseconds::zero(),
+                      std::chrono::ceil<std::chrono::milliseconds>(deadline - now));
 }
 
 ApprovalEventKind event_kind_for_outcome(presentation::Outcome outcome) noexcept
@@ -762,9 +762,10 @@ struct RemoteReaderServer::Impl {
                 ? dispatch_authorized_request(ssl.get(), raw_request, *authorized_host, request_deadline)
                 : remote_reader::format_error_response(403, "Forbidden");
 
-            const auto response_deadline = std::max(
+            const auto response_deadline = (std::max)(
                 request_deadline,
-                std::chrono::steady_clock::now() + std::min(config.handshake_timeout, std::chrono::milliseconds(1000)));
+                std::chrono::steady_clock::now()
+                    + (std::min)(config.handshake_timeout, std::chrono::milliseconds(1000)));
             write_tls_message(ssl.get(), client_socket.get(), response_bytes, response_deadline);
             static_cast<void>(SSL_shutdown(ssl.get()));
         } catch (const std::exception&) {
