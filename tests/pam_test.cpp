@@ -328,6 +328,17 @@ void test_piv_stack(const fs::path& directory, const std::string& auth, const st
     // sudo passes PAM_SILENT by default; the tap prompt must still reach the user.
     check_messages(directory, "Local tap prompt under PAM_SILENT", "piv-valid", piv_user, required,
                    PAM_SUCCESS, {}, {"Pyloros: tap your token on the reader within 15s."}, {}, PAM_SILENT);
+    // The local prompt is informational: a failing conversation does not change the result.
+    {
+        write_policy_and_case(directory, "piv-valid", required);
+        RejectedConversation failing_state;
+        const pam_conv failing_conv{fail_conversation, &failing_state};
+        const int status = run_pam_conversation(directory, piv_user, 0, failing_conv);
+        verify_pam_outcome("Local PAM ignores PAM_CONV_ERR on the tap prompt", status, PAM_SUCCESS, {}, -1);
+        if (failing_state.messages != 1 || failing_state.prompted) {
+            throw std::runtime_error("Local PAM did not try exactly one tap prompt");
+        }
+    }
 
     // Multi-key account: Walletmor Mastercard CDA, YubiKey PIV, and backup Visa fDDA all work interchangeably!
     check_token("Multi-key account with Mastercard CDA (Walletmor)", "emv-mc-valid", multi_user,
@@ -1108,14 +1119,26 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
     const std::string sup_short = auth + " supervisor=" + sock_path + " timeout_ms=100\n";
     const std::string sup_reversed = auth + " timeout_ms=500 supervisor=" + sock_path + "\n";
 
+    // expect_prompt: whether the supervisor accepted the request, so a tap prompt was shown.
     auto check_supervised = [&](const char* label, const char* user, const std::string& stack,
-                                int expected, std::string_view expected_log = {}) {
+                                int expected, std::string_view expected_log = {}, bool expect_prompt = true) {
         take_pam_test_uid_calls();
         take_pam_test_with_card_calls();
         // Use "binding-error" scenario to prove supervised mode never calls local load_binding().
-        check(directory, label, "binding-error", user, stack, expected, expected_log, 0, 0);
+        write_policy_and_case(directory, "binding-error", stack);
+        CapturedInfo captured;
+        const pam_conv conversation{capture_info_prompt, &captured};
+        const int actual = run_pam_conversation(directory, user, 0, conversation);
+        verify_pam_outcome(label, actual, expected, expected_log, 0);
         if (take_pam_test_uid_calls() != 0 || take_pam_test_with_card_calls() != 0) {
             throw std::runtime_error(std::string(label) + " touched local PC/SC or UID in supervised mode");
+        }
+        const bool prompted = std::any_of(captured.messages.begin(), captured.messages.end(), [](const std::string& m) {
+            return m.starts_with("Pyloros: tap your token on the reader within ");
+        });
+        if (captured.saw_unexpected_style || prompted != expect_prompt) {
+            throw std::runtime_error(std::string(label) + (expect_prompt ? " did not show" : " showed")
+                                     + " the tap prompt");
         }
     };
 
@@ -1194,7 +1217,7 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
     }
     check_supervised("Supervised PAM unavailable", "self-user", sup_short, PAM_AUTH_ERR, unavailable_log);
     check_supervised("Supervised PAM busy during post-unavailable cooldown", "self-user", sup_reversed,
-                     PAM_AUTH_ERR, busy_log);
+                     PAM_AUTH_ERR, busy_log, false);
     clock_offset_ms.fetch_add(pyloros::deadline::default_post_cancel_cooldown.count());
 
     {
@@ -1203,7 +1226,7 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
     }
     check_supervised("Supervised PAM service_error", "self-user", sup_short, PAM_AUTH_ERR, service_error_log);
     check_supervised("Supervised PAM busy during post-error cooldown", "self-user", sup_reversed,
-                     PAM_AUTH_ERR, busy_log);
+                     PAM_AUTH_ERR, busy_log, false);
     clock_offset_ms.fetch_add(pyloros::deadline::default_post_cancel_cooldown.count());
 
     // 4. Deadline expiry kills hanging worker, returns static deadline log, and arms the default 2s cooldown.
@@ -1213,7 +1236,7 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
     }
     check_supervised("Supervised PAM deadline", "self-user", sup_short, PAM_AUTH_ERR, deadline_log);
     check_supervised("Supervised PAM busy during post-deadline cooldown", "self-user", sup_reversed,
-                     PAM_AUTH_ERR, busy_log);
+                     PAM_AUTH_ERR, busy_log, false);
     clock_offset_ms.fetch_add(pyloros::deadline::default_post_cancel_cooldown.count());
     {
         write_policy_and_case(directory, "binding-error", sup_short);
@@ -1226,7 +1249,16 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
         }
     }
     check_supervised("Supervised PAM busy after a deadline with a failing prompt", "self-user", sup_reversed,
-                     PAM_AUTH_ERR, busy_log);
+                     PAM_AUTH_ERR, busy_log, false);
+    clock_offset_ms.fetch_add(pyloros::deadline::default_post_cancel_cooldown.count());
+    {
+        write_policy_and_case(directory, "binding-error", sup_short);
+        const int status = run_pam_conversation(directory, "self-user", 0, pam_conv{nullptr, nullptr});
+        verify_pam_outcome("Supervised PAM deadline without a conversation function", status, PAM_AUTH_ERR,
+                           deadline_log, -1);
+    }
+    check_supervised("Supervised PAM busy after a deadline without a conversation", "self-user", sup_reversed,
+                     PAM_AUTH_ERR, busy_log, false);
     clock_offset_ms.fetch_add(pyloros::deadline::default_post_cancel_cooldown.count());
 
     // 5. Busy rejection while another operation holds the single worker slot.
@@ -1250,7 +1282,7 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
         holder.join();
         throw std::runtime_error("Supervisor did not enter busy state for overlap check");
     }
-    check_supervised("Supervised PAM busy", "self-user", sup_short, PAM_AUTH_ERR, busy_log);
+    check_supervised("Supervised PAM busy", "self-user", sup_short, PAM_AUTH_ERR, busy_log, false);
     hold_release.store(true);
     holder.join();
     if (holder_outcome != Outcome::ok) {
@@ -1262,7 +1294,7 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
         std::scoped_lock lock(state_mutex);
         worker_mode = "ok";
     }
-    check_supervised("Supervised PAM unauthorized", "other-user", sup_short, PAM_AUTH_ERR, unauthorized_log);
+    check_supervised("Supervised PAM unauthorized", "other-user", sup_short, PAM_AUTH_ERR, unauthorized_log, false);
 
     // 7. Spoofed supervisor with wrong SO_PEERCRED server UID rejected before sending request (H-3).
     {
@@ -1281,7 +1313,7 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
     // 8. Missing/unreachable supervisor socket fails closed with service_error log.
     check_supervised("Supervised PAM missing socket", "self-user",
                      auth + " supervisor=" + (directory / "missing.sock").string() + " timeout_ms=100\n",
-                     PAM_AUTH_ERR, service_error_log);
+                     PAM_AUTH_ERR, service_error_log, false);
 }
 
 } // namespace
