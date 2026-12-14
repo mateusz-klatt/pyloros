@@ -333,26 +333,48 @@ bool wait_socket_ready(const BioContext& ctx, short events) noexcept
     }
 }
 
-int socket_bio_io(BIO* bio, const char* write_buf, char* read_buf, int len) noexcept
+struct SendArgs {
+    const char* data;
+    int len;
+};
+
+struct RecvArgs {
+    char* data;
+    int len;
+};
+
+int invoke_socket_send(NativeSocket fd, const void* raw_args) noexcept
+{
+    const auto* args = static_cast<const SendArgs*>(raw_args);
+    return static_cast<int>(::send(fd, args->data, static_cast<IoLen>(args->len), kSendFlags));
+}
+
+int invoke_socket_recv(NativeSocket fd, const void* raw_args) noexcept
+{
+    const auto* args = static_cast<const RecvArgs*>(raw_args);
+    return static_cast<int>(::recv(fd, args->data, static_cast<IoLen>(args->len), 0));
+}
+
+int socket_bio_io(BIO* bio, short events, int (*op)(NativeSocket, const void*) noexcept,
+                  const void* args) noexcept
 {
     const auto* ctx = static_cast<const BioContext*>(BIO_get_data(bio));
-    if (!wait_socket_ready(*ctx, write_buf != nullptr ? POLLOUT : POLLIN)) {
+    if (!wait_socket_ready(*ctx, events)) {
         return -1;
     }
-    if (write_buf != nullptr) {
-        return static_cast<int>(::send(ctx->fd, write_buf, static_cast<IoLen>(len), kSendFlags));
-    }
-    return static_cast<int>(::recv(ctx->fd, read_buf, static_cast<IoLen>(len), 0));
+    return op(ctx->fd, args);
 }
 
 int socket_bio_write(BIO* bio, const char* data, int len) noexcept
 {
-    return socket_bio_io(bio, data, nullptr, len);
+    const SendArgs args{data, len};
+    return socket_bio_io(bio, POLLOUT, &invoke_socket_send, &args);
 }
 
 int socket_bio_read(BIO* bio, char* data, int len) noexcept
 {
-    return socket_bio_io(bio, nullptr, data, len);
+    const RecvArgs args{data, len};
+    return socket_bio_io(bio, POLLIN, &invoke_socket_recv, &args);
 }
 
 long socket_bio_ctrl(BIO*, int cmd, long, void*) noexcept
@@ -761,9 +783,9 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
     const auto deadline = attempt.deadline();
     SocketHandle sock = connect_tcp(endpoint.connect_host, endpoint.port, deadline);
 
+    BioContext bio_ctx{sock.get(), deadline, nullptr};
     OpenSslPtr<SSL, SSL_free> ssl(SSL_new(client_ctx.get()), SSL_free);
     require(ssl != nullptr, "Could not allocate OpenSSL client SSL session");
-    BioContext bio_ctx{sock.get(), deadline, nullptr};
     attach_socket_bio(ssl.get(), bio_method.get(), bio_ctx);
     remote_reader::detail::configure_client_hostname_check(ssl.get(), endpoint.server_dns_name);
 
@@ -865,9 +887,9 @@ struct RemoteReaderServer::Impl {
             const auto handshake_deadline = start_time + config.handshake_timeout;
             const auto request_deadline = start_time + config.request_timeout;
 
+            BioContext bio_ctx{client_socket.get(), handshake_deadline, &running};
             OpenSslPtr<SSL, SSL_free> ssl(SSL_new(server_ctx.get()), SSL_free);
             require(ssl != nullptr, "Could not allocate OpenSSL server SSL session");
-            BioContext bio_ctx{client_socket.get(), handshake_deadline, &running};
             attach_socket_bio(ssl.get(), bio_method.get(), bio_ctx);
 
             require(SSL_accept(ssl.get()) == 1, "mTLS server handshake failed");
