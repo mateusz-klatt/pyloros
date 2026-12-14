@@ -11,6 +11,7 @@
 #include <openssl/x509v3.h>
 #include <security/pam_appl.h>
 #include <security/pam_modules.h>
+#include <sys/stat.h>
 
 #include <array>
 #include <atomic>
@@ -27,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -69,10 +71,34 @@ int reject_prompt(int, const pam_message**, pam_response**, void* context)
     return PAM_CONV_ERR;
 }
 
-int authenticate(const fs::path& directory, const char* user, int flags)
+struct CapturedInfo {
+    std::vector<std::string> messages;
+    bool saw_unexpected_style = false;
+};
+
+int capture_info_prompt(int num_msg, const pam_message** msg, pam_response** resp, void* context)
 {
-    bool prompted = false;
-    const pam_conv conversation{reject_prompt, &prompted};
+    if (num_msg <= 0 || msg == nullptr || resp == nullptr) {
+        return PAM_CONV_ERR;
+    }
+    auto* state = static_cast<CapturedInfo*>(context);
+    auto* replies = static_cast<pam_response*>(std::calloc(static_cast<std::size_t>(num_msg), sizeof(pam_response)));
+    if (replies == nullptr) {
+        return PAM_BUF_ERR;
+    }
+    for (int i = 0; i < num_msg; ++i) {
+        if (msg[i] == nullptr || msg[i]->msg_style != PAM_TEXT_INFO || msg[i]->msg == nullptr) {
+            state->saw_unexpected_style = true;
+        } else {
+            state->messages.emplace_back(msg[i]->msg);
+        }
+    }
+    *resp = replies;
+    return PAM_SUCCESS;
+}
+
+int run_pam_conversation(const fs::path& directory, const char* user, int flags, const pam_conv& conversation)
+{
     pam_handle_t* handle = nullptr;
     const int start = pam_start_confdir("pyloros-test", user, &conversation, directory.c_str(), &handle);
     if (start != PAM_SUCCESS) {
@@ -85,27 +111,35 @@ int authenticate(const fs::path& directory, const char* user, int flags)
     if (pam_end(handle, status) != PAM_SUCCESS) {
         throw std::runtime_error("pam_end failed");
     }
+    return status;
+}
+
+int authenticate(const fs::path& directory, const char* user, int flags)
+{
+    bool prompted = false;
+    const pam_conv conversation{reject_prompt, &prompted};
+    const int status = run_pam_conversation(directory, user, flags, conversation);
     if (user != nullptr && prompted) {
         throw std::runtime_error("Unexpected PAM conversation for a known username");
     }
     return status;
 }
 
-void check(const fs::path& directory, const char* label, const char* scenario, const char* user,
-           const std::string& stack, int expected, std::string_view expected_log = {}, int flags = 0,
-           int expected_list_calls = -1)
+void write_policy_and_case(const fs::path& directory, const char* scenario, const std::string& stack)
 {
-    {
-        std::ofstream policy;
-        policy.exceptions(std::ios::badbit | std::ios::failbit);
-        policy.open(directory / "pyloros-test");
-        policy << stack;
-        policy.close();
-    }
+    std::ofstream policy;
+    policy.exceptions(std::ios::badbit | std::ios::failbit);
+    policy.open(directory / "pyloros-test");
+    policy << stack;
+    policy.close();
     if (setenv("PYLOROS_PAM_TEST_CASE", scenario, 1) != 0) {
         throw std::runtime_error("Cannot set fake reader state");
     }
-    const int actual = authenticate(directory, user, flags);
+}
+
+void verify_pam_outcome(const char* label, int actual, int expected,
+                        std::string_view expected_log, int expected_list_calls)
+{
     if (actual != expected) {
         throw std::runtime_error(std::string(label) + " got PAM code " + std::to_string(actual)
                                  + ", expected " + std::to_string(expected));
@@ -119,6 +153,15 @@ void check(const fs::path& directory, const char* label, const char* scenario, c
                                  + std::to_string(list_calls) + " times, expected "
                                  + std::to_string(expected_list_calls));
     }
+}
+
+void check(const fs::path& directory, const char* label, const char* scenario, const char* user,
+           const std::string& stack, int expected, std::string_view expected_log = {}, int flags = 0,
+           int expected_list_calls = -1)
+{
+    write_policy_and_case(directory, scenario, stack);
+    const int actual = authenticate(directory, user, flags);
+    verify_pam_outcome(label, actual, expected, expected_log, expected_list_calls);
 }
 
 void test_piv_stack(const fs::path& directory, const std::string& auth, const std::string& required,
@@ -321,12 +364,16 @@ std::string bio_to_pem(BIO* bio)
     return {data, static_cast<std::size_t>(size)};
 }
 
-void write_text_file(const fs::path& path, std::string_view content)
+void write_text_file(const fs::path& path, std::string_view content, mode_t mode = 0600)
 {
     std::ofstream out;
     out.exceptions(std::ios::badbit | std::ios::failbit);
     out.open(path, std::ios::binary | std::ios::trunc);
     out << content;
+    out.close();
+    if (::chmod(path.c_str(), mode) != 0) {
+        throw std::runtime_error("Failed to chmod PAM test fixture file");
+    }
 }
 
 void add_test_ext(X509* issuer, X509* subject, int nid, const char* value)
@@ -462,17 +509,20 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
     const auto ca_path = directory / "ca.pem";
     const auto cli_cert_path = directory / "client.pem";
     const auto cli_key_path = directory / "client.key";
+    const auto wide_key_path = directory / "client-wide.key";
     const auto rogue_cert_path = directory / "rogue.pem";
     const auto rogue_key_path = directory / "rogue.key";
     write_text_file(ca_path, pki.ca_pem);
     write_text_file(cli_cert_path, pki.client_cert_pem);
-    write_text_file(cli_key_path, pki.client_key_pem);
+    write_text_file(cli_key_path, pki.client_key_pem, 0600);
+    write_text_file(wide_key_path, pki.client_key_pem, 0640);
     write_text_file(rogue_cert_path, pki.unenrolled_cert_pem);
-    write_text_file(rogue_key_path, pki.unenrolled_key_pem);
+    write_text_file(rogue_key_path, pki.unenrolled_key_pem, 0600);
 
     std::mutex sim_mutex;
     std::deque<pyloros::ReaderObservation> events;
     std::string active_token_mode = "emv-mc-valid";
+    unsigned remote_sign_calls = 0;
 
     pyloros::pilot_reader::Dependencies deps;
     deps.poll_slice = 20ms;
@@ -493,6 +543,7 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
         std::string mode_copy;
         {
             std::scoped_lock lock(sim_mutex);
+            ++remote_sign_calls;
             mode_copy = active_token_mode;
         }
         use(make_pam_test_remote_exchange(mode_copy));
@@ -502,8 +553,30 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
     pyloros::remote_reader::ClientAllowlist allowlist;
     allowlist.enroll(pki.client_fp, "sudo-host");
 
+    std::mutex approval_mutex;
+    std::vector<pyloros::remote_transport::ApprovalEvent> approval_events;
+    bool reject_next_request = false;
+    std::unique_ptr<pyloros::remote_transport::ApprovalController> approval_controller;
+    approval_controller = std::make_unique<pyloros::remote_transport::ApprovalController>(
+        pilot, [&](const pyloros::remote_transport::ApprovalEvent& event) {
+            bool do_reject = false;
+            {
+                std::scoped_lock lock(approval_mutex);
+                approval_events.push_back(event);
+                if (event.kind == pyloros::remote_transport::ApprovalEventKind::requested && reject_next_request) {
+                    reject_next_request = false;
+                    do_reject = true;
+                }
+            }
+            if (do_reject) {
+                static_cast<void>(approval_controller->reject_active());
+            }
+        });
+
     const auto remote_conf_path = directory / "remote.conf";
     const auto unenrolled_conf_path = directory / "remote-unenrolled.conf";
+    const auto relative_key_conf_path = directory / "remote-relative.conf";
+    const auto wide_key_conf_path = directory / "remote-wide-key.conf";
     const std::string remote_required = auth + " remote=" + remote_conf_path.string() + "\n";
     const std::string remote_both = remote_required + "auth required pam_permit.so\n";
 
@@ -530,75 +603,187 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
         srv_cfg.accept_poll_interval = 20ms;
 
         pyloros::remote_transport::RemoteReaderServer server(
-            srv_cfg, allowlist, pyloros::remote_transport::make_pilot_handler(pilot));
+            srv_cfg, allowlist, pyloros::remote_transport::with_approval,
+            pyloros::remote_transport::make_approval_handler(*approval_controller));
         server.start();
         stopped_port = server.bound_port();
         write_remote_conf(remote_conf_path, server.bound_port(), cli_cert_path, cli_key_path);
         write_remote_conf(unenrolled_conf_path, server.bound_port(), rogue_cert_path, rogue_key_path);
+        write_remote_conf(relative_key_conf_path, server.bound_port(), cli_cert_path, "client.key");
+        write_remote_conf(wide_key_conf_path, server.bound_port(), cli_cert_path, wide_key_path);
 
         auto arm_tap = [&](std::string mode, std::deque<pyloros::ReaderObservation> obs) {
             std::scoped_lock lock(sim_mutex);
             active_token_mode = std::move(mode);
             events = std::move(obs);
         };
-        auto check_remote = [&](const char* label, const char* user, const std::string& stack,
-                                int expected, std::string_view expected_log = {}) {
+        auto clear_approval_events = [&] {
+            std::scoped_lock lock(approval_mutex);
+            approval_events.clear();
+        };
+        auto check_remote_info = [&](const char* label, const char* user, const std::string& stack,
+                                     int expected, std::string_view expected_log = {},
+                                     bool expect_prompt = true) -> std::vector<std::string> {
             take_pam_test_uid_calls();
-            check(directory, label, "present", user, stack, expected, expected_log, 0, 0);
+            write_policy_and_case(directory, "present", stack);
+            CapturedInfo captured;
+            const pam_conv conversation{capture_info_prompt, &captured};
+            const int actual = run_pam_conversation(directory, user, 0, conversation);
+            verify_pam_outcome(label, actual, expected, expected_log, 0);
             if (take_pam_test_uid_calls() != 0) {
                 throw std::runtime_error(std::string(label) + " fell back to UID lookup in remote mode");
             }
+            if (captured.saw_unexpected_style) {
+                throw std::runtime_error(std::string(label) + " sent a non-PAM_TEXT_INFO message");
+            }
+            const std::size_t expected_msgs = expect_prompt ? 1U : 0U;
+            if (captured.messages.size() != expected_msgs) {
+                throw std::runtime_error(std::string(label) + " produced "
+                                         + std::to_string(captured.messages.size())
+                                         + " PAM_TEXT_INFO message(s), expected "
+                                         + std::to_string(expected_msgs));
+            }
+            return captured.messages;
+        };
+        auto require_matching_server_code = [&](const char* label, const std::string& pam_prompt) {
+            std::string server_code;
+            {
+                std::scoped_lock lock(approval_mutex);
+                for (const auto& ev : approval_events) {
+                    if (ev.kind == pyloros::remote_transport::ApprovalEventKind::requested) {
+                        server_code = ev.comparison_code;
+                        break;
+                    }
+                }
+            }
+            if (server_code.size() != 9 || server_code[4] != '-') {
+                throw std::runtime_error(std::string(label) + " did not emit a server comparison code");
+            }
+            const std::string expected_prefix =
+                "Pyloros: approval code " + server_code + " for reader.home.internal (";
+            if (pam_prompt.find(expected_prefix) == std::string::npos) {
+                throw std::runtime_error(std::string(label) + " PAM_TEXT_INFO did not match server code: "
+                                         + pam_prompt);
+            }
         };
 
-        // 1. Walletmor / Mastercard CDA over real mTLS 1.3 TCP through libpam.
+        // 1. Walletmor / Mastercard CDA over real mTLS 1.3 TCP through libpam + 1:1 approval code match.
+        clear_approval_events();
         arm_tap("emv-mc-valid", {{pyloros::ReaderCardState::present_usable, false},
                                  {pyloros::ReaderCardState::empty, false},
                                  {pyloros::ReaderCardState::present_usable, false}});
-        check_remote("Remote PAM Walletmor Mastercard CDA", multi_user, remote_both, PAM_SUCCESS);
+        const auto mc_prompts = check_remote_info(
+            "Remote PAM Walletmor Mastercard CDA", multi_user, remote_both, PAM_SUCCESS);
+        require_matching_server_code("Remote PAM Walletmor Mastercard CDA", mc_prompts.front());
 
         // 2. YubiKey PIV P-256 over real mTLS 1.3 TCP through libpam.
+        clear_approval_events();
         arm_tap("piv-valid", {{pyloros::ReaderCardState::empty, false},
                               {pyloros::ReaderCardState::present_usable, false}});
-        check_remote("Remote PAM YubiKey PIV", multi_user, remote_both, PAM_SUCCESS);
+        const auto piv_prompts = check_remote_info(
+            "Remote PAM YubiKey PIV", multi_user, remote_both, PAM_SUCCESS);
+        require_matching_server_code("Remote PAM YubiKey PIV", piv_prompts.front());
 
         // 3. Old Visa fDDA (tag 9F69) over real mTLS 1.3 TCP through libpam.
+        clear_approval_events();
         arm_tap("emv-visa-valid", {{pyloros::ReaderCardState::empty, false},
                                    {pyloros::ReaderCardState::present_usable, false}});
-        check_remote("Remote PAM Visa fDDA", multi_user, remote_both, PAM_SUCCESS);
+        const auto visa_prompts = check_remote_info(
+            "Remote PAM Visa fDDA", multi_user, remote_both, PAM_SUCCESS);
+        require_matching_server_code("Remote PAM Visa fDDA", visa_prompts.front());
+
+        // 3b. PAM_SILENT suppresses PAM_TEXT_INFO completely while keeping remote authentication working.
+        arm_tap("piv-valid", {{pyloros::ReaderCardState::empty, false},
+                              {pyloros::ReaderCardState::present_usable, false}});
+        check(directory, "Remote PAM silent skips conversation", "present", multi_user,
+              remote_both, PAM_SUCCESS, {}, PAM_SILENT, 0);
+
+        // 3c. Failing pam_conv (PAM_CONV_ERR) does not break non-interactive remote PAM authentication.
+        arm_tap("piv-valid", {{pyloros::ReaderCardState::empty, false},
+                              {pyloros::ReaderCardState::present_usable, false}});
+        write_policy_and_case(directory, "present", remote_both);
+        bool conv_invoked = false;
+        const pam_conv failing_conv{reject_prompt, &conv_invoked};
+        const int conv_err_status = run_pam_conversation(directory, multi_user, 0, failing_conv);
+        verify_pam_outcome("Remote PAM ignores PAM_CONV_ERR", conv_err_status, PAM_SUCCESS, {}, 0);
+        if (!conv_invoked) {
+            throw std::runtime_error("Remote PAM did not attempt PAM_TEXT_INFO when PAM_SILENT was clear");
+        }
+
+        // 3d. Operator reject on proxy cancels reservation with zero card signing calls and fails closed.
+        clear_approval_events();
+        {
+            std::scoped_lock lock(sim_mutex);
+            remote_sign_calls = 0;
+        }
+        {
+            std::scoped_lock lock(approval_mutex);
+            reject_next_request = true;
+        }
+        arm_tap("piv-valid", {{pyloros::ReaderCardState::empty, false}});
+        const auto rejected_prompts = check_remote_info(
+            "Remote PAM operator reject 403", multi_user, remote_both,
+            PAM_AUTH_ERR, remote_contact_failure);
+        require_matching_server_code("Remote PAM operator reject 403", rejected_prompts.front());
+        {
+            std::scoped_lock lock(sim_mutex);
+            if (remote_sign_calls != 0) {
+                throw std::runtime_error("Rejected approval request still contacted the card");
+            }
+        }
+        {
+            std::scoped_lock lock(approval_mutex);
+            bool saw_rejected = false;
+            for (const auto& ev : approval_events) {
+                if (ev.kind == pyloros::remote_transport::ApprovalEventKind::rejected) {
+                    saw_rejected = true;
+                }
+            }
+            if (!saw_rejected) {
+                throw std::runtime_error("Proxy did not record ApprovalEventKind::rejected");
+            }
+        }
 
         // 4. Second factor still required.
         arm_tap("piv-valid", {{pyloros::ReaderCardState::empty, false},
                               {pyloros::ReaderCardState::present_usable, false}});
-        check_remote("Remote PAM second factor denied", multi_user,
-                     remote_required + "auth required pam_deny.so\n", PAM_AUTH_ERR);
+        static_cast<void>(check_remote_info("Remote PAM second factor denied", multi_user,
+                                            remote_required + "auth required pam_deny.so\n", PAM_AUTH_ERR));
 
         // 5. Rogue tokens fail local verification on the PAM client even when proxy returns HTTP 200.
         for (const char* rogue_mode : {"emv-mc-wrong-key", "piv-wrong-key", "emv-visa-wrong-key"}) {
             arm_tap(rogue_mode, {{pyloros::ReaderCardState::empty, false},
                                  {pyloros::ReaderCardState::present_usable, false}});
-            check_remote(rogue_mode, multi_user, remote_both, PAM_AUTH_ERR, token_verify_failure);
+            static_cast<void>(check_remote_info(rogue_mode, multi_user, remote_both,
+                                                PAM_AUTH_ERR, token_verify_failure));
         }
         arm_tap("emv-mc-valid", {{pyloros::ReaderCardState::empty, false},
                                  {pyloros::ReaderCardState::present_usable, false}});
-        check_remote("Remote PAM PIV-only account rejects Mastercard", piv_user,
-                     remote_both, PAM_AUTH_ERR, token_verify_failure);
+        static_cast<void>(check_remote_info("Remote PAM PIV-only account rejects Mastercard", piv_user,
+                                            remote_both, PAM_AUTH_ERR, token_verify_failure));
 
         // 6. Proxy returns non-200: 403 Forbidden (unenrolled client cert) and 503 Unavailable.
-        check_remote("Remote PAM unenrolled client cert 403", multi_user,
-                     auth + " remote=" + unenrolled_conf_path.string() + "\n",
-                     PAM_AUTH_ERR, remote_contact_failure);
+        static_cast<void>(check_remote_info("Remote PAM unenrolled client cert 403", multi_user,
+                                            auth + " remote=" + unenrolled_conf_path.string() + "\n",
+                                            PAM_AUTH_ERR, remote_contact_failure));
         arm_tap("piv-valid", {{pyloros::ReaderCardState::unavailable, false}});
-        check_remote("Remote PAM reader unavailable 503", multi_user,
-                     remote_required, PAM_AUTH_ERR, remote_contact_failure);
+        static_cast<void>(check_remote_info("Remote PAM reader unavailable 503", multi_user,
+                                            remote_required, PAM_AUTH_ERR, remote_contact_failure));
 
-        // 7. Legacy UID account rejected in remote mode without touching network or PC/SC.
-        check_remote("Remote PAM rejects legacy UID account", "enrolled-user",
-                     remote_required, PAM_AUTH_ERR, remote_uid_failure);
-        check_remote("Remote PAM rejects empty key binding", "piv-empty-keys",
-                     remote_required, PAM_AUTH_ERR, binding_failure);
-        check_remote("Remote PAM rejects missing config file", multi_user,
-                     auth + " remote=" + (directory / "missing.conf").string() + "\n",
-                     PAM_AUTH_ERR, remote_config_failure);
+        // 7. Strict H-2 config & binding validation fails closed before contacting network or PC/SC.
+        static_cast<void>(check_remote_info("Remote PAM rejects legacy UID account", "enrolled-user",
+                                            remote_required, PAM_AUTH_ERR, remote_uid_failure, false));
+        static_cast<void>(check_remote_info("Remote PAM rejects empty key binding", "piv-empty-keys",
+                                            remote_required, PAM_AUTH_ERR, binding_failure, false));
+        static_cast<void>(check_remote_info("Remote PAM rejects missing config file", multi_user,
+                                            auth + " remote=" + (directory / "missing.conf").string() + "\n",
+                                            PAM_AUTH_ERR, remote_config_failure, false));
+        static_cast<void>(check_remote_info("Remote PAM rejects relative TLS path", multi_user,
+                                            auth + " remote=" + relative_key_conf_path.string() + "\n",
+                                            PAM_AUTH_ERR, remote_config_failure, false));
+        static_cast<void>(check_remote_info("Remote PAM rejects non-owner-only client key (0640)", multi_user,
+                                            auth + " remote=" + wide_key_conf_path.string() + "\n",
+                                            PAM_AUTH_ERR, remote_config_failure, false));
 
         server.stop();
     }
