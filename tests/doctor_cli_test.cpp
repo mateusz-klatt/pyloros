@@ -1,0 +1,411 @@
+#include "doctor_cli.hpp"
+
+#include "pyloros/pcsc.hpp"
+#include "pyloros/pki.hpp"
+#include "pyloros/remote_reader.hpp"
+
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <iostream>
+#include <memory>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
+namespace {
+
+namespace fs = std::filesystem;
+namespace pki = pyloros::pki;
+namespace rr = pyloros::remote_reader;
+
+const std::string picc = "ACS ACR1252 1S CL Reader PICC 0";
+const std::string compatible = "Test Contactless Reader 0";
+std::vector<std::string> stub_readers;
+
+void check(bool condition, const char* message)
+{
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+struct TempDir {
+    fs::path path = fs::temp_directory_path() / ("pyloros-doctor-test-" + std::to_string(std::random_device{}()));
+
+    TempDir() { check(fs::create_directories(path), "Could not create temp doctor directory"); }
+    ~TempDir()
+    {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+
+    fs::path write(std::string_view name, std::string_view content) const
+    {
+        const auto file_path = path / name;
+        std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
+        check(out.is_open(), "Could not create test file");
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        check(static_cast<bool>(out), "Could not write test file");
+        out.close();
+#ifndef _WIN32
+        const mode_t mode = name.ends_with(".key") ? 0600 : 0644;
+        check(::chmod(file_path.c_str(), mode) == 0, "Could not set test file permissions");
+#endif
+        return file_path;
+    }
+};
+
+struct CliResult {
+    int status;
+    std::string out;
+    std::string err;
+};
+
+CliResult run_doctor(std::initializer_list<std::string_view> args, const pyloros::DoctorRuntime& runtime)
+{
+    std::ostringstream out;
+    std::ostringstream err;
+    const int status = pyloros::run_doctor_cli(std::span(args.begin(), args.size()), out, err, runtime);
+    return {status, out.str(), err.str()};
+}
+
+void expect_usage(std::initializer_list<std::string_view> args)
+{
+    const auto res = run_doctor(args, {});
+    check(res.status == 2 && res.out.empty() && res.err.starts_with("Usage:\n"),
+          "Expected doctor usage error");
+}
+
+pki::KeyPairPem make_ip_san_cert(std::string_view ca_cert_pem, std::string_view ca_key_pem)
+{
+    auto read_bio = [](std::string_view pem) {
+        return std::unique_ptr<BIO, decltype(&BIO_free)>(
+            BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())), &BIO_free);
+    };
+    const auto ca_bio = read_bio(ca_cert_pem);
+    const auto key_bio = read_bio(ca_key_pem);
+    std::unique_ptr<X509, decltype(&X509_free)> ca(PEM_read_bio_X509(ca_bio.get(), nullptr, nullptr, nullptr), &X509_free);
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> ca_key(
+        PEM_read_bio_PrivateKey(key_bio.get(), nullptr, nullptr, nullptr), &EVP_PKEY_free);
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> leaf_key(EVP_EC_gen("prime256v1"), &EVP_PKEY_free);
+    std::unique_ptr<X509, decltype(&X509_free)> cert(X509_new(), &X509_free);
+    check(ca && ca_key && leaf_key && cert, "Failed to allocate IP SAN test cert");
+    check(X509_set_version(cert.get(), 2) == 1 && ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 42) == 1
+              && X509_time_adj_ex(X509_getm_notBefore(cert.get()), 0, -60, nullptr) != nullptr
+              && X509_time_adj_ex(X509_getm_notAfter(cert.get()), 90, 0, nullptr) != nullptr
+              && X509_set_pubkey(cert.get(), leaf_key.get()) == 1
+              && X509_set_issuer_name(cert.get(), X509_get_subject_name(ca.get())) == 1,
+          "Failed to populate IP SAN test cert");
+    X509V3_CTX ctx;
+    X509V3_set_ctx_nodb(&ctx);
+    X509V3_set_ctx(&ctx, ca.get(), cert.get(), nullptr, nullptr, 0);
+    for (const auto& [nid, val] : std::initializer_list<std::pair<int, const char*>>{
+             {NID_ext_key_usage, "serverAuth"}, {NID_subject_alt_name, "IP:127.0.0.1"}}) {
+        std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> ext(
+            X509V3_EXT_conf_nid(nullptr, &ctx, nid, val), &X509_EXTENSION_free);
+        check(ext && X509_add_ext(cert.get(), ext.get(), -1) == 1, "Failed to add IP SAN ext");
+    }
+    check(X509_sign(cert.get(), ca_key.get(), EVP_sha256()) > 0, "Failed to sign IP SAN cert");
+
+    auto to_pem = [](auto fn, auto* obj) {
+        std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new(BIO_s_mem()), &BIO_free);
+        check(bio && fn(bio.get(), obj) == 1, "Failed to write PEM");
+        const char* data = nullptr;
+        const auto len = BIO_get_mem_data(bio.get(), &data);
+        return std::string(data, static_cast<std::size_t>(len));
+    };
+    const auto cert_pem = to_pem(&PEM_write_bio_X509, cert.get());
+    const auto key_pem = to_pem([](BIO* b, EVP_PKEY* k) {
+        return PEM_write_bio_PrivateKey(b, k, nullptr, nullptr, 0, nullptr, nullptr);
+    }, leaf_key.get());
+    return {cert_pem, key_pem, rr::certificate_sha256_pem(cert_pem)};
+}
+
+} // namespace
+
+namespace pyloros {
+
+std::vector<std::string> list_readers()
+{
+    return stub_readers;
+}
+
+} // namespace pyloros
+
+int main()
+{
+    try {
+        // Usage validation.
+        expect_usage({"--unknown"});
+        expect_usage({"--proxy-config"});
+        expect_usage({"--proxy-config", ""});
+        expect_usage({"--proxy-config", "a", "--proxy-config", "b"});
+        expect_usage({"--remote-config"});
+        expect_usage({"--remote-config", "a", "--remote-config", "b"});
+        expect_usage({"--reader"});
+        expect_usage({"--reader", ""});
+        expect_usage({"--reader", "a", "--reader", "b"});
+
+        // Default 3-arg overload with stubbed list_readers, default version and default clock.
+        stub_readers = {picc};
+        {
+            std::ostringstream out;
+            std::ostringstream err;
+            const int status = pyloros::run_doctor_cli({}, out, err);
+            check(status == 0 && err.str().empty()
+                      && out.str().find("[OK]   PC/SC reader:") != std::string::npos
+                      && out.str().find("Doctor OK (0 warning(s)).") != std::string::npos,
+                  "Default doctor overload failed");
+        }
+
+        const std::time_t now = std::time(nullptr);
+        const pyloros::DoctorRuntime ok_rt{
+            [] { return std::vector<std::string>{picc}; },
+            [now] { return now; },
+            "1.0.0-test",
+        };
+
+        // Reader warning / failure cases.
+        {
+            const pyloros::DoctorRuntime empty_rt{[] { return std::vector<std::string>{}; }, [now] { return now; }, "1.0.0"};
+            const auto res = run_doctor({}, empty_rt);
+            check(res.status == 0 && res.out.find("[WARN] PC/SC readers: none detected") != std::string::npos
+                      && res.out.find("Doctor OK (1 warning(s)).") != std::string::npos,
+                  "Empty reader list should warn and exit 0");
+        }
+        {
+            const pyloros::DoctorRuntime throw_rt{
+                []() -> std::vector<std::string> { throw std::runtime_error("SCardSvr stopped"); },
+                [now] { return now; },
+                "1.0.0",
+            };
+            const auto res = run_doctor({}, throw_rt);
+            check(res.status == 1 && res.out.find("[FAIL] PC/SC reader: SCardSvr stopped") != std::string::npos,
+                  "Throwing list_readers must fail doctor");
+        }
+        {
+            const pyloros::DoctorRuntime multi_rt{
+                [] { return std::vector<std::string>{compatible, "Second Reader 1"}; },
+                [now] { return now; },
+                "1.0.0",
+            };
+            const auto fail_res = run_doctor({}, multi_rt);
+            check(fail_res.status == 1 && fail_res.out.find("[FAIL] PC/SC reader:") != std::string::npos,
+                  "Ambiguous readers without --reader must fail");
+            const auto pick_res = run_doctor({"--reader", compatible}, multi_rt);
+            check(pick_res.status == 0 && pick_res.out.find("[OK]   PC/SC reader: '" + compatible + "'") != std::string::npos,
+                  "Explicit --reader selection failed");
+        }
+
+        // Build real PKI certificates for proxy & remote config checks.
+        const TempDir temp;
+        const auto ca = pki::generate_ca("Doctor Test CA", 365);
+        const auto other_ca = pki::generate_ca("Other CA", 365);
+        const auto server = pki::issue_server_certificate(ca.cert_pem, ca.key_pem, "reader.home.internal", 90);
+        const auto short_server = pki::issue_server_certificate(ca.cert_pem, ca.key_pem, "reader.home.internal", 10);
+        const auto wrong_ca_server = pki::issue_server_certificate(other_ca.cert_pem, other_ca.key_pem, "reader.home.internal", 90);
+        const auto wrong_dns_server = pki::issue_server_certificate(ca.cert_pem, ca.key_pem, "other.home.internal", 90);
+        const auto client = pki::issue_client_certificate(ca.cert_pem, ca.key_pem, "workstation", 90);
+
+        const auto ca_pem = temp.write("ca.pem", ca.cert_pem);
+        const auto srv_pem = temp.write("server.pem", server.cert_pem);
+        const auto srv_key = temp.write("server.key", server.key_pem);
+        const auto short_pem = temp.write("short.pem", short_server.cert_pem);
+        const auto short_key = temp.write("short.key", short_server.key_pem);
+        const auto wrong_ca_pem = temp.write("wrong_ca.pem", wrong_ca_server.cert_pem);
+        const auto wrong_ca_key = temp.write("wrong_ca.key", wrong_ca_server.key_pem);
+        const auto wrong_dns_pem = temp.write("wrong_dns.pem", wrong_dns_server.cert_pem);
+        const auto wrong_dns_key = temp.write("wrong_dns.key", wrong_dns_server.key_pem);
+        const auto cli_pem = temp.write("client.pem", client.cert_pem);
+        const auto cli_key = temp.write("client.key", client.key_pem);
+        const auto cli_fp = rr::fingerprint_hex(client.fingerprint);
+
+        auto write_proxy = [&](std::string_view name,
+                               std::string_view listen_host,
+                               std::string_view host_hdr,
+                               const fs::path& ca_path,
+                               const fs::path& cert_path,
+                               const fs::path& key_path,
+                               std::string_view reader_line = {}) {
+            std::ostringstream cfg;
+            cfg << "listen_host = " << listen_host << '\n';
+            cfg << "listen_port = 8443\n";
+            cfg << "expected_host_header = " << host_hdr << '\n';
+            cfg << "ca_cert = " << ca_path.string() << '\n';
+            cfg << "server_cert = " << cert_path.string() << '\n';
+            cfg << "server_key = " << key_path.string() << '\n';
+            cfg << "allow_client = " << cli_fp << " workstation\n";
+            if (!reader_line.empty()) {
+                cfg << "reader = " << reader_line << '\n';
+            }
+            return temp.write(name, cfg.str());
+        };
+
+        // 1. Happy path loopback 127.0.0.1 + remote config together.
+        const auto proxy_ok_cfg = write_proxy("proxy_ok.conf", "127.0.0.1", "reader.home.internal:8443", ca_pem, srv_pem, srv_key);
+        const auto remote_ok_cfg = temp.write(
+            "remote_ok.conf",
+            "connect_host = 127.0.0.1\nport = 8443\nserver_dns_name = reader.home.internal\n"
+            "host_header = reader.home.internal:8443\nca_cert = "
+                + ca_pem.string() + "\nclient_cert = " + cli_pem.string() + "\nclient_key = " + cli_key.string() + "\n");
+        {
+            const auto res = run_doctor({"--proxy-config", proxy_ok_cfg.string(), "--remote-config", remote_ok_cfg.string()}, ok_rt);
+            check(res.status == 0
+                      && res.out.find("pylorosctl 1.0.0-test") != std::string::npos
+                      && res.out.find("[OK]   Proxy config:") != std::string::npos
+                      && res.out.find("[OK]   Proxy DNS SAN: matches 'reader.home.internal'") != std::string::npos
+                      && res.out.find("[OK]   Remote client fingerprint: " + cli_fp) != std::string::npos
+                      && res.out.find("[INFO]") == std::string::npos
+                      && res.out.find("Doctor OK (0 warning(s)).") != std::string::npos,
+                  "Combined happy-path doctor check failed");
+        }
+
+        // 2. IPv6 loopback ::1 + host header without port (and mixed-case DNS SAN match).
+        const auto proxy_v6 = write_proxy("proxy_v6.conf", "::1", "Reader.Home.Internal", ca_pem, srv_pem, srv_key);
+        {
+            const auto res = run_doctor({"--proxy-config", proxy_v6.string()}, ok_rt);
+            check(res.status == 0 && res.out.find("[INFO]") == std::string::npos
+                      && res.out.find("[OK]   Proxy DNS SAN: matches 'Reader.Home.Internal'") != std::string::npos,
+                  "IPv6 loopback proxy check failed");
+        }
+
+        // 3. Network-bound listen_host + reader from config (and --reader overriding config).
+        const auto proxy_net = write_proxy("proxy_net.conf", "192.0.2.10", "reader.home.internal:8443",
+                                           ca_pem, srv_pem, srv_key, compatible);
+        {
+            const pyloros::DoctorRuntime two_rt{
+                [] { return std::vector<std::string>{picc, compatible}; },
+                [now] { return now; },
+                "1.0.0",
+            };
+            const auto from_cfg = run_doctor({"--proxy-config", proxy_net.string()}, two_rt);
+            check(from_cfg.status == 0
+                      && from_cfg.out.find("[INFO] Proxy listen_host '192.0.2.10'") != std::string::npos
+                      && from_cfg.out.find("[OK]   PC/SC reader: '" + compatible + "'") != std::string::npos,
+                  "Network-bound proxy config reader fallback failed");
+            const auto cli_override = run_doctor({"--proxy-config", proxy_net.string(), "--reader", picc}, two_rt);
+            check(cli_override.status == 0
+                      && cli_override.out.find("[OK]   PC/SC reader: '" + picc + "'") != std::string::npos,
+                  "CLI --reader did not override proxy config reader");
+        }
+
+        // 4. Expiring soon (< 30 days), expired, and not-yet-valid checks.
+        const auto proxy_short = write_proxy("proxy_short.conf", "127.0.0.1", "reader.home.internal:8443",
+                                             ca_pem, short_pem, short_key);
+        {
+            const auto warn_res = run_doctor({"--proxy-config", proxy_short.string()}, ok_rt);
+            check(warn_res.status == 0
+                      && warn_res.out.find("[WARN] Proxy leaf certificate: expires in") != std::string::npos
+                      && warn_res.out.find("Doctor OK (1 warning(s)).") != std::string::npos,
+                  "Soon-expiring leaf certificate must warn");
+        }
+        {
+            const pyloros::DoctorRuntime future_rt{
+                [] { return std::vector<std::string>{picc}; },
+                [now] { return now + static_cast<std::time_t>(400) * 86400; },
+                "1.0.0",
+            };
+            const auto exp_res = run_doctor({"--proxy-config", proxy_ok_cfg.string()}, future_rt);
+            check(exp_res.status == 1 && exp_res.out.find(": expired\n") != std::string::npos,
+                  "Expired certificates must fail doctor");
+        }
+        {
+            const pyloros::DoctorRuntime past_rt{
+                [] { return std::vector<std::string>{picc}; },
+                [now] { return now - static_cast<std::time_t>(10) * 86400; },
+                "1.0.0",
+            };
+            const auto early_res = run_doctor({"--proxy-config", proxy_ok_cfg.string()}, past_rt);
+            check(early_res.status == 1 && early_res.out.find(": not yet valid\n") != std::string::npos,
+                  "Not-yet-valid certificates must fail doctor");
+        }
+
+        // 5. Non-CA cert as CA, wrong CA signature, mismatched DNS SAN, missing configs.
+        const auto proxy_non_ca = write_proxy("proxy_non_ca.conf", "127.0.0.1", "reader.home.internal:8443",
+                                              cli_pem, srv_pem, srv_key);
+        {
+            const auto res = run_doctor({"--proxy-config", proxy_non_ca.string()}, ok_rt);
+            check(res.status == 1
+                      && res.out.find("missing CA basic constraints") != std::string::npos
+                      && res.out.find("signature does not verify under CA") != std::string::npos,
+                  "Non-CA anchor must fail CA and chain checks");
+        }
+        const auto proxy_wrong_ca = write_proxy("proxy_wrong_ca.conf", "127.0.0.1", "reader.home.internal:8443",
+                                                ca_pem, wrong_ca_pem, wrong_ca_key);
+        {
+            const auto res = run_doctor({"--proxy-config", proxy_wrong_ca.string()}, ok_rt);
+            check(res.status == 1 && res.out.find("signature does not verify under CA") != std::string::npos,
+                  "Wrong-CA server cert must fail signature verification");
+        }
+        const auto proxy_wrong_dns = write_proxy("proxy_wrong_dns.conf", "127.0.0.1", "reader.home.internal:8443",
+                                                 ca_pem, wrong_dns_pem, wrong_dns_key);
+        {
+            const auto res = run_doctor({"--proxy-config", proxy_wrong_dns.string()}, ok_rt);
+            check(res.status == 1 && res.out.find("[FAIL] Proxy DNS SAN:") != std::string::npos,
+                  "Mismatched server DNS SAN (different length) must fail");
+        }
+        const auto proxy_same_len_dns = write_proxy("proxy_same_len_dns.conf", "127.0.0.1", "xeader.home.internal:8443",
+                                                    ca_pem, srv_pem, srv_key);
+        {
+            const auto res = run_doctor({"--proxy-config", proxy_same_len_dns.string()}, ok_rt);
+            check(res.status == 1 && res.out.find("[FAIL] Proxy DNS SAN:") != std::string::npos,
+                  "Mismatched server DNS SAN (same length) must fail");
+        }
+        const auto ip_san = make_ip_san_cert(ca.cert_pem, ca.key_pem);
+        const auto ip_san_pem = temp.write("ip_san.pem", ip_san.cert_pem);
+        const auto ip_san_key = temp.write("ip_san.key", ip_san.key_pem);
+        const auto proxy_ip_san = write_proxy("proxy_ip_san.conf", "127.0.0.1", "reader.home.internal:8443",
+                                              ca_pem, ip_san_pem, ip_san_key);
+        {
+            const auto res = run_doctor({"--proxy-config", proxy_ip_san.string()}, ok_rt);
+            check(res.status == 1 && res.out.find("[FAIL] Proxy DNS SAN:") != std::string::npos,
+                  "IP-only SAN cert must not match DNS hostname");
+        }
+        const auto proxy_wrong_eku = write_proxy("proxy_wrong_eku.conf", "127.0.0.1", "reader.home.internal:8443",
+                                                 ca_pem, cli_pem, cli_key);
+        {
+            const auto res = run_doctor({"--proxy-config", proxy_wrong_eku.string()}, ok_rt);
+            check(res.status == 1 && res.out.find("[FAIL] Proxy EKU: leaf certificate missing serverAuth") != std::string::npos,
+                  "Client cert used as server cert must fail EKU check");
+        }
+        const auto remote_wrong_host = temp.write(
+            "remote_wrong_host.conf",
+            "connect_host = 127.0.0.1\nport = 8443\nserver_dns_name = reader.home.internal\n"
+            "host_header = mismatch.home.internal:8443\nca_cert = "
+                + ca_pem.string() + "\nclient_cert = " + cli_pem.string() + "\nclient_key = " + cli_key.string() + "\n");
+        {
+            const auto res = run_doctor({"--remote-config", remote_wrong_host.string()}, ok_rt);
+            check(res.status == 1
+                      && res.out.find("Remote host_header host does not match server_dns_name") != std::string::npos,
+                  "Mismatched remote host_header must fail doctor");
+        }
+        {
+            const auto res = run_doctor({"--proxy-config", (temp.path / "missing-proxy.conf").string(),
+                                         "--remote-config", (temp.path / "missing-remote.conf").string()},
+                                        ok_rt);
+            check(res.status == 1
+                      && res.out.find("[FAIL] Proxy config:") != std::string::npos
+                      && res.out.find("[FAIL] Remote config:") != std::string::npos,
+                  "Missing proxy and remote configs must both report [FAIL]");
+        }
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

@@ -66,7 +66,7 @@ if(WIN32)
     target_link_libraries(pyloros_remote_transport PRIVATE ws2_32)
 endif()
 
-add_executable(pylorosctl src/main.cpp src/cli.cpp src/emv_cli.cpp src/piv_cli.cpp src/pki_cli.cpp src/proxy_cli.cpp src/remote_cli.cpp)
+add_executable(pylorosctl src/main.cpp src/cli.cpp src/doctor_cli.cpp src/emv_cli.cpp src/piv_cli.cpp src/pki_cli.cpp src/proxy_cli.cpp src/remote_cli.cpp)
 target_compile_definitions(pylorosctl PRIVATE PYLOROS_VERSION="${PROJECT_VERSION}")
 target_link_libraries(pylorosctl PRIVATE pyloros_diagnostics pyloros_pki pyloros_remote_config
                                          pyloros_remote_transport OpenSSL::Crypto)
@@ -188,6 +188,12 @@ if(BUILD_TESTING)
     target_include_directories(pki_test PRIVATE src)
     target_link_libraries(pki_test PRIVATE pyloros_pki OpenSSL::SSL OpenSSL::Crypto)
     add_test(NAME pki_cli COMMAND pki_test)
+
+    add_executable(doctor_cli_test tests/doctor_cli_test.cpp src/doctor_cli.cpp)
+    target_compile_definitions(doctor_cli_test PRIVATE PYLOROS_VERSION="${PROJECT_VERSION}")
+    target_include_directories(doctor_cli_test PRIVATE src)
+    target_link_libraries(doctor_cli_test PRIVATE pyloros_diagnostics pyloros_pki pyloros_remote_config OpenSSL::Crypto)
+    add_test(NAME doctor_cli COMMAND doctor_cli_test)
 
     add_executable(proxy_cli_test tests/proxy_cli_test.cpp src/proxy_cli.cpp)
     target_include_directories(proxy_cli_test PRIVATE src)

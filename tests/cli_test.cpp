@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "doctor_cli.hpp"
 #include "emv_cli.hpp"
 #include "piv_cli.hpp"
 #include "pki_cli.hpp"
@@ -43,6 +44,7 @@ bool disconnected{};
 using pyloros::emv::Profile;
 Profile card_profile = Profile::mastercard_cda;
 unsigned int emv_sessions{};
+unsigned int doctor_calls{};
 unsigned int piv_cli_calls{};
 unsigned int pki_cli_calls{};
 unsigned int proxy_calls{};
@@ -73,7 +75,7 @@ struct Result {
 
 Result run(std::initializer_list<std::string_view> args)
 {
-    enumerations = reads = emv_sessions = piv_cli_calls = pki_cli_calls = proxy_calls = remote_calls = 0;
+    enumerations = reads = emv_sessions = doctor_calls = piv_cli_calls = pki_cli_calls = proxy_calls = remote_calls = 0;
 #ifdef __linux__
     deadline_calls = list_keys_calls = revoke_key_calls = enrollments = piv_enrollments = key_enrollments = piv_sessions = enrollment_sessions = picc_data_reads = 0;
 #endif
@@ -502,6 +504,17 @@ void test_piv_enrollment()
 // Link the command handler against a simulated PC/SC backend.
 namespace pyloros {
 
+int run_doctor_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
+{
+    ++doctor_calls;
+    if (!args.empty() && args.front() == "--bad") {
+        err << "Usage:\n" << doctor_usage;
+        return 2;
+    }
+    out << "doctor-stub:" << (args.empty() ? "default" : args.front()) << '\n';
+    return 0;
+}
+
 int run_piv_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
 {
     ++piv_cli_calls;
@@ -727,12 +740,19 @@ int main()
         require(run({"uid"}).status == 1 && reads == 1, "Disconnected reader");
         test_emv();
         const auto help = run({"--help"});
-        require(help.status == 0 && help.out.find("serve-proxy") != std::string::npos
+        require(help.status == 0 && help.out.find("doctor") != std::string::npos
+                    && help.out.find("serve-proxy") != std::string::npos
                     && help.out.find("remote check-config") != std::string::npos
                     && help.out.find("pki init-ca") != std::string::npos
                     && help.out.find("--version") != std::string::npos
                     && help.out.find("piv export-key") != std::string::npos && help.err.empty(),
-                "--help output missing serve-proxy, remote, pki, --version or piv usage");
+                "--help output missing doctor, serve-proxy, remote, pki, --version or piv usage");
+        const auto doc_bad = run({"doctor", "--bad"});
+        require(doc_bad.status == 2 && doctor_calls == 1 && doc_bad.err.starts_with("Usage:\n"),
+                "doctor dispatch did not forward bad args");
+        const auto doc_ok = run({"doctor"});
+        require(doc_ok.status == 0 && doctor_calls == 1 && doc_ok.out == "doctor-stub:default\n",
+                "doctor dispatch did not forward empty args");
         for (const std::string_view flag : {"--version", "-V"}) {
             const auto ver = run({flag});
             require(ver.status == 0 && ver.out == std::string("pylorosctl ") + PYLOROS_VERSION + "\n"
