@@ -10,6 +10,8 @@
 
 namespace pyloros::presentation {
 
+inline constexpr std::size_t max_retained_history = 64;
+
 using TimePoint = std::chrono::steady_clock::time_point;
 using Clock = std::function<TimePoint()>;
 using Bytes = std::vector<std::uint8_t>;
@@ -65,7 +67,6 @@ struct AttemptSnapshot {
 struct SignInvocation {
     std::string request_id;
     std::string reader_name;
-    Bytes challenge;
     TimePoint started_at{};
 };
 

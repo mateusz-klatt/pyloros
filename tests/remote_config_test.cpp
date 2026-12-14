@@ -15,6 +15,10 @@
 #include <string>
 #include <string_view>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 namespace {
 
 using namespace std::chrono_literals;
@@ -213,6 +217,27 @@ void test_client_config(const TempDir& dir)
                 "connect_host = h\nport = 8443\nserver_dns_name = d\nca_cert = c\nclient_cert = cc\n");
         },
         "Missing required client_key", "Missing client_key accepted");
+
+    // Absolute-path enforcement helper (for PAM remote= hardening).
+    rc::ClientConfig abs_cfg = loaded;
+    abs_cfg.ca_cert_path = (dir.path / "ca.pem").string();
+    abs_cfg.client_cert_path = (dir.path / "client.pem").string();
+    abs_cfg.client_key_path = (dir.path / "client.key").string();
+    rc::require_absolute_client_paths(abs_cfg);
+    {
+        rc::ClientConfig rel_ca = abs_cfg;
+        rel_ca.ca_cert_path = "relative/ca.pem";
+        expect_rejection([&] { rc::require_absolute_client_paths(rel_ca); return 0; },
+                         "ca_cert path must be absolute", "Relative ca_cert accepted");
+        rc::ClientConfig rel_cert = abs_cfg;
+        rel_cert.client_cert_path = "relative/client.pem";
+        expect_rejection([&] { rc::require_absolute_client_paths(rel_cert); return 0; },
+                         "client_cert path must be absolute", "Relative client_cert accepted");
+        rc::ClientConfig rel_key = abs_cfg;
+        rel_key.client_key_path = "relative/client.key";
+        expect_rejection([&] { rc::require_absolute_client_paths(rel_key); return 0; },
+                         "client_key path must be absolute", "Relative client_key accepted");
+    }
 }
 
 void test_proxy_config_and_allowlist(const TempDir& dir)
@@ -371,13 +396,16 @@ void test_proxy_config_and_allowlist(const TempDir& dir)
 void test_load_tls_credentials(const TempDir& dir)
 {
     const auto [cert_pem, key_pem] = make_self_signed_cert_and_key();
+    const auto [other_cert_pem, other_key_pem] = make_self_signed_cert_and_key();
     const auto ca_path = dir.write("ca.pem", cert_pem);
     const auto leaf_path = dir.write("leaf.pem", cert_pem);
     const auto key_path = dir.write("leaf.key", key_pem);
+    const auto other_key_path = dir.write("other.key", other_key_pem);
     const auto empty_path = dir.write("empty.pem", "");
     const auto bad_pem = dir.write("bad.pem", "not a pem\n");
     const auto huge_pem = dir.write("huge.pem", std::string(rr::max_pem_size + 1, 'A'));
     const auto missing = dir.path / "nope.pem";
+    static_cast<void>(other_cert_pem);
 
     const auto creds = rc::load_tls_credentials(ca_path, leaf_path, key_path);
     check(creds.ca_pem == cert_pem && creds.cert_pem == cert_pem && creds.key_pem == key_pem,
@@ -401,6 +429,50 @@ void test_load_tls_credentials(const TempDir& dir)
                      "parse X.509", "Malformed host cert PEM accepted");
     expect_rejection([&] { return rc::load_tls_credentials(ca_path, leaf_path, empty_path); },
                      "private key PEM file is empty", "Empty host key PEM accepted");
+    expect_rejection([&] { return rc::load_tls_credentials(ca_path, leaf_path, bad_pem); },
+                     "parse private key PEM", "Malformed host key PEM accepted");
+    expect_rejection([&] { return rc::load_tls_credentials(ca_path, leaf_path, other_key_path); },
+                     "private key mismatch", "Mismatched host cert/key pair accepted");
+
+#ifndef _WIN32
+    // POSIX file-type, symlink, and permission checks (H-2).
+    const auto symlink_path = dir.path / "ca-link.pem";
+    std::filesystem::create_symlink(ca_path, symlink_path);
+    expect_rejection([&] { return rc::load_tls_credentials(symlink_path, leaf_path, key_path); },
+                     "symbolic link", "Symlink PEM file followed");
+    expect_rejection([&] { return rc::load_client_config(dir.path); },
+                     "must be a regular file", "Directory accepted as config file");
+
+    const auto group_writable = dir.write("gw.conf", "port = 8443\n");
+    check(::chmod(group_writable.c_str(), 0664) == 0, "chmod 0664 failed");
+    expect_rejection([&] { return rc::load_client_config(group_writable); },
+                     "group- or world-writable", "Group-writable config accepted");
+
+    const auto key_0644 = dir.write("k644.key", key_pem);
+    check(::chmod(key_0644.c_str(), 0644) == 0, "chmod 0644 failed");
+    expect_rejection(
+        [&] { return rc::load_tls_credentials(ca_path, leaf_path, key_0644, rc::KeyFilePolicy::owner_or_group_read); },
+        "accessible to other users", "World-readable key accepted under owner_or_group_read");
+    expect_rejection(
+        [&] { return rc::load_tls_credentials(ca_path, leaf_path, key_0644, rc::KeyFilePolicy::owner_only); },
+        "readable only by its owner", "World-readable key accepted under owner_only");
+
+    const auto key_0640 = dir.write("k640.key", key_pem);
+    check(::chmod(key_0640.c_str(), 0640) == 0, "chmod 0640 failed");
+    const auto grp_ok = rc::load_tls_credentials(ca_path, leaf_path, key_0640, rc::KeyFilePolicy::owner_or_group_read);
+    check(grp_ok.key_pem == key_pem, "0640 key rejected under owner_or_group_read");
+    expect_rejection(
+        [&] { return rc::load_tls_credentials(ca_path, leaf_path, key_0640, rc::KeyFilePolicy::owner_only); },
+        "readable only by its owner", "Group-readable key accepted under owner_only");
+
+    const auto key_0600 = dir.write("k600.key", key_pem);
+    check(::chmod(key_0600.c_str(), 0600) == 0, "chmod 0600 failed");
+    const auto own_ok = rc::load_tls_credentials(ca_path, leaf_path, key_0600, rc::KeyFilePolicy::owner_only);
+    check(own_ok.key_pem == key_pem, "0600 key rejected under owner_only");
+#else
+    const auto own_ok = rc::load_tls_credentials(ca_path, leaf_path, key_path, rc::KeyFilePolicy::owner_only);
+    check(own_ok.key_pem == key_pem, "Windows key rejected under owner_only");
+#endif
 }
 
 } // namespace

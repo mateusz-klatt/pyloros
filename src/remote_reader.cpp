@@ -2,6 +2,7 @@
 #include "remote_tls_internal.hpp"
 
 #include <openssl/bio.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/opensslv.h>
 #include <openssl/pem.h>
@@ -329,16 +330,20 @@ bool is_clean_header_token(std::string_view value) noexcept
     return true;
 }
 
+bool is_ascii_digit(char ch) noexcept
+{
+    return ch >= '0' && ch <= '9';
+}
+
 int parse_http_status_code(std::string_view status_line)
 {
     require(status_line.starts_with("HTTP/1.1 "), "Unexpected HTTP response version");
     const auto rest = status_line.substr(9);
     require(rest.size() >= 3, "Truncated HTTP status code");
-    int code = 0;
-    const auto [ptr, ec] = std::from_chars(rest.data(), rest.data() + 3, code);
-    require(ec == std::errc{}, "Invalid HTTP status code");
-    require(ptr == rest.data() + 3, "Incomplete HTTP status code");
-    return code;
+    require(is_ascii_digit(rest[0]) && is_ascii_digit(rest[1]) && is_ascii_digit(rest[2]),
+            "Invalid HTTP status code");
+    require(rest.size() == 3 || rest[3] == ' ', "Invalid HTTP status delimiter");
+    return (rest[0] - '0') * 100 + (rest[1] - '0') * 10 + (rest[2] - '0');
 }
 
 SslCtxPtr create_mtls_context(const TlsCredentials& creds, bool is_server)
@@ -379,7 +384,9 @@ void configure_client_hostname_check(SSL* client_ssl, std::string_view server_dn
     require(SSL_set_tlsext_host_name(client_ssl, sni.c_str()) == 1, "Could not set TLS SNI");
     X509_VERIFY_PARAM* verify_param = SSL_get0_param(client_ssl);
     require(verify_param != nullptr, "Could not access OpenSSL verification parameters");
-    X509_VERIFY_PARAM_set_hostflags(verify_param, X509_CHECK_FLAG_NO_WILDCARDS);
+    X509_VERIFY_PARAM_set_hostflags(
+        verify_param,
+        X509_CHECK_FLAG_NO_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
 #if OPENSSL_VERSION_NUMBER >= 0x40000000L
     require(X509_VERIFY_PARAM_set1_host(verify_param, sni.c_str(), sni.size()) == 1,
             "Could not configure DNS SAN hostname check");
@@ -397,6 +404,23 @@ Fingerprint peer_certificate_sha256(SSL* server_ssl)
 }
 
 } // namespace detail
+
+void cleanse_credentials(TlsCredentials& creds) noexcept
+{
+    if (!creds.key_pem.empty()) {
+        OPENSSL_cleanse(creds.key_pem.data(), creds.key_pem.size());
+        creds.key_pem.clear();
+    }
+}
+
+void validate_tls_credentials(const TlsCredentials& creds)
+{
+    static_cast<void>(read_cert_pem(creds.ca_pem));
+    const auto host_cert = read_cert_pem(creds.cert_pem);
+    const auto host_key = read_private_key_pem(creds.key_pem);
+    require(X509_check_private_key(host_cert.get(), host_key.get()) == 1,
+            "Host certificate and private key mismatch");
+}
 
 Fingerprint certificate_sha256_pem(std::string_view cert_pem)
 {
@@ -530,17 +554,55 @@ token::Proof parse_proof_response(View raw)
     return proof;
 }
 
+namespace {
+
+template<typename EntryList>
+std::size_t find_entry_constant_time(const EntryList& entries, const Fingerprint& fingerprint) noexcept
+{
+    std::size_t found = entries.size();
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (CRYPTO_memcmp(entries[i].fingerprint.data(), fingerprint.data(), fingerprint.size()) == 0) {
+            found = i;
+        }
+    }
+    return found;
+}
+
+template<typename EntryList>
+void upsert_entry(EntryList& entries, const Fingerprint& fingerprint, std::string host_name)
+{
+    const auto index = find_entry_constant_time(entries, fingerprint);
+    if (index < entries.size()) {
+        entries[index].host_name = std::move(host_name);
+        return;
+    }
+    entries.push_back({fingerprint, std::move(host_name)});
+}
+
+template<typename EntryList>
+bool erase_entry(EntryList& entries, const Fingerprint& fingerprint)
+{
+    const auto index = find_entry_constant_time(entries, fingerprint);
+    if (index == entries.size()) {
+        return false;
+    }
+    entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(index));
+    return true;
+}
+
+} // namespace
+
 void ClientAllowlist::enroll(const Fingerprint& fingerprint, std::string host_name)
 {
     require(!host_name.empty(), "Client host name must not be empty");
     std::scoped_lock lock(mutex_);
-    entries_[fingerprint_hex(fingerprint)] = std::move(host_name);
+    upsert_entry(entries_, fingerprint, std::move(host_name));
 }
 
 bool ClientAllowlist::revoke(const Fingerprint& fingerprint)
 {
     std::scoped_lock lock(mutex_);
-    return entries_.erase(fingerprint_hex(fingerprint)) > 0;
+    return erase_entry(entries_, fingerprint);
 }
 
 bool ClientAllowlist::rotate(const Fingerprint& old_fingerprint,
@@ -549,16 +611,17 @@ bool ClientAllowlist::rotate(const Fingerprint& old_fingerprint,
 {
     require(!host_name.empty(), "Client host name must not be empty");
     std::scoped_lock lock(mutex_);
-    const bool removed = entries_.erase(fingerprint_hex(old_fingerprint)) > 0;
-    entries_[fingerprint_hex(new_fingerprint)] = std::move(host_name);
+    const bool removed = erase_entry(entries_, old_fingerprint);
+    upsert_entry(entries_, new_fingerprint, std::move(host_name));
     return removed;
 }
 
 std::optional<std::string> ClientAllowlist::lookup(const Fingerprint& fingerprint) const
 {
     std::scoped_lock lock(mutex_);
-    if (const auto it = entries_.find(fingerprint_hex(fingerprint)); it != entries_.end()) {
-        return it->second;
+    const auto index = find_entry_constant_time(entries_, fingerprint);
+    if (index < entries_.size()) {
+        return entries_[index].host_name;
     }
     return std::nullopt;
 }

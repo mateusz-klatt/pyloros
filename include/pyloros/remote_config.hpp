@@ -57,20 +57,31 @@ struct ProxyConfig {
     std::chrono::milliseconds poll_slice{default_poll_slice};
 };
 
+enum class KeyFilePolicy {
+    standard,
+    owner_or_group_read,
+    owner_only,
+};
+
 // Parse and strictly validate a remote client configuration (for remote PAM/CLI clients).
 [[nodiscard]] ClientConfig parse_client_config(std::string_view text);
 [[nodiscard]] ClientConfig load_client_config(const std::filesystem::path& path);
+
+// Require ca_cert, client_cert and client_key paths in a client config to be absolute.
+void require_absolute_client_paths(const ClientConfig& config);
 
 // Parse and strictly validate a stateless HTTPS mTLS proxy server configuration.
 [[nodiscard]] ProxyConfig parse_proxy_config(std::string_view text);
 [[nodiscard]] ProxyConfig load_proxy_config(const std::filesystem::path& path);
 
 // Read bounded PEM files for CA anchor, leaf certificate and private key, rejecting
-// missing, empty, oversized (> max_pem_size) or malformed X.509 certificate PEMs.
+// symlinks, non-regular or group/world-writable files on POSIX, missing, empty,
+// oversized (> max_pem_size), malformed, or mismatched certificate/key PEMs.
 [[nodiscard]] remote_reader::TlsCredentials load_tls_credentials(
     const std::filesystem::path& ca_cert_path,
     const std::filesystem::path& cert_path,
-    const std::filesystem::path& key_path);
+    const std::filesystem::path& key_path,
+    KeyFilePolicy key_policy = KeyFilePolicy::standard);
 
 // Populate a thread-safe ClientAllowlist from a validated ProxyConfig.
 void populate_client_allowlist(const ProxyConfig& config, remote_reader::ClientAllowlist& allowlist);

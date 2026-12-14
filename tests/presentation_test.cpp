@@ -505,6 +505,40 @@ void test_admission_boundaries_errors_and_default_clock()
             "Default-clock coordinator failed to complete signing");
 }
 
+void test_bounded_history_retention()
+{
+    FakeClock clock;
+    ReaderCoordinator coordinator(std::string(kReader), clock.callable());
+    const std::size_t total = pyloros::presentation::max_retained_history + 3;
+    for (std::size_t i = 0; i < total; ++i) {
+        const auto id = "sign-" + std::to_string(i);
+        require(coordinator.reserve(make_request(id, 200'000ms), ReaderState::empty).outcome == Outcome::pending,
+                "Bounded history sign reservation failed");
+        require(coordinator.observe({ReaderState::present_usable, true}) == Outcome::pending,
+                "Bounded history sign transition failed");
+        require(coordinator.complete_signing(id, Bytes{0x01})->outcome == Outcome::signed_ok,
+                "Bounded history sign completion failed");
+    }
+    require(coordinator.sign_invocations().size() == pyloros::presentation::max_retained_history,
+            "sign_invocations grew past max_retained_history");
+    require(coordinator.sign_invocations().front().request_id == "sign-3",
+            "Oldest sign invocation was not evicted");
+    require(coordinator.sign_invocations().back().request_id == "sign-" + std::to_string(total - 1),
+            "Newest sign invocation missing");
+
+    for (std::size_t i = 0; i < total; ++i) {
+        const auto stale = "stale-" + std::to_string(i);
+        require(!coordinator.complete_signing(stale, Bytes{0x02}).has_value(),
+                "Stale completion unexpectedly succeeded");
+    }
+    require(coordinator.discarded_results().size() == pyloros::presentation::max_retained_history,
+            "discarded_results grew past max_retained_history");
+    require(coordinator.discarded_results().front().request_id == "stale-3",
+            "Oldest discarded result was not evicted");
+    require(coordinator.discarded_results().back().request_id == "stale-" + std::to_string(total - 1),
+            "Newest discarded result missing");
+}
+
 } // namespace
 
 int main()
@@ -522,6 +556,7 @@ int main()
         test_12_disconnect_and_expiry_block_until_cleanup();
         test_13_and_14_late_results_and_backend_quarantine();
         test_admission_boundaries_errors_and_default_clock();
+        test_bounded_history_retention();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

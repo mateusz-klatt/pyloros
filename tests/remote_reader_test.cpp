@@ -529,8 +529,22 @@ void test_http_framing()
         [] { pyloros::remote_reader::parse_challenge_response(to_bytes("HTTP/1.1 abc OK\r\nContent-Length: 1\r\n\r\nx")); },
         "Invalid HTTP status", "Non-numeric status code accepted");
     expect_rejection(
+        [] { pyloros::remote_reader::parse_challenge_response(to_bytes("HTTP/1.1 -20 OK\r\nContent-Length: 1\r\n\r\nx")); },
+        "Invalid HTTP status", "Signed negative status code accepted");
+    expect_rejection(
+        [] { pyloros::remote_reader::parse_challenge_response(to_bytes("HTTP/1.1 2a0 OK\r\nContent-Length: 1\r\n\r\nx")); },
+        "Invalid HTTP status", "Mid-character non-digit status code accepted");
+    expect_rejection(
         [] { pyloros::remote_reader::parse_challenge_response(to_bytes("HTTP/1.1 20x OK\r\nContent-Length: 1\r\n\r\nx")); },
-        "Incomplete HTTP status", "Partially numeric status code accepted");
+        "Invalid HTTP status", "Partially numeric status code accepted");
+    expect_rejection(
+        [] { pyloros::remote_reader::parse_challenge_response(to_bytes("HTTP/1.1 200X\r\nContent-Length: 1\r\n\r\nx")); },
+        "Invalid HTTP status delimiter", "Trailing status-code character without space accepted");
+    {
+        const auto no_reason = pyloros::remote_reader::parse_challenge_response(
+            to_bytes("HTTP/1.1 200\r\nContent-Type: application/octet-stream\r\nContent-Length: 1\r\n\r\nx"));
+        check(no_reason == Bytes{'x'}, "Exact 3-digit HTTP status without reason phrase rejected");
+    }
     expect_rejection(
         [] {
             pyloros::remote_reader::parse_challenge_response(
@@ -852,6 +866,28 @@ void test_mtls_exchange()
               "Revoked client certificate was accepted");
     }
     allowlist.enroll(client_cert.fingerprint, "workstation-1");
+    allowlist.enroll(client_cert.fingerprint, "workstation-1-updated");
+    check(allowlist.lookup(client_cert.fingerprint) == std::optional<std::string>{"workstation-1-updated"},
+          "Re-enrolling existing fingerprint did not update host name");
+    allowlist.enroll(client_cert.fingerprint, "workstation-1");
+    check(!allowlist.revoke(rogue_client_cert.fingerprint), "Revoking missing fingerprint returned true");
+
+    // 3b. Credential validation and private key cleansing helpers.
+    {
+        TlsCredentials creds = valid_client;
+        pyloros::remote_reader::validate_tls_credentials(creds);
+        pyloros::remote_reader::cleanse_credentials(creds);
+        check(creds.key_pem.empty(), "cleanse_credentials did not clear key_pem");
+        pyloros::remote_reader::cleanse_credentials(creds);
+        check(creds.key_pem.empty(), "cleanse_credentials failed on empty key_pem");
+
+        const TlsCredentials mismatched{ca.cert_pem, client_cert.cert_pem, server_cert.key_pem};
+        expect_rejection([&] { pyloros::remote_reader::validate_tls_credentials(mismatched); },
+                         "private key mismatch", "Mismatched certificate/key passed validation");
+        const TlsCredentials bad_key{ca.cert_pem, client_cert.cert_pem, "not a key"};
+        expect_rejection([&] { pyloros::remote_reader::validate_tls_credentials(bad_key); },
+                         "parse private key PEM", "Malformed key PEM passed validation");
+    }
 
     // 4. Untrusted client certificate (different CA) -> handshake fails, signer not called.
     {
@@ -906,6 +942,19 @@ void test_mtls_exchange()
                     allowlist, signer, attempt);
             },
             "mTLS client handshake failed", "Wildcard server DNS SAN accepted");
+    }
+    {
+        const auto cn_only_server_cert = issue_leaf_cert(ca, "reader.home.internal", nullptr, "serverAuth");
+        const TlsCredentials cn_only_server{ca.cert_pem, cn_only_server_cert.cert_pem, cn_only_server_cert.key_pem};
+        PendingAttempt attempt("reader.home.internal", "alice", enrolled_pub,
+                               pyloros::piv::generate_challenge(), 5s, clock);
+        expect_rejection(
+            [&] {
+                pyloros::remote_reader::exchange_over_mtls_pair(
+                    valid_client, cn_only_server, "reader.home.internal", "reader.home.internal:8443",
+                    allowlist, signer, attempt);
+            },
+            "mTLS client handshake failed", "CN-only server certificate without DNS SAN accepted");
     }
 
     // 7. Expired server and expired client certificates rejected.

@@ -1,11 +1,20 @@
 #include "pyloros/remote_config.hpp"
 
 #include <charconv>
-#include <fstream>
 #include <functional>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
+
+#ifdef _WIN32
+#include <fstream>
+#else
+#include <array>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace pyloros::remote_config {
 namespace {
@@ -72,19 +81,110 @@ std::chrono::milliseconds parse_bounded_ms(std::string_view text,
     return std::chrono::milliseconds(static_cast<std::int64_t>(value));
 }
 
-std::string read_bounded_file(const std::filesystem::path& path,
-                              std::size_t max_bytes,
-                              const char* open_error,
-                              const char* size_error)
+#ifndef _WIN32
+struct ScopedFd {
+    int fd{-1};
+
+    explicit ScopedFd(int descriptor) noexcept
+        : fd(descriptor)
+    {
+    }
+
+    ~ScopedFd()
+    {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    ScopedFd(ScopedFd&&) = delete;
+    ScopedFd& operator=(ScopedFd&&) = delete;
+};
+
+void validate_posix_file(const struct stat& st, KeyFilePolicy policy)
 {
+    require(S_ISREG(st.st_mode), "Configuration or credential path must be a regular file");
+    require((st.st_mode & 0022) == 0,
+            "Refusing group- or world-writable configuration or credential file");
+    if (policy == KeyFilePolicy::owner_or_group_read) {
+        require((st.st_mode & 0027) == 0,
+                "Private key file must not be accessible to other users");
+    } else if (policy == KeyFilePolicy::owner_only) {
+        require((st.st_mode & 0077) == 0,
+                "Private key file must be readable only by its owner");
+    }
+}
+
+void read_bounded_file(const std::filesystem::path& path,
+                       std::size_t max_bytes,
+                       const char* open_error,
+                       const char* size_error,
+                       std::string& out,
+                       KeyFilePolicy policy = KeyFilePolicy::standard)
+{
+    const ScopedFd file{::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | O_NOFOLLOW)};
+    if (file.fd < 0) {
+        require(errno != ELOOP, "Refusing to follow symbolic link");
+        throw std::runtime_error(open_error);
+    }
+    struct stat st{};
+    require(::fstat(file.fd, &st) == 0, open_error);
+    validate_posix_file(st, policy);
+
+    out.clear();
+    std::array<char, 4096> chunk{};
+    while (true) {
+        const ssize_t count = ::read(file.fd, chunk.data(), chunk.size());
+        require(count >= 0, open_error);
+        if (count == 0) {
+            break;
+        }
+        const auto bytes = static_cast<std::size_t>(count);
+        require(bytes <= max_bytes - out.size(), size_error);
+        out.append(chunk.data(), bytes);
+    }
+}
+#else
+void read_bounded_file(const std::filesystem::path& path,
+                       std::size_t max_bytes,
+                       const char* open_error,
+                       const char* size_error,
+                       std::string& out,
+                       KeyFilePolicy policy = KeyFilePolicy::standard)
+{
+    static_cast<void>(policy);
     std::ifstream input(path, std::ios::binary);
     require(input.is_open(), open_error);
-    std::string buffer(max_bytes + 1, '\0');
-    input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    out.assign(max_bytes + 1, '\0');
+    input.read(out.data(), static_cast<std::streamsize>(out.size()));
     require(input.eof(), size_error);
-    buffer.resize(static_cast<std::size_t>(input.gcount()));
-    return buffer;
+    out.resize(static_cast<std::size_t>(input.gcount()));
 }
+#endif
+
+struct KeyCleanserGuard {
+    remote_reader::TlsCredentials& creds;
+    bool armed{true};
+
+    explicit KeyCleanserGuard(remote_reader::TlsCredentials& target) noexcept
+        : creds(target)
+    {
+    }
+
+    ~KeyCleanserGuard()
+    {
+        if (armed) {
+            remote_reader::cleanse_credentials(creds);
+        }
+    }
+
+    KeyCleanserGuard(const KeyCleanserGuard&) = delete;
+    KeyCleanserGuard& operator=(const KeyCleanserGuard&) = delete;
+    KeyCleanserGuard(KeyCleanserGuard&&) = delete;
+    KeyCleanserGuard& operator=(KeyCleanserGuard&&) = delete;
+};
 
 void for_each_config_entry(std::string_view text,
                            const std::function<void(std::string_view, std::string_view)>& on_entry)
@@ -282,8 +382,20 @@ ClientConfig parse_client_config(std::string_view text)
 
 ClientConfig load_client_config(const std::filesystem::path& path)
 {
-    const auto text = read_bounded_file(path, max_config_size, "Could not open remote client configuration file", "Remote client configuration file exceeds maximum size");
+    std::string text;
+    read_bounded_file(path, max_config_size, "Could not open remote client configuration file",
+                      "Remote client configuration file exceeds maximum size", text);
     return parse_client_config(text);
+}
+
+void require_absolute_client_paths(const ClientConfig& config)
+{
+    require(std::filesystem::path(config.ca_cert_path).is_absolute(),
+            "Remote ca_cert path must be absolute");
+    require(std::filesystem::path(config.client_cert_path).is_absolute(),
+            "Remote client_cert path must be absolute");
+    require(std::filesystem::path(config.client_key_path).is_absolute(),
+            "Remote client_key path must be absolute");
 }
 
 ProxyConfig parse_proxy_config(std::string_view text)
@@ -306,27 +418,31 @@ ProxyConfig parse_proxy_config(std::string_view text)
 
 ProxyConfig load_proxy_config(const std::filesystem::path& path)
 {
-    const auto text = read_bounded_file(path, max_config_size, "Could not open remote proxy configuration file", "Remote proxy configuration file exceeds maximum size");
+    std::string text;
+    read_bounded_file(path, max_config_size, "Could not open remote proxy configuration file",
+                      "Remote proxy configuration file exceeds maximum size", text);
     return parse_proxy_config(text);
 }
 
 remote_reader::TlsCredentials load_tls_credentials(const std::filesystem::path& ca_cert_path,
                                                    const std::filesystem::path& cert_path,
-                                                   const std::filesystem::path& key_path)
+                                                   const std::filesystem::path& key_path,
+                                                   KeyFilePolicy key_policy)
 {
     remote_reader::TlsCredentials creds;
-    creds.ca_pem = read_bounded_file(ca_cert_path, remote_reader::max_pem_size,
-                                     "Could not open CA certificate PEM file",
-                                     "CA certificate PEM file exceeds maximum size");
-    creds.cert_pem = read_bounded_file(cert_path, remote_reader::max_pem_size,
-                                       "Could not open host certificate PEM file",
-                                       "Host certificate PEM file exceeds maximum size");
-    creds.key_pem = read_bounded_file(key_path, remote_reader::max_pem_size,
-                                      "Could not open host private key PEM file",
-                                      "Host private key PEM file exceeds maximum size");
-    static_cast<void>(remote_reader::certificate_sha256_pem(creds.ca_pem));
-    static_cast<void>(remote_reader::certificate_sha256_pem(creds.cert_pem));
+    KeyCleanserGuard guard{creds};
+    read_bounded_file(ca_cert_path, remote_reader::max_pem_size,
+                      "Could not open CA certificate PEM file",
+                      "CA certificate PEM file exceeds maximum size", creds.ca_pem);
+    read_bounded_file(cert_path, remote_reader::max_pem_size,
+                      "Could not open host certificate PEM file",
+                      "Host certificate PEM file exceeds maximum size", creds.cert_pem);
+    read_bounded_file(key_path, remote_reader::max_pem_size,
+                      "Could not open host private key PEM file",
+                      "Host private key PEM file exceeds maximum size", creds.key_pem, key_policy);
     require(!creds.key_pem.empty(), "Host private key PEM file is empty");
+    remote_reader::validate_tls_credentials(creds);
+    guard.armed = false;
     return creds;
 }
 

@@ -11,6 +11,15 @@ AttemptSnapshot rejected_snapshot(std::string_view request_id, Outcome outcome)
     return AttemptSnapshot{std::string(request_id), outcome, Phase::done, std::nullopt, 0, std::nullopt};
 }
 
+template<typename Entry>
+void push_bounded(std::vector<Entry>& entries, Entry entry)
+{
+    if (entries.size() == max_retained_history) {
+        entries.erase(entries.begin());
+    }
+    entries.push_back(std::move(entry));
+}
+
 } // namespace
 
 ReaderCoordinator::ReaderCoordinator(std::string reader_name, Clock clock)
@@ -73,13 +82,13 @@ Outcome ReaderCoordinator::start_signing(TimePoint now)
     active_->snapshot.phase = Phase::signing;
     ++active_->snapshot.sign_calls;
     active_->snapshot.owner_at_sign = active_->request.request_id;
-    sign_invocations_.push_back({active_->request.request_id, reader_name_, active_->request.challenge, now});
+    push_bounded(sign_invocations_, SignInvocation{active_->request.request_id, reader_name_, now});
     return active_->snapshot.outcome;
 }
 
 void ReaderCoordinator::record_discarded(std::string_view request_id, Outcome reason, TimePoint arrived_at)
 {
-    discarded_results_.push_back(DiscardedResult{std::string(request_id), reason, arrived_at});
+    push_bounded(discarded_results_, DiscardedResult{std::string(request_id), reason, arrived_at});
 }
 
 AttemptSnapshot ReaderCoordinator::reserve(const Request& request, ReaderState initial_state)
