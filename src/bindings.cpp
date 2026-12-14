@@ -242,24 +242,42 @@ struct stat verify(int fd, const detail::BindingDirectory& store, mode_t mode)
     return status;
 }
 
+void lock_store_directory(int dir_fd, const detail::BindingDirectory& store)
+{
+    while (store.lock_fn(dir_fd, LOCK_EX) < 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        io_error("Lock UID binding directory");
+    }
+}
+
 int open_store(const detail::BindingDirectory& store)
 {
     return ::open(store.path, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
 }
 
-int open_verified_binding(const detail::BindingDirectory& store, std::string_view user,
-                          struct stat& status)
+int open_verified_store(const detail::BindingDirectory& store, bool allow_missing, bool lock_exclusive)
 {
-    const Fd dir{open_store(store)};
+    Fd dir{open_store(store)};
     if (dir.get() < 0) {
-        if (errno == ENOENT) {
+        if (allow_missing && errno == ENOENT) {
             return -1;
         }
         io_error("Open UID binding directory");
     }
     verify(dir.get(), store, S_IFDIR | 0700);
+    if (lock_exclusive) {
+        lock_store_directory(dir.get(), store);
+    }
+    return dir.release();
+}
+
+int open_verified_binding_in_dir(int dir, const detail::BindingDirectory& store,
+                                 std::string_view user, struct stat& status)
+{
     const std::string name(user);
-    Fd file{::openat(dir.get(), name.c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | O_NOFOLLOW)};
+    Fd file{::openat(dir, name.c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | O_NOFOLLOW)};
     if (file.get() < 0) {
         if (errno == ENOENT) {
             return -1;
@@ -270,24 +288,73 @@ int open_verified_binding(const detail::BindingDirectory& store, std::string_vie
     return file.release();
 }
 
-std::size_t read_exact_or_overflow(int fd, std::span<std::uint8_t> buffer, std::size_t expected)
+int open_verified_binding(const detail::BindingDirectory& store, std::string_view user,
+                          struct stat& status)
 {
-    std::size_t done = 0;
-    while (done <= expected) {
-        const auto want = done < expected ? expected - done : std::size_t{1};
-        const auto count = ::read(fd, buffer.data() + done, want);
+    const Fd dir{open_verified_store(store, true, false)};
+    if (dir.get() < 0) {
+        return -1;
+    }
+    return open_verified_binding_in_dir(dir.get(), store, user, status);
+}
+
+std::size_t read_chunk(int fd, std::uint8_t* dst, std::size_t want)
+{
+    for (;;) {
+        const auto count = ::read(fd, dst, want);
         if (count < 0) {
             if (errno == EINTR) {
                 continue;
             }
             io_error("Read UID binding");
         }
+        return static_cast<std::size_t>(count);
+    }
+}
+
+std::size_t read_exact_or_overflow(int fd, std::span<std::uint8_t> buffer, std::size_t expected)
+{
+    std::size_t done = 0;
+    while (done <= expected) {
+        const auto want = done < expected ? expected - done : std::size_t{1};
+        const auto count = read_chunk(fd, buffer.data() + done, want);
         if (count == 0) {
             break;
         }
-        done += static_cast<std::size_t>(count);
+        done += count;
     }
     return done;
+}
+
+bool has_recognized_binding_header(int fd, off_t st_size)
+{
+    if (st_size == 4 || st_size == 7 || st_size == 10) {
+        return true;
+    }
+    if (st_size < static_cast<off_t>(piv_binding_magic.size())
+        || st_size > static_cast<off_t>(max_keys_binding_size)) {
+        return false;
+    }
+    const auto want = std::min<std::size_t>(
+        static_cast<std::size_t>(st_size), keys_binding_header.size());
+    std::array<std::uint8_t, keys_binding_header.size()> prefix{};
+    std::size_t done = 0;
+    while (done < want) {
+        const auto count = read_chunk(fd, prefix.data() + done, want - done);
+        if (count == 0) {
+            break;
+        }
+        done += count;
+    }
+    if (done >= piv_binding_magic.size()
+        && std::ranges::equal(std::span(prefix).first(piv_binding_magic.size()), piv_binding_magic)) {
+        return true;
+    }
+    return done == keys_binding_header.size()
+        && std::ranges::equal(
+            std::span(prefix).first(keys_binding_header.size()),
+            keys_binding_header,
+            [](std::uint8_t byte, char ch) { return byte == static_cast<std::uint8_t>(ch); });
 }
 
 void read_binding_keys(int fd, off_t st_size, std::vector<token::EnrolledKey>& keys)
@@ -388,15 +455,25 @@ private:
     }
 };
 
-void write_binding_payload(const detail::BindingDirectory& store, std::string_view user,
-                           std::span<const std::uint8_t> payload, bool replace_existing = false)
+AccountBinding load_binding_in_dir(int dir, const detail::BindingDirectory& store, std::string_view user)
 {
-    const Fd dir{open_store(store)};
-    if (dir.get() < 0) {
-        io_error("Open UID binding directory");
+    struct stat status{};
+    const Fd file{open_verified_binding_in_dir(dir, store, user, status)};
+    if (file.get() < 0) {
+        return {};
     }
-    verify(dir.get(), store, S_IFDIR | 0700);
-    PendingBinding pending(dir.get());
+    if (status.st_size == 4 || status.st_size == 7 || status.st_size == 10) {
+        return {BindingKind::uid, {}};
+    }
+    std::vector<token::EnrolledKey> keys;
+    read_binding_keys(file.get(), status.st_size, keys);
+    return {BindingKind::keys, std::move(keys)};
+}
+
+void write_binding_payload_in_dir(int dir, const detail::BindingDirectory& store, std::string_view user,
+                                  std::span<const std::uint8_t> payload, bool replace_existing = false)
+{
+    PendingBinding pending(dir);
     if (::fchmod(pending.fd(), 0600) < 0) {
         io_error("Set UID binding permissions");
     }
@@ -415,6 +492,22 @@ void write_binding_payload(const detail::BindingDirectory& store, std::string_vi
         payload = payload.subspan(static_cast<std::size_t>(count));
     }
     pending.commit(std::string(user), replace_existing);
+}
+
+void write_binding_payload(const detail::BindingDirectory& store, std::string_view user,
+                           std::span<const std::uint8_t> payload, bool replace_existing = false)
+{
+    const Fd dir{open_verified_store(store, false, true)};
+    write_binding_payload_in_dir(dir.get(), store, user, payload, replace_existing);
+}
+
+void unlink_binding_in_dir(int dir, std::string_view user)
+{
+    const std::string name(user);
+    if (::unlinkat(dir, name.c_str(), 0) < 0) {
+        io_error("Remove account binding");
+    }
+    sync_store_directory(dir);
 }
 
 } // namespace
@@ -468,17 +561,11 @@ AccountBinding detail::load_binding(const BindingDirectory& store, std::string_v
     if (!detail::valid_account_name(user)) {
         return {};
     }
-    struct stat status{};
-    const Fd file{open_verified_binding(store, user, status)};
-    if (file.get() < 0) {
+    const Fd dir{open_verified_store(store, true, false)};
+    if (dir.get() < 0) {
         return {};
     }
-    if (status.st_size == 4 || status.st_size == 7 || status.st_size == 10) {
-        return {BindingKind::uid, {}};
-    }
-    std::vector<token::EnrolledKey> keys;
-    read_binding_keys(file.get(), status.st_size, keys);
-    return {BindingKind::keys, std::move(keys)};
+    return load_binding_in_dir(dir.get(), store, user);
 }
 
 void detail::enroll_piv_binding(const BindingDirectory& store, std::string_view user,
@@ -499,10 +586,11 @@ void detail::enroll_key_binding(const BindingDirectory& store, std::string_view 
     if (!detail::valid_account_name(user) || !valid_enrolled_key(key)) {
         throw std::invalid_argument("Invalid account name or public key for enrollment.");
     }
+    const Fd dir{open_verified_store(store, false, true)};
     std::vector<token::EnrolledKey> keys;
     bool replace_existing = false;
     if (add_to_existing) {
-        const auto existing = load_binding(store, user);
+        const auto existing = load_binding_in_dir(dir.get(), store, user);
         if (existing.kind == BindingKind::uid) {
             throw std::runtime_error(
                 "Cannot add a cryptographic key to a legacy UID binding. Remove the UID binding first.");
@@ -523,7 +611,7 @@ void detail::enroll_key_binding(const BindingDirectory& store, std::string_view 
     keys.push_back(key);
     std::vector<std::uint8_t> payload;
     serialize_keys_payload(keys, payload);
-    write_binding_payload(store, user, payload, replace_existing);
+    write_binding_payload_in_dir(dir.get(), store, user, payload, replace_existing);
 }
 
 void detail::replace_key_binding(const BindingDirectory& store, std::string_view user,
@@ -547,27 +635,64 @@ void detail::replace_key_binding(const BindingDirectory& store, std::string_view
     write_binding_payload(store, user, payload, true);
 }
 
+std::size_t detail::revoke_key_binding(const BindingDirectory& store, std::string_view user,
+                                       const KeyIndexSelector& select_index)
+{
+    if (!detail::valid_account_name(user) || !select_index) {
+        throw std::invalid_argument("Invalid account name or key selector for revocation.");
+    }
+    const Fd dir{open_verified_store(store, true, true)};
+    if (dir.get() < 0) {
+        throw std::runtime_error("No binding exists for this account.");
+    }
+    const auto binding = load_binding_in_dir(dir.get(), store, user);
+    if (binding.kind == BindingKind::none) {
+        throw std::runtime_error("No binding exists for this account.");
+    }
+    if (binding.kind == BindingKind::uid) {
+        throw std::runtime_error("Account uses a legacy UID binding. Pass --all to revoke it.");
+    }
+    const std::size_t index = select_index(binding.keys);
+    if (index >= binding.keys.size()) {
+        throw std::out_of_range("Selected key index is out of range.");
+    }
+    if (binding.keys.size() == 1) {
+        unlink_binding_in_dir(dir.get(), user);
+        return 0;
+    }
+    std::vector<token::EnrolledKey> remaining;
+    remaining.reserve(binding.keys.size() - 1);
+    for (std::size_t i = 0; i < binding.keys.size(); ++i) {
+        if (i != index) {
+            remaining.push_back(binding.keys[i]);
+        }
+    }
+    std::vector<std::uint8_t> payload;
+    serialize_keys_payload(remaining, payload);
+    write_binding_payload_in_dir(dir.get(), store, user, payload, true);
+    return remaining.size();
+}
+
 void detail::remove_binding(const BindingDirectory& store, std::string_view user)
 {
     if (!detail::valid_account_name(user)) {
         throw std::invalid_argument("Invalid account name for binding removal.");
     }
-    const Fd dir{open_store(store)};
+    const Fd dir{open_verified_store(store, true, true)};
     if (dir.get() < 0) {
-        if (errno == ENOENT) {
+        throw std::runtime_error("No binding exists for this account.");
+    }
+    {
+        struct stat status{};
+        const Fd file{open_verified_binding_in_dir(dir.get(), store, user, status)};
+        if (file.get() < 0) {
             throw std::runtime_error("No binding exists for this account.");
         }
-        io_error("Open UID binding directory");
-    }
-    verify(dir.get(), store, S_IFDIR | 0700);
-    const std::string name(user);
-    if (::unlinkat(dir.get(), name.c_str(), 0) < 0) {
-        if (errno == ENOENT) {
-            throw std::runtime_error("No binding exists for this account.");
+        if (!has_recognized_binding_header(file.get(), status.st_size)) {
+            throw std::runtime_error("Refusing to remove a file that is not a Pyloros account binding.");
         }
-        io_error("Remove account binding");
     }
-    sync_store_directory(dir.get());
+    unlink_binding_in_dir(dir.get(), user);
 }
 
 bool matches_binding(std::string_view user, std::span<const std::uint8_t> uid)
@@ -598,6 +723,11 @@ void enroll_key_binding(std::string_view user, const token::EnrolledKey& key, bo
 void replace_key_binding(std::string_view user, std::span<const token::EnrolledKey> keys)
 {
     detail::replace_key_binding(system_store, user, keys);
+}
+
+std::size_t revoke_key_binding(std::string_view user, const KeyIndexSelector& select_index)
+{
+    return detail::revoke_key_binding(system_store, user, select_index);
 }
 
 void remove_binding(std::string_view user)

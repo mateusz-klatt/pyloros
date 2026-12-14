@@ -314,13 +314,23 @@ void test_worker_attempt_and_recovery_probe()
         auto rt = make_valid_worker_runtime(key_a, key_a.pkey.get());
         require(probe_pcsc_reader_recovery(std::nullopt, rt), "Available reader probe failed");
 
-        rt.pilot_deps.watch_status = [](const std::string&,
-                                        const std::function<void(const ReaderStatusPoll&)>& cb) {
-            cb([](std::chrono::milliseconds) {
-                return ReaderObservation{ReaderCardState::unavailable, false};
-            });
-        };
-        require(!probe_pcsc_reader_recovery(std::nullopt, rt), "Unavailable reader probe succeeded");
+        for (const auto [observation, expected] : {
+                 std::pair{ReaderObservation{ReaderCardState::present_usable, false}, true},
+                 std::pair{ReaderObservation{ReaderCardState::present_mute, false}, true},
+                 std::pair{ReaderObservation{ReaderCardState::unavailable, false}, false},
+                 std::pair{ReaderObservation{ReaderCardState::unchanged, false}, false},
+                 std::pair{ReaderObservation{ReaderCardState::unchanged, true}, false},
+             }) {
+            rt.pilot_deps.watch_status = [observation](const std::string&,
+                                                       const std::function<void(const ReaderStatusPoll&)>& cb) {
+                cb([observation](std::chrono::milliseconds) { return observation; });
+            };
+            require(probe_pcsc_reader_recovery(std::nullopt, rt) == expected,
+                    "Recovery must require a positive reader status observation");
+        }
+
+        rt.pilot_deps.watch_status = [](const std::string&, const std::function<void(const ReaderStatusPoll&)>&) {};
+        require(!probe_pcsc_reader_recovery(std::nullopt, rt), "Probe without a reader observation succeeded");
 
         rt.list_readers = [] { return std::vector<std::string>{"Pyloros Nonexistent PICC 99 99"}; };
         rt.pilot_deps.watch_status = nullptr;
