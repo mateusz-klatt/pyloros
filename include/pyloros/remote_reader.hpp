@@ -22,12 +22,17 @@ using ProofSigner = std::function<token::Proof(const token::Challenge&)>;
 
 inline constexpr std::string_view challenge_path{"/v1/pyloros/challenge"};
 inline constexpr std::string_view content_type{"application/octet-stream"};
+inline constexpr std::string_view protocol_version_header{"X-Pyloros-Protocol"};
+inline constexpr std::string_view protocol_version_v2{"2"};
+inline constexpr std::string_view reserved_header{"X-Pyloros-Reserved"};
+inline constexpr std::string_view remaining_ms_header{"X-Pyloros-Remaining-Ms"};
 inline constexpr std::string_view token_kind_header{"X-Pyloros-Token-Kind"};
 inline constexpr std::string_view card_auth_data_header{"X-Pyloros-Card-Auth-Data"};
 inline constexpr std::size_t max_http_message_size = 4096;
 inline constexpr std::size_t max_pem_size = 16384;
 inline constexpr std::size_t max_enrolled_keys = 16;
 inline constexpr std::chrono::seconds default_challenge_lifetime{5};
+inline constexpr std::chrono::milliseconds max_processing_remaining{86400000};
 
 struct TlsCredentials {
     std::string ca_pem;
@@ -46,6 +51,7 @@ struct ExchangeResult {
     int http_status = 0;
     std::string authorized_client_host;
     std::optional<token::Kind> token_kind;
+    bool reserved = false;
 };
 
 // Compute the SHA-256 leaf certificate fingerprint from a PEM-encoded X.509 certificate.
@@ -60,9 +66,11 @@ piv::Bytes format_challenge_request(std::string_view host_header, const piv::Cha
 piv::Challenge parse_challenge_request(std::span<const std::uint8_t> raw, std::string_view expected_host);
 piv::Bytes format_challenge_response(std::span<const std::uint8_t> der_signature);
 piv::Bytes format_proof_response(const token::Proof& proof);
+piv::Bytes format_processing_response(std::chrono::milliseconds remaining);
 piv::Bytes format_error_response(int status_code, std::string_view reason);
 piv::Bytes parse_challenge_response(std::span<const std::uint8_t> raw);
 token::Proof parse_proof_response(std::span<const std::uint8_t> raw);
+std::chrono::milliseconds parse_processing_response(std::span<const std::uint8_t> raw);
 
 // Thread-safe allowlist of enrolled client leaf certificate SHA-256 fingerprints.
 class ClientAllowlist {

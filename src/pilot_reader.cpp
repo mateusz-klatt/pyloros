@@ -317,6 +317,9 @@ std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignReq
 
 SignResult PilotReader::execute_signing(const SignRequest& request)
 {
+    if (request.check_disconnected && request.check_disconnected()) {
+        static_cast<void>(disconnect(request.request_id));
+    }
     {
         std::unique_lock lock(mutex_);
         static_cast<void>(coordinator_.check_deadline());

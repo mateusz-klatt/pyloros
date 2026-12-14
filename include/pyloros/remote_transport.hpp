@@ -18,10 +18,13 @@ namespace pyloros::remote_transport {
 
 inline constexpr std::size_t default_max_connections = 8;
 inline constexpr std::size_t max_allowed_connections = 64;
+inline constexpr std::size_t default_max_preauth_connections_per_peer = 2;
 inline constexpr std::chrono::milliseconds default_handshake_timeout{3000};
 inline constexpr std::chrono::milliseconds default_request_timeout{10000};
 inline constexpr std::chrono::milliseconds default_accept_poll_interval{50};
 inline constexpr std::chrono::milliseconds max_accept_poll_interval{1000};
+inline constexpr std::chrono::milliseconds default_post_cancel_cooldown{2000};
+inline constexpr std::chrono::milliseconds max_post_cancel_cooldown{60000};
 
 // Short out-of-band comparison context derived from the negotiated TLS 1.3
 // session exporter secret and the full 32-byte authentication challenge.
@@ -29,6 +32,7 @@ struct ApprovalPrompt {
     std::string peer_host;
     std::string comparison_code;
     std::chrono::milliseconds remaining{0};
+    std::uint64_t request_id{0};
 };
 
 using ApprovalPromptObserver = std::function<void(const ApprovalPrompt&)>;
@@ -54,6 +58,10 @@ struct ApprovalRequest {
     std::string comparison_code;
     presentation::TimePoint deadline{};
     std::function<bool()> check_disconnected{};
+    // Invoked strictly outside PilotReader/ApprovalController locks once the
+    // reader is reserved, to emit HTTP 102 Processing. Returning false aborts
+    // the reservation before waiting for a card tap.
+    std::function<bool(std::chrono::milliseconds)> on_reserved{};
 };
 
 using ChallengeHandler = std::function<ProxyResponse(const token::Challenge& challenge,
@@ -76,9 +84,23 @@ struct ApprovalEvent {
     std::string authorized_client_host;
     std::string comparison_code;
     std::chrono::milliseconds remaining{0};
+    std::uint64_t request_id{0};
 };
 
 using ApprovalEventObserver = std::function<void(const ApprovalEvent&)>;
+
+struct PreReservationRejection {
+    int http_status{400};
+    std::string reason;
+    std::string authorized_client_host;
+};
+
+using PreReservationRejectionObserver = std::function<void(const PreReservationRejection&)>;
+
+struct ApprovalControllerOptions {
+    presentation::Clock clock{};
+    std::chrono::milliseconds post_cancel_cooldown{default_post_cancel_cooldown};
+};
 
 // Tag selecting the conscious-approval RemoteReaderServer constructor.
 struct ApprovalTag {};
@@ -88,18 +110,21 @@ inline constexpr ApprovalTag with_approval{};
 // HTTP status code and optional multi-token proof.
 [[nodiscard]] ProxyResponse response_from_pilot_result(const pilot_reader::SignResult& result);
 
-// Build a thread-safe ChallengeHandler that delegates each remote challenge to
-// PilotReader::sign_fresh_presentation under a monotonic request identifier.
-[[nodiscard]] ChallengeHandler make_pilot_handler(pilot_reader::PilotReader& reader);
+// Build a thread-safe ApprovalChallengeHandler that delegates each remote
+// challenge to PilotReader::sign_fresh_presentation under a monotonic request
+// identifier and emits HTTP 102 reservation confirmation via on_reserved.
+[[nodiscard]] ApprovalChallengeHandler make_pilot_handler(pilot_reader::PilotReader& reader);
 
 // Coordinate conscious operator approval on a single PilotReader: announces the
 // authenticated requesting host and TLS-bound comparison code only after the
 // reader is reserved, keeps contending hosts from disturbing the active prompt,
-// and lets the operator explicitly reject the active request (HTTP 403).
+// enforces a per-reader post-cancel cooldown after non-signing outcomes, and
+// lets the operator explicitly reject the active request (HTTP 403).
 class ApprovalController {
 public:
     explicit ApprovalController(pilot_reader::PilotReader& reader,
-                                ApprovalEventObserver observer = {});
+                                ApprovalEventObserver observer = {},
+                                ApprovalControllerOptions options = {});
 
     ApprovalController(const ApprovalController&) = delete;
     ApprovalController& operator=(const ApprovalController&) = delete;
@@ -108,25 +133,32 @@ public:
 
     [[nodiscard]] std::optional<ApprovalPrompt> active_request() const;
     bool reject_active();
+    bool reject_request(std::uint64_t request_id);
     [[nodiscard]] ProxyResponse handle_request(const ApprovalRequest& request);
 
 private:
     struct ActiveSlot {
+        std::uint64_t numeric_id{0};
         std::string request_id;
         ApprovalPrompt prompt;
         presentation::TimePoint deadline{};
         std::shared_ptr<std::atomic<bool>> rejected;
     };
 
-    bool take_reject_target(std::string& target_id);
-    void clear_active_slot(std::string_view request_id);
+    bool take_reject_target(std::optional<std::uint64_t> expected_id, std::string& target_id);
+    bool reject_target(std::optional<std::uint64_t> expected_id);
+    void clear_active_slot(bool arm_cooldown);
     void notify(const ApprovalEvent& event) const;
 
     pilot_reader::PilotReader& reader_;
     ApprovalEventObserver observer_;
+    presentation::Clock clock_;
+    std::chrono::milliseconds post_cancel_cooldown_;
     mutable std::mutex mutex_;
     std::uint64_t next_id_{0};
+    bool in_flight_{false};
     std::optional<ActiveSlot> active_;
+    std::optional<presentation::TimePoint> cooldown_until_;
 };
 
 // Build an ApprovalChallengeHandler backed by an ApprovalController.
@@ -148,6 +180,8 @@ struct ServerConfig {
     std::chrono::milliseconds handshake_timeout{default_handshake_timeout};
     std::chrono::milliseconds request_timeout{default_request_timeout};
     std::chrono::milliseconds accept_poll_interval{default_accept_poll_interval};
+    std::size_t max_preauth_connections_per_peer{default_max_preauth_connections_per_peer};
+    PreReservationRejectionObserver on_pre_reservation_rejection{};
 };
 
 // Stateless HTTPS mTLS 1.3 reader proxy server over TCP. Holds no user account
@@ -182,5 +216,20 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+namespace detail {
+
+enum class AcceptFault {
+    none,
+    invalid_socket,
+    bad_peer_address,
+    throw_in_spawn,
+};
+
+void arm_next_accept_fault_for_tests(AcceptFault fault) noexcept;
+[[nodiscard]] std::optional<std::string> peer_preauth_bucket_from_sockaddr(const void* addr,
+                                                                           std::size_t addr_len);
+
+} // namespace detail
 
 } // namespace pyloros::remote_transport

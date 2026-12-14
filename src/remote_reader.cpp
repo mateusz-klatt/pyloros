@@ -118,16 +118,27 @@ std::vector<token::EnrolledKey> single_piv_key(const piv::P256PublicKey& key)
     return std::vector<token::EnrolledKey>(1, token::EnrolledKey{token::Kind::piv_p256, key});
 }
 
-std::size_t parse_decimal_size(std::string_view text)
+std::size_t parse_decimal_header(std::string_view text,
+                                 const char* empty_message,
+                                 const char* invalid_message,
+                                 const char* trailing_message)
 {
-    require(!text.empty(), "Empty Content-Length header");
+    require(!text.empty(), empty_message);
     std::size_t value = 0;
     const auto* begin = text.data();
     const auto* end = begin + text.size();
     const auto [ptr, ec] = std::from_chars(begin, end, value);
-    require(ec == std::errc{}, "Invalid Content-Length header");
-    require(ptr == end, "Trailing characters in Content-Length header");
+    require(ec == std::errc{}, invalid_message);
+    require(ptr == end, trailing_message);
     return value;
+}
+
+std::size_t parse_decimal_size(std::string_view text)
+{
+    return parse_decimal_header(text,
+                                "Empty Content-Length header",
+                                "Invalid Content-Length header",
+                                "Trailing characters in Content-Length header");
 }
 
 std::string bytes_to_ascii(View raw)
@@ -347,6 +358,13 @@ int parse_http_status_code(std::string_view status_line)
     return (rest[0] - '0') * 100 + (rest[1] - '0') * 10 + (rest[2] - '0');
 }
 
+bool has_protocol_v2_header(std::span<const std::uint8_t> raw)
+{
+    const auto http = split_http_message(raw);
+    const auto it = http.headers.find("x-pyloros-protocol");
+    return it != http.headers.end() && it->second == protocol_version_v2;
+}
+
 SslCtxPtr create_mtls_context(const TlsCredentials& creds, bool is_server)
 {
     const SSL_METHOD* method = is_server ? TLS_server_method() : TLS_client_method();
@@ -450,6 +468,10 @@ piv::Bytes format_challenge_request(std::string_view host_header, const piv::Cha
     header += challenge_path;
     header += " HTTP/1.1\r\nHost: ";
     header += host_header;
+    header += "\r\n";
+    header += protocol_version_header;
+    header += ": ";
+    header += protocol_version_v2;
     header += "\r\nContent-Type: ";
     header += content_type;
     header += "\r\nContent-Length: 32\r\nConnection: close\r\n\r\n";
@@ -508,6 +530,21 @@ piv::Bytes format_proof_response(const token::Proof& proof)
     return ascii_to_bytes(header, proof.signature);
 }
 
+piv::Bytes format_processing_response(std::chrono::milliseconds remaining)
+{
+    require(remaining.count() >= 0, "Processing remaining time must be non-negative");
+    require(remaining <= max_processing_remaining, "Processing remaining time exceeds limit");
+    std::string response = "HTTP/1.1 102 Processing\r\n";
+    response += reserved_header;
+    response += ": 1\r\n";
+    response += remaining_ms_header;
+    response += ": ";
+    response += std::to_string(remaining.count());
+    response += "\r\n\r\n";
+
+    return ascii_to_bytes(response);
+}
+
 piv::Bytes format_error_response(int status_code, std::string_view reason)
 {
     require(status_code >= 400, "HTTP error status code must be >= 400");
@@ -553,6 +590,28 @@ token::Proof parse_proof_response(View raw)
     proof.signature.assign(http.body.begin(), http.body.end());
     proof.card_authentication_data = std::move(card_auth_data);
     return proof;
+}
+
+std::chrono::milliseconds parse_processing_response(View raw)
+{
+    const auto http = split_http_message(raw);
+    require(detail::parse_http_status_code(http.start_line) == 102,
+            "Unexpected HTTP informational status");
+    require(!http.headers.contains("transfer-encoding"),
+            "Informational Transfer-Encoding is not permitted");
+    require(!http.headers.contains("content-length"),
+            "Informational Content-Length is not permitted");
+    require(http.body.empty(), "Unexpected body in HTTP 102 response");
+    require(require_header(http, "x-pyloros-reserved") == "1",
+            "Missing or invalid reservation confirmation header");
+    const auto remaining_ms = parse_decimal_header(
+        require_header(http, "x-pyloros-remaining-ms"),
+        "Empty X-Pyloros-Remaining-Ms header",
+        "Invalid X-Pyloros-Remaining-Ms header",
+        "Trailing characters in X-Pyloros-Remaining-Ms header");
+    require(remaining_ms <= static_cast<std::size_t>(max_processing_remaining.count()),
+            "Processing remaining time exceeds limit");
+    return std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(remaining_ms));
 }
 
 namespace {
