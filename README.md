@@ -50,7 +50,7 @@ sequenceDiagram
 - **Conscious Request Approval:** The proxy console shows the authenticated host alias, the TLS 1.3-bound comparison code (`XXXX-XXXX`), and the remaining TTL once it has reserved the reader. The PAM or CLI terminal shows the same code and the reader's DNS name only after that reservation. A second request while the reader is busy gets `409 Conflict` and no prompt. Press `r` + Enter on the proxy console to fail closed with HTTP `403 Forbidden`: if you reject before tapping, the card is never contacted; once the card is signing, the rejection comes too late for that request.
 - **Built-in cross-platform PKI & diagnostics:** Bootstrap EC P-256 private CAs and exact-SAN mTLS certificates natively with `pylorosctl pki` (zero WSL or external `openssl` CLI required), validate deployments offline with `pylorosctl doctor` and `pylorosctl remote check-config`, and verify live remote mTLS handshakes from user space with `pylorosctl remote verify`.
 - **Hardened local & supervised Linux-PAM:** Supports direct local readers (`PilotReader` fresh-presentation enforcement), an isolated `serve-deadline` Unix-socket supervisor run as root (`SO_PEERCRED` peer UID verification + forked `SIGKILL` recovery probes), atomic `list-keys` / `revoke-key`, hardened `examples/systemd/` units, and native `examples/windows/` PowerShell deployment kits.
-- **Strict verification & signed releases:** CI enforces 100% GCC line coverage, 100% Clang/LLVM line and branch coverage on Linux, Windows, and macOS, no compiler warnings in the CI build configurations, and zero SonarQube Cloud findings or hotspots. Release archives are signed with **Sigstore Cosign**, **Apple Developer ID** notarization (`darwin_arm64`), and **Certum Authenticode** (`windows_amd64`).
+- **Strict verification & signed releases:** CI enforces 100% GCC line coverage on Linux and Windows, 100% Clang/LLVM line and branch coverage on Linux, Windows, and macOS, and zero SonarQube Cloud findings or hotspots. Release archives are signed with **Sigstore Cosign**, **Apple Developer ID** notarization (`darwin_arm64`), and **Certum Authenticode** (`windows_amd64`).
 
 ## Supported contactless token profiles
 
@@ -106,7 +106,7 @@ pylorosctl piv export-key --print-kind > piv-p256.pem || rm -f piv-p256.pem
 pylorosctl emv export-key --print-kind > card.pem || rm -f card.pem
 ```
 
-These commands only read public data. They never write to the token, change its PIN, or reset it.
+These commands only read public data. They never write to the token, change its PIN, or reset it. For `piv-p256`, slot `9E` must already hold an ECC P-256 key generated on the token (for example `ykman piv keys generate --algorithm ECCP256 9e pub.pem`; see [`docs/piv-verification.md`](docs/piv-verification.md)). Generating a key replaces what is in the slot, so only do this on a token or slot you have set aside for Pyloros.
 
 ### 3. Enroll & manage keys on the remote Linux host
 
@@ -188,7 +188,7 @@ sudo install -o root -g root -m 0644 examples/pam.d/pyloros-supervised-test /etc
 sudo pamtester pyloros-supervised-test "$(id -un)" authenticate
 ```
 
-After a failed attempt the reader stays busy for 2 seconds, so a retry within that window gets `the reader is busy`. With multiple PC/SC readers, pass the exact slot name from `pylorosctl readers` to `--reader`, or wrap `reader=...` in PAM brackets (`[reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC\] 00 00]`). See [`docs/pcsc-deadline.md`](docs/pcsc-deadline.md), [`docs/pam-binding-access.md`](docs/pam-binding-access.md), and the [Linux-PAM configuration manual](https://man7.org/linux/man-pages/man5/pam.conf.5.html).
+If a supervisor started by hand was killed, delete the leftover `/run/pyloros/reader.sock` before starting it again; the systemd unit recreates `/run/pyloros` when it restarts. After a failed attempt the reader stays busy for 2 seconds, so a retry within that window gets `the reader is busy`. With multiple PC/SC readers, pass the exact slot name from `pylorosctl readers` to `--reader`, or wrap `reader=...` in PAM brackets (`[reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC\] 00 00]`). See [`docs/pcsc-deadline.md`](docs/pcsc-deadline.md), [`docs/pam-binding-access.md`](docs/pam-binding-access.md), and the [Linux-PAM configuration manual](https://man7.org/linux/man-pages/man5/pam.conf.5.html).
 
 For random-UID Type A cards during legacy UID enrollment, see [ACS reader API §5.2.2.2](https://www.acs.com.hk/download-manual/7131/API-ACR1252U-CN-1.16.pdf#page=25) and [NXP AN10927 §2.1.1](https://www.nxp.com/docs/en/application-note/AN10927.pdf#page=5).
 
@@ -275,7 +275,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-All CTest suites run as an unprivileged user without physical readers or host PAM changes. CI builds in Debug mode and enforces **100% GCC line coverage**, **100% Clang/LLVM source line and branch coverage** across Linux, Windows, and macOS, **no compiler warnings** in those builds, and **0 SonarQube Cloud findings or unreviewed security hotspots**. Release builds with newer GCC versions can report optimizer warnings from libstdc++ headers in test sources.
+All CTest suites run as an unprivileged user without physical readers or host PAM changes. CI builds in Debug mode and enforces **100% GCC line coverage** (Linux and Windows), **100% Clang/LLVM source line and branch coverage** across Linux, Windows, and macOS, and **0 SonarQube Cloud findings or unreviewed security hotspots**. CI does not add warning flags; with `-Wall -Wextra`, an optimized GCC 15 build reports a few libstdc++ warnings in test sources.
 
 ## Documentation & security
 

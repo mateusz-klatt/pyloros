@@ -1,6 +1,6 @@
-# Remote reader pilot
+# Remote reader
 
-The pilot connects a second Linux host (for example, running `sudo` through
+Remote mode connects a second Linux host (for example, running `sudo` through
 Linux-PAM) to a shared NFC reader over HTTPS with mutual TLS. The reader
 server acts as a stateless, authenticated proxy between the physical NFC
 reader and the remote verifier: it holds no user bindings and makes no
@@ -21,7 +21,7 @@ locally against the public key(s) enrolled for the target Unix account.
   fingerprints. Replace the allowlist entry during certificate rotation and
   remove it when decommissioning a client. Close the client's active
   connections when withdrawing access.
-- Use a full TLS 1.3 handshake with client authentication for the pilot.
+- Use a full TLS 1.3 handshake with client authentication for every connection.
   Disable session resumption, session tickets and early data. The reader
   server terminates TLS and derives the client identity from the authenticated
   peer certificate. [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446.html)
@@ -93,7 +93,7 @@ handshake, request and response. Track cancellation and worker cleanup in
 [#13](https://github.com/mateusz-klatt/pyloros/issues/13) and
 [pcsc-deadline.md](pcsc-deadline.md).
 
-For the hardware pilot, require a presentation observed after the request
+Require a presentation observed after the request
 reserves the reader. If a card is already present, wait for removal followed
 by presentation within the operation deadline. Fail the current request
 if the reader disappears. The next request can use the reader after it
