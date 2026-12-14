@@ -26,6 +26,8 @@ using pyloros::detail::enroll_key_binding;
 using pyloros::detail::enroll_piv_binding;
 using pyloros::detail::load_binding;
 using pyloros::detail::matches_binding;
+using pyloros::detail::remove_binding;
+using pyloros::detail::replace_key_binding;
 
 struct TestDirectory {
     char path[40] = "/tmp/pyloros-bindings-XXXXXX";
@@ -387,6 +389,58 @@ void test_piv_bindings(const BindingDirectory& store, const fs::path& directory)
         write_text(name, text);
         expect_rejection([&] { load_binding(store, name); }, "Corrupted PYLOROSKEYS1 file loaded");
     }
+
+    // Key replacement and binding removal (validation, atomicity, and error paths).
+    expect_invalid_argument([&] { pyloros::remove_binding("../root"); },
+                            "Traversal removed a binding through production API");
+    expect_invalid_argument([&] { pyloros::replace_key_binding("../root", std::array{mc_entry}); },
+                            "Traversal replaced a binding through production API");
+    expect_invalid_argument([&] { replace_key_binding(store, "../bad", std::array{mc_entry}); },
+                            "Invalid account name replaced a binding");
+    expect_invalid_argument([&] { replace_key_binding(store, "multi-user", {}); },
+                            "Empty key set replaced a binding");
+    std::vector<EnrolledKey> too_many_keys(pyloros::max_enrolled_keys + 1, mc_entry);
+    expect_invalid_argument([&] { replace_key_binding(store, "multi-user", too_many_keys); },
+                            "Oversized key set replaced a binding");
+    expect_invalid_argument([&] {
+        replace_key_binding(store, "multi-user", std::array{EnrolledKey{Kind::piv_p256, compressed}});
+    }, "Invalid key replaced a binding");
+    expect_invalid_argument([&] {
+        replace_key_binding(store, "multi-user", std::array{mc_entry, mc_entry});
+    }, "Duplicate keys replaced a binding");
+
+    replace_key_binding(store, "multi-user", std::array{mc_entry, visa_entry});
+    const auto reduced = load_binding(store, "multi-user");
+    check(reduced.kind == BindingKind::keys && reduced.keys.size() == 2
+              && reduced.keys[0].kind == Kind::emv_mastercard_cda
+              && reduced.keys[1].kind == Kind::emv_visa_fdda,
+          "replace_key_binding did not update multi-key account cleanly");
+
+    expect_invalid_argument([&] { remove_binding(store, "../bad"); },
+                            "Invalid account name removed a binding");
+    expect_rejection([&] { remove_binding(missing_store, "multi-user"); },
+                     "Missing binding store removed a binding");
+    const auto file_as_dir = directory / "not-a-store-dir";
+    std::ofstream(file_as_dir).put('x');
+    const BindingDirectory bad_dir_store{file_as_dir.c_str(), store.owner, store.group};
+    expect_rejection([&] { remove_binding(bad_dir_store, "multi-user"); },
+                     "Non-directory store path removed a binding");
+    expect_rejection([&] { remove_binding(store, "never-enrolled-user"); },
+                     "Absent account removal succeeded");
+    const auto sub_as_user = directory / "subdir-user";
+    fs::create_directory(sub_as_user);
+    expect_rejection([&] { remove_binding(store, "subdir-user"); },
+                     "Directory entry removal succeeded via unlinkat");
+    fs::remove(sub_as_user);
+
+    remove_binding(store, "multi-user");
+    check(load_binding(store, "multi-user").kind == BindingKind::none,
+          "Removed multi-key binding still loaded");
+    expect_rejection([&] { remove_binding(store, "multi-user"); },
+                     "Second removal of already removed binding succeeded");
+    remove_binding(store, "load-uid10");
+    check(load_binding(store, "load-uid10").kind == BindingKind::none,
+          "Removed legacy UID binding still loaded");
 }
 
 void test_bindings()

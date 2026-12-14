@@ -322,6 +322,13 @@ void read_binding_keys(int fd, off_t st_size, std::vector<token::EnrolledKey>& k
     parse_keys_payload(text, keys);
 }
 
+void sync_store_directory(int dir)
+{
+    if (::fsync(dir) < 0) {
+        io_error("Sync UID binding directory");
+    }
+}
+
 // Keep incomplete writes under a name that cannot be an account. linkat
 // publishes the completed inode only if the destination does not exist;
 // replace atomically swaps an existing multi-key binding file via renameat.
@@ -360,9 +367,7 @@ public:
             }
         }
         unlinked_ = true;
-        if (::fsync(directory_) < 0) {
-            io_error("Sync UID binding directory");
-        }
+        sync_store_directory(directory_);
     }
 
 private:
@@ -521,6 +526,50 @@ void detail::enroll_key_binding(const BindingDirectory& store, std::string_view 
     write_binding_payload(store, user, payload, replace_existing);
 }
 
+void detail::replace_key_binding(const BindingDirectory& store, std::string_view user,
+                                 std::span<const token::EnrolledKey> keys)
+{
+    if (!detail::valid_account_name(user) || keys.empty() || keys.size() > max_enrolled_keys) {
+        throw std::invalid_argument("Invalid account name or key set for binding update.");
+    }
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (!valid_enrolled_key(keys[i])) {
+            throw std::invalid_argument("Invalid public key for binding update.");
+        }
+        for (std::size_t j = 0; j < i; ++j) {
+            if (enrolled_key_equals(keys[j], keys[i])) {
+                throw std::invalid_argument("Duplicate key in binding update.");
+            }
+        }
+    }
+    std::vector<std::uint8_t> payload;
+    serialize_keys_payload(keys, payload);
+    write_binding_payload(store, user, payload, true);
+}
+
+void detail::remove_binding(const BindingDirectory& store, std::string_view user)
+{
+    if (!detail::valid_account_name(user)) {
+        throw std::invalid_argument("Invalid account name for binding removal.");
+    }
+    const Fd dir{open_store(store)};
+    if (dir.get() < 0) {
+        if (errno == ENOENT) {
+            throw std::runtime_error("No binding exists for this account.");
+        }
+        io_error("Open UID binding directory");
+    }
+    verify(dir.get(), store, S_IFDIR | 0700);
+    const std::string name(user);
+    if (::unlinkat(dir.get(), name.c_str(), 0) < 0) {
+        if (errno == ENOENT) {
+            throw std::runtime_error("No binding exists for this account.");
+        }
+        io_error("Remove account binding");
+    }
+    sync_store_directory(dir.get());
+}
+
 bool matches_binding(std::string_view user, std::span<const std::uint8_t> uid)
 {
     return detail::matches_binding(system_store, user, uid);
@@ -544,6 +593,16 @@ void enroll_piv_binding(std::string_view user, std::span<const std::uint8_t> pub
 void enroll_key_binding(std::string_view user, const token::EnrolledKey& key, bool add_to_existing)
 {
     detail::enroll_key_binding(system_store, user, key, add_to_existing);
+}
+
+void replace_key_binding(std::string_view user, std::span<const token::EnrolledKey> keys)
+{
+    detail::replace_key_binding(system_store, user, keys);
+}
+
+void remove_binding(std::string_view user)
+{
+    detail::remove_binding(system_store, user);
 }
 
 } // namespace pyloros

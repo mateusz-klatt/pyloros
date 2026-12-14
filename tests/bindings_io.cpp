@@ -460,6 +460,16 @@ void test_binding_io(const pyloros::detail::BindingDirectory& store)
     const auto public_multi = pyloros::load_binding("public-piv-test");
     require(public_multi.kind == pyloros::BindingKind::keys && public_multi.keys.size() == 2,
             "Public multi-key add failed");
+    pyloros::replace_key_binding(
+        "public-piv-test",
+        std::array{pyloros::token::EnrolledKey{pyloros::token::Kind::piv_p256, piv_key},
+                   pyloros::token::EnrolledKey{pyloros::token::Kind::piv_p256, piv_key_2}});
+    require(pyloros::load_binding("public-piv-test").keys.size() == 2,
+            "Public replace_key_binding failed");
+    pyloros::enroll_binding("public-remove-test", uid);
+    pyloros::remove_binding("public-remove-test");
+    require(pyloros::load_binding("public-remove-test").kind == pyloros::BindingKind::none,
+            "Public remove_binding failed");
     mapped_system_directory = nullptr;
     require(matches_binding(store, "public-test", uid), "Enrollment missed the mapped store");
 
