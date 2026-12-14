@@ -10,6 +10,7 @@
 #include <deque>
 #include <iostream>
 #include <istream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <ostream>
@@ -245,8 +246,7 @@ private:
 
 bool handle_console_command(std::string_view trimmed,
                             remote_transport::ApprovalController& approval,
-                            std::ostream& out,
-                            std::mutex& out_mutex)
+                            ProxyConsole& console)
 {
     if (trimmed.empty()) {
         return false;
@@ -257,28 +257,34 @@ bool handle_console_command(std::string_view trimmed,
         return true;
     }
     if (lower == "r" || lower == "reject") {
-        if (!approval.reject_active()) {
-            std::scoped_lock lock(out_mutex);
-            out << "No active approval request to reject.\n";
-            out.flush();
+        std::optional<std::uint64_t> displayed_id;
+        {
+            std::scoped_lock lock(console.mutex);
+            displayed_id = console.displayed_request_id;
         }
+        if (displayed_id && approval.reject_request(*displayed_id)) {
+            return false;
+        }
+        std::scoped_lock lock(console.mutex);
+        console.out << (displayed_id ? "The displayed approval request is no longer active.\n"
+                                     : "No active approval request to reject.\n");
+        console.out.flush();
         return false;
     }
-    std::scoped_lock lock(out_mutex);
-    out << "Unknown command. Type 'r' + Enter to reject active request, or 'q' + Enter to stop.\n";
-    out.flush();
+    std::scoped_lock lock(console.mutex);
+    console.out << "Unknown command. Type 'r' + Enter to reject the displayed request, or 'q' + Enter to stop.\n";
+    console.out.flush();
     return false;
 }
 
 void wait_for_console_commands(remote_transport::ApprovalController& approval,
-                               std::ostream& out,
-                               std::mutex& out_mutex,
+                               ProxyConsole& console,
                                const std::function<bool(std::string&)>& pop_line)
 {
     while (g_shutdown_requested == 0) {
         std::string line;
         if (pop_line(line)) {
-            if (handle_console_command(trim_ascii(line), approval, out, out_mutex)) {
+            if (handle_console_command(trim_ascii(line), approval, console)) {
                 break;
             }
             continue;
@@ -287,26 +293,71 @@ void wait_for_console_commands(remote_transport::ApprovalController& approval,
     }
 }
 
+struct RejectionLog {
+    struct Entry {
+        presentation::TimePoint next_log_at{presentation::TimePoint::min()};
+        std::size_t suppressed{0};
+    };
+
+    const presentation::Clock& clock;
+    // Hosts are configured aliases or the single empty key for unenrolled clients.
+    std::map<std::pair<std::string, int>, Entry> entries{};
+
+    // Called with the console locked. Each host and status has its own reporting window.
+    void write(std::ostream& out, const std::string& authorized_host, int status, std::string_view reason)
+    {
+        auto& entry = entries[{authorized_host, status}];
+        const auto now = clock();
+        if (now < entry.next_log_at) {
+            ++entry.suppressed;
+            return;
+        }
+        const std::string_view host = authorized_host.empty() ? "unidentified client" : std::string_view(authorized_host);
+        if (status == 409) {
+            out << "Busy: refused request from [" << host << "] (reader reserved or in the 2 s pause)";
+        } else {
+            out << "Rejected before reservation: [" << host << "] HTTP " << status << " (" << reason << ')';
+        }
+        if (entry.suppressed > 0) {
+            out << " (" << entry.suppressed << " suppressed)";
+        }
+        out << ".\n";
+        out.flush();
+        entry = {now + std::chrono::seconds(5), 0};
+    }
+};
+
 void write_approval_event(const remote_transport::ApprovalEvent& event,
-                          std::ostream& out,
-                          std::mutex& out_mutex)
+                          ProxyConsole& console,
+                          RejectionLog& rejections)
 {
     using remote_transport::ApprovalEventKind;
-    std::scoped_lock lock(out_mutex);
+    std::scoped_lock lock(console.mutex);
+    auto& out = console.out;
     if (event.kind == ApprovalEventKind::requested) {
         const auto seconds = std::max<long long>(1, (event.remaining.count() + 999) / 1000);
         out << "Approval requested: [" << event.authorized_client_host << "] code "
             << event.comparison_code << " (" << seconds
             << "s) - tap token to approve, or type 'r' + Enter to reject.\n";
-    } else if (event.kind == ApprovalEventKind::approved) {
+        out.flush();
+        if (out) {
+            console.displayed_request_id = event.request_id;
+        }
+        return;
+    }
+    if (event.kind == ApprovalEventKind::busy) {
+        rejections.write(out, event.authorized_client_host, 409, {});
+        return;
+    }
+    if (console.displayed_request_id == event.request_id) {
+        console.displayed_request_id.reset();
+    }
+    if (event.kind == ApprovalEventKind::approved) {
         out << "Approved: [" << event.authorized_client_host << "] code "
             << event.comparison_code << ".\n";
     } else if (event.kind == ApprovalEventKind::rejected) {
         out << "Rejected: [" << event.authorized_client_host << "] code "
             << event.comparison_code << ".\n";
-    } else if (event.kind == ApprovalEventKind::busy) {
-        out << "Busy: rejected concurrent request from [" << event.authorized_client_host
-            << "] while another approval is active.\n";
     } else if (event.kind == ApprovalEventKind::expired) {
         out << "Expired: [" << event.authorized_client_host << "] code "
             << event.comparison_code << ".\n";
@@ -374,15 +425,14 @@ void populate_server_config(const remote_config::ProxyConfig& config,
 
 void wait_for_proxy_shutdown(const remote_transport::RemoteReaderServer&,
                              remote_transport::ApprovalController& approval,
-                             std::ostream& out,
-                             std::mutex& out_mutex,
+                             ProxyConsole& console,
                              std::shared_ptr<std::istream> command_in)
 {
     std::optional<CommandReaderGuard> command_reader;
     if (command_in != nullptr) {
         command_reader.emplace(std::move(command_in));
     }
-    wait_for_console_commands(approval, out, out_mutex, [&command_reader](std::string& line) {
+    wait_for_console_commands(approval, console, [&command_reader](std::string& line) {
         return command_reader.has_value() && command_reader->pop_line(line);
     });
 }
@@ -390,11 +440,10 @@ void wait_for_proxy_shutdown(const remote_transport::RemoteReaderServer&,
 #ifndef _WIN32
 void wait_for_posix_proxy_console(const remote_transport::RemoteReaderServer&,
                                  remote_transport::ApprovalController& approval,
-                                 std::ostream& out,
-                                 std::mutex& out_mutex)
+                                 ProxyConsole& console)
 {
     PosixConsoleReader input;
-    wait_for_console_commands(approval, out, out_mutex,
+    wait_for_console_commands(approval, console,
                               [&input](std::string& line) { return input.pop_line(line); });
 }
 #endif
@@ -429,15 +478,21 @@ int run_proxy_cli(std::span<const std::string_view> args,
     runtime.pilot_deps.poll_slice = config.poll_slice;
     pilot_reader::PilotReader pilot(selected_reader, std::move(runtime.pilot_deps));
 
-    std::mutex out_mutex;
+    ProxyConsole console{out};
+    RejectionLog rejections{runtime.rejection_log_clock};
     remote_transport::ApprovalEventObserver observer =
-        [&out, &out_mutex](const remote_transport::ApprovalEvent& event) {
-            write_approval_event(event, out, out_mutex);
+        [&console, &rejections](const remote_transport::ApprovalEvent& event) {
+            write_approval_event(event, console, rejections);
         };
     remote_transport::ApprovalController approval(pilot, std::move(observer));
 
     remote_transport::ServerConfig server_config;
     populate_server_config(config, runtime.override_listen_port, server_config);
+    server_config.on_pre_reservation_rejection =
+        [&console, &rejections](const remote_transport::PreReservationRejection& rejection) {
+            std::scoped_lock lock(console.mutex);
+            rejections.write(console.out, rejection.authorized_client_host, rejection.http_status, rejection.reason);
+        };
     auto handler = remote_transport::make_approval_handler(approval);
     server_config.credentials = std::move(credentials);
     remote_transport::RemoteReaderServer server(
@@ -449,19 +504,19 @@ int run_proxy_cli(std::span<const std::string_view> args,
     {
         const ServerStopGuard stop_guard(server);
         {
-            std::scoped_lock lock(out_mutex);
+            std::scoped_lock lock(console.mutex);
             out << "Listening on " << config.listen_host << ':' << server.bound_port()
                 << " for reader '" << selected_reader << "' (" << config.allowed_clients.size()
                 << " allowed client(s)).\n";
             out.flush();
         }
         if (runtime.wait_until_stop) {
-            runtime.wait_until_stop(server, approval, out, out_mutex);
+            runtime.wait_until_stop(server, approval, console);
         } else {
-            wait_for_proxy_shutdown(server, approval, out, out_mutex, std::move(runtime.command_in));
+            wait_for_proxy_shutdown(server, approval, console, std::move(runtime.command_in));
         }
     }
-    std::scoped_lock lock(out_mutex);
+    std::scoped_lock lock(console.mutex);
     out << "Proxy stopped.\n";
     return 0;
 }
