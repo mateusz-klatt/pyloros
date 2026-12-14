@@ -194,7 +194,7 @@ sudo install -o root -g root -m 0644 examples/pam.d/pyloros-supervised-test /etc
 sudo pamtester pyloros-supervised-test "$(id -un)" authenticate
 ```
 
-If a supervisor started by hand was killed, delete the leftover `/run/pyloros/reader.sock` before starting it again; the systemd unit recreates `/run/pyloros` when it restarts. After an attempt that did not end with a signature, the reader stays busy for 2 seconds, so a retry within that window gets `the reader is busy`. With multiple PC/SC readers, pass the exact slot name from `pylorosctl readers` to `--reader`, or wrap `reader=...` in PAM brackets (`[reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC\] 00 00]`). See [`docs/pcsc-deadline.md`](docs/pcsc-deadline.md), [`docs/pam-binding-access.md`](docs/pam-binding-access.md), and the [Linux-PAM configuration manual](https://man7.org/linux/man-pages/man5/pam.conf.5.html).
+If a supervisor started by hand was killed, delete the leftover `/run/pyloros/reader.sock` before starting it again; the systemd unit recreates `/run/pyloros` when it restarts. After an accepted attempt that did not succeed (including a signature nobody was left to receive, because the client left or the deadline passed), the supervisor stays busy for 2 seconds, so a retry within that window gets `the reader is busy`. An account without a usable enrollment is refused at once, with no tap prompt and no busy window. With multiple PC/SC readers, pass the exact slot name from `pylorosctl readers` to `--reader`, or wrap `reader=...` in PAM brackets (`[reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC\] 00 00]`). See [`docs/pcsc-deadline.md`](docs/pcsc-deadline.md), [`docs/pam-binding-access.md`](docs/pam-binding-access.md), and the [Linux-PAM configuration manual](https://man7.org/linux/man-pages/man5/pam.conf.5.html).
 
 For random-UID Type A cards during legacy UID enrollment, see [ACS reader API §5.2.2.2](https://www.acs.com.hk/download-manual/7131/API-ACR1252U-CN-1.16.pdf#page=25) and [NXP AN10927 §2.1.1](https://www.nxp.com/docs/en/application-note/AN10927.pdf#page=5).
 
@@ -205,7 +205,7 @@ For random-UID Type A cards during legacy UID enrollment, see [ACS reader API §
 
   | Message | Meaning |
   | --- | --- |
-  | `the reader is busy with another request` | Another request holds the reader, or an attempt that did not end with a signature finished less than 2 seconds ago. Retry. |
+  | `the reader is busy with another request` | Another request holds the reader, or less than 2 seconds have passed since a reservation that gave no signature (remote mode) or an attempt that did not succeed (`supervisor=`). Retry. |
   | `the reader refused this request` | Rejected on the proxy console, or this host's certificate is not on the proxy's allowlist. |
   | `no token was presented in time` | The deadline expired before a tap. |
   | `cannot reach the reader` | The proxy is not running, the network or firewall blocks it, or the TLS handshake failed (for example an expired certificate). |

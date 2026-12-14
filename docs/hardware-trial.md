@@ -32,7 +32,7 @@ the release version). It takes about 15 minutes for the required parts.
   installing: `sudo systemctl restart pyloros-deadline.service`.
 - The test account `<user>` has enrolled keys: `sudo pylorosctl list-keys <user>`.
 
-After any attempt that did not end with a signature, wait 2 seconds before the next one. A retry inside
+Wait 2 seconds before the next attempt after one that failed: in remote mode after any reservation that gave no signature, with the supervisor after any attempt that did not succeed. A retry inside
 that window gets `the reader is busy` — that is expected, not a failure.
 
 ## Part A — remote mode (`pyloros-remote-test`, about 6 minutes)
