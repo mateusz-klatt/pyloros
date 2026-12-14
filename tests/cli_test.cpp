@@ -2,6 +2,7 @@
 #include "emv_cli.hpp"
 #include "piv_cli.hpp"
 #include "proxy_cli.hpp"
+#include "remote_cli.hpp"
 #include "emv_fixture.hpp"
 #include "emv_vectors.hpp"
 #include "pyloros/pcsc.hpp"
@@ -42,6 +43,7 @@ Profile card_profile = Profile::mastercard_cda;
 unsigned int emv_sessions{};
 unsigned int piv_cli_calls{};
 unsigned int proxy_calls{};
+unsigned int remote_calls{};
 #ifdef __linux__
 unsigned int deadline_calls{};
 unsigned int enrollments{};
@@ -66,7 +68,7 @@ struct Result {
 
 Result run(std::initializer_list<std::string_view> args)
 {
-    enumerations = reads = emv_sessions = piv_cli_calls = proxy_calls = 0;
+    enumerations = reads = emv_sessions = piv_cli_calls = proxy_calls = remote_calls = 0;
 #ifdef __linux__
     deadline_calls = enrollments = piv_enrollments = key_enrollments = piv_sessions = enrollment_sessions = picc_data_reads = 0;
 #endif
@@ -517,6 +519,17 @@ int run_proxy_cli(std::span<const std::string_view> args, std::ostream& out, std
     return 0;
 }
 
+int run_remote_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
+{
+    ++remote_calls;
+    if (args.empty()) {
+        err << "Usage:\n" << remote_usage;
+        return 2;
+    }
+    out << "remote-stub:" << args.front() << '\n';
+    return 0;
+}
+
 #ifdef __linux__
 int run_deadline_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
 {
@@ -677,8 +690,16 @@ int main()
         test_emv();
         const auto help = run({"--help"});
         require(help.status == 0 && help.out.find("serve-proxy") != std::string::npos
+                    && help.out.find("remote check-config") != std::string::npos
+                    && help.out.find("--version") != std::string::npos
                     && help.out.find("piv export-key") != std::string::npos && help.err.empty(),
-                "--help output missing serve-proxy or piv usage");
+                "--help output missing serve-proxy, remote, --version or piv usage");
+        for (const std::string_view flag : {"--version", "-V"}) {
+            const auto ver = run({flag});
+            require(ver.status == 0 && ver.out == std::string("pylorosctl ") + PYLOROS_VERSION + "\n"
+                        && ver.err.empty(),
+                    "--version/-V output mismatch");
+        }
         const auto piv_bad = run({"piv"});
         require(piv_bad.status == 2 && piv_cli_calls == 1 && piv_bad.err.starts_with("Usage:\n"),
                 "piv dispatch did not forward empty args");
@@ -691,6 +712,12 @@ int main()
         const auto proxy_ok = run({"serve-proxy", "--check-config"});
         require(proxy_ok.status == 0 && proxy_calls == 1 && proxy_ok.out == "proxy-stub:--check-config\n",
                 "serve-proxy dispatch did not forward arguments");
+        const auto remote_bad = run({"remote"});
+        require(remote_bad.status == 2 && remote_calls == 1 && remote_bad.err.starts_with("Usage:\n"),
+                "remote dispatch did not forward empty args");
+        const auto remote_ok = run({"remote", "check-config"});
+        require(remote_ok.status == 0 && remote_calls == 1 && remote_ok.out == "remote-stub:check-config\n",
+                "remote dispatch did not forward arguments");
 #ifdef __linux__
         require(help.out.find("serve-deadline") != std::string::npos,
                 "--help output missing serve-deadline usage on Linux");

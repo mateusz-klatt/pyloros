@@ -33,3 +33,24 @@ endif()
 if(NOT invalid_stderr MATCHES "^Usage:")
     message(FATAL_ERROR "Expected --invalid usage text on stderr, got: ${invalid_stderr}")
 endif()
+
+if(DEFINED EXPECTED_VERSION AND NOT EXPECTED_VERSION STREQUAL "")
+    foreach(flag IN ITEMS --version -V)
+        execute_process(
+            COMMAND "${EXECUTABLE}" "${flag}"
+            RESULT_VARIABLE ver_status
+            OUTPUT_VARIABLE ver_stdout
+            ERROR_VARIABLE ver_stderr
+        )
+        if(NOT ver_status EQUAL 0)
+            message(FATAL_ERROR "Expected ${flag} exit status 0, got ${ver_status}")
+        endif()
+        string(STRIP "${ver_stdout}" ver_trimmed)
+        if(NOT ver_trimmed STREQUAL "pylorosctl ${EXPECTED_VERSION}")
+            message(FATAL_ERROR "Expected 'pylorosctl ${EXPECTED_VERSION}' for ${flag}, got: ${ver_stdout}")
+        endif()
+        if(NOT ver_stderr STREQUAL "")
+            message(FATAL_ERROR "Expected empty stderr for ${flag}, got: ${ver_stderr}")
+        endif()
+    endforeach()
+endif()
