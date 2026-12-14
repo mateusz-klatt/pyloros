@@ -28,6 +28,7 @@ enum class Outcome {
     deadline,
     busy,
     unauthorized,
+    not_enrolled,
     service_error,
 };
 
@@ -98,6 +99,7 @@ using Clock = std::function<std::chrono::steady_clock::time_point()>;
 using WorkerFactory = std::function<std::unique_ptr<Worker>(const Request&)>;
 using RecoveryProbe = std::function<bool()>;
 using AcceptedCallback = std::function<void()>;
+using AccountEnrolledCheck = std::function<bool(std::string_view)>;
 
 struct SupervisorConfig {
     std::string socket_path;
@@ -108,6 +110,7 @@ struct SupervisorConfig {
     std::chrono::milliseconds request_read_timeout{50};
     Clock clock;
     std::chrono::milliseconds post_cancel_cooldown{default_post_cancel_cooldown};
+    AccountEnrolledCheck account_enrolled{};
 };
 
 std::string_view outcome_name(Outcome outcome);

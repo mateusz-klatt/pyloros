@@ -315,6 +315,8 @@ std::string_view outcome_name(Outcome outcome)
         return "busy";
     case Outcome::unauthorized:
         return "unauthorized";
+    case Outcome::not_enrolled:
+        return "not_enrolled";
     case Outcome::service_error:
     default:
         return "service_error";
@@ -323,12 +325,13 @@ std::string_view outcome_name(Outcome outcome)
 
 std::optional<Outcome> parse_outcome(std::string_view text)
 {
-    constexpr std::array<std::pair<std::string_view, Outcome>, 6> table{{
+    constexpr std::array<std::pair<std::string_view, Outcome>, 7> table{{
         {"ok", Outcome::ok},
         {"unavailable", Outcome::unavailable},
         {"deadline", Outcome::deadline},
         {"busy", Outcome::busy},
         {"unauthorized", Outcome::unauthorized},
+        {"not_enrolled", Outcome::not_enrolled},
         {"service_error", Outcome::service_error},
     }};
     for (const auto& [name, value] : table) {
@@ -577,7 +580,7 @@ Outcome request_operation(std::string_view socket_path, const Request& request,
         require(sent == static_cast<ssize_t>(frame.size()), "Could not send request frame");
 
         return receive_operation_outcome(client.get(), request, deadline, clock, on_accepted);
-    } catch (const std::exception&) {
+    } catch (...) {
         return Outcome::service_error;
     }
 }
@@ -682,6 +685,18 @@ struct Supervisor::Impl {
         }
     }
 
+    bool is_account_enrolled(std::string_view account) const
+    {
+        if (!config.account_enrolled) {
+            return true;
+        }
+        try {
+            return config.account_enrolled(account);
+        } catch (...) {
+            return false;
+        }
+    }
+
     bool try_recover_quarantine()
     {
         bool recovered = false;
@@ -720,6 +735,11 @@ struct Supervisor::Impl {
 
         const auto budget = std::min(config.operation_timeout, std::chrono::milliseconds(req.deadline_ms));
         const auto op_deadline = admitted_at + budget;
+
+        if (!is_account_enrolled(req.account)) {
+            send_reply_and_close(client, req.attempt_id, req.account, Outcome::not_enrolled);
+            return;
+        }
 
         advance_active();
         if (active.has_value() || in_cooldown(now())) {

@@ -28,6 +28,10 @@ struct DeadlineWorkerRuntime {
     pilot_reader::Dependencies pilot_deps{};
 };
 
+// Check whether an account has at least one valid enrolled public key binding.
+// Exceptions and legacy UID bindings are treated as not enrolled.
+bool account_has_enrolled_keys(std::string_view account, const DeadlineWorkerRuntime& runtime);
+
 // Run one bounded cryptographic authentication attempt (multi-token PIV / EMV
 // Mastercard CDA / Visa fDDA with fresh presentation, zero UID fallback).
 // Returns 0 on verified proof, deadline::worker_exit_unavailable (10) when the
@@ -48,6 +52,7 @@ struct DeadlineServerRuntime {
     DeadlineWorkerRuntime worker{};
     deadline::WorkerFactory override_worker_factory{};
     deadline::RecoveryProbe override_recovery_probe{};
+    deadline::AccountEnrolledCheck override_account_enrolled{};
     std::function<std::optional<std::string>(uid_t)> resolve_uid{};
     std::function<void(deadline::Supervisor&)> run_loop{&run_deadline_supervisor_loop};
     deadline::Clock clock{};

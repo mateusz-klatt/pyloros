@@ -302,6 +302,20 @@ pid_t detail::fork_recovery_probe(ForkFn fork_fn, CloseRangeFn close_range_fn, E
     });
 }
 
+bool account_has_enrolled_keys(std::string_view account, const DeadlineWorkerRuntime& runtime)
+{
+    try {
+        const auto binding = runtime.load_binding(account);
+        if (binding.kind != BindingKind::keys) {
+            return false;
+        }
+        validate_enrolled_keys(binding.keys);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 int run_deadline_worker_attempt(const deadline::Request& request,
                                 const std::optional<std::string>& requested_reader,
                                 const DeadlineWorkerRuntime& runtime)
@@ -400,6 +414,13 @@ int run_deadline_cli(std::span<const std::string_view> args,
     config.operation_timeout = options.timeout;
     config.clock = std::move(runtime.clock);
     config.post_cancel_cooldown = runtime.post_cancel_cooldown;
+    if (runtime.override_account_enrolled) {
+        config.account_enrolled = std::move(runtime.override_account_enrolled);
+    } else if (!runtime.override_worker_factory) {
+        config.account_enrolled = [worker_rt = runtime.worker](std::string_view account) {
+            return account_has_enrolled_keys(account, worker_rt);
+        };
+    }
     if (runtime.override_worker_factory) {
         config.start_worker = std::move(runtime.override_worker_factory);
     } else {

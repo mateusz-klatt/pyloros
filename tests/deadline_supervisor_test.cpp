@@ -154,6 +154,7 @@ void test_protocol_and_validation()
     require(outcome_name(Outcome::deadline) == "deadline", "deadline name");
     require(outcome_name(Outcome::busy) == "busy", "busy name");
     require(outcome_name(Outcome::unauthorized) == "unauthorized", "unauthorized name");
+    require(outcome_name(Outcome::not_enrolled) == "not_enrolled", "not_enrolled name");
     require(outcome_name(Outcome::service_error) == "service_error", "service_error name");
     require(outcome_name(static_cast<Outcome>(99)) == "service_error", "fallback name");
 
@@ -162,6 +163,7 @@ void test_protocol_and_validation()
     require(parse_outcome("deadline") == Outcome::deadline, "parse deadline");
     require(parse_outcome("busy") == Outcome::busy, "parse busy");
     require(parse_outcome("unauthorized") == Outcome::unauthorized, "parse unauthorized");
+    require(parse_outcome("not_enrolled") == Outcome::not_enrolled, "parse not_enrolled");
     require(parse_outcome("service_error") == Outcome::service_error, "parse service_error");
     require(!parse_outcome("bogus").has_value(), "reject unknown outcome");
 
@@ -486,6 +488,10 @@ void test_supervisor_lifecycle()
     int probe_calls = 0;
     bool probe_result = false;
     bool throw_in_probe = false;
+    int enrolled_calls = 0;
+    bool account_is_enrolled = true;
+    bool throw_in_enrolled = false;
+    std::chrono::milliseconds enrolled_duration{0};
     std::chrono::milliseconds probe_duration{0};
     std::chrono::milliseconds factory_duration{0};
     TestSocket* disconnect_during_probe = nullptr;
@@ -497,6 +503,14 @@ void test_supervisor_lifecycle()
     cfg.operation_timeout = 200ms;
     cfg.request_read_timeout = 50ms;
     cfg.clock = [&] { return clock(); };
+    cfg.account_enrolled = [&](std::string_view) {
+        ++enrolled_calls;
+        clock.advance(enrolled_duration);
+        if (throw_in_enrolled) {
+            throw std::runtime_error("binding read failed");
+        }
+        return account_is_enrolled;
+    };
     cfg.recovery_probe = [&] {
         ++probe_calls;
         clock.advance(probe_duration);
@@ -553,22 +567,63 @@ void test_supervisor_lifecycle()
             require(decode_reply(recv_frame(c), "", "") == Outcome::service_error, "oversized frame");
         }
 
-        // 3. Unauthorized caller rejected before deadline/slot/probe.
+        // 3. Unauthorized caller rejected before deadline/account_enrolled/slot/probe (no oracle!).
         {
+            enrolled_calls = 0;
             auto c = connect_seqpacket(sock_path);
             send_frame(c, encode_request({"authz-1", "bob", 0}));
             sup.step(0ms);
             require(decode_reply(recv_frame(c), "authz-1", "bob") == Outcome::unauthorized,
                     "unauthorized rejected before deadline");
+            require(enrolled_calls == 0, "unauthorized caller must never invoke account_enrolled");
         }
 
-        // 4. Non-positive caller deadline rejected pre-slot.
+        // 4. Non-positive caller deadline rejected before account_enrolled/slot.
         {
+            enrolled_calls = 0;
             auto c = connect_seqpacket(sock_path);
             send_frame(c, encode_request({"exp-1", "alice", 0}));
             sup.step(0ms);
             require(decode_reply(recv_frame(c), "exp-1", "alice") == Outcome::deadline,
                     "zero deadline rejected");
+            require(enrolled_calls == 0, "zero deadline must not invoke account_enrolled");
+        }
+
+        // 4b. Unenrolled or throwing account_enrolled -> not_enrolled without accepted, worker, or cooldown.
+        {
+            enrolled_calls = 0;
+            account_is_enrolled = false;
+            auto c = connect_seqpacket(sock_path);
+            send_frame(c, encode_request({"unenr-1", "alice", 100}));
+            sup.step(0ms);
+            require(decode_reply(recv_frame(c), "unenr-1", "alice") == Outcome::not_enrolled,
+                    "unenrolled account returns not_enrolled without accepted");
+            require(enrolled_calls == 1 && !sup.busy() && !sup.quarantined()
+                        && last_worker_req.attempt_id.empty(),
+                    "not_enrolled must not start worker or quarantine");
+
+            throw_in_enrolled = true;
+            auto c_throw = connect_seqpacket(sock_path);
+            send_frame(c_throw, encode_request({"unenr-throw", "alice", 100}));
+            sup.step(0ms);
+            require(decode_reply(recv_frame(c_throw), "unenr-throw", "alice") == Outcome::not_enrolled,
+                    "throwing account_enrolled treated as not_enrolled");
+            require(enrolled_calls == 2 && !sup.busy() && !sup.quarantined()
+                        && last_worker_req.attempt_id.empty(),
+                    "throwing account_enrolled must not start worker or arm cooldown");
+            throw_in_enrolled = false;
+            account_is_enrolled = true;
+
+            // Time spent in account_enrolled counts toward the caller's deadline budget.
+            enrolled_duration = 100ms;
+            auto c_exp = connect_seqpacket(sock_path);
+            send_frame(c_exp, encode_request({"enr-exp", "alice", 100}));
+            sup.step(0ms);
+            enrolled_duration = 0ms;
+            require(decode_reply(recv_frame(c_exp), "enr-exp", "alice") == Outcome::deadline,
+                    "account_enrolled time counts toward the request deadline");
+            require(!sup.busy() && last_worker_req.attempt_id.empty(),
+                    "request expiring during account_enrolled must not start worker");
         }
 
         // 5. Silent peers beyond cap and read_timeout never block valid requests.
@@ -652,7 +707,7 @@ void test_supervisor_lifecycle()
                 require(!sup.busy() && last_worker_req.attempt_id == "run-1",
                         "cooldown rejection must not start a worker");
 
-                // Authorization and non-positive deadline checks still precede cooldown busy.
+                // Authorization, non-positive deadline, and not_enrolled checks precede cooldown busy.
                 auto c_cool_authz = connect_seqpacket(sock_path);
                 send_frame(c_cool_authz, encode_request({"cool-authz", "bob", 100}));
                 sup.step(0ms);
@@ -664,6 +719,14 @@ void test_supervisor_lifecycle()
                 sup.step(0ms);
                 require(decode_reply(recv_frame(c_cool_zero), "cool-zero", "alice") == Outcome::deadline,
                         "non-positive deadline rejected even during cooldown");
+
+                account_is_enrolled = false;
+                auto c_cool_unenr = connect_seqpacket(sock_path);
+                send_frame(c_cool_unenr, encode_request({"cool-unenr", "alice", 100}));
+                sup.step(0ms);
+                require(decode_reply(recv_frame(c_cool_unenr), "cool-unenr", "alice") == Outcome::not_enrolled,
+                        "not_enrolled rejected before busy even during cooldown");
+                account_is_enrolled = true;
 
                 clock.advance(default_post_cancel_cooldown - 1ms);
                 auto c_cool_edge = connect_seqpacket(sock_path);
@@ -1039,7 +1102,7 @@ void test_client_and_eintr()
                 && accepted_calls == 0,
             "pre-acceptance deadline must not invoke on_accepted");
 
-    // Throwing in on_accepted (e.g. PAM conversation error) closes socket and stops the running worker.
+    // Throwing std::exception or non-std::exception in on_accepted closes socket and stops worker.
     hold_worker.store(true);
     live_stop_calls.store(0);
     accepted_calls = 0;
@@ -1056,6 +1119,23 @@ void test_client_and_eintr()
     }
     require(live_stop_calls.load() == 1 && !sup.busy() && sup.quarantined(),
             "throwing on_accepted must close client socket so supervisor kills worker");
+
+    hold_worker.store(true);
+    live_stop_calls.store(0);
+    accepted_calls = 0;
+    require(request_operation(sock_path, {"live-nonstd-err", *self_name, 500}, 500ms, {}, ::geteuid(),
+                              [&] {
+                                  ++accepted_calls;
+                                  throw 42;
+                              })
+                == Outcome::service_error
+                && accepted_calls == 1,
+            "non-std exception in on_accepted must abort with service_error");
+    for (int i = 0; i < 100 && (live_stop_calls.load() == 0 || sup.busy()); ++i) {
+        std::this_thread::sleep_for(5ms);
+    }
+    require(live_stop_calls.load() == 1 && !sup.busy() && sup.quarantined(),
+            "non-std exception in on_accepted must close client socket so supervisor kills worker");
 
     // Client timeout while worker is held (poll returns 0).
     hold_worker.store(true);
