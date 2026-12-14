@@ -40,6 +40,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -1345,6 +1346,267 @@ void test_conscious_request_approval_two_hosts()
     }
 }
 
+void test_dos_hardening_and_client_disconnect()
+{
+    auto ca = make_test_ca("Pyloros Hardening CA");
+    const auto server_cert = issue_leaf_cert(ca, "reader", "reader.home.internal", "serverAuth");
+    const auto host_a_cert = issue_leaf_cert(ca, "host-a", "host-a.home.internal", "clientAuth");
+    const auto host_b_cert = issue_leaf_cert(ca, "host-b", "host-b.home.internal", "clientAuth");
+
+    const TlsCredentials server_creds{ca.cert_pem, server_cert.cert_pem, server_cert.key_pem};
+    const TlsCredentials host_a_creds{ca.cert_pem, host_a_cert.cert_pem, host_a_cert.key_pem};
+    const TlsCredentials host_b_creds{ca.cert_pem, host_b_cert.cert_pem, host_b_cert.key_pem};
+
+    ClientAllowlist allowlist;
+    allowlist.enroll(host_a_cert.fingerprint, "host-a");
+    allowlist.enroll(host_b_cert.fingerprint, "host-b");
+
+    const auto yubikey_evp = generate_p256_key();
+    const std::vector<EnrolledKey> account_keys{
+        pyloros::token::parse_public_key_pem(Kind::piv_p256, write_pubkey_pem(yubikey_evp.get())),
+    };
+
+    // 1. H-1 Slowloris trickle DoS: 1 byte every 25ms must STILL expire at monotonic request_timeout (180ms)!
+    {
+        ServerConfig slow_cfg;
+        slow_cfg.listen_host = kLoopback;
+        slow_cfg.listen_port = 0;
+        slow_cfg.expected_host_header = "reader.home.internal:8443";
+        slow_cfg.credentials = server_creds;
+        slow_cfg.max_connections = 2;
+        slow_cfg.handshake_timeout = 1000ms;
+        slow_cfg.request_timeout = 180ms;
+        slow_cfg.accept_poll_interval = 20ms;
+
+        RemoteReaderServer slow_server(
+            slow_cfg, allowlist,
+            [](const Challenge&, std::string_view, pyloros::presentation::TimePoint) -> ProxyResponse {
+                return {503, "Unavailable", std::nullopt};
+            });
+        slow_server.start();
+
+        // Trickle 1 byte every 25ms across >400ms total; monotonic deadline (180ms) must tear down early.
+        std::vector<std::string> trickle;
+        const std::string prefix = "POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\n";
+        for (std::size_t i = 0; i < 20 && i < prefix.size(); ++i) {
+            trickle.emplace_back(1, prefix[i]);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto resp = raw_mtls_exchange(slow_server.bound_port(), host_a_creds, trickle);
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        check(resp.empty(), "Slowloris trickle connection should be closed without response");
+        check(elapsed < 1500ms, "Slowloris trickle connection outlived monotonic deadline");
+        slow_server.stop();
+    }
+
+    // 2. H-1 server.stop() wakes stalled pre-handshake TCP sockets promptly instead of waiting 5000ms.
+    {
+        ServerConfig stop_cfg;
+        stop_cfg.listen_host = kLoopback;
+        stop_cfg.listen_port = 0;
+        stop_cfg.credentials = server_creds;
+        stop_cfg.max_connections = 2;
+        stop_cfg.handshake_timeout = 5000ms;
+        stop_cfg.request_timeout = 5000ms;
+        stop_cfg.accept_poll_interval = 20ms;
+
+        RemoteReaderServer stop_server(
+            stop_cfg, allowlist,
+            [](const Challenge&, std::string_view, pyloros::presentation::TimePoint) -> ProxyResponse {
+                return {503, "Unavailable", std::nullopt};
+            });
+        stop_server.start();
+
+        // Open raw TCP connection and send nothing (stalled mid-SSL_accept).
+        TestSocket stalled = ::socket(AF_INET, SOCK_STREAM, 0);
+        check(stalled != kInvalidSocket, "Failed to create stalled test socket");
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(stop_server.bound_port());
+        check(::inet_pton(AF_INET, kLoopback, &addr.sin_addr) == 1, "inet_pton failed");
+        check(::connect(stalled, reinterpret_cast<const sockaddr*>(&addr), static_cast<int>(sizeof(addr))) == 0,
+              "Failed to connect stalled socket");
+        std::this_thread::sleep_for(60ms);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        stop_server.stop();
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        close_test_socket(stalled);
+        check(elapsed < 1500ms, "server.stop() hung on stalled pre-handshake socket");
+    }
+
+    // 3. M-4 Client TCP disconnect while waiting for tap immediately cancels PilotReader and frees slot
+    //    for host-b, AND server.stop() cancels an active waiting approval cleanly!
+    {
+        std::mutex sim_mutex;
+        std::condition_variable sim_cv;
+        bool allow_tap = false;
+
+        Dependencies deps;
+        deps.poll_slice = 20ms;
+        deps.watch_status = [&](const std::string&,
+                                const std::function<void(const ReaderStatusPoll&)>& observe) {
+            int polls = 0;
+            observe([&](std::chrono::milliseconds timeout) -> ReaderObservation {
+                ++polls;
+                if (polls == 1) {
+                    return {ReaderCardState::empty, false};
+                }
+                std::unique_lock lock(sim_mutex);
+                if (!sim_cv.wait_for(lock, timeout, [&] { return allow_tap; })) {
+                    return {ReaderCardState::unchanged, true};
+                }
+                return {ReaderCardState::present_usable, false};
+            });
+        };
+        deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+            use(make_piv_exchange(yubikey_evp.get()));
+        };
+
+        PilotReader pilot(std::string(kReader), std::move(deps));
+
+        std::mutex ev_mutex;
+        std::condition_variable ev_cv;
+        std::vector<ApprovalEvent> events;
+        ApprovalController controller(pilot, [&](const ApprovalEvent& ev) {
+            {
+                std::scoped_lock lock(ev_mutex);
+                events.push_back(ev);
+            }
+            ev_cv.notify_all();
+        });
+
+        ServerConfig cfg;
+        cfg.listen_host = kLoopback;
+        cfg.listen_port = 0;
+        cfg.expected_host_header = "reader.home.internal:8443";
+        cfg.credentials = server_creds;
+        cfg.max_connections = 4;
+        cfg.handshake_timeout = 3000ms;
+        cfg.request_timeout = 5000ms;
+        cfg.accept_poll_interval = 20ms;
+
+        RemoteReaderServer server(cfg, allowlist, pyloros::remote_transport::with_approval,
+                                  pyloros::remote_transport::make_approval_handler(controller));
+        server.start();
+
+        // Helper: connect raw mTLS 1.3 client and send one valid challenge, returning open fd + SSL.
+        auto connect_and_send = [&](const TlsCredentials& creds) {
+            OpenSslPtr<SSL_CTX, SSL_CTX_free> ctx(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+            check(ctx != nullptr && SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION) == 1,
+                  "Failed to init raw client ctx");
+            OpenSslPtr<BIO, BIO_free> ca_bio(BIO_new_mem_buf(creds.ca_pem.data(), static_cast<int>(creds.ca_pem.size())), BIO_free);
+            OpenSslPtr<X509, X509_free> ca_cert(PEM_read_bio_X509(ca_bio.get(), nullptr, nullptr, nullptr), X509_free);
+            OpenSslPtr<X509_STORE, X509_STORE_free> store(X509_STORE_new(), X509_STORE_free);
+            check(X509_STORE_add_cert(store.get(), ca_cert.get()) == 1, "Failed to add CA");
+            SSL_CTX_set_cert_store(ctx.get(), store.release());
+            OpenSslPtr<BIO, BIO_free> cert_bio(BIO_new_mem_buf(creds.cert_pem.data(), static_cast<int>(creds.cert_pem.size())), BIO_free);
+            OpenSslPtr<X509, X509_free> leaf(PEM_read_bio_X509(cert_bio.get(), nullptr, nullptr, nullptr), X509_free);
+            OpenSslPtr<BIO, BIO_free> key_bio(BIO_new_mem_buf(creds.key_pem.data(), static_cast<int>(creds.key_pem.size())), BIO_free);
+            OpenSslPtr<EVP_PKEY, EVP_PKEY_free> key(PEM_read_bio_PrivateKey(key_bio.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
+            check(SSL_CTX_use_certificate(ctx.get(), leaf.get()) == 1
+                      && SSL_CTX_use_PrivateKey(ctx.get(), key.get()) == 1,
+                  "Failed to configure raw client leaf");
+
+            TestSocket fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            check(fd != kInvalidSocket, "Failed to open raw client socket");
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(server.bound_port());
+            check(::inet_pton(AF_INET, kLoopback, &addr.sin_addr) == 1, "inet_pton failed");
+            check(::connect(fd, reinterpret_cast<const sockaddr*>(&addr), static_cast<int>(sizeof(addr))) == 0,
+                  "Raw client connect failed");
+            OpenSslPtr<SSL, SSL_free> ssl(SSL_new(ctx.get()), SSL_free);
+            check(ssl != nullptr && SSL_set_fd(ssl.get(), static_cast<int>(fd)) == 1
+                      && SSL_connect(ssl.get()) == 1,
+                  "Raw client TLS 1.3 handshake failed");
+            const auto req = pyloros::remote_reader::format_challenge_request(
+                "reader.home.internal:8443", pyloros::piv::generate_challenge());
+            check(SSL_write(ssl.get(), req.data(), static_cast<int>(req.size()))
+                      == static_cast<int>(req.size()),
+                  "Raw client write failed");
+            return std::tuple{std::move(ctx), std::move(ssl), fd};
+        };
+
+        // 3a. host-a sends challenge, holds reservation, then abruptly disconnects TCP (Ctrl+C).
+        {
+            auto [ctx, ssl, fd] = connect_and_send(host_a_creds);
+            {
+                std::unique_lock lock(ev_mutex);
+                ev_cv.wait(lock, [&] {
+                    return std::ranges::any_of(events, [](const ApprovalEvent& ev) {
+                        return ev.kind == ApprovalEventKind::requested && ev.authorized_client_host == "host-a";
+                    });
+                });
+            }
+            // Drop TCP connection without waiting for reply.
+            ssl.reset();
+            ctx.reset();
+            close_test_socket(fd);
+
+            // Reader slot must release well before the 5000ms request_timeout!
+            const auto t0 = std::chrono::steady_clock::now();
+            {
+                std::unique_lock lock(ev_mutex);
+                check(ev_cv.wait_for(lock, 1500ms, [&] {
+                          return std::ranges::any_of(events, [](const ApprovalEvent& ev) {
+                              return ev.kind == ApprovalEventKind::failed && ev.authorized_client_host == "host-a";
+                          });
+                      }),
+                      "Client TCP disconnect did not cancel active PilotReader reservation");
+                events.clear();
+            }
+            check(std::chrono::steady_clock::now() - t0 < 1500ms, "Disconnect cancellation took too long");
+            check(!controller.active_request().has_value(), "Active slot must clear after client disconnect");
+
+            // host-b immediately reserves the freed reader and succeeds!
+            {
+                std::scoped_lock lock(sim_mutex);
+                allow_tap = true;
+            }
+            ClientEndpoint ep_b;
+            ep_b.connect_host = kLoopback;
+            ep_b.port = server.bound_port();
+            ep_b.server_dns_name = "reader.home.internal";
+            ep_b.host_header = "reader.home.internal:8443";
+            ep_b.credentials = host_b_creds;
+            PendingAttempt attempt_b("reader.home.internal", "mateusz", account_keys,
+                                     pyloros::piv::generate_challenge(), 5s);
+            const auto res_b = pyloros::remote_transport::request_remote_proof(ep_b, attempt_b);
+            check(res_b.verified && res_b.http_status == 200,
+                  "host-b must succeed immediately after host-a disconnected");
+            {
+                std::scoped_lock lock(ev_mutex);
+                events.clear();
+            }
+        }
+
+        // 3b. server.stop() while host-a is actively waiting on PilotReader cancels promptly!
+        {
+            {
+                std::scoped_lock lock(sim_mutex);
+                allow_tap = false;
+            }
+            auto [ctx, ssl, fd] = connect_and_send(host_a_creds);
+            {
+                std::unique_lock lock(ev_mutex);
+                ev_cv.wait(lock, [&] {
+                    return std::ranges::any_of(events, [](const ApprovalEvent& ev) {
+                        return ev.kind == ApprovalEventKind::requested && ev.authorized_client_host == "host-a";
+                    });
+                });
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            server.stop();
+            const auto elapsed = std::chrono::steady_clock::now() - t0;
+            ssl.reset();
+            ctx.reset();
+            close_test_socket(fd);
+            check(elapsed < 1500ms, "server.stop() hung while an approval was waiting for tap");
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -1359,6 +1621,7 @@ int main()
     test_end_to_end_multi_token_pilot_over_mtls_tcp();
     test_security_framing_validation_and_connection_cap();
     test_conscious_request_approval_two_hosts();
+    test_dos_hardening_and_client_disconnect();
     std::cout << "Remote transport mTLS tests passed.\n";
     return 0;
 }
