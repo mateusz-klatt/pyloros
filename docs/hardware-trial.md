@@ -150,6 +150,13 @@ Expected in terminal 2: no tap prompt, only
 `Authentication failure`.
 `[ ] PASS / [ ] FAIL`
 
+**C3. Token that is not enrolled.** Use only a token of your own that is not
+enrolled for `<user>`. Run `sudo pamtester pyloros-supervised-test <user> authenticate`
+and tap it after the prompt.
+Expected: `Pyloros: the token was not accepted.` and `Authentication failure`
+(not `the reader service is not working.`).
+`[ ] PASS / [ ] FAIL`
+
 ## Part D — optional live services
 
 Do this only with the root shell open, and restore the files right after.
@@ -189,7 +196,7 @@ configurations marked PASS here.
 | --- | --- | --- | --- | --- | --- |
 | Remote mode (`pamtester`) | `[ ]` | `[ ]` | `[ ]` | `[ ]` | `[ ]` (+ fresh presentation `[ ]`) |
 | Direct local mode (`pamtester`) | `[ ]` | `[ ]` | `[ ]` | — | timeout `[ ]` |
-| Supervised local mode (`pamtester`) | `[ ]` | `[ ]` | `[ ]` | — | busy `[ ]` |
+| Supervised local mode (`pamtester`) | `[ ]` | `[ ]` | `[ ]` | `[ ]` | busy `[ ]` |
 | Optional: `sudo` | `[ ]` | `[ ]` | `[ ]` | — | — |
 | Optional: `sshd` keyboard-interactive (OpenSSH ≥ 10.3) | `[ ]` | `[ ]` | `[ ]` | — | — |
 
