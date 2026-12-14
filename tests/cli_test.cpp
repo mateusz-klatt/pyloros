@@ -1,6 +1,7 @@
 #include "cli.hpp"
 #include "emv_cli.hpp"
 #include "piv_cli.hpp"
+#include "pki_cli.hpp"
 #include "proxy_cli.hpp"
 #include "remote_cli.hpp"
 #include "emv_fixture.hpp"
@@ -43,6 +44,7 @@ using pyloros::emv::Profile;
 Profile card_profile = Profile::mastercard_cda;
 unsigned int emv_sessions{};
 unsigned int piv_cli_calls{};
+unsigned int pki_cli_calls{};
 unsigned int proxy_calls{};
 unsigned int remote_calls{};
 #ifdef __linux__
@@ -71,7 +73,7 @@ struct Result {
 
 Result run(std::initializer_list<std::string_view> args)
 {
-    enumerations = reads = emv_sessions = piv_cli_calls = proxy_calls = remote_calls = 0;
+    enumerations = reads = emv_sessions = piv_cli_calls = pki_cli_calls = proxy_calls = remote_calls = 0;
 #ifdef __linux__
     deadline_calls = list_keys_calls = revoke_key_calls = enrollments = piv_enrollments = key_enrollments = piv_sessions = enrollment_sessions = picc_data_reads = 0;
 #endif
@@ -511,6 +513,17 @@ int run_piv_cli(std::span<const std::string_view> args, std::ostream& out, std::
     return 0;
 }
 
+int run_pki_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
+{
+    ++pki_cli_calls;
+    if (args.empty()) {
+        err << "Usage:\n" << pki_usage;
+        return 2;
+    }
+    out << "pki-stub:" << args.front() << '\n';
+    return 0;
+}
+
 int run_proxy_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
 {
     ++proxy_calls;
@@ -716,9 +729,10 @@ int main()
         const auto help = run({"--help"});
         require(help.status == 0 && help.out.find("serve-proxy") != std::string::npos
                     && help.out.find("remote check-config") != std::string::npos
+                    && help.out.find("pki init-ca") != std::string::npos
                     && help.out.find("--version") != std::string::npos
                     && help.out.find("piv export-key") != std::string::npos && help.err.empty(),
-                "--help output missing serve-proxy, remote, --version or piv usage");
+                "--help output missing serve-proxy, remote, pki, --version or piv usage");
         for (const std::string_view flag : {"--version", "-V"}) {
             const auto ver = run({flag});
             require(ver.status == 0 && ver.out == std::string("pylorosctl ") + PYLOROS_VERSION + "\n"
@@ -731,6 +745,12 @@ int main()
         const auto piv_ok = run({"piv", "export-key"});
         require(piv_ok.status == 0 && piv_cli_calls == 1 && piv_ok.out == "piv-stub:export-key\n",
                 "piv dispatch did not forward arguments");
+        const auto pki_bad = run({"pki"});
+        require(pki_bad.status == 2 && pki_cli_calls == 1 && pki_bad.err.starts_with("Usage:\n"),
+                "pki dispatch did not forward empty args");
+        const auto pki_ok = run({"pki", "init-ca"});
+        require(pki_ok.status == 0 && pki_cli_calls == 1 && pki_ok.out == "pki-stub:init-ca\n",
+                "pki dispatch did not forward arguments");
         const auto proxy_bad = run({"serve-proxy"});
         require(proxy_bad.status == 2 && proxy_calls == 1 && proxy_bad.err.starts_with("Usage:\n"),
                 "serve-proxy dispatch did not forward empty args");
