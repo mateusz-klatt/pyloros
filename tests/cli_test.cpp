@@ -8,6 +8,7 @@
 #include "pyloros/pcsc.hpp"
 #ifdef __linux__
 #include "bindings.hpp"
+#include "bindings_cli.hpp"
 #include "deadline_cli.hpp"
 #include "pyloros/piv.hpp"
 #include "pyloros/token.hpp"
@@ -46,6 +47,8 @@ unsigned int proxy_calls{};
 unsigned int remote_calls{};
 #ifdef __linux__
 unsigned int deadline_calls{};
+unsigned int list_keys_calls{};
+unsigned int revoke_key_calls{};
 unsigned int enrollments{};
 unsigned int piv_enrollments{};
 unsigned int key_enrollments{};
@@ -70,7 +73,7 @@ Result run(std::initializer_list<std::string_view> args)
 {
     enumerations = reads = emv_sessions = piv_cli_calls = proxy_calls = remote_calls = 0;
 #ifdef __linux__
-    deadline_calls = enrollments = piv_enrollments = key_enrollments = piv_sessions = enrollment_sessions = picc_data_reads = 0;
+    deadline_calls = list_keys_calls = revoke_key_calls = enrollments = piv_enrollments = key_enrollments = piv_sessions = enrollment_sessions = picc_data_reads = 0;
 #endif
     std::ostringstream out;
     std::ostringstream err;
@@ -541,6 +544,28 @@ int run_deadline_cli(std::span<const std::string_view> args, std::ostream& out, 
     out << "deadline-stub:" << args.front() << '\n';
     return 0;
 }
+
+int run_list_keys_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
+{
+    ++list_keys_calls;
+    if (args.empty()) {
+        err << "Usage:\n" << list_keys_usage;
+        return 2;
+    }
+    out << "list-keys-stub:" << args.front() << '\n';
+    return 0;
+}
+
+int run_revoke_key_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
+{
+    ++revoke_key_calls;
+    if (args.size() != 2) {
+        err << "Usage:\n" << revoke_key_usage;
+        return 2;
+    }
+    out << "revoke-key-stub:" << args[0] << ':' << args[1] << '\n';
+    return 0;
+}
 #endif
 
 std::vector<std::string> list_readers()
@@ -727,6 +752,21 @@ int main()
         const auto deadline_ok = run({"serve-deadline", "--check-config"});
         require(deadline_ok.status == 0 && deadline_calls == 1 && deadline_ok.out == "deadline-stub:--check-config\n",
                 "serve-deadline dispatch did not forward arguments");
+        require(help.out.find("list-keys") != std::string::npos
+                    && help.out.find("revoke-key") != std::string::npos,
+                "--help output missing list-keys or revoke-key usage on Linux");
+        const auto list_bad = run({"list-keys"});
+        require(list_bad.status == 2 && list_keys_calls == 1 && list_bad.err.starts_with("Usage:\n"),
+                "list-keys dispatch did not forward empty args");
+        const auto list_ok = run({"list-keys", "alice"});
+        require(list_ok.status == 0 && list_keys_calls == 1 && list_ok.out == "list-keys-stub:alice\n",
+                "list-keys dispatch did not forward arguments");
+        const auto revoke_bad = run({"revoke-key"});
+        require(revoke_bad.status == 2 && revoke_key_calls == 1 && revoke_bad.err.starts_with("Usage:\n"),
+                "revoke-key dispatch did not forward empty args");
+        const auto revoke_ok = run({"revoke-key", "alice", "--all"});
+        require(revoke_ok.status == 0 && revoke_key_calls == 1 && revoke_ok.out == "revoke-key-stub:alice:--all\n",
+                "revoke-key dispatch did not forward arguments");
         test_piv_enrollment();
 #endif
     } catch (const std::exception& e) {

@@ -7,6 +7,7 @@
 #include "pyloros/pcsc.hpp"
 #ifdef __linux__
 #include "bindings.hpp"
+#include "bindings_cli.hpp"
 #include "deadline_cli.hpp"
 #include "pyloros/piv.hpp"
 #include "pyloros/token.hpp"
@@ -185,6 +186,12 @@ std::optional<int> dispatch_subcommand(std::span<const std::string_view> args,
     if (cmd == "serve-deadline") {
         return run_deadline_cli(rest, out, err);
     }
+    if (cmd == "list-keys") {
+        return run_list_keys_cli(rest, out, err);
+    }
+    if (cmd == "revoke-key") {
+        return run_revoke_key_cli(rest, out, err);
+    }
     if (cmd == "enroll-piv") {
         return enroll_piv_command(rest, out, err);
     }
@@ -202,7 +209,7 @@ int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostr
     if (args.size() == 1 && args.front() == "--help") {
         out << usage << proxy_usage << remote_usage
 #ifdef __linux__
-            << deadline_usage
+            << deadline_usage << list_keys_usage << revoke_key_usage
 #endif
             << piv_usage << emv_usage;
         return 0;
