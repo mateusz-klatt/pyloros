@@ -327,7 +327,7 @@ struct RejectionLog {
     }
 };
 
-void write_approval_event(const remote_transport::ApprovalEvent& event,
+bool write_approval_event(const remote_transport::ApprovalEvent& event,
                           ProxyConsole& console,
                           RejectionLog& rejections)
 {
@@ -343,11 +343,11 @@ void write_approval_event(const remote_transport::ApprovalEvent& event,
         if (out) {
             console.displayed_request_id = event.request_id;
         }
-        return;
+        return static_cast<bool>(out);
     }
     if (event.kind == ApprovalEventKind::busy) {
         rejections.write(out, event.authorized_client_host, 409, {});
-        return;
+        return static_cast<bool>(out);
     }
     if (console.displayed_request_id == event.request_id) {
         console.displayed_request_id.reset();
@@ -366,7 +366,28 @@ void write_approval_event(const remote_transport::ApprovalEvent& event,
             << event.comparison_code << ".\n";
     }
     out.flush();
+    return static_cast<bool>(out);
 }
+
+struct ConsoleApprovalObserver {
+    ProxyConsole& console;
+    RejectionLog& rejections;
+    remote_transport::ApprovalController& approval;
+
+    void operator()(const remote_transport::ApprovalEvent& event) const
+    {
+        bool reported = false;
+        try {
+            reported = write_approval_event(event, console, rejections);
+        } catch (...) {
+            // Console I/O errors must not replace the authentication response.
+        }
+        if (!reported && event.kind == remote_transport::ApprovalEventKind::requested) {
+            // Cancel before polling for a tap, after the console lock has been released.
+            static_cast<void>(approval.reject_request(event.request_id));
+        }
+    }
+};
 
 struct ProxyOptions {
     std::string config_path;
@@ -480,11 +501,7 @@ int run_proxy_cli(std::span<const std::string_view> args,
 
     ProxyConsole console{out};
     RejectionLog rejections{runtime.rejection_log_clock};
-    remote_transport::ApprovalEventObserver observer =
-        [&console, &rejections](const remote_transport::ApprovalEvent& event) {
-            write_approval_event(event, console, rejections);
-        };
-    remote_transport::ApprovalController approval(pilot, std::move(observer));
+    remote_transport::ApprovalController approval(pilot, ConsoleApprovalObserver{console, rejections, approval});
 
     remote_transport::ServerConfig server_config;
     populate_server_config(config, runtime.override_listen_port, server_config);

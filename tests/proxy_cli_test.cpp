@@ -575,7 +575,6 @@ int main()
             std::atomic<int> active_token{0}; // 0 = PIV, 1 = Walletmor Mastercard, 2 = Old Visa
             std::atomic<unsigned int> card_sessions{0};
             std::atomic<std::int64_t> rejection_time_ms{0};
-            std::atomic<pyloros::ProxyConsole*> hidden_console{nullptr};
             Challenge current_challenge{};
             const auto select_piv = pyloros::piv::build_select_command();
 
@@ -601,11 +600,6 @@ int main()
                 [&](const std::string& reader, const std::function<void(const pyloros::ApduExchange&)>& use) {
                     check(reader == kReaderB, "Unexpected reader in card session");
                     ++card_sessions;
-                    if (auto* console = hidden_console.load()) {
-                        std::scoped_lock lock(console->mutex);
-                        check(!console->displayed_request_id,
-                              "An approval that could not be displayed must not become the console target");
-                    }
                     const int token = active_token.load();
                     if (token == 0) {
                         use([&](std::span<const std::uint8_t> cmd) -> Bytes {
@@ -663,27 +657,26 @@ int main()
                           "serve-proxy mTLS round-trip failed for enrolled token");
                 }
 
-                // A failed output stream never makes a request eligible for console rejection.
-                active_token.store(0);
+                // A prompt that cannot be displayed cancels the reservation before any card session.
+                const auto sessions_before = card_sessions.load();
                 auto hidden_endpoint = endpoint;
                 hidden_endpoint.on_approval_prompt = {};
                 {
                     std::scoped_lock lock(console.mutex);
                     console.out.setstate(std::ios::badbit);
                 }
-                hidden_console.store(&console);
                 rr::PendingAttempt hidden_attempt("reader.home.internal", "mateusz", account_keys,
                                                   pyloros::piv::generate_challenge(), 5s);
                 const auto hidden = rt::request_remote_proof(hidden_endpoint, hidden_attempt);
-                hidden_console.store(nullptr);
                 {
                     std::scoped_lock lock(console.mutex);
                     console.out.clear();
                 }
-                check(hidden.verified, "Failed console output changed the synthetic approval result");
+                check(!hidden.verified && hidden.reserved && hidden.http_status == 403
+                          && card_sessions.load() == sessions_before,
+                      "Failed console output must reject the reservation before contacting the card");
 
                 // Unenrolled client certificate rejected with 403 without touching the reader.
-                const auto sessions_before = card_sessions.load();
                 rt::ClientEndpoint stranger = endpoint;
                 stranger.credentials = {ca.cert_pem, unenrolled_cert.cert_pem, unenrolled_cert.key_pem};
                 stranger.on_approval_prompt = {};
@@ -714,7 +707,7 @@ int main()
             const std::string_view forbidden_repeat_prefix =
                 "Rejected before reservation: [unidentified client] HTTP 403 (Client certificate not allowlisted)";
             const auto forbidden_line = res.out.find(forbidden_log);
-            check(res.status == 0 && card_sessions.load() == 4 && res.err.empty()
+            check(res.status == 0 && card_sessions.load() == 3 && res.err.empty()
                       && observed_codes.size() == 3
                       && res.out.find("Listening on 127.0.0.1:") != std::string::npos
                       && res.out.find("for reader '" + kReaderB + "'") != std::string::npos
@@ -813,6 +806,25 @@ int main()
                                                    pyloros::piv::generate_challenge(), 5s);
                     const auto failed = rt::request_remote_proof(ep1, unavailable);
                     check(!failed.verified && failed.http_status == 503, "Unavailable reader must return 503");
+
+                    // A throwing console must also preserve a failure that occurred before reservation.
+                    std::filebuf closed_output;
+                    std::streambuf* open_output;
+                    {
+                        std::scoped_lock lock(console.mutex);
+                        open_output = console.out.rdbuf(&closed_output);
+                        console.out.exceptions(std::ios::badbit | std::ios::failbit);
+                    }
+                    rr::PendingAttempt unavailable_with_closed_output("reader.home.internal", "mateusz", account_keys,
+                                                                      pyloros::piv::generate_challenge(), 5s);
+                    const auto closed = rt::request_remote_proof(ep1, unavailable_with_closed_output);
+                    {
+                        std::scoped_lock lock(console.mutex);
+                        console.out.exceptions(std::ios::goodbit);
+                        console.out.rdbuf(open_output);
+                    }
+                    check(!closed.verified && !closed.reserved && closed.http_status == 503,
+                          "Throwing console output changed the failure response");
                     {
                         std::scoped_lock lock(sim_mutex);
                         baseline = pyloros::ReaderCardState::empty;
