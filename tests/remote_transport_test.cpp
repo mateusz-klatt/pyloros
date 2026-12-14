@@ -2502,7 +2502,7 @@ void test_k1_protocol_framing_and_k6_preauth_cap()
             check(peer_preauth_bucket_from_sockaddr(&v4_mapped_2, sizeof(v4_mapped_2))
                       == std::optional<std::string>{"4:c0000202"},
                   "IPv4-mapped IPv6 bucket 2 mismatch");
-            check(!peer_preauth_bucket_from_sockaddr(&v6_a, sizeof(v6_a.sin6_family)).has_value(),
+            check(!peer_preauth_bucket_from_sockaddr(&v6_a, sizeof(v6_a) - 1).has_value(),
                   "Truncated sockaddr_in6 must return nullopt");
             sockaddr_storage invalid_addr{};
             check(!peer_preauth_bucket_from_sockaddr(&invalid_addr, 0).has_value(),

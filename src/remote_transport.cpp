@@ -460,11 +460,7 @@ public:
                 require(*expected <= remote_reader::max_http_message_size,
                         "Oversized HTTP payload over mTLS");
                 if (buffer_.size() >= *expected) {
-                    piv::Bytes message(buffer_.begin(),
-                                       buffer_.begin() + static_cast<std::ptrdiff_t>(*expected));
-                    buffer_.erase(buffer_.begin(),
-                                  buffer_.begin() + static_cast<std::ptrdiff_t>(*expected));
-                    return message;
+                    return take_prefix(*expected);
                 }
             }
             require(buffer_.size() < remote_reader::max_http_message_size,
@@ -480,6 +476,18 @@ public:
     [[nodiscard]] bool empty() const noexcept { return buffer_.empty(); }
 
 private:
+    [[nodiscard]] piv::Bytes take_prefix(std::size_t count)
+    {
+        piv::Bytes message(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(count));
+        discard_prefix(count);
+        return message;
+    }
+
+    void discard_prefix(std::size_t count) noexcept
+    {
+        buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(count));
+    }
+
     SSL* ssl_;
     std::vector<std::uint8_t> buffer_;
 };
@@ -1205,15 +1213,17 @@ struct RemoteReaderServer::Impl {
                 pfd.events = POLLIN;
                 return poll_native_socket(&pfd, 1, 0) > 0;
             };
-            req.on_reserved = [ssl, &bio_ctx, deadline](std::chrono::milliseconds remaining_ms) -> bool {
-                try {
-                    bio_ctx.deadline = deadline;
-                    write_tls_message(ssl, remote_reader::format_processing_response(remaining_ms));
-                    return true;
-                } catch (const std::exception&) {
-                    return false;
-                }
-            };
+            const auto confirm_reservation =
+                [ssl, &bio_ctx, deadline](std::chrono::milliseconds remaining_ms) -> bool {
+                    try {
+                        bio_ctx.deadline = deadline;
+                        write_tls_message(ssl, remote_reader::format_processing_response(remaining_ms));
+                        return true;
+                    } catch (const std::exception&) {
+                        return false;
+                    }
+                };
+            req.on_reserved = confirm_reservation;
             return build_proxy_response(handler(req));
         } catch (const std::exception&) {
             return remote_reader::format_error_response(500, "Internal Server Error");
@@ -1298,7 +1308,9 @@ struct RemoteReaderServer::Impl {
     std::atomic<bool> running{false};
     std::thread accept_thread;
     std::vector<std::unique_ptr<WorkerSlot>> workers;
-    mutable std::mutex preauth_mutex;
+
+private:
+    std::mutex preauth_mutex;
     std::unordered_map<std::string, std::size_t> preauth_counts;
 };
 
