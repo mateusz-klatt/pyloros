@@ -1,0 +1,528 @@
+#include "emv_fixture.hpp"
+#include "emv_vectors.hpp"
+#include "pyloros/piv.hpp"
+#include "pyloros/remote_reader.hpp"
+#include "pyloros/remote_transport.hpp"
+#include "pyloros/token.hpp"
+#include "remote_cli.hpp"
+
+#include <openssl/bio.h>
+#include <openssl/bn.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <iostream>
+#include <memory>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using namespace std::chrono_literals;
+namespace rr = pyloros::remote_reader;
+namespace rt = pyloros::remote_transport;
+using pyloros::emv::Profile;
+using pyloros::piv::Bytes;
+using pyloros::piv::Challenge;
+using pyloros::token::Kind;
+using pyloros::token::Proof;
+
+template<typename T, auto Free>
+using OpenSslPtr = std::unique_ptr<T, decltype(Free)>;
+
+void check(bool condition, const char* message)
+{
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+template<typename Operation>
+void expect_throws(Operation operation, std::string_view expected_fragment, const char* message)
+{
+    try {
+        static_cast<void>(operation());
+    } catch (const std::runtime_error& error) {
+        check(std::string_view(error.what()).find(expected_fragment) != std::string_view::npos,
+              message);
+        return;
+    }
+    throw std::runtime_error(message);
+}
+
+struct TempDir {
+    std::filesystem::path path = std::filesystem::temp_directory_path()
+        / ("pyloros-remote-cli-test-" + std::to_string(std::random_device{}()));
+
+    TempDir()
+    {
+        check(std::filesystem::create_directory(path), "Failed to create temporary directory");
+    }
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+    ~TempDir()
+    {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+
+    std::string write(std::string_view name, std::string_view contents) const
+    {
+        const auto file = path / name;
+        std::ofstream out(file, std::ios::binary);
+        out.exceptions(std::ios::failbit | std::ios::badbit);
+        out << contents;
+        out.close();
+        return file.string();
+    }
+};
+
+OpenSslPtr<EVP_PKEY, EVP_PKEY_free> generate_p256_key()
+{
+    OpenSslPtr<EVP_PKEY, EVP_PKEY_free> key(EVP_EC_gen("prime256v1"), EVP_PKEY_free);
+    check(key != nullptr, "Failed to generate test P-256 key");
+    return key;
+}
+
+std::string write_pubkey_pem(EVP_PKEY* key)
+{
+    OpenSslPtr<BIO, BIO_free> bio(BIO_new(BIO_s_mem()), BIO_free);
+    check(bio != nullptr && PEM_write_bio_PUBKEY(bio.get(), key) == 1, "Failed to write pubkey PEM");
+    const char* data = nullptr;
+    const auto size = BIO_get_mem_data(bio.get(), &data);
+    check(size > 0, "Empty pubkey PEM");
+    return {data, static_cast<std::size_t>(size)};
+}
+
+std::string write_private_key_pem(EVP_PKEY* key)
+{
+    OpenSslPtr<BIO, BIO_free> bio(BIO_new(BIO_s_mem()), BIO_free);
+    check(bio != nullptr
+              && PEM_write_bio_PrivateKey(bio.get(), key, nullptr, nullptr, 0, nullptr, nullptr) == 1,
+          "Failed to write private key PEM");
+    const char* data = nullptr;
+    const auto size = BIO_get_mem_data(bio.get(), &data);
+    check(size > 0, "Empty private key PEM");
+    return {data, static_cast<std::size_t>(size)};
+}
+
+std::string write_cert_pem(X509* cert)
+{
+    OpenSslPtr<BIO, BIO_free> bio(BIO_new(BIO_s_mem()), BIO_free);
+    check(bio != nullptr && PEM_write_bio_X509(bio.get(), cert) == 1, "Failed to write cert PEM");
+    const char* data = nullptr;
+    const auto size = BIO_get_mem_data(bio.get(), &data);
+    check(size > 0, "Empty cert PEM");
+    return {data, static_cast<std::size_t>(size)};
+}
+
+void add_ext(X509* issuer, X509* subject, int nid, const char* value)
+{
+    X509V3_CTX ctx;
+    X509V3_set_ctx_nodb(&ctx);
+    X509V3_set_ctx(&ctx, issuer, subject, nullptr, nullptr, 0);
+    OpenSslPtr<X509_EXTENSION, X509_EXTENSION_free> ext(
+        X509V3_EXT_conf_nid(nullptr, &ctx, nid, value), X509_EXTENSION_free);
+    check(ext != nullptr && X509_add_ext(subject, ext.get(), -1) == 1, "Failed to add X509 extension");
+}
+
+struct TestCa {
+    OpenSslPtr<EVP_PKEY, EVP_PKEY_free> key;
+    OpenSslPtr<X509, X509_free> cert;
+    std::string cert_pem;
+    long next_serial = 2;
+};
+
+TestCa make_test_ca()
+{
+    auto key = generate_p256_key();
+    OpenSslPtr<X509, X509_free> cert(X509_new(), X509_free);
+    check(cert != nullptr, "Failed to allocate CA X509");
+    check(X509_set_version(cert.get(), 2) == 1, "Failed to set CA version");
+    check(ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1) == 1, "Failed to set CA serial");
+    check(X509_gmtime_adj(X509_getm_notBefore(cert.get()), -3600) != nullptr, "Failed to set CA notBefore");
+    check(X509_gmtime_adj(X509_getm_notAfter(cert.get()), 86400) != nullptr, "Failed to set CA notAfter");
+    check(X509_set_pubkey(cert.get(), key.get()) == 1, "Failed to set CA pubkey");
+    OpenSslPtr<X509_NAME, X509_NAME_free> name(X509_NAME_new(), X509_NAME_free);
+    check(name != nullptr
+              && X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC,
+                                            reinterpret_cast<const unsigned char*>("Pyloros Remote CLI Test CA"),
+                                            -1, -1, 0) == 1,
+          "Failed to set CA CN");
+    check(X509_set_subject_name(cert.get(), name.get()) == 1
+              && X509_set_issuer_name(cert.get(), name.get()) == 1,
+          "Failed to set CA names");
+    add_ext(cert.get(), cert.get(), NID_basic_constraints, "critical,CA:TRUE,pathlen:0");
+    add_ext(cert.get(), cert.get(), NID_key_usage, "critical,keyCertSign,cRLSign");
+    add_ext(cert.get(), cert.get(), NID_subject_key_identifier, "hash");
+    check(X509_sign(cert.get(), key.get(), EVP_sha256()) > 0, "Failed to sign CA cert");
+    std::string pem = write_cert_pem(cert.get());
+    return TestCa{std::move(key), std::move(cert), std::move(pem)};
+}
+
+struct LeafCert {
+    std::string cert_pem;
+    std::string key_pem;
+    rr::Fingerprint fingerprint{};
+};
+
+LeafCert issue_leaf(TestCa& ca, const char* cn, const char* dns_san, const char* eku)
+{
+    auto key = generate_p256_key();
+    OpenSslPtr<X509, X509_free> cert(X509_new(), X509_free);
+    check(cert != nullptr, "Failed to allocate leaf X509");
+    check(X509_set_version(cert.get(), 2) == 1, "Failed to set leaf version");
+    check(ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), ca.next_serial++) == 1, "Failed to set serial");
+    check(X509_gmtime_adj(X509_getm_notBefore(cert.get()), -3600) != nullptr, "Failed to set leaf notBefore");
+    check(X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600) != nullptr, "Failed to set leaf notAfter");
+    check(X509_set_pubkey(cert.get(), key.get()) == 1, "Failed to set leaf pubkey");
+    OpenSslPtr<X509_NAME, X509_NAME_free> subject(X509_NAME_new(), X509_NAME_free);
+    check(subject != nullptr
+              && X509_NAME_add_entry_by_txt(subject.get(), "CN", MBSTRING_ASC,
+                                            reinterpret_cast<const unsigned char*>(cn), -1, -1, 0) == 1,
+          "Failed to set leaf CN");
+    check(X509_set_subject_name(cert.get(), subject.get()) == 1
+              && X509_set_issuer_name(cert.get(), X509_get_subject_name(ca.cert.get())) == 1,
+          "Failed to set leaf names");
+    add_ext(ca.cert.get(), cert.get(), NID_basic_constraints, "critical,CA:FALSE");
+    add_ext(ca.cert.get(), cert.get(), NID_key_usage, "critical,digitalSignature");
+    add_ext(ca.cert.get(), cert.get(), NID_ext_key_usage, eku);
+    const std::string san = std::string("DNS:") + dns_san;
+    add_ext(ca.cert.get(), cert.get(), NID_subject_alt_name, san.c_str());
+    add_ext(ca.cert.get(), cert.get(), NID_authority_key_identifier, "keyid:always");
+    check(X509_sign(cert.get(), ca.key.get(), EVP_sha256()) > 0, "Failed to sign leaf cert");
+
+    LeafCert leaf;
+    leaf.cert_pem = write_cert_pem(cert.get());
+    leaf.key_pem = write_private_key_pem(key.get());
+    leaf.fingerprint = rr::certificate_sha256_pem(leaf.cert_pem);
+    return leaf;
+}
+
+Bytes sign_piv_challenge(EVP_PKEY* key, const Challenge& challenge)
+{
+    const auto message = pyloros::piv::authentication_message(challenge);
+    std::array<std::uint8_t, 32> digest{};
+    check(EVP_Q_digest(nullptr, "SHA256", nullptr, message.data(), message.size(), digest.data(), nullptr) == 1,
+          "SHA-256 failed");
+    OpenSslPtr<EVP_PKEY_CTX, EVP_PKEY_CTX_free> ctx(EVP_PKEY_CTX_new(key, nullptr), EVP_PKEY_CTX_free);
+    check(ctx != nullptr && EVP_PKEY_sign_init(ctx.get()) == 1
+              && EVP_PKEY_CTX_set_signature_md(ctx.get(), EVP_sha256()) == 1,
+          "Failed to init P-256 signer");
+    std::size_t len = 0;
+    check(EVP_PKEY_sign(ctx.get(), nullptr, &len, digest.data(), digest.size()) == 1,
+          "Failed to measure P-256 signature");
+    Bytes sig(len);
+    check(EVP_PKEY_sign(ctx.get(), sig.data(), &len, digest.data(), digest.size()) == 1,
+          "Failed to sign P-256 digest");
+    sig.resize(len);
+    return sig;
+}
+
+struct SyntheticEmvCard {
+    OpenSslPtr<EVP_PKEY, EVP_PKEY_free> rsa_key;
+    std::string pubkey_pem;
+    pyloros::emv::RsaPublicKey public_key;
+
+    SyntheticEmvCard() : rsa_key(EVP_RSA_gen(1024), EVP_PKEY_free)
+    {
+        check(rsa_key != nullptr, "Failed to generate synthetic RSA key");
+        pubkey_pem = write_pubkey_pem(rsa_key.get());
+        public_key = pyloros::emv::read_public_key(pubkey_pem);
+    }
+
+    Bytes raw_rsa_sign(std::span<const std::uint8_t> block) const
+    {
+        BIGNUM* raw_n = nullptr;
+        BIGNUM* raw_d = nullptr;
+        check(EVP_PKEY_get_bn_param(rsa_key.get(), "n", &raw_n) == 1, "Missing RSA n");
+        OpenSslPtr<BIGNUM, BN_free> n(raw_n, BN_free);
+        check(EVP_PKEY_get_bn_param(rsa_key.get(), "d", &raw_d) == 1, "Missing RSA d");
+        OpenSslPtr<BIGNUM, BN_free> d(raw_d, BN_free);
+        OpenSslPtr<BIGNUM, BN_free> m(
+            BN_bin2bn(block.data(), static_cast<int>(block.size()), nullptr), BN_free);
+        OpenSslPtr<BIGNUM, BN_free> sig_bn(BN_new(), BN_free);
+        OpenSslPtr<BN_CTX, BN_CTX_free> ctx(BN_CTX_new(), BN_CTX_free);
+        check(m != nullptr && sig_bn != nullptr && ctx != nullptr
+                  && BN_mod_exp(sig_bn.get(), m.get(), d.get(), n.get(), ctx.get()) == 1,
+              "Raw RSA signing failed");
+        Bytes sig(public_key.modulus.size());
+        check(BN_bn2binpad(sig_bn.get(), sig.data(), static_cast<int>(sig.size()))
+                  == static_cast<int>(sig.size()),
+              "Raw RSA serialization failed");
+        return sig;
+    }
+
+    Bytes build_dynamic_signature(std::uint8_t format, const Bytes& dynamic_data,
+                                  const Bytes& context_tail) const
+    {
+        const std::size_t mod_len = public_key.modulus.size();
+        const std::size_t pad_body_len = mod_len - 21;
+        Bytes block(mod_len, 0xbb);
+        block[0] = 0x6a;
+        block[1] = format;
+        block[2] = 0x01;
+        block[3] = static_cast<std::uint8_t>(dynamic_data.size());
+        std::ranges::copy(dynamic_data, block.begin() + 4);
+
+        Bytes to_hash(block.begin() + 1, block.begin() + static_cast<std::ptrdiff_t>(pad_body_len));
+        to_hash.insert(to_hash.end(), context_tail.begin(), context_tail.end());
+        std::array<std::uint8_t, 20> sha1{};
+        check(EVP_Q_digest(nullptr, "SHA1", nullptr, to_hash.data(), to_hash.size(), sha1.data(), nullptr) == 1,
+              "SHA-1 failed");
+        std::ranges::copy(sha1, block.begin() + static_cast<std::ptrdiff_t>(pad_body_len));
+        block.back() = 0xbc;
+        return raw_rsa_sign(block);
+    }
+
+    Proof mastercard_proof(const Challenge& challenge) const
+    {
+        const auto un = pyloros::token::derive_emv_challenge(challenge);
+        Bytes dyn{0x04, 0x11, 0x22, 0x33, 0x44, 0x80};
+        dyn.insert(dyn.end(), 28, 0x55);
+        const Bytes context(un.begin(), un.end());
+        return Proof{Kind::emv_mastercard_cda, build_dynamic_signature(0x05, dyn, context), {}};
+    }
+
+    Proof visa_proof(const Challenge& challenge) const
+    {
+        const auto un = pyloros::token::derive_emv_challenge(challenge);
+        const Bytes card_auth_data{0x01, 0x02, 0x03, 0x04, 0x05};
+        Bytes context(un.begin(), un.end());
+        context.insert(context.end(), {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x85});
+        context.insert(context.end(), card_auth_data.begin(), card_auth_data.end());
+        const Bytes dyn{0x04, 0xaa, 0xbb, 0xcc, 0xdd};
+        return Proof{Kind::emv_visa_fdda, build_dynamic_signature(0x95, dyn, context), card_auth_data};
+    }
+};
+
+struct CliResult {
+    int status;
+    std::string out;
+    std::string err;
+};
+
+CliResult run_vec(const std::vector<std::string_view>& args)
+{
+    std::ostringstream out;
+    std::ostringstream err;
+    const int status = pyloros::run_remote_cli(args, out, err);
+    return {status, out.str(), err.str()};
+}
+
+CliResult run(std::initializer_list<std::string_view> args)
+{
+    return run_vec({args.begin(), args.end()});
+}
+
+void expect_usage(std::initializer_list<std::string_view> args)
+{
+    const auto res = run(args);
+    check(res.status == 2 && res.out.empty() && res.err.starts_with("Usage:\n"),
+          "Invalid remote options must return usage error");
+}
+
+} // namespace
+
+int main()
+{
+    try {
+        const TempDir dir;
+        auto ca = make_test_ca();
+        const auto server_cert = issue_leaf(ca, "reader", "reader.home.internal", "serverAuth");
+        const auto client_cert = issue_leaf(ca, "workstation", "ws.home.internal", "clientAuth");
+        const auto unenrolled_cert = issue_leaf(ca, "stranger", "stranger.home.internal", "clientAuth");
+
+        const auto ca_path = dir.write("ca.pem", ca.cert_pem);
+        const auto cli_cert_path = dir.write("client.pem", client_cert.cert_pem);
+        const auto cli_key_path = dir.write("client.key", client_cert.key_pem);
+        const auto stranger_cert_path = dir.write("stranger.pem", unenrolled_cert.cert_pem);
+        const auto stranger_key_path = dir.write("stranger.key", unenrolled_cert.key_pem);
+
+        const auto piv_key = generate_p256_key();
+        const auto piv_pem_path = dir.write("piv.pem", write_pubkey_pem(piv_key.get()));
+        const SyntheticEmvCard walletmor_mc;
+        const auto mc_pem_path = dir.write("mc.pem", walletmor_mc.pubkey_pem);
+        const SyntheticEmvCard old_visa;
+        const auto visa_pem_path = dir.write("visa.pem", old_visa.pubkey_pem);
+        const SyntheticEmvCard rogue_mc;
+
+        const auto oversized_pem_path = dir.write("huge.pem", std::string(4097, 'A'));
+        const auto bad_pem_path = dir.write("bad.pem", "not-a-valid-pem");
+
+        const std::string piv_spec = "piv-p256:" + piv_pem_path;
+        const std::string mc_spec = "emv-mastercard-cda:" + mc_pem_path;
+        const std::string visa_spec = "emv-visa-fdda:" + visa_pem_path;
+
+        // Spin up a real loopback mTLS 1.3 RemoteReaderServer.
+        std::atomic<int> mode{0}; // 0=PIV, 1=Mastercard, 2=Visa, 3=Rogue MC, 4=HTTP 503
+        rr::ClientAllowlist allowlist;
+        allowlist.enroll(client_cert.fingerprint, "workstation-1");
+        rt::ServerConfig srv_cfg;
+        srv_cfg.listen_host = "127.0.0.1";
+        srv_cfg.listen_port = 0;
+        srv_cfg.expected_host_header = "reader.home.internal:8443";
+        srv_cfg.credentials = {ca.cert_pem, server_cert.cert_pem, server_cert.key_pem};
+        srv_cfg.accept_poll_interval = 20ms;
+
+        rt::RemoteReaderServer server(
+            std::move(srv_cfg), allowlist,
+            [&](const Challenge& challenge, std::string_view, pyloros::presentation::TimePoint) -> rt::ProxyResponse {
+                const int m = mode.load();
+                if (m == 0) {
+                    return {200, "OK", Proof{Kind::piv_p256, sign_piv_challenge(piv_key.get(), challenge), {}}};
+                }
+                if (m == 1) {
+                    return {200, "OK", walletmor_mc.mastercard_proof(challenge)};
+                }
+                if (m == 2) {
+                    return {200, "OK", old_visa.visa_proof(challenge)};
+                }
+                if (m == 3) {
+                    return {200, "OK", rogue_mc.mastercard_proof(challenge)};
+                }
+                return {503, "Service Unavailable", std::nullopt};
+            });
+        server.start();
+
+        const auto write_client_conf = [&](std::string_view name, const std::string& cert_p,
+                                           const std::string& key_p) {
+            const std::string text =
+                "connect_host = 127.0.0.1\n"
+                "port = " + std::to_string(server.bound_port()) + "\n"
+                "server_dns_name = reader.home.internal\n"
+                "host_header = reader.home.internal:8443\n"
+                "ca_cert = " + ca_path + "\n"
+                "client_cert = " + cert_p + "\n"
+                "client_key = " + key_p + "\n"
+                "timeout_ms = 5000\n";
+            return dir.write(name, text);
+        };
+
+        const auto conf_path = write_client_conf("remote.conf", cli_cert_path, cli_key_path);
+        const auto stranger_conf_path = write_client_conf("stranger.conf", stranger_cert_path, stranger_key_path);
+
+        // 1. Option parsing and usage rejections.
+        expect_usage({});
+        expect_usage({"unknown"});
+        expect_usage({"check-config"});
+        expect_usage({"check-config", "--config"});
+        expect_usage({"check-config", "--config", ""});
+        expect_usage({"check-config", "--other", conf_path});
+        expect_usage({"check-config", "--config", conf_path, "extra"});
+        expect_usage({"verify"});
+        expect_usage({"verify", "--config"});
+        expect_usage({"verify", "--config", ""});
+        expect_usage({"verify", "--config", conf_path});
+        expect_usage({"verify", "--key", piv_spec});
+        expect_usage({"verify", "--config", conf_path, "--config", conf_path, "--key", piv_spec});
+        expect_usage({"verify", "--config", conf_path, "--key", "missing-colon"});
+        expect_usage({"verify", "--config", conf_path, "--key", ":no-kind"});
+        expect_usage({"verify", "--config", conf_path, "--key", "piv-p256:"});
+        expect_usage({"verify", "--config", conf_path, "--key", piv_spec, "--user", "a", "--user", "b"});
+        expect_usage({"verify", "--config", conf_path, "--key", piv_spec, "--unknown", "x"});
+        {
+            // More than max_enrolled_keys (16) must return usage error.
+            std::vector<std::string_view> too_many{"verify", "--config", conf_path};
+            for (std::size_t i = 0; i <= rr::max_enrolled_keys; ++i) {
+                too_many.push_back("--key");
+                too_many.push_back(piv_spec);
+            }
+            const auto res = run_vec(too_many);
+            check(res.status == 2 && res.out.empty() && res.err.starts_with("Usage:\n"),
+                  "17 --key arguments should be rejected");
+        }
+
+        // 2. check-config offline validation.
+        {
+            const auto ok = run({"check-config", "--config", conf_path});
+            check(ok.status == 0 && ok.err.empty()
+                      && ok.out == "Remote client configuration OK (connect 127.0.0.1:"
+                                       + std::to_string(server.bound_port())
+                                       + ", server reader.home.internal, timeout 5000 ms).\n",
+                  "check-config valid output mismatch");
+            expect_throws([&] { return run({"check-config", "--config", (dir.path / "nope.conf").string()}); },
+                          "Could not open remote client", "Missing remote.conf did not throw");
+        }
+
+        // 3. Key file and PEM loading errors.
+        {
+            const std::string missing_spec = "piv-p256:" + (dir.path / "no-such-key.pem").string();
+            expect_throws([&] { return run({"verify", "--config", conf_path, "--key", missing_spec}); },
+                          "Could not open public key file", "Missing key file did not throw");
+            const std::string huge_spec = "piv-p256:" + oversized_pem_path;
+            expect_throws([&] { return run({"verify", "--config", conf_path, "--key", huge_spec}); },
+                          "exceeds 4096 bytes", "Oversized key file did not throw");
+            const std::string bad_kind_spec = "unknown-kind:" + piv_pem_path;
+            expect_throws([&] { return run({"verify", "--config", conf_path, "--key", bad_kind_spec}); },
+                          "Unsupported token credential kind", "Unknown token kind did not throw");
+            const std::string bad_pem_spec = "piv-p256:" + bad_pem_path;
+            expect_throws([&] { return run({"verify", "--config", conf_path, "--key", bad_pem_spec}); },
+                          "public key", "Malformed PEM did not throw");
+        }
+
+        // 4. End-to-end live mTLS 1.3 verification across all 3 token kinds + negative cases.
+        {
+            mode.store(0);
+            const auto res_piv = run({"verify", "--config", conf_path, "--key", piv_spec,
+                                      "--key", mc_spec, "--key", visa_spec, "--user", "mateusz"});
+            check(res_piv.status == 0 && res_piv.err.empty() && res_piv.out == "Remote proof verified (piv-p256).\n",
+                  "Live remote verify failed for PIV P-256");
+
+            mode.store(1);
+            const auto res_mc = run({"verify", "--config", conf_path, "--key", piv_spec,
+                                     "--key", mc_spec, "--key", visa_spec});
+            check(res_mc.status == 0 && res_mc.err.empty()
+                      && res_mc.out == "Remote proof verified (emv-mastercard-cda).\n",
+                  "Live remote verify failed for Walletmor Mastercard CDA");
+
+            mode.store(2);
+            const auto res_visa = run({"verify", "--config", conf_path, "--key", piv_spec,
+                                       "--key", mc_spec, "--key", visa_spec});
+            check(res_visa.status == 0 && res_visa.err.empty()
+                      && res_visa.out == "Remote proof verified (emv-visa-fdda).\n",
+                  "Live remote verify failed for Visa fDDA");
+
+            // Unenrolled foreign Mastercard -> HTTP 200 but local cryptographic verification fails!
+            mode.store(3);
+            const auto res_rogue = run({"verify", "--config", conf_path, "--key", mc_spec});
+            check(res_rogue.status == 1 && res_rogue.out.empty()
+                      && res_rogue.err == "pylorosctl: Remote token signature verification failed.\n",
+                  "Rogue Mastercard must fail local verification");
+
+            // Proxy returns HTTP 503 -> clean non-200 error.
+            mode.store(4);
+            const auto res_503 = run({"verify", "--config", conf_path, "--key", mc_spec});
+            check(res_503.status == 1 && res_503.out.empty()
+                      && res_503.err == "pylorosctl: Remote reader returned HTTP 503.\n",
+                  "HTTP 503 should return exit 1");
+
+            // Unenrolled client cert -> HTTP 403 Forbidden.
+            mode.store(0);
+            const auto res_403 = run({"verify", "--config", stranger_conf_path, "--key", piv_spec});
+            check(res_403.status == 1 && res_403.out.empty()
+                      && res_403.err == "pylorosctl: Remote reader returned HTTP 403.\n",
+                  "HTTP 403 should return exit 1");
+        }
+
+        server.stop();
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

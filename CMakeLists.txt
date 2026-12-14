@@ -62,7 +62,8 @@ if(WIN32)
     target_link_libraries(pyloros_remote_transport PRIVATE ws2_32)
 endif()
 
-add_executable(pylorosctl src/main.cpp src/cli.cpp src/emv_cli.cpp src/piv_cli.cpp src/proxy_cli.cpp)
+add_executable(pylorosctl src/main.cpp src/cli.cpp src/emv_cli.cpp src/piv_cli.cpp src/proxy_cli.cpp src/remote_cli.cpp)
+target_compile_definitions(pylorosctl PRIVATE PYLOROS_VERSION="${PROJECT_VERSION}")
 target_link_libraries(pylorosctl PRIVATE pyloros_diagnostics pyloros_remote_config
                                          pyloros_remote_transport OpenSSL::Crypto)
 if(WIN32)
@@ -164,6 +165,7 @@ if(BUILD_TESTING)
     add_test(NAME remote_transport_mtls COMMAND remote_transport_test)
 
     add_executable(cli_test tests/cli_test.cpp src/cli.cpp src/emv_cli.cpp)
+    target_compile_definitions(cli_test PRIVATE PYLOROS_VERSION="${PROJECT_VERSION}")
     target_include_directories(cli_test PRIVATE src)
     target_link_libraries(cli_test PRIVATE pyloros_diagnostics pyloros_emv OpenSSL::Crypto)
     add_test(NAME cli_with_simulated_reader COMMAND cli_test)
@@ -186,8 +188,19 @@ if(BUILD_TESTING)
         target_link_libraries(proxy_cli_test PRIVATE ws2_32)
     endif()
     add_test(NAME proxy_cli COMMAND proxy_cli_test)
+
+    add_executable(remote_cli_test tests/remote_cli_test.cpp src/remote_cli.cpp)
+    target_include_directories(remote_cli_test PRIVATE src)
+    target_link_libraries(remote_cli_test PRIVATE pyloros_remote_config pyloros_remote_transport
+                                                  OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+    if(WIN32)
+        target_link_libraries(remote_cli_test PRIVATE ws2_32)
+    endif()
+    add_test(NAME remote_cli COMMAND remote_cli_test)
+
     add_test(NAME cli_help COMMAND ${CMAKE_COMMAND}
         -DEXECUTABLE=$<TARGET_FILE:pylorosctl>
+        -DEXPECTED_VERSION=${PROJECT_VERSION}
         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_process.cmake)
     if(WIN32)
         add_test(NAME windows_resources COMMAND ${CMAKE_COMMAND}

@@ -2,6 +2,7 @@
 #include "emv_cli.hpp"
 #include "piv_cli.hpp"
 #include "proxy_cli.hpp"
+#include "remote_cli.hpp"
 #include "pyloros/diagnostics.hpp"
 #include "pyloros/pcsc.hpp"
 #ifdef __linux__
@@ -25,6 +26,10 @@
 namespace pyloros {
 namespace {
 
+#ifndef PYLOROS_VERSION
+#define PYLOROS_VERSION "0.0.0"
+#endif
+
 constexpr std::string_view usage =
     "Usage: pylorosctl readers\n"
     "       pylorosctl uid [--reader <exact PC/SC name>]\n"
@@ -33,6 +38,7 @@ constexpr std::string_view usage =
     "       pylorosctl enroll-piv <user> <public-key.pem> [--reader <exact PC/SC name>]\n"
     "       pylorosctl enroll-key <user> <piv-p256|emv-mastercard-cda|emv-visa-fdda> <public-key.pem> [--add] [--offline | --reader <exact PC/SC name>]\n"
 #endif
+    "       pylorosctl --version\n"
     "       pylorosctl --help\n";
 
 #ifdef __linux__
@@ -172,6 +178,9 @@ std::optional<int> dispatch_subcommand(std::span<const std::string_view> args,
     if (cmd == "serve-proxy") {
         return run_proxy_cli(rest, out, err);
     }
+    if (cmd == "remote") {
+        return run_remote_cli(rest, out, err);
+    }
 #ifdef __linux__
     if (cmd == "serve-deadline") {
         return run_deadline_cli(rest, out, err);
@@ -191,11 +200,15 @@ std::optional<int> dispatch_subcommand(std::span<const std::string_view> args,
 int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
 {
     if (args.size() == 1 && args.front() == "--help") {
-        out << usage << proxy_usage
+        out << usage << proxy_usage << remote_usage
 #ifdef __linux__
             << deadline_usage
 #endif
             << piv_usage << emv_usage;
+        return 0;
+    }
+    if (args.size() == 1 && (args.front() == "--version" || args.front() == "-V")) {
+        out << "pylorosctl " << PYLOROS_VERSION << '\n';
         return 0;
     }
 
