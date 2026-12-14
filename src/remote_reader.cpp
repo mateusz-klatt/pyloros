@@ -228,7 +228,8 @@ OpenSslPtr<EVP_PKEY, EVP_PKEY_free> read_private_key_pem(std::string_view pem)
     OpenSslPtr<BIO, BIO_free> bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())), BIO_free);
     require(bio != nullptr, "Could not allocate private key PEM reader");
     OpenSslPtr<EVP_PKEY, EVP_PKEY_free> key(
-        PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
+        PEM_read_bio_PrivateKey(bio.get(), nullptr, [](char*, int, int, void*) { return -1; }, nullptr),
+        EVP_PKEY_free);
     require(key != nullptr, "Could not parse private key PEM");
     return key;
 }

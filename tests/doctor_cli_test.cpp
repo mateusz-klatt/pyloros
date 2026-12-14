@@ -91,36 +91,41 @@ void expect_usage(std::initializer_list<std::string_view> args)
           "Expected doctor usage error");
 }
 
-pki::KeyPairPem make_ip_san_cert(std::string_view ca_cert_pem, std::string_view ca_key_pem)
+pki::KeyPairPem make_server_cert(const pki::KeyPairPem& issuer,
+                                 const char* subject_alt_name,
+                                 bool use_empty_issuer_name = false)
 {
     auto read_bio = [](std::string_view pem) {
         return std::unique_ptr<BIO, decltype(&BIO_free)>(
             BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())), &BIO_free);
     };
-    const auto ca_bio = read_bio(ca_cert_pem);
-    const auto key_bio = read_bio(ca_key_pem);
+    const auto ca_bio = read_bio(issuer.cert_pem);
+    const auto key_bio = read_bio(issuer.key_pem);
     std::unique_ptr<X509, decltype(&X509_free)> ca(PEM_read_bio_X509(ca_bio.get(), nullptr, nullptr, nullptr), &X509_free);
     std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> ca_key(
         PEM_read_bio_PrivateKey(key_bio.get(), nullptr, nullptr, nullptr), &EVP_PKEY_free);
     std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> leaf_key(EVP_EC_gen("prime256v1"), &EVP_PKEY_free);
     std::unique_ptr<X509, decltype(&X509_free)> cert(X509_new(), &X509_free);
-    check(ca && ca_key && leaf_key && cert, "Failed to allocate IP SAN test cert");
+    check(ca && ca_key && leaf_key && cert, "Failed to allocate test server cert");
     check(X509_set_version(cert.get(), 2) == 1 && ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 42) == 1
               && X509_time_adj_ex(X509_getm_notBefore(cert.get()), 0, -60, nullptr) != nullptr
               && X509_time_adj_ex(X509_getm_notAfter(cert.get()), 90, 0, nullptr) != nullptr
-              && X509_set_pubkey(cert.get(), leaf_key.get()) == 1
-              && X509_set_issuer_name(cert.get(), X509_get_subject_name(ca.get())) == 1,
-          "Failed to populate IP SAN test cert");
+              && X509_set_pubkey(cert.get(), leaf_key.get()) == 1,
+          "Failed to populate test server cert");
+    if (!use_empty_issuer_name) {
+        check(X509_set_issuer_name(cert.get(), X509_get_subject_name(ca.get())) == 1,
+              "Failed to set test server cert issuer name");
+    }
     X509V3_CTX ctx;
     X509V3_set_ctx_nodb(&ctx);
     X509V3_set_ctx(&ctx, ca.get(), cert.get(), nullptr, nullptr, 0);
     for (const auto& [nid, val] : std::initializer_list<std::pair<int, const char*>>{
-             {NID_ext_key_usage, "serverAuth"}, {NID_subject_alt_name, "IP:127.0.0.1"}}) {
+             {NID_ext_key_usage, "serverAuth"}, {NID_subject_alt_name, subject_alt_name}}) {
         std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> ext(
             X509V3_EXT_conf_nid(nullptr, &ctx, nid, val), &X509_EXTENSION_free);
-        check(ext && X509_add_ext(cert.get(), ext.get(), -1) == 1, "Failed to add IP SAN ext");
+        check(ext && X509_add_ext(cert.get(), ext.get(), -1) == 1, "Failed to add test cert extension");
     }
-    check(X509_sign(cert.get(), ca_key.get(), EVP_sha256()) > 0, "Failed to sign IP SAN cert");
+    check(X509_sign(cert.get(), ca_key.get(), EVP_sha256()) > 0, "Failed to sign test server cert");
 
     auto to_pem = [](auto fn, auto* obj) {
         std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new(BIO_s_mem()), &BIO_free);
@@ -134,6 +139,24 @@ pki::KeyPairPem make_ip_san_cert(std::string_view ca_cert_pem, std::string_view 
         return PEM_write_bio_PrivateKey(b, k, nullptr, nullptr, 0, nullptr, nullptr);
     }, leaf_key.get());
     return {cert_pem, key_pem, rr::certificate_sha256_pem(cert_pem)};
+}
+
+std::string encrypt_test_key(std::string_view pem)
+{
+    const std::unique_ptr<BIO, decltype(&BIO_free)> input(
+        BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())), &BIO_free);
+    check(input != nullptr, "Failed to allocate test key input BIO");
+    const std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
+        PEM_read_bio_PrivateKey(input.get(), nullptr, nullptr, nullptr), &EVP_PKEY_free);
+    const std::unique_ptr<BIO, decltype(&BIO_free)> output(BIO_new(BIO_s_mem()), &BIO_free);
+    std::string password = "doctor-test-passphrase";
+    check(key && output && PEM_write_bio_PKCS8PrivateKey(output.get(), key.get(), EVP_aes_256_cbc(),
+                                                        password.data(), static_cast<int>(password.size()),
+                                                        nullptr, nullptr) == 1,
+          "Failed to encrypt test key");
+    const char* data = nullptr;
+    const auto length = BIO_get_mem_data(output.get(), &data);
+    return std::string(data, static_cast<std::size_t>(length));
 }
 
 } // namespace
@@ -274,6 +297,36 @@ int main()
                       && res.out.find("Doctor OK (0 warning(s)).") != std::string::npos,
                   "Combined happy-path doctor check failed");
         }
+        {
+            std::size_t reader_calls = 0;
+            const pyloros::DoctorRuntime remote_rt{
+                [&]() -> std::vector<std::string> {
+                    ++reader_calls;
+                    throw std::runtime_error("No local PC/SC service");
+                },
+                [now] { return now; },
+                "1.0.0-test",
+            };
+            const auto remote_only = run_doctor({"--remote-config", remote_ok_cfg.string()}, remote_rt);
+            check(remote_only.status == 0 && reader_calls == 0
+                      && remote_only.out.find("[OK]   Remote config:") != std::string::npos,
+                  "Remote-only doctor should not query PC/SC");
+            const auto explicit_reader = run_doctor(
+                {"--remote-config", remote_ok_cfg.string(), "--reader", picc}, remote_rt);
+            check(explicit_reader.status == 1 && reader_calls == 1
+                      && explicit_reader.out.find("[FAIL] PC/SC reader:") != std::string::npos,
+                  "Doctor should still check an explicit reader");
+        }
+        const auto remote_relative_key = temp.write(
+            "remote_relative.conf",
+            "connect_host = 127.0.0.1\nport = 8443\nserver_dns_name = reader.home.internal\nca_cert = "
+                + ca_pem.string() + "\nclient_cert = " + cli_pem.string() + "\nclient_key = client.key\n");
+        {
+            const auto res = run_doctor({"--remote-config", remote_relative_key.string()}, ok_rt);
+            check(res.status == 1
+                      && res.out.find("Remote client_key path must be absolute") != std::string::npos,
+                  "Doctor accepted a relative client key path");
+        }
 
         // 2. IPv6 loopback ::1 + host header without port (and mixed-case DNS SAN match).
         const auto proxy_v6 = write_proxy("proxy_v6.conf", "::1", "Reader.Home.Internal", ca_pem, srv_pem, srv_key);
@@ -342,15 +395,39 @@ int main()
             const auto res = run_doctor({"--proxy-config", proxy_non_ca.string()}, ok_rt);
             check(res.status == 1
                       && res.out.find("missing CA basic constraints") != std::string::npos
-                      && res.out.find("signature does not verify under CA") != std::string::npos,
+                      && res.out.find("[FAIL] Proxy certificate chain:") != std::string::npos,
                   "Non-CA anchor must fail CA and chain checks");
         }
         const auto proxy_wrong_ca = write_proxy("proxy_wrong_ca.conf", "127.0.0.1", "reader.home.internal:8443",
                                                 ca_pem, wrong_ca_pem, wrong_ca_key);
         {
             const auto res = run_doctor({"--proxy-config", proxy_wrong_ca.string()}, ok_rt);
-            check(res.status == 1 && res.out.find("signature does not verify under CA") != std::string::npos,
-                  "Wrong-CA server cert must fail signature verification");
+            check(res.status == 1 && res.out.find("[FAIL] Proxy certificate chain:") != std::string::npos,
+                  "Wrong-CA server cert must fail chain verification");
+        }
+        const auto wrong_issuer = make_server_cert(ca, "DNS:reader.home.internal", true);
+        const auto wrong_issuer_cfg = write_proxy("proxy_wrong_issuer.conf", "127.0.0.1", "reader.home.internal:8443",
+                                                   ca_pem, temp.write("wrong_issuer.pem", wrong_issuer.cert_pem),
+                                                   temp.write("wrong_issuer.key", wrong_issuer.key_pem));
+        {
+            const auto res = run_doctor({"--proxy-config", wrong_issuer_cfg.string()}, ok_rt);
+            check(res.status == 1 && res.out.find("[FAIL] Proxy certificate chain:") != std::string::npos,
+                  "A valid signature with the wrong issuer name must fail chain verification");
+        }
+        const auto proxy_wrong_key = write_proxy("proxy_wrong_key.conf", "127.0.0.1", "reader.home.internal:8443",
+                                                 ca_pem, srv_pem, cli_key);
+        {
+            const auto res = run_doctor({"--proxy-config", proxy_wrong_key.string()}, ok_rt);
+            check(res.status == 1 && res.out.find("Host certificate and private key mismatch") != std::string::npos,
+                  "Mismatched TLS private key must fail doctor");
+        }
+        const auto encrypted_key = temp.write("encrypted_server.key", encrypt_test_key(server.key_pem));
+        const auto proxy_encrypted_key = write_proxy("proxy_encrypted_key.conf", "127.0.0.1", "reader.home.internal:8443",
+                                                     ca_pem, srv_pem, encrypted_key);
+        {
+            const auto res = run_doctor({"--proxy-config", proxy_encrypted_key.string()}, ok_rt);
+            check(res.status == 1 && res.out.find("Could not parse private key PEM") != std::string::npos,
+                  "Encrypted TLS private key must fail doctor without a passphrase");
         }
         const auto proxy_wrong_dns = write_proxy("proxy_wrong_dns.conf", "127.0.0.1", "reader.home.internal:8443",
                                                  ca_pem, wrong_dns_pem, wrong_dns_key);
@@ -366,7 +443,7 @@ int main()
             check(res.status == 1 && res.out.find("[FAIL] Proxy DNS SAN:") != std::string::npos,
                   "Mismatched server DNS SAN (same length) must fail");
         }
-        const auto ip_san = make_ip_san_cert(ca.cert_pem, ca.key_pem);
+        const auto ip_san = make_server_cert(ca, "IP:127.0.0.1");
         const auto ip_san_pem = temp.write("ip_san.pem", ip_san.cert_pem);
         const auto ip_san_key = temp.write("ip_san.key", ip_san.key_pem);
         const auto proxy_ip_san = write_proxy("proxy_ip_san.conf", "127.0.0.1", "reader.home.internal:8443",

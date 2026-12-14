@@ -352,7 +352,11 @@ bool probe_pcsc_reader_recovery(const std::optional<std::string>& requested_read
         const auto reader_name = select_reader(runtime.list_readers(), requested_reader);
         bool available = false;
         const auto observe = [&](const ReaderStatusPoll& poll_status) {
-            available = poll_status(std::chrono::milliseconds(0)).state != ReaderCardState::unavailable;
+            const auto observation = poll_status(std::chrono::milliseconds{0});
+            available = !observation.timed_out
+                && (observation.state == ReaderCardState::empty
+                    || observation.state == ReaderCardState::present_usable
+                    || observation.state == ReaderCardState::present_mute);
         };
         if (runtime.pilot_deps.watch_status) {
             runtime.pilot_deps.watch_status(reader_name, observe);

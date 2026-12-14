@@ -1,5 +1,6 @@
 # Dedicated test service for local Linux-PAM authentication via the isolated PC/SC deadline supervisor.
 # Pair with `examples/systemd/pyloros-deadline.service` (`pylorosctl serve-deadline`).
-# Always keep the Unix password check as the second factor when testing.
+# Require the Unix password first (`requisite`) so failed passwords abort before
+# contacting the supervisor. `pam_pyloros.so` fails closed for unenrolled accounts (including root).
+auth requisite pam_unix.so
 auth required /usr/local/lib/pyloros/pam_pyloros.so supervisor=/run/pyloros/reader.sock timeout_ms=15000
-auth required pam_unix.so

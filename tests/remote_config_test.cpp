@@ -1,4 +1,4 @@
-#include "pyloros/remote_config.hpp"
+#include "../src/remote_config_internal.hpp"
 
 #include <openssl/bio.h>
 #include <openssl/evp.h>
@@ -71,6 +71,9 @@ struct TempDir {
         out.exceptions(std::ios::failbit | std::ios::badbit);
         out << contents;
         out.close();
+#ifndef _WIN32
+        check(::chmod(file.c_str(), 0600) == 0, "Failed to restrict temporary config or credential permissions");
+#endif
         return file;
     }
 };
@@ -180,6 +183,16 @@ void test_client_config(const TempDir& dir)
                      "Invalid connect_host", "Space in connect_host accepted");
     expect_rejection([] { return rc::parse_client_config("server_dns_name = a\tb\n"); },
                      "Invalid server_dns_name", "Tab in server_dns_name accepted");
+    const std::string long_label(64, 'a');
+    const std::string long_name = std::string(63, 'a') + "." + std::string(63, 'b')
+        + "." + std::string(63, 'c') + "." + std::string(62, 'd');
+    for (const auto name : {std::string_view("*.home.internal"), std::string_view("-reader.home"),
+                            std::string_view("reader-.home"), std::string_view("reader..home"),
+                            std::string_view(".reader.home"), std::string_view("reader.home."), std::string_view(long_label),
+                            std::string_view(long_name)}) {
+        expect_rejection([&] { return rc::parse_client_config("server_dns_name = " + std::string(name) + "\n"); },
+                         "Invalid server_dns_name", "Invalid DNS name accepted");
+    }
     expect_rejection([] { return rc::parse_client_config("host_header = a b\n"); },
                      "Invalid host_header", "Space in host_header accepted");
     expect_rejection([] { return rc::parse_client_config("port = abc\n"); },
@@ -352,6 +365,10 @@ void test_proxy_config_and_allowlist(const TempDir& dir)
                      "allow_client requires", "allow_client without host accepted");
     expect_rejection([&] { return rc::parse_proxy_config("allow_client = " + fp1 + " bad host\n"); },
                      "Invalid allow_client host", "allow_client with spaces in host accepted");
+    expect_rejection([&] { return rc::parse_proxy_config("allow_client = " + fp1 + " bad/host\n"); },
+                     "Invalid allow_client host", "allow_client with punctuation in host accepted");
+    expect_rejection([&] { return rc::parse_proxy_config("allow_client = " + fp1 + " " + std::string(65, 'a')); },
+                     "Invalid allow_client host", "allow_client with oversized alias accepted");
     expect_rejection([&] { return rc::parse_proxy_config(minimal + "allow_client = " + fp1_upper + " dup\n"); },
                      "Duplicate allow_client fingerprint", "Duplicate fingerprint accepted");
 
@@ -435,6 +452,19 @@ void test_load_tls_credentials(const TempDir& dir)
                      "private key mismatch", "Mismatched host cert/key pair accepted");
 
 #ifndef _WIN32
+    // Check cross-UID ownership deterministically without privileged chown.
+    constexpr uid_t caller = 1000;
+    struct stat status{};
+    status.st_mode = S_IFREG | 0600;
+    status.st_uid = 0;
+    rc::detail::validate_posix_file(status, rc::KeyFilePolicy::owner_only, caller);
+    status.st_uid = caller;
+    rc::detail::validate_posix_file(status, rc::KeyFilePolicy::owner_only, caller);
+    status.st_uid = 1001;
+    expect_rejection(
+        [&] { rc::detail::validate_posix_file(status, rc::KeyFilePolicy::owner_only, caller); },
+        "owned by root or the current user", "Accepted a credential owned by another user");
+
     // POSIX file-type, symlink, and permission checks (H-2).
     const auto symlink_path = dir.path / "ca-link.pem";
     std::filesystem::create_symlink(ca_path, symlink_path);

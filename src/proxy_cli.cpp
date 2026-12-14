@@ -1,4 +1,5 @@
 #include "proxy_cli.hpp"
+#include "tls_credentials_guard.hpp"
 
 #include "pyloros/diagnostics.hpp"
 #include "pyloros/remote_config.hpp"
@@ -17,6 +18,12 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <poll.h>
+#include <unistd.h>
+#endif
 
 namespace pyloros {
 namespace {
@@ -168,6 +175,74 @@ private:
     std::thread thread_;
 };
 
+#ifndef _WIN32
+class PosixConsoleReader {
+public:
+    bool pop_line(std::string& line)
+    {
+        if (pop_buffered_line(line)) {
+            return true;
+        }
+        if (!open_) {
+            return false;
+        }
+
+        // The parent shell may share the same open file description as stdin.
+        // Check readiness without changing its file status flags.
+        pollfd input{STDIN_FILENO, POLLIN, 0};
+        if (::poll(&input, 1, 0) <= 0) {
+            return false;
+        }
+        if ((input.revents & (POLLIN | POLLHUP)) == 0) {
+            open_ = false;
+            return false;
+        }
+        char bytes[256];
+        const auto count = ::read(STDIN_FILENO, bytes, sizeof(bytes));
+        if (count < 0) {
+            open_ = false;
+            return false;
+        }
+        if (count == 0) {
+            open_ = false;
+            line = std::move(buffer_);
+            buffer_.clear();
+            return !discarding_line_ && !line.empty();
+        }
+        buffer_.append(bytes, static_cast<std::size_t>(count));
+        return pop_buffered_line(line);
+    }
+
+private:
+    bool pop_buffered_line(std::string& line)
+    {
+        const auto end = buffer_.find('\n');
+        if (std::min(end, buffer_.size()) > max_command_bytes) {
+            discarding_line_ = true;
+        }
+        if (end == std::string::npos) {
+            if (discarding_line_) {
+                buffer_.clear();
+            }
+            return false;
+        }
+        if (discarding_line_) {
+            line.clear();
+        } else {
+            line = buffer_.substr(0, end);
+        }
+        buffer_.erase(0, end + 1);
+        discarding_line_ = false;
+        return true;
+    }
+
+    static constexpr std::size_t max_command_bytes = 4096;
+    bool open_ = true;
+    bool discarding_line_ = false;
+    std::string buffer_;
+};
+#endif
+
 bool handle_console_command(std::string_view trimmed,
                             remote_transport::ApprovalController& approval,
                             std::ostream& out,
@@ -193,6 +268,23 @@ bool handle_console_command(std::string_view trimmed,
     out << "Unknown command. Type 'r' + Enter to reject active request, or 'q' + Enter to stop.\n";
     out.flush();
     return false;
+}
+
+void wait_for_console_commands(remote_transport::ApprovalController& approval,
+                               std::ostream& out,
+                               std::mutex& out_mutex,
+                               const std::function<bool(std::string&)>& pop_line)
+{
+    while (g_shutdown_requested == 0) {
+        std::string line;
+        if (pop_line(line)) {
+            if (handle_console_command(trim_ascii(line), approval, out, out_mutex)) {
+                break;
+            }
+            continue;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
 }
 
 void write_approval_event(const remote_transport::ApprovalEvent& event,
@@ -267,14 +359,12 @@ bool parse_proxy_options(std::span<const std::string_view> args, ProxyOptions& o
 }
 
 void populate_server_config(const remote_config::ProxyConfig& config,
-                            remote_reader::TlsCredentials credentials,
                             std::optional<std::uint16_t> override_listen_port,
                             remote_transport::ServerConfig& out)
 {
     out.listen_host = config.listen_host;
     out.listen_port = override_listen_port.value_or(config.listen_port);
     out.expected_host_header = config.expected_host_header;
-    out.credentials = std::move(credentials);
     out.max_connections = config.max_connections;
     out.handshake_timeout = config.handshake_timeout;
     out.request_timeout = config.request_timeout;
@@ -292,19 +382,22 @@ void wait_for_proxy_shutdown(const remote_transport::RemoteReaderServer&,
     if (command_in != nullptr) {
         command_reader.emplace(std::move(command_in));
     }
-    while (g_shutdown_requested == 0) {
-        if (command_reader.has_value()) {
-            std::string line;
-            if (command_reader->pop_line(line)) {
-                if (handle_console_command(line, approval, out, out_mutex)) {
-                    break;
-                }
-                continue;
-            }
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    wait_for_console_commands(approval, out, out_mutex, [&command_reader](std::string& line) {
+        return command_reader.has_value() && command_reader->pop_line(line);
+    });
 }
+
+#ifndef _WIN32
+void wait_for_posix_proxy_console(const remote_transport::RemoteReaderServer&,
+                                 remote_transport::ApprovalController& approval,
+                                 std::ostream& out,
+                                 std::mutex& out_mutex)
+{
+    PosixConsoleReader input;
+    wait_for_console_commands(approval, out, out_mutex,
+                              [&input](std::string& line) { return input.pop_line(line); });
+}
+#endif
 
 int run_proxy_cli(std::span<const std::string_view> args,
                   std::ostream& out,
@@ -317,7 +410,10 @@ int run_proxy_cli(std::span<const std::string_view> args,
     }
 
     const auto config = remote_config::load_proxy_config(options.config_path);
-    auto credentials = remote_config::load_tls_credentials(config.ca_cert_path, config.server_cert_path, config.server_key_path);
+    auto credentials = remote_config::load_tls_credentials(
+        config.ca_cert_path, config.server_cert_path, config.server_key_path,
+        remote_config::KeyFilePolicy::owner_or_group_read);
+    const detail::TlsCredentialsGuard wipe_key{credentials};
     remote_reader::ClientAllowlist allowlist;
     remote_config::populate_client_allowlist(config, allowlist);
 
@@ -341,8 +437,9 @@ int run_proxy_cli(std::span<const std::string_view> args,
     remote_transport::ApprovalController approval(pilot, std::move(observer));
 
     remote_transport::ServerConfig server_config;
-    populate_server_config(config, std::move(credentials), runtime.override_listen_port, server_config);
+    populate_server_config(config, runtime.override_listen_port, server_config);
     auto handler = remote_transport::make_approval_handler(approval);
+    server_config.credentials = std::move(credentials);
     remote_transport::RemoteReaderServer server(
         std::move(server_config), allowlist, remote_transport::with_approval, std::move(handler));
 
@@ -372,7 +469,15 @@ int run_proxy_cli(std::span<const std::string_view> args,
 int run_proxy_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
 {
     ProxyRuntime runtime;
+#ifdef _WIN32
     runtime.command_in = std::shared_ptr<std::istream>(&std::cin, [](std::istream*) {});
+#else
+    // Check before loading the configuration or opening the listener. If stdin
+    // was closed, either operation may otherwise reuse descriptor zero.
+    if (::fcntl(STDIN_FILENO, F_GETFD) >= 0) {
+        runtime.wait_until_stop = wait_for_posix_proxy_console;
+    }
+#endif
     return run_proxy_cli(args, out, err, std::move(runtime));
 }
 

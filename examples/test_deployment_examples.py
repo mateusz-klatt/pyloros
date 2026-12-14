@@ -4,6 +4,7 @@
 import argparse
 import configparser
 import datetime
+import os
 from pathlib import Path
 import re
 import shlex
@@ -143,14 +144,19 @@ class DeploymentTemplatesTest(unittest.TestCase):
         remote_port = int(remote_map["port"])
         self.assertEqual(remote_port, listen_port)
         self.assertTrue(100 <= int(remote_map["timeout_ms"]) <= 60000)
+        self.assertGreater(
+            int(remote_map["timeout_ms"]),
+            int(proxy_map["handshake_timeout_ms"]) + int(proxy_map["request_timeout_ms"]),
+            "Client deadline must outlast the proxy handshake and request deadlines",
+        )
         self.assertEqual(
             remote_map["host_header"],
             f"{remote_map['server_dns_name']}:{remote_port}",
         )
         self.assertEqual(remote_map["host_header"], proxy_map["expected_host_header"])
-        self.assertEqual(remote_map["ca_cert"], "/etc/security/pyloros/ca.pem")
-        self.assertEqual(remote_map["client_cert"], "/etc/security/pyloros/client.pem")
-        self.assertEqual(remote_map["client_key"], "/etc/security/pyloros/client.key")
+        self.assertEqual(remote_map["ca_cert"], "/etc/pyloros/remote/ca.pem")
+        self.assertEqual(remote_map["client_cert"], "/etc/pyloros/remote/client.pem")
+        self.assertEqual(remote_map["client_key"], "/etc/pyloros/remote/client.key")
 
     def test_systemd_units_enforce_hardening_and_matching_paths(self) -> None:
         proxy_unit = parse_systemd_unit(REPO_ROOT / "examples/systemd/pyloros-proxy.service")
@@ -202,22 +208,22 @@ class DeploymentTemplatesTest(unittest.TestCase):
         self.assertEqual(
             local_lines,
             [
+                "auth requisite pam_unix.so",
                 "auth required /usr/local/lib/pyloros/pam_pyloros.so",
-                "auth required pam_unix.so",
             ],
         )
         self.assertEqual(
             remote_lines,
             [
-                "auth required /usr/local/lib/pyloros/pam_pyloros.so remote=/etc/security/pyloros/remote.conf",
-                "auth required pam_unix.so",
+                "auth requisite pam_unix.so",
+                "auth required /usr/local/lib/pyloros/pam_pyloros.so remote=/etc/pyloros/remote/remote.conf",
             ],
         )
         self.assertEqual(
             supervised_lines,
             [
+                "auth requisite pam_unix.so",
                 "auth required /usr/local/lib/pyloros/pam_pyloros.so supervisor=/run/pyloros/reader.sock timeout_ms=15000",
-                "auth required pam_unix.so",
             ],
         )
 
@@ -229,7 +235,7 @@ class DeploymentTemplatesTest(unittest.TestCase):
 
 
 class BinaryConfigCheckTest(unittest.TestCase):
-    def _generate_test_pki(self, workdir: Path) -> tuple[Path, Path, Path, str]:
+    def _generate_test_pki(self, workdir: Path) -> tuple[Path, Path, Path, Path, Path, str]:
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import ec
@@ -280,6 +286,8 @@ class BinaryConfigCheckTest(unittest.TestCase):
         ca_path = workdir / "ca.pem"
         srv_cert_path = workdir / "server.pem"
         srv_key_path = workdir / "server.key"
+        cli_cert_path = workdir / "client.pem"
+        cli_key_path = workdir / "client.key"
         ca_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
         srv_cert_path.write_bytes(srv_cert.public_bytes(serialization.Encoding.PEM))
         srv_key_path.write_bytes(
@@ -289,8 +297,22 @@ class BinaryConfigCheckTest(unittest.TestCase):
                 serialization.NoEncryption(),
             )
         )
+        cli_cert_path.write_bytes(cli_cert.public_bytes(serialization.Encoding.PEM))
+        cli_key_path.write_bytes(
+            cli_key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        if os.name == "posix":
+            ca_path.chmod(0o644)
+            srv_cert_path.chmod(0o644)
+            srv_key_path.chmod(0o640)
+            cli_cert_path.chmod(0o600)
+            cli_key_path.chmod(0o600)
         cli_fp = cli_cert.fingerprint(hashes.SHA256()).hex()
-        return ca_path, srv_cert_path, srv_key_path, cli_fp
+        return ca_path, srv_cert_path, srv_key_path, cli_cert_path, cli_key_path, cli_fp
 
     def test_compiled_binary_accepts_example_configs(self) -> None:
         if PYLOROSCTL_PATH is None:
@@ -300,7 +322,9 @@ class BinaryConfigCheckTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="pyloros-examples-") as raw_tmp:
             tmp = Path(raw_tmp)
-            ca_path, srv_cert_path, srv_key_path, cli_fp = self._generate_test_pki(tmp)
+            ca_path, srv_cert_path, srv_key_path, cli_cert_path, cli_key_path, cli_fp = (
+                self._generate_test_pki(tmp)
+            )
             template = (REPO_ROOT / "examples/config/proxy.conf.example").read_text(encoding="utf-8")
             rendered = (
                 template.replace("/etc/pyloros/ca.pem", str(ca_path))
@@ -313,6 +337,8 @@ class BinaryConfigCheckTest(unittest.TestCase):
             )
             proxy_conf = tmp / "proxy.conf"
             proxy_conf.write_text(rendered, encoding="utf-8")
+            if os.name == "posix":
+                proxy_conf.chmod(0o640)
 
             proxy_run = subprocess.run(
                 [str(PYLOROSCTL_PATH), "serve-proxy", "--config", str(proxy_conf), "--check-config"],
@@ -322,6 +348,26 @@ class BinaryConfigCheckTest(unittest.TestCase):
             )
             self.assertEqual(proxy_run.returncode, 0, proxy_run.stderr)
             self.assertIn("Proxy configuration OK", proxy_run.stdout)
+
+            remote_template = (REPO_ROOT / "examples/config/remote.conf.example").read_text(encoding="utf-8")
+            rendered_remote = (
+                remote_template.replace("/etc/pyloros/remote/ca.pem", str(ca_path))
+                .replace("/etc/pyloros/remote/client.pem", str(cli_cert_path))
+                .replace("/etc/pyloros/remote/client.key", str(cli_key_path))
+            )
+            remote_conf = tmp / "remote.conf"
+            remote_conf.write_text(rendered_remote, encoding="utf-8")
+            if os.name == "posix":
+                remote_conf.chmod(0o600)
+
+            remote_run = subprocess.run(
+                [str(PYLOROSCTL_PATH), "remote", "check-config", "--config", str(remote_conf)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(remote_run.returncode, 0, remote_run.stderr)
+            self.assertIn("Remote client configuration OK", remote_run.stdout)
 
             if sys.platform.startswith("linux"):
                 deadline_unit = parse_systemd_unit(REPO_ROOT / "examples/systemd/pyloros-deadline.service")

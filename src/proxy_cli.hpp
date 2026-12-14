@@ -27,6 +27,13 @@ void wait_for_proxy_shutdown(const remote_transport::RemoteReaderServer& server,
                              std::mutex& out_mutex,
                              std::shared_ptr<std::istream> command_in = {});
 
+#ifndef _WIN32
+void wait_for_posix_proxy_console(const remote_transport::RemoteReaderServer& server,
+                                 remote_transport::ApprovalController& approval,
+                                 std::ostream& out,
+                                 std::mutex& out_mutex);
+#endif
+
 struct ProxyRuntime {
     std::function<std::vector<std::string>()> list_readers{&pyloros::list_readers};
     pilot_reader::Dependencies pilot_deps{};
