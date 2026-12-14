@@ -616,9 +616,10 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
     constexpr auto token_verify_failure = "Cannot verify the Pyloros token signature";
     constexpr auto wrong_token_text = "Pyloros: this token is not enrolled for this account.";
     constexpr auto remote_prompt_failure = "Cannot show the Pyloros approval code to the user";
-    constexpr auto refused_log = "Pyloros remote reader refused the request";
-    constexpr auto refused_text =
-        "Pyloros: the reader refused this request (rejected at the reader, or this host is not allowed).";
+    constexpr auto rejected_log = "Pyloros remote reader operator rejected the request";
+    constexpr auto rejected_text = "Pyloros: the request was rejected at the reader.";
+    constexpr auto host_refused_log = "Pyloros remote reader refused this host's certificate";
+    constexpr auto host_refused_text = "Pyloros: this host is not allowed to use the reader.";
     constexpr auto unavailable_log = "Pyloros remote reader is unavailable";
     constexpr auto unavailable_text = "Pyloros: the reader is unavailable.";
 
@@ -890,7 +891,7 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
         arm_tap("piv-valid", {{pyloros::ReaderCardState::empty, false}});
         const auto rejected_prompts = check_remote_info(
             "Remote PAM operator reject 403", multi_user, remote_both,
-            PAM_AUTH_ERR, refused_log, true, refused_text);
+            PAM_AUTH_ERR, rejected_log, true, rejected_text);
         require_matching_server_code("Remote PAM operator reject 403", rejected_prompts.front());
         {
             std::scoped_lock lock(sim_mutex);
@@ -933,7 +934,7 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
         // 6. Proxy returns non-200: 403 Forbidden (unenrolled client cert) and 503 Unavailable.
         static_cast<void>(check_remote_info("Remote PAM unenrolled client cert 403", multi_user,
                                             auth + " remote=" + unenrolled_conf_path.string() + "\n",
-                                            PAM_AUTH_ERR, refused_log, false, refused_text));
+                                            PAM_AUTH_ERR, host_refused_log, false, host_refused_text));
         arm_tap("piv-valid", {{pyloros::ReaderCardState::unavailable, false}});
         static_cast<void>(check_remote_info("Remote PAM reader unavailable 503", multi_user,
                                             remote_required, PAM_AUTH_ERR, unavailable_log, false,
@@ -957,7 +958,7 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
         // 6b. Each remaining proxy status gets its own static log and user message.
         {
             std::atomic<int> scripted_status{409};
-            const auto reserves_reader = [](int status) { return status == 502 || status == 504; };
+            std::atomic<bool> scripted_reserved{false};
             pyloros::remote_transport::ServerConfig status_cfg;
             status_cfg.listen_host = "127.0.0.1";
             status_cfg.listen_port = 0;
@@ -968,7 +969,7 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
                 status_cfg, allowlist, pyloros::remote_transport::with_approval,
                 [&](const pyloros::remote_transport::ApprovalRequest& request) {
                     const int status = scripted_status.load();
-                    if (reserves_reader(status) && !request.on_reserved(1s)) {
+                    if (scripted_reserved.load() && !request.on_reserved(1s)) {
                         throw std::runtime_error("Could not confirm the scripted reader reservation");
                     }
                     return pyloros::remote_transport::ProxyResponse{status, "Scripted", std::nullopt};
@@ -977,24 +978,33 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
             const auto status_conf_path = directory / "remote-status.conf";
             write_remote_conf(status_conf_path, status_server.bound_port(), cli_cert_path, cli_key_path);
             const std::string status_stack = auth + " remote=" + status_conf_path.string() + "\n";
+            // reserved: whether the scripted proxy confirms the reservation (HTTP 102) first,
+            // which is also when PAM shows the approval code.
             struct StatusCase {
                 int status;
+                bool reserved;
                 const char* log;
                 const char* text;
             };
             for (const auto& c : {
-                     StatusCase{409, "Pyloros remote reader is busy with another request",
+                     StatusCase{409, false, "Pyloros remote reader is busy with another request",
                                 "Pyloros: the reader is busy with another request. Try again."},
-                     StatusCase{502, "Pyloros remote reader could not get a signature from the token",
+                     StatusCase{403, false, host_refused_log, host_refused_text},
+                     StatusCase{403, true, rejected_log, rejected_text},
+                     StatusCase{426, false, "Pyloros remote reader requires a different protocol version",
+                                "Pyloros: this host and the reader run different Pyloros versions. Upgrade both."},
+                     StatusCase{502, true, "Pyloros remote reader could not get a signature from the token",
                                 "Pyloros: the reader could not get a signature from the token."},
-                     StatusCase{504, "Pyloros remote reader timed out waiting for the token",
+                     StatusCase{504, true, "Pyloros remote reader timed out waiting for the token",
                                 "Pyloros: no token was presented in time."},
-                     StatusCase{400, remote_contact_failure, "Pyloros: the reader returned an error."},
+                     StatusCase{400, false, remote_contact_failure, "Pyloros: the reader returned an error."},
                  }) {
                 scripted_status.store(c.status);
-                const std::string label = "Remote PAM proxy status " + std::to_string(c.status);
+                scripted_reserved.store(c.reserved);
+                const std::string label = "Remote PAM proxy status " + std::to_string(c.status)
+                                          + (c.reserved ? " after reservation" : " before reservation");
                 static_cast<void>(check_remote_info(label.c_str(), multi_user, status_stack, PAM_AUTH_ERR,
-                                                    c.log, reserves_reader(c.status), c.text));
+                                                    c.log, c.reserved, c.text));
             }
             status_server.stop();
         }

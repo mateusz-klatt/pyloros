@@ -179,12 +179,21 @@ struct RemoteStatusText {
 };
 
 // Static texts only: neither may contain account names or card data.
-RemoteStatusText remote_status_text(int http_status) noexcept
+// reserved tells whether the proxy confirmed the reservation (HTTP 102) before
+// the final status. It only selects the text; every non-200 result fails.
+RemoteStatusText remote_status_text(int http_status, bool reserved) noexcept
 {
     switch (http_status) {
     case 403:
-        return {"Pyloros remote reader refused the request",
-                "Pyloros: the reader refused this request (rejected at the reader, or this host is not allowed)."};
+        if (reserved) {
+            return {"Pyloros remote reader operator rejected the request",
+                    "Pyloros: the request was rejected at the reader."};
+        }
+        return {"Pyloros remote reader refused this host's certificate",
+                "Pyloros: this host is not allowed to use the reader."};
+    case 426:
+        return {"Pyloros remote reader requires a different protocol version",
+                "Pyloros: this host and the reader run different Pyloros versions. Upgrade both."};
     case 409:
         return {"Pyloros remote reader is busy with another request",
                 "Pyloros: the reader is busy with another request. Try again."};
@@ -258,7 +267,7 @@ int authenticate_remote_keys(pam_handle_t* pamh,
         }
     }();
     if (result.http_status != 200) {
-        const auto text = remote_status_text(result.http_status);
+        const auto text = remote_status_text(result.http_status, result.reserved);
         failure_message = text.log;
         show_result(pamh, text.user);
         throw std::runtime_error("Remote reader returned non-200 status");
