@@ -13,6 +13,8 @@ on:
       - src/**
       - .github/scripts/stage_prerelease.py
       - .github/scripts/test_stage_prerelease.py
+      - .github/scripts/release_assets.py
+      - .github/scripts/test_release_assets.py
       - .github/workflows/prerelease-staging.yml
       - .github/workflows/release.yml
   workflow_dispatch:
@@ -52,7 +54,9 @@ jobs:
 
       - name: Run staging script unit tests
         shell: bash
-        run: ${{ matrix.python }} -B .github/scripts/test_stage_prerelease.py -v
+        run: |
+          ${{ matrix.python }} -B .github/scripts/test_stage_prerelease.py -v
+          ${{ matrix.python }} -B .github/scripts/test_release_assets.py -v
 
       - name: Install Linux build dependencies
         if: matrix.target_os == 'linux'
