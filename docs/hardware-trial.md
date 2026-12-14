@@ -1,0 +1,170 @@
+# Hardware trial checklist (`v1.0.0`)
+
+A short manual check with real readers and tokens before a release. Run it on
+the merged `master` commit that will be released (`pylorosctl --version` prints
+the release version). It takes about 15 minutes for the required parts.
+
+## Safety rules
+
+- The required parts use only the test PAM services through `pamtester`
+  (`pyloros-remote-test`, `pyloros-test`, `pyloros-supervised-test`). Do not
+  change `/etc/pam.d/sudo`, `common-auth`, or `sshd` outside the optional part D.
+- Taps are read-only. Never reset a token, write a PIV slot, or change a PIN,
+  PUK, or management key.
+- Never record card UIDs, PANs, cardholder names, ATRs, challenges,
+  signatures, or private keys in notes, issues, or pull requests.
+- Keep a root shell open (`sudo -i`) for the whole trial. On WSL,
+  `wsl -u root` from Windows opens one whatever the PAM state.
+
+## Preparation (2 minutes)
+
+- **Reader host** (Windows, macOS, or Linux): `pylorosctl serve-proxy --config
+  <proxy.conf>` with `handshake_timeout_ms = 5000` and `request_timeout_ms = 15000`.
+- **Linux client host:** `sudo cmake --install build` from the tested commit,
+  the three services installed from `examples/pam.d/`, and the client TLS files
+  in `/etc/pyloros/remote/` (`0700` directory, `0600` files) with
+  `timeout_ms = 22000` in `remote.conf`, so the proxy's `504` arrives before the
+  client gives up.
+- If a deadline supervisor from an earlier build is running, restart it after
+  installing: `sudo systemctl restart pyloros-deadline.service`.
+- The test account `<user>` has enrolled keys: `sudo pylorosctl list-keys <user>`.
+
+After any failed attempt, wait 2 seconds before the next one. A retry inside
+that window gets `the reader is busy` — that is expected, not a failure.
+
+## Part A — remote mode (`pyloros-remote-test`, about 6 minutes)
+
+Run `sudo pamtester pyloros-remote-test <user> authenticate` on the Linux
+client for each step.
+
+**A0. Wrong password.** Type a wrong Unix password.
+Expected: `Authentication failure`, and **no** `Approval requested` line on the
+proxy console.
+`[ ] PASS / [ ] FAIL`
+
+**A1. Approval (repeat for each token profile).** Type the right password.
+Expected, in this order:
+
+1. Proxy console:
+   `Approval requested: [<host-alias>] code <XXXX-XXXX> (<N>s) - tap token to approve, or type 'r' + Enter to reject.`
+2. Linux client:
+   `Pyloros: request code <XXXX-XXXX> via reader <server_dns_name> (<N>s). Tap your token only if the reader shows the same code.`
+
+Check that the codes match, then tap the enrolled token. Expected: proxy prints
+`Approved: [<host-alias>] code <XXXX-XXXX>.` and the client prints
+`pamtester: successfully authenticated`.
+
+- PIV P-256 (YubiKey slot `9E`): `[ ] PASS / [ ] FAIL`
+- Mastercard CDA (Walletmor): `[ ] PASS / [ ] FAIL`
+- Visa fDDA: `[ ] PASS / [ ] FAIL`
+
+**A2. Reject.** Wait until both screens show the same code, then type `r` +
+Enter on the proxy console. Do not tap.
+Expected: proxy prints `Rejected: [<host-alias>] code <XXXX-XXXX>.`; the client
+prints `Pyloros: the reader refused this request (rejected at the reader, or this host is not allowed).`
+and `Authentication failure`.
+`[ ] PASS / [ ] FAIL`
+
+**A3. Busy.** Start an attempt in terminal 1 and leave it waiting for a tap.
+Start a second one in terminal 2.
+Expected: proxy prints
+`Busy: rejected concurrent request from [<host-alias>] while another approval is active.`;
+terminal 2 shows **no** code prompt, only
+`Pyloros: the reader is busy with another request. Try again.` and
+`Authentication failure`. Terminal 1 keeps its prompt. Finish terminal 1 with a
+tap or `r`.
+`[ ] PASS / [ ] FAIL`
+
+**A4. Timeout.** Do not tap; wait about 15 seconds.
+Expected: proxy prints `Expired: [<host-alias>] code <XXXX-XXXX>.`; the client
+prints `Pyloros: no token was presented in time.` and `Authentication failure`.
+`[ ] PASS / [ ] FAIL`
+
+**A5. Proxy down.** Stop `serve-proxy` with `q` + Enter or Ctrl+C; it must
+exit at once. Then run an attempt.
+Expected: **no** code prompt; the client prints
+`Pyloros: cannot reach the reader. Check that the reader service is running.`
+and `Authentication failure`. Start `serve-proxy` again.
+`[ ] PASS / [ ] FAIL`
+
+**A6. Token that is not enrolled.** Use only a token of your own that is not
+enrolled for `<user>`. Confirm the code, then tap it.
+Expected: proxy prints `Approved: [<host-alias>] code <XXXX-XXXX>.` (the proxy
+does not know the enrollments); the client prints
+`Pyloros: this token is not enrolled for this account.` and
+`Authentication failure`.
+`[ ] PASS / [ ] FAIL`
+
+## Part B — direct local mode (`pyloros-test`, about 3 minutes, reader on the Linux host)
+
+**B1. Success.** `sudo pamtester pyloros-test <user> authenticate`.
+Expected: `Pyloros: tap your token on the reader within 15s.`, tap, then
+`pamtester: successfully authenticated`.
+`[ ] PASS / [ ] FAIL`
+
+**B2. Timeout.** Same command; do not tap.
+Expected after 15 seconds: `Pyloros: no token was presented in time.` and
+`Authentication failure`.
+`[ ] PASS / [ ] FAIL`
+
+**B3. Legacy UID binding without `allow_legacy_uid`.** No card is needed.
+Create a temporary account `<uiduser>` and, in the root shell, write a
+synthetic legacy binding: 4 random bytes in
+`/etc/security/pyloros/<uiduser>` (`root:root`, `0600`). Then run
+`sudo pamtester pyloros-test <uiduser> authenticate`.
+Expected: `Authentication failure` with **no** tap prompt; the auth log has
+`Legacy Pyloros card UID binding requires the allow_legacy_uid option`.
+Remove the file and the account afterwards.
+`[ ] PASS / [ ] FAIL`
+
+## Part C — supervised local mode (`pyloros-supervised-test`, about 3 minutes, reader on the Linux host)
+
+**C1. Success.** Start the supervisor
+(`sudo systemctl restart pyloros-deadline.service`, or in a terminal:
+`sudo install -d -o root -g root -m 0700 /run/pyloros && sudo pylorosctl serve-deadline --socket /run/pyloros/reader.sock --timeout-ms 15000`),
+then run `sudo pamtester pyloros-supervised-test <user> authenticate`.
+Expected: `Pyloros: tap your token on the reader within 15s.`, tap, then
+`pamtester: successfully authenticated`.
+`[ ] PASS / [ ] FAIL`
+
+**C2. Busy.** Start an attempt in terminal 1 and leave it waiting. Start a
+second one in terminal 2.
+Expected in terminal 2: no tap prompt, only
+`Pyloros: the reader is busy with another request. Try again.` and
+`Authentication failure`.
+`[ ] PASS / [ ] FAIL`
+
+## Part D — optional live services
+
+Do this only with the root shell open, and restore the files right after.
+
+**D1. `sudo`.** Add
+`auth required /usr/local/lib/pyloros/pam_pyloros.so remote=/etc/pyloros/remote/remote.conf`
+after the password line in `/etc/pam.d/sudo`, then run `sudo -k && sudo id` in
+a new terminal.
+Expected: the code prompt appears before the tap even though `sudo` sets
+`PAM_SILENT`; after the tap, `uid=0(root)`. If you get locked out on WSL, open
+`wsl -u root` from Windows and remove the line.
+`[ ] PASS / [ ] FAIL / [ ] SKIPPED`
+
+**D2. `ssh` keyboard-interactive.** With `KbdInteractiveAuthentication yes` and
+`UsePAM yes` on a test `sshd` configuration, connect with
+`ssh -o PreferredAuthentications=keyboard-interactive <user>@<host>`.
+Expected: the code prompt appears before the tap; login succeeds after it.
+`[ ] PASS / [ ] FAIL / [ ] SKIPPED`
+
+## Result
+
+The README may describe as hardware-verified only the profiles and
+configurations marked PASS here.
+
+| Configuration | PIV P-256 | Mastercard CDA | Visa fDDA | Token not enrolled | Reject / busy / timeout / down |
+| --- | --- | --- | --- | --- | --- |
+| Remote mode (`pamtester`) | `[ ]` | `[ ]` | `[ ]` | `[ ]` | `[ ]` |
+| Direct local mode (`pamtester`) | `[ ]` | `[ ]` | `[ ]` | — | timeout `[ ]` |
+| Supervised local mode (`pamtester`) | `[ ]` | `[ ]` | `[ ]` | — | busy `[ ]` |
+| Optional: `sudo` | `[ ]` | `[ ]` | `[ ]` | — | — |
+| Optional: `sshd` keyboard-interactive | `[ ]` | `[ ]` | `[ ]` | — | — |
+
+- Tested commit: `<full master SHA>`
+- Date: `<YYYY-MM-DD>`

@@ -127,19 +127,36 @@ Before presenting a contactless token or hand implant, the operator must be able
   proxy independently export 5 bytes via RFC 8446 §7.5 `SSL_export_keying_material` using
   label `"EXPORTER-pyloros-approval-v1"` and the full 32-byte challenge as the explicit
   exporter context (`use_context = 1`), formatting the 40 bits as Crockford Base32
-  `XXXX-XXXX`. Because the code is derived purely from the negotiated TLS 1.3 session
-  and challenge, protocol v1 wire framing remains unchanged.
-- **Client terminal (`remote verify` and `pam_pyloros.so`):** Displays the target reader
-  hostname, comparison code, and remaining TTL immediately after transmitting the
-  challenge (in PAM via `PAM_TEXT_INFO` while honoring `PAM_SILENT`; `pam_syslog`
-  remains static and secret-free).
+  `XXXX-XXXX`. The code is derived from the negotiated TLS 1.3 session and the
+  challenge; it is never sent over the wire.
+- **Reservation confirmation (protocol 2):** The client sends `X-Pyloros-Protocol: 2`.
+  Once the request has reserved the reader, the proxy sends an interim
+  `HTTP/1.1 102 Processing` response with `X-Pyloros-Reserved: 1` and
+  `X-Pyloros-Remaining-Ms`, then the final response. A proxy answers a request without
+  that header with `426 Upgrade Required`, and the client rejects a `200 OK` that did
+  not follow a `102`. Upgrade the proxy, `pam_pyloros.so`, and `pylorosctl` on the
+  client hosts together.
+- **Client terminal (`remote verify` and `pam_pyloros.so`):** Displays the reader's DNS
+  name, the comparison code, and the remaining TTL only after the `102` response, so a
+  busy reader (`409`), a rejection (`403`), or a timeout shows no tap prompt. PAM shows
+  the prompt with `PAM_TEXT_INFO` even when the application sets `PAM_SILENT` (`sudo`
+  does by default), and fails closed if the conversation cannot show it. `pam_syslog`
+  remains static and secret-free.
 - **Proxy console (`serve-proxy` + `ApprovalController`):** Announces
   `Approval requested: [<authorized_host>] code XXXX-XXXX (<N>s)` only after the
   request actually reserves the reader via `PilotReader::SignRequest::on_reserved`.
   A parallel request from another host receives HTTP `409 Conflict` (`busy`) without
-  disturbing the active prompt. Typing `r` or `reject` (+ Enter) cancels the active
-  reservation via `PilotReader::disconnect()` and returns fail-closed HTTP `403 Forbidden`
-  with zero card signing calls; typing `q` or `quit` (+ Enter) stops the proxy cleanly.
+  disturbing the active prompt. Typing `r` or `reject` (+ Enter) cancels the reservation
+  of the request on the console and returns fail-closed HTTP `403 Forbidden`; the card is
+  not contacted if the rejection is processed before the card session starts. After a
+  rejection, an expiry, or a disconnect, the reader accepts no new reservation for about
+  2 seconds, so a late tap cannot satisfy someone else's request. Typing `q` or `quit`
+  (+ Enter) stops the proxy.
+- **Pre-authentication limit:** Before the client certificate is checked, the proxy
+  allows by default 2 connections per IPv4 address or IPv6 /64 and 3 seconds for the
+  TLS handshake. Hosts in one IPv6 /64, including all link-local addresses on a
+  segment, share the limit. It limits resources and is not access control: restrict
+  the port with a firewall.
 
 ## Run the C++20 stateless HTTPS mTLS proxy
 
@@ -157,6 +174,11 @@ The C++20 stack provides:
   cross-platform (POSIX + Winsock2) TLS 1.3 TCP client, stateless `RemoteReaderServer`, and `ApprovalController` with RFC 8446 §7.5 comparison codes.
 - `pylorosctl serve-proxy`, `pylorosctl remote check-config|verify`, and `pylorosctl doctor`:
   stateless proxy daemon, unprivileged live mTLS verification, and offline PKI/config/reader diagnostics.
+
+On the client, set `connect_host` in `remote.conf` to an IP address or to a name that
+resolves to a single address, and keep `timeout_ms` longer than the proxy's
+`handshake_timeout_ms + request_timeout_ms` (the example uses `22000` against
+`5000 + 15000`).
 
 Example `proxy.conf` (see also [`examples/config/proxy.conf.example`](../examples/config/proxy.conf.example), [`examples/systemd/pyloros-proxy.service`](../examples/systemd/pyloros-proxy.service), and [`examples/windows/`](../examples/windows/README.md)):
 

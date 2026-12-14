@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-    option(PYLOROS_BUILD_PAM "Build the experimental Linux-PAM module" ON)
+    option(PYLOROS_BUILD_PAM "Build the Linux-PAM module" ON)
 endif()
 
 add_library(pyloros_diagnostics STATIC src/diagnostics.cpp)

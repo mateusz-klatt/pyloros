@@ -1,18 +1,20 @@
-# Verifiable 0.2.0 prerelease staging
+# Unsigned prerelease staging
 
-Pyloros tracks its first verifiable prerelease in
-[#15](https://github.com/mateusz-klatt/pyloros/issues/15) using the CMake
-project version (`0.2.0` in `CMakeLists.txt`). Before adding a tag-triggered
-publishing workflow, this document records the archive layout, the Linux PAM
-packaging decision, the per-platform linking policy, and the repository gates
-that must be configured first.
+Pull requests that change sources, build files, or release scripts run
+`.github/workflows/prerelease-staging.yml` (it can also be started by hand),
+which builds the same CLI archives
+as the signed release pipeline ([`release.md`](release.md)) without any
+signing credentials. This document records the archive layout, the Linux PAM
+packaging decision, and the per-platform linking policy that both workflows
+check.
 
 ## Archive scope and PAM decision
 
-The portable prerelease archives distribute only the `pylorosctl` CLI and
-license notices:
+The portable archives distribute only the `pylorosctl` CLI and license
+notices:
 
 - `pyloros_<version>_linux_amd64.tar.gz`
+- `pyloros_<version>_linux_arm64.tar.gz`
 - `pyloros_<version>_windows_amd64.zip`
 - `pyloros_<version>_darwin_arm64.tar.gz`
 
@@ -24,12 +26,11 @@ four files:
 - `NOTICE`
 - `THIRD_PARTY_NOTICES.md`
 
-**Experimental Linux PAM module (`pam_pyloros.so`)**: distribute separately
-from the CLI archives (and omit from the initial CLI-only `0.2.0` draft
-prerelease). `pam_pyloros.so` is marked experimental, depends on the host
-distribution's `libpam` and `glibc`, and requires root installation under
-`/usr/local/lib/pyloros` with `/etc/security/pyloros` (`0700`, `root:root`)
-and explicit PAM stack configuration; see
+**Linux PAM module (`pam_pyloros.so`)**: not distributed in the CLI archives.
+It depends on the host distribution's `libpam` and `glibc`, and requires root
+installation under `/usr/local/lib/pyloros` with `/etc/security/pyloros`
+(`0700`, `root:root`) and explicit PAM stack configuration. Build and install
+it from source with `sudo cmake --install build`; see
 [the PAM binding-store access model](pam-binding-access.md).
 
 ## Platform linking and verification policy
@@ -53,34 +54,20 @@ extracted binary (`--help` and `emv challenge`):
   VC++/UCRT runtime DLL imports (`libcrypto*`, `vcruntime*`, `msvcp*`,
   `ucrtbase*`) and executes the extracted binary with a sanitized `PATH`
   limited to Windows system directories.
-- **Linux (`linux_amd64`)**: configure with `-DPYLOROS_BUILD_PAM=OFF` and
+- **Linux (`linux_amd64`, `linux_arm64`)**: configure with `-DPYLOROS_BUILD_PAM=OFF` and
   `-DOPENSSL_USE_STATIC_LIBS=ON` for the CLI archive. `libpcsclite.so.1`
   remains dynamically linked to match the host `pcscd` daemon; `ldd`
   verification rejects dynamic `libcrypto`/`libssl` dependencies as well as
   unresolved or non-system library paths.
 
-## Prerequisites before adding the publishing workflow
+## Repository gates
 
-Follow the release architecture used in
-[Proxenos v1.3.0](https://github.com/mateusz-klatt/proxenos/releases/tag/v1.3.0)
-and [Iris v0.15.0](https://github.com/mateusz-klatt/iris/releases/tag/v0.15.0):
-isolated unsigned builds without credentials, digest-verified handoff to
-dedicated signing jobs, verification of extracted signed archives on native
-runners, keyless Cosign signature on `checksums.txt`, and
-`actions/attest-build-provenance` creating a draft prerelease.
+The signed release pipeline relies on these repository settings, all in place:
 
-Before adding a `v*` tag publishing workflow to `mateusz-klatt/pyloros`, the
-repository owner must complete these governance and credential gates:
-
-1. **Tag protection rulesets**: add active GitHub tag rulesets for
-   `refs/tags/v*` restricting tag creation to repository administrators and
-   blocking tag updates and deletions with zero bypass actors.
-2. **Release environment and signing secrets**: create a protected `release`
-   GitHub Environment and provision Apple Developer ID + notarization secrets
-   (`MACOS_SIGN_P12`, `MACOS_SIGN_PASSWORD`, `MACOS_NOTARY_ISSUER_ID`,
-   `MACOS_NOTARY_KEY_ID`, `MACOS_NOTARY_KEY`) and Windows Authenticode secrets
-   (`CERTUM_EMAIL`, `CERTUM_OTP`, plus the pinned signer certificate
-   thumbprint).
-3. **Architecture matrix confirmation**: confirm whether `0.2.0` ships the
-   three CI-verified targets above or also adds `darwin_amd64`, `linux_arm64`,
-   and `windows_arm64`.
+1. **Tag protection rulesets** for `refs/tags/v*`: only repository
+   administrators can create tags, and nobody can update or delete them.
+2. **Protected `release` environment** holding the Apple Developer ID and
+   notarization secrets and the Windows Certum Authenticode secrets, limited to
+   `master` and requiring the owner's approval.
+3. **Architecture matrix**: `linux_amd64`, `linux_arm64`, `darwin_arm64`, and
+   `windows_amd64`.
