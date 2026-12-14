@@ -6,6 +6,7 @@
 #include "pyloros/remote_transport.hpp"
 #include "pyloros/token.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <ostream>
@@ -164,6 +165,13 @@ int run_remote_verify(std::span<const std::string_view> args, std::ostream& out,
 
     remote_transport::ClientEndpoint endpoint;
     populate_client_endpoint(config, std::move(credentials), endpoint);
+    endpoint.on_approval_prompt = [&out](const remote_transport::ApprovalPrompt& prompt) {
+        const auto seconds = std::max<long long>(1, (prompt.remaining.count() + 999) / 1000);
+        out << "Approval code " << prompt.comparison_code
+            << " for " << prompt.peer_host
+            << " (" << seconds << "s) - tap token to approve.\n";
+        out.flush();
+    };
 
     const auto challenge = piv::generate_challenge();
     remote_reader::PendingAttempt attempt(config.server_dns_name, options.user, keys, challenge, config.timeout);

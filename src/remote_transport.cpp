@@ -44,6 +44,8 @@ using View = std::span<const std::uint8_t>;
 
 constexpr std::int64_t max_socket_timeout_ms = 60000;
 constexpr int listen_backlog = 16;
+constexpr std::string_view approval_exporter_label{"EXPORTER-pyloros-approval-v1"};
+constexpr std::string_view crockford_base32{"0123456789ABCDEFGHJKMNPQRSTVWXYZ"};
 
 template<typename T, auto Free>
 using OpenSslPtr = std::unique_ptr<T, decltype(Free)>;
@@ -405,6 +407,64 @@ piv::Bytes build_proxy_response(const ProxyResponse& response)
     return remote_reader::format_error_response(response.http_status, response.reason);
 }
 
+std::string format_comparison_code(std::span<const std::uint8_t, 5> raw)
+{
+    std::uint64_t bits = 0;
+    for (const std::uint8_t byte : raw) {
+        bits = (bits << 8U) | byte;
+    }
+    std::array<char, 9> chars{};
+    chars[4] = '-';
+    for (std::size_t i = 0; i < 8; ++i) {
+        const auto shift = static_cast<unsigned int>((7 - i) * 5);
+        const auto idx = static_cast<std::size_t>((bits >> shift) & 0x1fU);
+        chars[i < 4 ? i : i + 1] = crockford_base32[idx];
+    }
+    return std::string(chars.data(), chars.size());
+}
+
+std::string derive_comparison_code(SSL* ssl, const token::Challenge& challenge)
+{
+    std::array<std::uint8_t, 5> exported{};
+    const int ok = SSL_export_keying_material(ssl, exported.data(), exported.size(),
+                                              approval_exporter_label.data(),
+                                              approval_exporter_label.size(),
+                                              challenge.data(), challenge.size(), 1);
+    require(ok == 1, "Could not derive TLS approval comparison code");
+    return format_comparison_code(exported);
+}
+
+std::chrono::milliseconds remaining_until(TimePoint deadline) noexcept
+{
+    const auto now = std::chrono::steady_clock::now();
+    return std::max(std::chrono::milliseconds::zero(),
+                    std::chrono::ceil<std::chrono::milliseconds>(deadline - now));
+}
+
+ApprovalEventKind event_kind_for_outcome(presentation::Outcome outcome) noexcept
+{
+    if (outcome == presentation::Outcome::signed_ok) {
+        return ApprovalEventKind::approved;
+    }
+    if (outcome == presentation::Outcome::busy) {
+        return ApprovalEventKind::busy;
+    }
+    if (outcome == presentation::Outcome::deadline) {
+        return ApprovalEventKind::expired;
+    }
+    return ApprovalEventKind::failed;
+}
+
+ApprovalChallengeHandler wrap_legacy_handler(ChallengeHandler handler)
+{
+    if (!handler) {
+        return {};
+    }
+    return [cb = std::move(handler)](const ApprovalRequest& request) -> ProxyResponse {
+        return cb(request.challenge, request.authorized_client_host, request.deadline);
+    };
+}
+
 } // namespace
 
 ProxyResponse response_from_pilot_result(const pilot_reader::SignResult& result)
@@ -443,6 +503,127 @@ ChallengeHandler make_pilot_handler(pilot_reader::PilotReader& reader)
     };
 }
 
+ApprovalController::ApprovalController(pilot_reader::PilotReader& reader,
+                                       ApprovalEventObserver observer)
+    : reader_(reader),
+      observer_(std::move(observer))
+{
+}
+
+std::optional<ApprovalPrompt> ApprovalController::active_request() const
+{
+    std::scoped_lock lock(mutex_);
+    if (!active_.has_value()) {
+        return std::nullopt;
+    }
+    return ApprovalPrompt{
+        active_->prompt.peer_host,
+        active_->prompt.comparison_code,
+        remaining_until(active_->deadline),
+    };
+}
+
+bool ApprovalController::take_reject_target(std::string& target_id)
+{
+    std::scoped_lock lock(mutex_);
+    if (!active_.has_value()) {
+        return false;
+    }
+    if (active_->rejected->exchange(true)) {
+        return false;
+    }
+    target_id = active_->request_id;
+    return true;
+}
+
+bool ApprovalController::reject_active()
+{
+    std::string target_id;
+    if (!take_reject_target(target_id)) {
+        return false;
+    }
+    static_cast<void>(reader_.disconnect(target_id));
+    return true;
+}
+
+void ApprovalController::clear_active_slot(std::string_view request_id)
+{
+    std::scoped_lock lock(mutex_);
+    if (active_.has_value() && active_->request_id == request_id) {
+        active_.reset();
+    }
+}
+
+void ApprovalController::notify(const ApprovalEvent& event) const
+{
+    if (observer_) {
+        observer_(event);
+    }
+}
+
+ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
+{
+    std::string request_id;
+    {
+        std::scoped_lock lock(mutex_);
+        ++next_id_;
+        request_id = "proxy-" + std::to_string(next_id_);
+    }
+
+    auto rejected_flag = std::make_shared<std::atomic<bool>>(false);
+    pilot_reader::SignRequest sign_req;
+    sign_req.request_id = request_id;
+    sign_req.challenge = request.challenge;
+    sign_req.deadline = request.deadline;
+    sign_req.connected = true;
+    sign_req.on_reserved = [this, &request, &request_id, rejected_flag] {
+        const auto remaining = remaining_until(request.deadline);
+        {
+            std::scoped_lock lock(mutex_);
+            active_ = ActiveSlot{
+                request_id,
+                ApprovalPrompt{request.authorized_client_host, request.comparison_code, remaining},
+                request.deadline,
+                rejected_flag,
+            };
+        }
+        notify(ApprovalEvent{
+            ApprovalEventKind::requested,
+            request.authorized_client_host,
+            request.comparison_code,
+            remaining,
+        });
+    };
+
+    const auto result = reader_.sign_fresh_presentation(sign_req);
+    clear_active_slot(request_id);
+
+    if (rejected_flag->load()) {
+        notify(ApprovalEvent{
+            ApprovalEventKind::rejected,
+            request.authorized_client_host,
+            request.comparison_code,
+            std::chrono::milliseconds::zero(),
+        });
+        return {403, "Forbidden", std::nullopt};
+    }
+
+    notify(ApprovalEvent{
+        event_kind_for_outcome(result.outcome),
+        request.authorized_client_host,
+        request.comparison_code,
+        remaining_until(request.deadline),
+    });
+    return response_from_pilot_result(result);
+}
+
+ApprovalChallengeHandler make_approval_handler(ApprovalController& controller)
+{
+    return [&controller](const ApprovalRequest& request) -> ProxyResponse {
+        return controller.handle_request(request);
+    };
+}
+
 remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoint,
                                                    remote_reader::PendingAttempt& attempt)
 {
@@ -475,6 +656,13 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
 
     const auto request_bytes = remote_reader::format_challenge_request(host_header, attempt.challenge());
     write_tls_message(ssl.get(), sock.get(), request_bytes, deadline);
+    if (endpoint.on_approval_prompt) {
+        endpoint.on_approval_prompt(ApprovalPrompt{
+            endpoint.server_dns_name,
+            derive_comparison_code(ssl.get(), attempt.challenge()),
+            remaining_until(deadline),
+        });
+    }
     const auto response_bytes = read_http_message(ssl.get(), sock.get(), deadline);
     static_cast<void>(SSL_shutdown(ssl.get()));
 
@@ -499,7 +687,7 @@ struct RemoteReaderServer::Impl {
         std::atomic<bool> done{false};
     };
 
-    Impl(ServerConfig cfg, const remote_reader::ClientAllowlist& allow, ChallengeHandler cb)
+    Impl(ServerConfig cfg, const remote_reader::ClientAllowlist& allow, ApprovalChallengeHandler cb)
         : config(std::move(cfg)),
           allowlist(allow),
           handler(std::move(cb)),
@@ -571,17 +759,21 @@ struct RemoteReaderServer::Impl {
             const auto raw_request = read_http_message(ssl.get(), client_socket.get(), request_deadline);
             const auto authorized_host = allowlist.lookup(client_fp);
             const auto response_bytes = authorized_host.has_value()
-                ? dispatch_authorized_request(raw_request, *authorized_host, request_deadline)
+                ? dispatch_authorized_request(ssl.get(), raw_request, *authorized_host, request_deadline)
                 : remote_reader::format_error_response(403, "Forbidden");
 
-            write_tls_message(ssl.get(), client_socket.get(), response_bytes, request_deadline);
+            const auto response_deadline = std::max(
+                request_deadline,
+                std::chrono::steady_clock::now() + std::min(config.handshake_timeout, std::chrono::milliseconds(1000)));
+            write_tls_message(ssl.get(), client_socket.get(), response_bytes, response_deadline);
             static_cast<void>(SSL_shutdown(ssl.get()));
         } catch (const std::exception&) {
             // Fail closed by tearing down the TLS session and TCP socket without leaking secrets.
         }
     }
 
-    piv::Bytes dispatch_authorized_request(View raw_request,
+    piv::Bytes dispatch_authorized_request(SSL* ssl,
+                                           View raw_request,
                                            std::string_view authorized_host,
                                            TimePoint deadline) const
     {
@@ -592,7 +784,12 @@ struct RemoteReaderServer::Impl {
             return remote_reader::format_error_response(400, "Bad Request");
         }
         try {
-            return build_proxy_response(handler(challenge, authorized_host, deadline));
+            ApprovalRequest req;
+            req.challenge = challenge;
+            req.authorized_client_host = std::string(authorized_host);
+            req.comparison_code = derive_comparison_code(ssl, challenge);
+            req.deadline = deadline;
+            return build_proxy_response(handler(req));
         } catch (const std::exception&) {
             return remote_reader::format_error_response(500, "Internal Server Error");
         }
@@ -628,7 +825,7 @@ struct RemoteReaderServer::Impl {
 
     ServerConfig config;
     const remote_reader::ClientAllowlist& allowlist;
-    ChallengeHandler handler;
+    ApprovalChallengeHandler handler;
     remote_reader::detail::SslCtxPtr server_ctx;
     OpenSslPtr<BIO_METHOD, BIO_meth_free> bio_method;
     std::unique_ptr<SocketHandle> listener;
@@ -642,6 +839,15 @@ struct RemoteReaderServer::Impl {
 RemoteReaderServer::RemoteReaderServer(ServerConfig config,
                                        const remote_reader::ClientAllowlist& allowlist,
                                        ChallengeHandler handler)
+    : RemoteReaderServer(std::move(config), allowlist, with_approval,
+                         wrap_legacy_handler(std::move(handler)))
+{
+}
+
+RemoteReaderServer::RemoteReaderServer(ServerConfig config,
+                                       const remote_reader::ClientAllowlist& allowlist,
+                                       ApprovalTag,
+                                       ApprovalChallengeHandler handler)
     : impl_(std::make_unique<Impl>(std::move(config), allowlist, std::move(handler)))
 {
 }

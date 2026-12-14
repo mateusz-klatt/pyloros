@@ -35,6 +35,9 @@ struct SignRequest {
     token::Challenge challenge{};
     presentation::TimePoint deadline{};
     bool connected{true};
+    // Optional callback invoked once the reader is confirmed available and
+    // reserved for this request, immediately before waiting for a fresh tap.
+    std::function<void()> on_reserved{};
 };
 
 struct SignResult {
@@ -86,6 +89,7 @@ private:
     [[nodiscard]] presentation::AttemptSnapshot commit_reservation(const SignRequest& request,
                                                                    presentation::ReaderState initial_state);
     [[nodiscard]] std::chrono::milliseconds next_poll_timeout(presentation::TimePoint deadline) const;
+    [[nodiscard]] std::optional<presentation::Outcome> check_cancelled_before_poll() const;
     [[nodiscard]] WatchStep apply_observation(const ReaderObservation& observation);
     [[nodiscard]] WatchStep expire_if_needed();
     [[nodiscard]] bool probe_backend_recovery() const;

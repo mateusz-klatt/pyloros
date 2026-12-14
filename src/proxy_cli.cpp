@@ -3,10 +3,18 @@
 #include "pyloros/diagnostics.hpp"
 #include "pyloros/remote_config.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
+#include <deque>
+#include <iostream>
+#include <istream>
+#include <memory>
+#include <mutex>
 #include <ostream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -56,6 +64,166 @@ public:
 private:
     remote_transport::RemoteReaderServer& server_;
 };
+
+struct CommandStreamState {
+    std::mutex mutex;
+    std::deque<std::string> lines;
+    bool stop_requested{false};
+    bool exiting{false};
+};
+
+bool is_command_space(char ch) noexcept
+{
+    return ch == ' ' || ch == '\t' || ch == '\r';
+}
+
+std::string_view trim_ascii(std::string_view text) noexcept
+{
+    while (!text.empty() && is_command_space(text.front())) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && is_command_space(text.back())) {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+void lowercase_ascii(std::string_view input, std::string& out)
+{
+    out.resize(input.size());
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        const char ch = input[i];
+        out[i] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+    }
+}
+
+bool is_quit_command(std::string_view trimmed)
+{
+    std::string lower;
+    lowercase_ascii(trimmed, lower);
+    return lower == "q" || lower == "quit";
+}
+
+void read_command_stream(std::shared_ptr<CommandStreamState> state,
+                         std::shared_ptr<std::istream> input)
+{
+    std::string line;
+    while (std::getline(*input, line)) {
+        const auto trimmed = trim_ascii(line);
+        const bool quit = is_quit_command(trimmed);
+        std::scoped_lock lock(state->mutex);
+        if (state->stop_requested) {
+            state->exiting = true;
+            return;
+        }
+        state->lines.emplace_back(trimmed);
+        if (quit) {
+            state->exiting = true;
+            return;
+        }
+    }
+    std::scoped_lock lock(state->mutex);
+    state->exiting = true;
+}
+
+class CommandReaderGuard {
+public:
+    explicit CommandReaderGuard(std::shared_ptr<std::istream> input)
+        : state_(std::make_shared<CommandStreamState>()),
+          thread_(&read_command_stream, state_, std::move(input))
+    {
+    }
+    CommandReaderGuard(const CommandReaderGuard&) = delete;
+    CommandReaderGuard& operator=(const CommandReaderGuard&) = delete;
+    CommandReaderGuard(CommandReaderGuard&&) = delete;
+    CommandReaderGuard& operator=(CommandReaderGuard&&) = delete;
+    ~CommandReaderGuard() noexcept
+    {
+        bool can_join = false;
+        {
+            std::scoped_lock lock(state_->mutex);
+            state_->stop_requested = true;
+            can_join = state_->exiting;
+        }
+        if (can_join) {
+            thread_.join();
+        } else {
+            thread_.detach();
+        }
+    }
+
+    bool pop_line(std::string& line_out)
+    {
+        std::scoped_lock lock(state_->mutex);
+        if (state_->lines.empty()) {
+            return false;
+        }
+        line_out = std::move(state_->lines.front());
+        state_->lines.pop_front();
+        return true;
+    }
+
+private:
+    std::shared_ptr<CommandStreamState> state_;
+    std::thread thread_;
+};
+
+bool handle_console_command(std::string_view trimmed,
+                            remote_transport::ApprovalController& approval,
+                            std::ostream& out,
+                            std::mutex& out_mutex)
+{
+    if (trimmed.empty()) {
+        return false;
+    }
+    std::string lower;
+    lowercase_ascii(trimmed, lower);
+    if (lower == "q" || lower == "quit") {
+        return true;
+    }
+    if (lower == "r" || lower == "reject") {
+        if (!approval.reject_active()) {
+            std::scoped_lock lock(out_mutex);
+            out << "No active approval request to reject.\n";
+            out.flush();
+        }
+        return false;
+    }
+    std::scoped_lock lock(out_mutex);
+    out << "Unknown command. Type 'r' + Enter to reject active request, or 'q' + Enter to stop.\n";
+    out.flush();
+    return false;
+}
+
+void write_approval_event(const remote_transport::ApprovalEvent& event,
+                          std::ostream& out,
+                          std::mutex& out_mutex)
+{
+    using remote_transport::ApprovalEventKind;
+    std::scoped_lock lock(out_mutex);
+    if (event.kind == ApprovalEventKind::requested) {
+        const auto seconds = std::max<long long>(1, (event.remaining.count() + 999) / 1000);
+        out << "Approval requested: [" << event.authorized_client_host << "] code "
+            << event.comparison_code << " (" << seconds
+            << "s) - tap token to approve, or type 'r' + Enter to reject.\n";
+    } else if (event.kind == ApprovalEventKind::approved) {
+        out << "Approved: [" << event.authorized_client_host << "] code "
+            << event.comparison_code << ".\n";
+    } else if (event.kind == ApprovalEventKind::rejected) {
+        out << "Rejected: [" << event.authorized_client_host << "] code "
+            << event.comparison_code << ".\n";
+    } else if (event.kind == ApprovalEventKind::busy) {
+        out << "Busy: rejected concurrent request from [" << event.authorized_client_host
+            << "] while another approval is active.\n";
+    } else if (event.kind == ApprovalEventKind::expired) {
+        out << "Expired: [" << event.authorized_client_host << "] code "
+            << event.comparison_code << ".\n";
+    } else {
+        out << "Failed: [" << event.authorized_client_host << "] code "
+            << event.comparison_code << ".\n";
+    }
+    out.flush();
+}
 
 struct ProxyOptions {
     std::string config_path;
@@ -114,9 +282,26 @@ void populate_server_config(const remote_config::ProxyConfig& config,
 
 } // namespace
 
-void wait_for_proxy_shutdown(const remote_transport::RemoteReaderServer&)
+void wait_for_proxy_shutdown(const remote_transport::RemoteReaderServer&,
+                             remote_transport::ApprovalController& approval,
+                             std::ostream& out,
+                             std::mutex& out_mutex,
+                             std::shared_ptr<std::istream> command_in)
 {
+    std::optional<CommandReaderGuard> command_reader;
+    if (command_in != nullptr) {
+        command_reader.emplace(std::move(command_in));
+    }
     while (g_shutdown_requested == 0) {
+        if (command_reader.has_value()) {
+            std::string line;
+            if (command_reader->pop_line(line)) {
+                if (handle_console_command(line, approval, out, out_mutex)) {
+                    break;
+                }
+                continue;
+            }
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }
@@ -148,29 +333,46 @@ int run_proxy_cli(std::span<const std::string_view> args,
     runtime.pilot_deps.poll_slice = config.poll_slice;
     pilot_reader::PilotReader pilot(selected_reader, std::move(runtime.pilot_deps));
 
+    std::mutex out_mutex;
+    remote_transport::ApprovalController approval(
+        pilot, [&](const remote_transport::ApprovalEvent& event) {
+            write_approval_event(event, out, out_mutex);
+        });
+
     remote_transport::ServerConfig server_config;
     populate_server_config(config, std::move(credentials), runtime.override_listen_port, server_config);
-    auto handler = remote_transport::make_pilot_handler(pilot);
-    remote_transport::RemoteReaderServer server(std::move(server_config), allowlist, std::move(handler));
+    auto handler = remote_transport::make_approval_handler(approval);
+    remote_transport::RemoteReaderServer server(
+        std::move(server_config), allowlist, remote_transport::with_approval, std::move(handler));
 
     g_shutdown_requested = 0;
     const SignalGuard signal_guard;
     server.start();
     {
         const ServerStopGuard stop_guard(server);
-        out << "Listening on " << config.listen_host << ':' << server.bound_port()
-            << " for reader '" << selected_reader << "' (" << config.allowed_clients.size()
-            << " allowed client(s)).\n";
-        out.flush();
-        runtime.wait_until_stop(server);
+        {
+            std::scoped_lock lock(out_mutex);
+            out << "Listening on " << config.listen_host << ':' << server.bound_port()
+                << " for reader '" << selected_reader << "' (" << config.allowed_clients.size()
+                << " allowed client(s)).\n";
+            out.flush();
+        }
+        if (runtime.wait_until_stop) {
+            runtime.wait_until_stop(server, approval, out, out_mutex);
+        } else {
+            wait_for_proxy_shutdown(server, approval, out, out_mutex, std::move(runtime.command_in));
+        }
     }
+    std::scoped_lock lock(out_mutex);
     out << "Proxy stopped.\n";
     return 0;
 }
 
 int run_proxy_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
 {
-    return run_proxy_cli(args, out, err, ProxyRuntime{});
+    ProxyRuntime runtime;
+    runtime.command_in = std::shared_ptr<std::istream>(&std::cin, [](std::istream*) {});
+    return run_proxy_cli(args, out, err, std::move(runtime));
 }
 
 } // namespace pyloros
