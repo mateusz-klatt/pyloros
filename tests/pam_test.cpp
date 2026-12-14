@@ -1234,8 +1234,8 @@ int main(int argc, char** argv)
               PAM_SUCCESS);
         static_cast<void>(take_fail_delay());
         check(directory, "different user", "present", "another-user", required, PAM_AUTH_ERR, no_binding_failure);
-        // libpam randomizes the requested delay by up to 25 percent.
-        if (const auto delay = take_fail_delay(); delay.calls != 1 || delay.usec < 1500000 || delay.usec > 2500000) {
+        // libpam randomizes the requested delay (up to 50 percent in either direction).
+        if (const auto delay = take_fail_delay(); delay.calls != 1 || delay.usec < 1000000 || delay.usec > 3000000) {
             throw std::runtime_error("A failed authentication did not request the 2 s fail delay: calls=" + std::to_string(delay.calls) + " usec=" + std::to_string(delay.usec));
         }
         check(directory, "username prompt rejected", "present", nullptr, required, PAM_AUTH_ERR, {}, 0, 0);
