@@ -64,11 +64,20 @@ Mastercard CDA / Walletmor, or Visa fDDA):
 Copy the exported `.pem` public keys to the remote Linux host and enroll them with the
 printed `sudo pylorosctl enroll-key ... --offline` commands.
 
-## Step 4 — Start the stateless reader proxy
+## Step 4 — Validate with `doctor` and start the stateless reader proxy
 
 ```powershell
+.\pylorosctl.exe doctor --proxy-config "$env:ProgramData\Pyloros\proxy.conf"
 .\examples\windows\run-proxy.ps1 -Pylorosctl .\pylorosctl.exe -Config "$env:ProgramData\Pyloros\proxy.conf"
 ```
+
+When a remote Linux host requests authentication, the proxy console displays the
+authenticated host alias and a TLS 1.3 comparison code (`XXXX-XXXX`) matching the
+remote terminal:
+
+- Tap your enrolled token to approve.
+- Type `r` + Enter (or `reject`) to explicitly deny the active request (`HTTP 403`).
+- Type `q` + Enter (or press `Ctrl+C`) to stop the proxy cleanly.
 
 Verify end-to-end from the Linux host before touching any PAM service:
 

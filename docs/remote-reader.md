@@ -118,25 +118,51 @@ event. Define any stronger user-presence requirement in
   physical tokens.
 - Check that logs record outcomes without challenges, proofs, PANs or card data.
 
+## Conscious request approval (TLS 1.3 comparison codes & operator reject)
+
+Before presenting a contactless token or hand implant, the operator must be able to see
+**which enrolled host** is requesting approval and reject unexpected prompts:
+
+- **Channel-bound comparison code (`XXXX-XXXX`):** Both the remote client and the reader
+  proxy independently export 5 bytes via RFC 8446 §7.5 `SSL_export_keying_material` using
+  label `"EXPORTER-pyloros-approval-v1"` and the full 32-byte challenge as the explicit
+  exporter context (`use_context = 1`), formatting the 40 bits as Crockford Base32
+  `XXXX-XXXX`. Because the code is derived purely from the negotiated TLS 1.3 session
+  and challenge, protocol v1 wire framing remains unchanged.
+- **Client terminal (`remote verify` and `pam_pyloros.so`):** Displays the target reader
+  hostname, comparison code, and remaining TTL immediately after transmitting the
+  challenge (in PAM via `PAM_TEXT_INFO` while honoring `PAM_SILENT`; `pam_syslog`
+  remains static and secret-free).
+- **Proxy console (`serve-proxy` + `ApprovalController`):** Announces
+  `Approval requested: [<authorized_host>] code XXXX-XXXX (<N>s)` only after the
+  request actually reserves the reader via `PilotReader::SignRequest::on_reserved`.
+  A parallel request from another host receives HTTP `409 Conflict` (`busy`) without
+  disturbing the active prompt. Typing `r` or `reject` (+ Enter) cancels the active
+  reservation via `PilotReader::disconnect()` and returns fail-closed HTTP `403 Forbidden`
+  with zero card signing calls; typing `q` or `quit` (+ Enter) stops the proxy cleanly.
+
 ## Run the C++20 stateless HTTPS mTLS proxy
 
 The C++20 stack provides:
 
+- `pyloros_pki` (`include/pyloros/pki.hpp`, `src/pki.cpp`, `src/pki_cli.cpp`):
+  cross-platform EC P-256 private CA and exact-DNS-SAN server/client certificate issuance (`pylorosctl pki`).
 - `pyloros_remote_reader` (`include/pyloros/remote_reader.hpp`, `src/remote_reader.cpp`):
-  TLS 1.3 mTLS framing, RFC 9525 DNS SAN verification, `ClientAllowlist`, and multi-key `PendingAttempt`.
+  TLS 1.3 mTLS framing, strict RFC 9525 DNS SAN verification (`NO_WILDCARDS | NEVER_CHECK_SUBJECT`), constant-time `ClientAllowlist`, `cleanse_credentials`, and multi-key `PendingAttempt`.
 - `pyloros_remote_config` (`include/pyloros/remote_config.hpp`, `src/remote_config.cpp`):
-  strict bounded parsers for `proxy.conf` and `remote.conf`, PEM loading, and allowlist population.
+  strict bounded parsers for `proxy.conf` and `remote.conf`, POSIX `O_NOFOLLOW`/`KeyFilePolicy` (`0640`/`0600`) enforcement, and allowlist population.
 - `pyloros_pilot_reader` (`include/pyloros/pilot_reader.hpp`, `src/pilot_reader.cpp`):
-  fresh-presentation coordinator bridging `watch_reader_status`, `with_card`, and multi-token auto-detection (`piv-p256`, `emv-mastercard-cda`, `emv-visa-fdda`).
+  fresh-presentation coordinator bridging `watch_reader_status`, `with_card`, `on_reserved` hooks, and multi-token auto-detection (`piv-p256`, `emv-mastercard-cda`, `emv-visa-fdda`).
 - `pyloros_remote_transport` (`include/pyloros/remote_transport.hpp`, `src/remote_transport.cpp`):
-  cross-platform (POSIX + Winsock2) TLS 1.3 TCP client and stateless `RemoteReaderServer`.
-- `pylorosctl serve-proxy --config <proxy.conf> [--reader <exact PC/SC name>] [--check-config]`:
-  runs the stateless HTTPS mTLS proxy on the machine hosting the physical NFC reader.
+  cross-platform (POSIX + Winsock2) TLS 1.3 TCP client, stateless `RemoteReaderServer`, and `ApprovalController` with RFC 8446 §7.5 comparison codes.
+- `pylorosctl serve-proxy`, `pylorosctl remote check-config|verify`, and `pylorosctl doctor`:
+  stateless proxy daemon, unprivileged live mTLS verification, and offline PKI/config/reader diagnostics.
 
-Example `proxy.conf`:
+Example `proxy.conf` (see also [`examples/config/proxy.conf.example`](../examples/config/proxy.conf.example), [`examples/systemd/pyloros-proxy.service`](../examples/systemd/pyloros-proxy.service), and [`examples/windows/`](../examples/windows/README.md)):
 
 ```ini
-listen_host = 0.0.0.0
+# Bind to loopback by default; switch to a private LAN or VPN address when serving remote hosts.
+listen_host = 127.0.0.1
 listen_port = 8443
 expected_host_header = reader.home.internal:8443
 # Optional: pin one exact PC/SC reader name (omit to require a single contactless reader)
@@ -154,11 +180,12 @@ poll_slice_ms = 250
 Validate configuration offline before starting the service, then run the proxy:
 
 ```sh
+pylorosctl doctor --proxy-config /etc/pyloros/proxy.conf
 pylorosctl serve-proxy --config /etc/pyloros/proxy.conf --check-config
 pylorosctl serve-proxy --config /etc/pyloros/proxy.conf
 ```
 
-All C++20 unit and loopback integration tests (`remote_reader_mtls`, `remote_config`, `pilot_reader`, `remote_transport_mtls`, `proxy_cli`, `token_crypto`) run under CTest on Linux, Windows and macOS without touching physical readers or host PAM configuration.
+All C++20 unit and loopback integration tests (`pki_cli`, `doctor_cli`, `remote_reader_mtls`, `remote_config`, `pilot_reader`, `remote_transport_mtls`, `proxy_cli`, `remote_cli`, `token_crypto`) run under CTest on Linux, Windows and macOS without touching physical readers or host PAM configuration.
 
 ## Run the simulated Python mTLS prototype
 

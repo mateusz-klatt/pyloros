@@ -1,318 +1,230 @@
-# Pyloros
+<p align="center">
+  <img src="assets/windows/pyloros.svg" width="96" height="96" alt="Pyloros logo" />
+</p>
 
-Pyloros is a C++ project for NFC authentication on Linux. Its CLI,
-`pylorosctl`, checks an ACS ACR1252U contactless reader on Linux, Windows or macOS.
-The experimental Linux-PAM module verifies a contactless token against the
-binding for a local account — supporting cryptographic challenge signatures
-from **Mastercard CDA** (including Walletmor), **Visa qVSDC fDDA v1**, and
-**PIV ECDSA P-256** (slot `9E`) interchangeably on the same account, as well
-as legacy card UID bindings. The example PAM service requires both the
-enrolled token and the account password. A card UID can be copied; use
-cryptographic token bindings for authentication.
+<h1 align="center">Pyloros</h1>
 
-## Build and test
+<p align="center">
+  <strong>Hardware-backed contactless NFC authentication for Linux PAM and <code>sudo</code> — local or remote over stateless mTLS 1.3 with Conscious Request Approval.</strong>
+</p>
 
-On Ubuntu, install the compiler, CMake, OpenSSL and PC/SC development files:
+<p align="center">
+  Tap a <strong>YubiKey PIV</strong>, a <strong>Walletmor / Mastercard CDA</strong> implant or card, or a <strong>Visa fDDA</strong> card interchangeably on the same Linux account — verified locally on the target host with zero user state on the reader proxy.
+</p>
+
+---
+
+## Architecture
+
+A stateless HTTPS mTLS 1.3 reader proxy (`pylorosctl serve-proxy`) runs on the workstation attached to your USB PC/SC contactless reader (Windows, macOS, or Linux). Remote Linux hosts running `pam_pyloros.so` generate a fresh 32-byte random challenge per attempt, verify the returned hardware signature locally against `/etc/security/pyloros/<user>`, and never fall back to card UID matching.
+
+Both ends derive an identical 40-bit Crockford Base32 comparison code (`XXXX-XXXX`) from the negotiated TLS 1.3 session (`SSL_export_keying_material`, RFC 8446 §7.5) bound to the full 32-byte challenge — so before tapping your hand or token, you see **which enrolled host** is asking and can confirm the matching code or explicitly reject the request.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant User as Operator / User
+    participant Linux as Remote Linux Host (sudo / pam_pyloros.so)
+    participant Proxy as Stateless Reader Proxy (Windows / macOS / Linux)
+    participant Token as NFC Token (YubiKey PIV / Walletmor / Visa)
+
+    Linux->>Proxy: TLS 1.3 mTLS handshake (private CA, RFC 9525 exact DNS SAN, leaf SHA-256 allowlist)
+    Linux->>Proxy: POST /v1/pyloros/challenge (32-byte CSPRNG challenge)
+    Note over Linux,Proxy: Both derive identical code XXXX-XXXX via RFC 8446 §7.5 EKM + challenge_32
+    Linux-->>User: PAM terminal prompt: tap token on reader [code XXXX-XXXX, TTL]
+    Proxy-->>User: Console prompt: [host-alias] code XXXX-XXXX (TTL) — tap token or type 'r' to reject
+    User->>Token: Consciously compares host + XXXX-XXXX, taps NFC token (or rejects -> HTTP 403)
+    Proxy->>Token: Exclusive PC/SC session (auto-detects PIV P-256 -> Mastercard CDA -> Visa fDDA)
+    Token-->>Proxy: Hardware signature (DER ECDSA or EMV 9F4B RSA; zero PAN/cardholder data)
+    Proxy-->>Linux: HTTP 200 (X-Pyloros-Token-Kind + raw signature)
+    Linux->>Linux: Atomic single-use PendingAttempt verification against /etc/security/pyloros/<user>
+    Linux-->>User: PAM factor approved (paired with pam_unix.so password)
+```
+
+## Key capabilities
+
+- **Multi-token cryptographic bindings (`PYLOROSKEYS1`):** Enroll up to 16 public keys per Unix account across **PIV ECDSA P-256** (slot `9E`), **Mastercard CDA** (including **Walletmor** implants), and **Visa qVSDC fDDA v1** — tap any enrolled token interchangeably with zero card-UID fallback.
+- **Stateless mTLS 1.3 reader proxy:** Run `pylorosctl serve-proxy` natively on **Windows** (WinSCard), **macOS** (PCSC.framework), or **Linux** (`pcscd`). The proxy holds no account bindings or token verification keys and makes no authentication decisions.
+- **Conscious Request Approval:** Before tapping, both the PAM/CLI terminal and `serve-proxy` show the authenticated host identity, an identical TLS 1.3-bound comparison code (`XXXX-XXXX`), and remaining TTL. Press `r` + Enter on the proxy console to fail-closed with HTTP `403 Forbidden` (zero card calls); concurrent requests from another host receive `409 Conflict` (`busy`) without disturbing the active slot.
+- **Built-in cross-platform PKI & diagnostics:** Bootstrap EC P-256 private CAs and exact-SAN mTLS certificates natively with `pylorosctl pki` (zero WSL or external `openssl` CLI required), validate deployments offline with `pylorosctl doctor` and `pylorosctl remote check-config`, and verify live remote mTLS handshakes from user space with `pylorosctl remote verify`.
+- **Hardened local & supervised Linux-PAM:** Supports direct local readers (`PilotReader` fresh-presentation enforcement), root-only isolated `serve-deadline` Unix-socket supervisor mode (`SO_PEERCRED` peer UID verification + forked `SIGKILL` recovery probes), atomic `list-keys` / `revoke-key`, hardened `examples/systemd/` units, and native `examples/windows/` PowerShell deployment kits.
+- **Strict verification & signed releases:** 100% GCC line coverage + 100% Clang/LLVM line and branch coverage on Linux, Windows, and macOS; 0 compiler warnings; 0 SonarQube Cloud findings or hotspots; reproducible release archives signed with **Sigstore Cosign**, **Apple Developer ID** notarization (`darwin_arm64`), and **Certum Authenticode** (`windows_amd64`).
+
+## Supported contactless token profiles
+
+| Profile (`enroll-key` kind) | Hardware examples | Cryptographic primitive | Challenge binding | Notes |
+| --- | --- | --- | --- | --- |
+| `piv-p256` | YubiKey 5 (slot `9E`), PIV tokens | ECDSA P-256 + SHA-256 | Full 32-byte CSPRNG challenge (`"Pyloros PIV authentication v1\0" \|\| challenge_32`) | Preferred for dedicated tokens. Use YubiKey firmware `>= 5.7.0` (unaffected by EUCLEAK CVE-2024-45678 / [YSA-2024-03](https://www.yubico.com/support/security-advisories/ysa-2024-03/)). |
+| `emv-mastercard-cda` | Walletmor implant, Mastercard contactless cards | EMV CDA RSA (`>= 1024`-bit) + SHA-1 recovery | Deterministic 4-byte UN (`SHA-256("Pyloros EMV authentication v1\0" \|\| challenge_32)[0..4]`) | Zero-amount local CDA `GENERATE AC`; increments on-card `9F36` counter; no CA keys required on proxy. Always pair with `pam_unix.so` password (2FA). |
+| `emv-visa-fdda` | Visa qVSDC contactless cards | EMV fDDA v1 RSA (`>= 1024`-bit) + SHA-1 recovery | Deterministic 4-byte UN + tag `9F69` Card Auth Data | Zero-amount local exchange; no CA keys required on proxy. Always pair with `pam_unix.so` password (2FA). |
+
+> Legacy card UID bindings (`enroll`) remain supported only for local non-cryptographic tests and are rejected in `remote=` PAM mode. Cryptographic accounts never fall back to UID matching.
+
+## Quickstart: remote Linux `sudo` via Windows, macOS, or Linux reader proxy
+
+> **Windows users:** Use the turnkey PowerShell kit in [`examples/windows/`](examples/windows/README.md) (`init-pki.ps1`, `install-firewall.ps1`, `export-token-keys.ps1`, `run-proxy.ps1`) — zero WSL and zero external `openssl` CLI required.
+
+### 1. Bootstrap a private mTLS 1.3 PKI (cross-platform)
+
+```sh
+pylorosctl pki init-ca --out-dir ./pki
+pylorosctl pki issue-server --ca-cert ./pki/ca.pem --ca-key ./pki/ca.key \
+  --dns reader.home.internal --out-cert ./pki/server.pem --out-key ./pki/server.key
+pylorosctl pki issue-client --ca-cert ./pki/ca.pem --ca-key ./pki/ca.key \
+  --name workstation.home.internal --out-cert ./pki/client.pem --out-key ./pki/client.key
+```
+
+`issue-client` prints the exact `allow_client = <64-hex-sha256> workstation.home.internal` line for `proxy.conf`. Copy **only** `ca.pem`, `client.pem`, `client.key` (`0600`), and `remote.conf` (`0600`) to `/etc/security/pyloros/` on the remote Linux host; keep `ca.key` and `server.key` private on the reader host.
+
+### 2. Export public keys from your physical tokens (read-only)
+
+```sh
+# YubiKey PIV slot 9E
+pylorosctl piv export-key --print-kind > piv-p256.pem
+
+# Mastercard CDA / Walletmor implant or Visa fDDA (auto-detects kind on stderr)
+pylorosctl emv export-key --print-kind > card.pem
+```
+
+### 3. Enroll & manage keys on the remote Linux host
+
+```sh
+sudo install -d -o root -g root -m 0700 /etc/security/pyloros
+sudo pylorosctl enroll-key "$(id -un)" piv-p256 piv-p256.pem --offline
+sudo pylorosctl enroll-key "$(id -un)" emv-mastercard-cda card.pem --add --offline
+
+# Inspect or atomically revoke individual keys (or --all)
+sudo pylorosctl list-keys "$(id -un)"
+sudo pylorosctl revoke-key "$(id -un)" sha256:<8+-hex-prefix>
+```
+
+### 4. Validate offline & test end-to-end before touching PAM
+
+Start from [`examples/config/proxy.conf.example`](examples/config/proxy.conf.example) and [`examples/config/remote.conf.example`](examples/config/remote.conf.example) (and hardened [`examples/systemd/`](examples/systemd/pyloros-proxy.service) units on Linux):
+
+```sh
+# On the reader host: validate config, CA chain, EKU, DNS SAN, key permissions, and PC/SC reader
+pylorosctl doctor --proxy-config /etc/pyloros/proxy.conf
+pylorosctl serve-proxy --config /etc/pyloros/proxy.conf
+
+# On the remote Linux host: validate remote.conf and perform a live mTLS 1.3 tap test
+# (Point at a user-owned staging copy for unprivileged testing, or test the root-owned
+#  /etc/security/pyloros/remote.conf used by examples/pam.d/pyloros-remote-test.)
+sudo pylorosctl doctor --remote-config /etc/security/pyloros/remote.conf
+sudo pylorosctl remote check-config --config /etc/security/pyloros/remote.conf
+sudo pylorosctl remote verify --config /etc/security/pyloros/remote.conf --key piv-p256:piv-p256.pem
+```
+
+Confirm that the host alias and `XXXX-XXXX` comparison code match on both terminals, then tap your token (or type `r` + Enter on the proxy console to verify explicit rejection returns HTTP `403`).
+
+### 5. Enable on a dedicated test PAM service (always 2FA with `pam_unix.so`)
+
+```sh
+sudo install -o root -g root -m 0644 examples/pam.d/pyloros-remote-test /etc/pam.d/pyloros-remote-test
+sudo pamtester pyloros-remote-test "$(id -un)" authenticate
+```
+
+See [`examples/pam.d/pyloros-remote-test`](examples/pam.d/pyloros-remote-test) and [`docs/remote-reader.md`](docs/remote-reader.md) for full details.
+
+## Local Linux-PAM & bounded-wait supervisor mode (`serve-deadline`)
+
+When the NFC reader is attached directly to the Linux host, you can use either direct local PAM (`examples/pam.d/pyloros-test`) or the hardened root-only supervisor daemon (`examples/pam.d/pyloros-supervised-test` + `examples/systemd/pyloros-deadline.service`), which isolates PC/SC card waits and recovery probes inside forked workers with hard `SIGKILL` deadlines and verifies server identity via `SO_PEERCRED`:
+
+```sh
+sudo pylorosctl serve-deadline --socket /run/pyloros/deadline.sock --timeout-ms 15000
+sudo pamtester pyloros-supervised-test "$(id -un)" authenticate
+```
+
+With multiple PC/SC readers, pass the exact slot name from `pylorosctl readers` to `--reader`, or wrap `reader=...` in PAM brackets (`[reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC\] 00 00]`). See [`docs/pcsc-deadline.md`](docs/pcsc-deadline.md), [`docs/pam-binding-access.md`](docs/pam-binding-access.md), and the [Linux-PAM configuration manual](https://man7.org/linux/man-pages/man5/pam.conf.5.html).
+
+On Linux hosts with `pcsc-lite` and polkit, PC/SC status `0x8010006a` indicates denied access; see the [pcsc-lite polkit policy](https://github.com/LudovicRousseau/PCSC/blob/master/doc/org.debian.pcsc-lite.policy). For random-UID Type A cards during legacy UID enrollment, see [ACS reader API §5.2.2.2](https://www.acs.com.hk/download-manual/7131/API-ACR1252U-CN-1.16.pdf#page=25) and [NXP AN10927 §2.1.1](https://www.nxp.com/docs/en/application-note/AN10927.pdf#page=5).
+
+## CLI reference
+
+| Command | Platform | Purpose |
+| --- | --- | --- |
+| `pylorosctl --version` / `-V` | All | Print compiled semantic version |
+| `pylorosctl readers` / `uid` | All | List PC/SC readers and run redacted contactless UID diagnostic |
+| `pylorosctl doctor [--proxy-config ...] [--remote-config ...] [--reader ...]` | All | Offline check of PC/SC reader, TLS key permissions, CA chain, expiry, EKU, and exact DNS SAN |
+| `pylorosctl pki init-ca \| issue-server \| issue-client \| fingerprint` | All | Native EC P-256 private CA & mTLS certificate generation and SHA-256 fingerprinting |
+| `pylorosctl piv export-key` | All | Export PIV slot `9E` P-256 public key PEM (read-only) |
+| `pylorosctl emv export-key \| challenge \| prove \| verify` | All | Export EMV ICC RSA public key (`--print-kind`) and run offline EMV challenge/verify |
+| `pylorosctl serve-proxy --config <proxy.conf> [--check-config]` | All | Stateless HTTPS mTLS 1.3 reader proxy with Conscious Request Approval and console Reject (`r`/`q`) |
+| `pylorosctl remote check-config \| verify` | All | Validate `remote.conf` offline or run live end-to-end mTLS 1.3 proof verification without PAM/root |
+| `pylorosctl enroll-key \| enroll-piv \| enroll` | Linux | Atomically enroll cryptographic token keys (`--add`, `--offline`) or legacy UID bindings |
+| `pylorosctl list-keys <user>` / `revoke-key <user> (<prefix> \| --all)` | Linux | List canonical SHA-256 key fingerprints and atomically revoke one or all bindings |
+| `pylorosctl serve-deadline --socket <path>` | Linux | Root-only isolated PC/SC deadline supervisor for `pam_pyloros.so supervisor=` |
+
+Exit status `0` = success, `1` = operational/verification error, `2` = invalid arguments/usage.
+
+## Official signed releases
+
+Official release archives are published for `linux_amd64`, `linux_arm64`, `darwin_arm64` (Apple Developer ID signed & notarized), and `windows_amd64` (Certum Authenticode signed with embedded `Π`+NFC icon and `VS_VERSION_INFO`), accompanied by `checksums.txt` and a Sigstore Cosign bundle (`checksums.txt.sigstore.json`).
+
+Verify the manifest signature before extracting any archive:
+
+```sh
+cosign verify-blob \
+  --bundle checksums.txt.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/mateusz-klatt/pyloros/\.github/workflows/release\.yml@refs/heads/master$' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  checksums.txt
+sha256sum --check --strict --ignore-missing checksums.txt
+```
+
+See [`docs/release.md`](docs/release.md) for platform signature verification (`codesign`/`spctl` on macOS, `Get-AuthenticodeSignature` on Windows, and GitHub build-provenance attestation).
+
+## Build and test from source
+
+### Ubuntu Linux
 
 ```sh
 sudo apt install build-essential cmake pkg-config libpcsclite-dev libpam0g-dev libpam-modules libssl-dev
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-On Windows, use Visual Studio 2022 with the Desktop development with C++
-workload, the Windows SDK and 64-bit OpenSSL 3 or newer. Point CMake at the
-OpenSSL installation if it is outside the standard search paths.
+Pass `-DPYLOROS_BUILD_PAM=OFF` to build `pylorosctl` on Linux without PAM development headers.
+
+### Windows (Visual Studio 2022 + OpenSSL 3/4)
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 "-DOPENSSL_ROOT_DIR=$env:ProgramFiles/OpenSSL"
-cmake --build build --config Debug
-ctest --test-dir build -C Debug --output-on-failure
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
 ```
 
-On macOS, install the Xcode Command Line Tools, CMake and OpenSSL 3 or newer.
-The build links against the PC/SC framework in the macOS SDK.
+### macOS (Xcode Command Line Tools + Homebrew OpenSSL 3/4)
 
 ```sh
 brew install openssl@3
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug "-DOPENSSL_ROOT_DIR=$(brew --prefix openssl@3)"
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DOPENSSL_ROOT_DIR=$(brew --prefix openssl@3)"
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-CTest exercises reader selection, response validation, command handling,
-EMV signatures and PIV P-256 challenge signing/verification using synthetic data. On Linux it also checks binding storage and loads a test build
-of the module through Linux-PAM (1.4 or newer) using a private service directory
-and simulated card responses. The suite runs as an ordinary user without a
-reader. Use `-DPYLOROS_BUILD_PAM=OFF` for a Linux build without PAM dependencies.
+All CTest suites run as an unprivileged user without physical readers or host PAM changes. CI enforces **100% GCC line coverage**, **100% Clang/LLVM source line and branch coverage** across Linux, Windows, and macOS, **0 compiler warnings**, and **0 SonarQube Cloud findings or unreviewed security hotspots**.
 
-Changes to the default branch go through pull requests. On Linux, Windows and
-macOS, CI requires tests to exercise every executable line and both outcomes of
-every source condition reported by LLVM for that platform. Linux and Windows
-also check line coverage with GCC. SonarQube Cloud receives the Linux GCC
-report with compiler-generated exception and non-code branches filtered. CI
-requires the Sonar quality gate to pass, zero findings of any severity
-(including accepted and deferred issues), and zero security hotspots awaiting review.
+## Documentation & security
 
-## Try a reader
+- [Security Policy & Pre-1.0.0 Audit Summary](SECURITY.md)
+- [Changelog](CHANGELOG.md)
+- [Remote Reader Protocol & Architecture](docs/remote-reader.md)
+- [Native Windows Reader Proxy Guide](examples/windows/README.md)
+- [Dedicated NFC PIV Token Verification](docs/piv-verification.md)
+- [Card Presentation & Freshness Model](docs/card-presentation.md)
+- [Linux-PAM Deadline Supervisor](docs/pcsc-deadline.md)
+- [PAM Binding-Store Access Model](docs/pam-binding-access.md)
+- [Signed Release Pipeline & Verification](docs/release.md)
+- [Third-Party Notices](THIRD_PARTY_NOTICES.md)
 
-For physical reads on Ubuntu, install `pcscd` and `libccid` and start the
-PC/SC service. A reader connected to Windows can be used directly with the
-Windows executable, `build\Debug\pylorosctl.exe`.
+## Roadmap (`v1.1+`)
 
-```sh
-./build/pylorosctl readers
-./build/pylorosctl uid
-```
+- **Pyloros Desktop:** Native C++ / Qt 6 / QML system-tray companion app (Windows, Linux, macOS) using the `Π`+NFC icon and the `ApprovalController` conscious-approval prompt with one-click Approve/Reject notifications.
+- **Interactive CSR host pairing & key rotation:** Zero-key-transfer host onboarding (`pki create-csr` / `pki sign-csr`) and seamless allowlist rotation.
+- **Reversible PAM management:** `pylorosctl pam enable/disable` with transactional backup and rollback.
 
-Place a contactless test card on the reader before running `uid`. The command
-selects the ACR1252 contactless slot by name, sends one Get UID command and
-checks the status word and UID length. A successful read prints a line such as
-`UID read successfully (7 bytes).`
+## License
 
-If several readers match, pass the exact contactless slot name from `readers`:
-
-```sh
-./build/pylorosctl uid --reader "ACS ACR1252 1S CL Reader PICC 0"
-```
-
-The command recognizes slot names marked `PICC` or `Contactless`.
-Exit status `0` means the command succeeded, `1` indicates an operational
-error, and `2` indicates invalid arguments.
-
-On Linux, PC/SC status `0x8010006a` indicates that access was denied. On hosts
-using pcsc-lite with polkit, ask the administrator to check the session's access
-to the daemon and to the card. The upstream policy allows active local sessions
-by default. [pcsc-lite polkit policy](https://github.com/LudovicRousseau/PCSC/blob/master/doc/org.debian.pcsc-lite.policy)
-
-## Try the Linux PAM prototype
-
-The automated PAM tests run with `ctest`. For a manual trial on a Linux host
-with a local reader, use a test card and a local Unix account that has a
-password. Run the PAM test host with root access to the binding store. The
-enrolled account can be an ordinary user. See the [PAM binding-store access model](docs/pam-binding-access.md).
-
-The following commands install a dedicated `pyloros-test` service using the
-default CMake prefix of `/usr/local`.
-
-```sh
-sudo apt install pamtester pcscd libccid
-sudo cmake --install build
-sudo install -d -o root -g root -m 0700 /etc/security/pyloros
-sudo install -o root -g root -m 0644 examples/pam.d/pyloros-test /etc/pam.d/pyloros-test
-# 1. Extract public keys from your tokens (read-only; add --print-kind to print the kind on stderr):
-#    Walletmor / Mastercard or Visa:  pylorosctl emv export-key --print-kind > card.pem
-#    YubiKey PIV slot 9E:             pylorosctl piv export-key --print-kind > yubikey.pem
-#                                     (or: ykman piv keys export 9e yubikey.pem)
-# 2. Enroll one or more cryptographic keys on the account (live proof on local reader,
-#    or pass --offline on a remote sudo host that has no local NFC reader):
-sudo /usr/local/bin/pylorosctl enroll-key "$(id -un)" emv-mastercard-cda card.pem
-sudo /usr/local/bin/pylorosctl enroll-key "$(id -un)" piv-p256 yubikey.pem --add
-sudo /usr/local/bin/pylorosctl enroll-key "$(id -un)" emv-visa-fdda visa.pem --add
-# Legacy single-PIV or legacy UID enrollment remain supported:
-# sudo /usr/local/bin/pylorosctl enroll-piv "$(id -un)" yubikey.pem
-# sudo /usr/local/bin/pylorosctl enroll "$(id -un)"
-sudo pamtester pyloros-test "$(id -un)" authenticate
-```
-
-Place the token or card on the reader before live enrollment. For local
-cryptographic PAM authentication (`pam_pyloros.so [reader=...] [timeout_ms=15000]`),
-`pam_pyloros.so` uses `PilotReader` to require a fresh card presentation within
-the configured deadline (`100..60000` ms, default `15000` ms): if a card is
-already resting on the reader when authentication starts, remove it and present
-it again. Enrollment creates one private file per account under
-`/etc/security/pyloros` (`root:root`, `0600`) and refuses to replace an
-existing binding unless `--add` is passed to append another cryptographic key
-to an existing key binding. Removing that account's binding file revokes all
-enrolled tokens for the account. Supported account names are up to 32 ASCII
-letters, digits, underscores, dots or hyphens and must start with a letter,
-digit or underscore.
-
-### Multi-token cryptographic authentication (`enroll-key`, `enroll-piv`)
-
-An account can enroll up to 16 public keys across `piv-p256`,
-`emv-mastercard-cda` (such as a Walletmor implant or Mastercard card), and
-`emv-visa-fdda` (Visa card as a poor-man's HSM). On each local PAM attempt,
-`pam_pyloros.so` generates a fresh 32-byte random challenge, waits for one fresh
-card presentation on the selected PC/SC reader via `PilotReader` (bounded by
-`timeout_ms`, default `15000` ms), auto-detects the presented token in one
-exclusive PC/SC session (trying PIV first, then EMV Mastercard CDA / Visa fDDA
-without needing scheme CA keys on the reader), and verifies the returned
-signature locally against every enrolled public key for that account.
-
-- **Message formats:**
-  - **PIV P-256 (`piv-p256`):** prepends the 30-byte versioned domain-separation
-    prefix `"Pyloros PIV authentication v1\0"` to the fresh 32-byte random
-    challenge (62 bytes total), hashes with SHA-256, and requests an ECDSA P-256
-    (`0x11`) signature from PIV slot `9E` using short APDUs.
-  - **EMV Mastercard CDA (`emv-mastercard-cda`) and Visa fDDA (`emv-visa-fdda`):**
-    deterministically derives the 4-byte EMV Unpredictable Number from the fresh
-    32-byte challenge (`SHA-256("Pyloros EMV authentication v1\0" || challenge)[0..4]`)
-    and verifies the chip's RSA dynamic signature offline against the enrolled
-    ICC public key. Because EMV chips mandate a 32-bit challenge and RSA/SHA-1,
-    always pair EMV tokens with single-use short deadlines and the account
-    password as a second factor.
-  See [Dedicated NFC PIV token verification](docs/piv-verification.md) and
-  [Remote reader pilot](docs/remote-reader.md).
-- **Binding formats and UID migration:** legacy UID bindings store raw 4-, 7-
-  or 10-byte UIDs. Single-PIV bindings created by `enroll-piv` store a 77-byte
-  `"PYLOROSPIV1\0"` + 65-byte uncompressed SEC1 P-256 record. Multi-key bindings
-  created by `enroll-key` store a `PYLOROSKEYS1` text record listing up to 16
-  canonical `piv-p256`, `emv-mastercard-cda`, and `emv-visa-fdda` public keys.
-  `--add` atomically upgrades an existing 77-byte `PYLOROSPIV1` file to
-  `PYLOROSKEYS1` and refuses to overwrite a legacy UID binding. Cryptographic
-  accounts never fall back to UID comparison. To move an account from a UID
-  binding to cryptographic keys, remove `/etc/security/pyloros/<user>` (PAM
-  fails closed while no binding exists) and run `pylorosctl enroll-key` or
-  `pylorosctl enroll-piv`.
-- **Slot `9E` possession model:** slot `9E` with PIN policy `never` proves
-  physical possession of the token within reader range without a PIN prompt.
-  Keep the account password (`auth required pam_unix.so`) as the second factor
-  in `examples/pam.d/pyloros-test`. A PIN-protected slot (such as `9A`) will
-  be evaluated separately.
-- **Token firmware guidance:** YubiKey 5 firmware versions before `5.7.0`
-  (including firmware `5.4.3` used for protocol verification in
-  [#12](https://github.com/mateusz-klatt/pyloros/issues/12)) are affected by
-  EUCLEAK (CVE-2024-45678,
-  [YSA-2024-03](https://www.yubico.com/support/security-advisories/ysa-2024-03/)).
-  Use firmware `5.4.3` only for protocol and NFC compatibility testing; use
-  unaffected firmware (`5.7.0` or newer) for deployment.
-
-### Legacy UID enrollment (`enroll`)
-
-Some Type A cards generate a new four-byte UID when powered up. Enrollment
-rejects a confirmed random UID when the ACR1252U firmware supplies card
-technology data. If a reader lacks this feature, use a test card with a known
-stable UID. [ACS reader API, §5.2.2.2](https://www.acs.com.hk/download-manual/7131/API-ACR1252U-CN-1.16.pdf#page=25)
-[NXP UID guidance, §2.1.1](https://www.nxp.com/docs/en/application-note/AN10927.pdf#page=5)
-
-### Remote `sudo` / PAM over HTTPS mTLS proxy (`remote=`)
-
-On the host attached to the physical NFC reader (Linux, Windows, or macOS),
-export each token's public key (`pylorosctl emv export-key --print-kind` for
-Mastercard CDA / Walletmor or Visa fDDA; `pylorosctl piv export-key --print-kind`
-for PIV slot `9E`), validate `proxy.conf`, and run the stateless HTTPS mTLS
-reader proxy:
-
-```sh
-pylorosctl serve-proxy --config /etc/pyloros/proxy.conf --check-config
-pylorosctl serve-proxy --config /etc/pyloros/proxy.conf
-```
-
-On each remote Linux host that has no local NFC reader, enroll one or more
-exported cryptographic public keys offline (`--offline`, `--add`) in
-`/etc/security/pyloros/<user>` and configure `pam_pyloros.so` to request signed
-proofs from the proxy:
-
-```ini
-# /etc/security/pyloros/remote.conf (root:root, mode 0600)
-connect_host = reader.home.internal
-port = 8443
-server_dns_name = reader.home.internal
-host_header = reader.home.internal:8443
-ca_cert = /etc/security/pyloros/ca.pem
-client_cert = /etc/security/pyloros/client.pem
-client_key = /etc/security/pyloros/client.key
-timeout_ms = 5000
-```
-
-```text
-auth required /usr/local/lib/pyloros/pam_pyloros.so remote=/etc/security/pyloros/remote.conf
-auth required pam_unix.so
-```
-
-Remote mode requires an absolute config path (`remote=/...`), rejects legacy UID
-bindings (cryptographic keys only), enforces TLS 1.3 with private CA and exact
-RFC 9525 DNS SAN matching without wildcards, and verifies each returned proof
-(`piv-p256`, `emv-mastercard-cda`, or `emv-visa-fdda`) locally against the
-target account's enrolled public keys. The remote reader proxy holds no account
-bindings or private token keys. See [Remote reader pilot](docs/remote-reader.md).
-
-### Reader selection and PAM logging
-
-With one ACR1252 contactless slot, leave reader selection on automatic.
-PC/SC can change the numeric suffixes when you reconnect the device.
-With multiple readers, pass the current full slot name from `pylorosctl readers` to
-`--reader` at enrollment. In the `pyloros-test` PAM file, wrap the whole
-`reader=…` argument in square brackets to preserve spaces. Within the reader
-name, keep each `[` literal and write each `]` as `\]`. The final unescaped
-`]` ends the argument. For the Linux ACR1252 PICC slot, the module line is
-
-```text
-auth required /usr/local/lib/pyloros/pam_pyloros.so [reader=ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC\] 00 00]
-```
-
-The two `required` entries in `pyloros-test` make authentication fail if
-either check fails. See the [Linux-PAM configuration manual](https://man7.org/linux/man-pages/man5/pam.conf.5.html).
-
-The module sends operational warnings to the system log for invalid options,
-failed card reads, binding store errors and token signature verification
-failures. These warnings are static strings that omit account names, public
-keys, challenges, signatures and card identifiers, and remain available to
-administrators even when a PAM service such as `sudo` requests silent operation.
-
-## Try the EMV challenge demo
-
-Use an expired test card on the ACR1252 contactless slot. The demo supports
-first-cryptogram Mastercard CDA and Visa qVSDC fDDA v1 when the card returns
-an ARQC. It uses zero-amount local EMV exchanges. The card can update its
-transaction counter even though the reader sends no authorization request
-to a payment network.
-
-At enrollment, export the card public key as a PEM file and give the client
-a trusted copy. The command writes PEM to standard output and reports the RSA
-key size on standard error. The demo verifies the issuer and card certificate
-signatures with known CA keys and requires RSA moduli of at least 1024 bits.
-It accepts archived certificates for the physical demo.
-
-```sh
-./build/pylorosctl emv export-key > card-public.pem
-```
-
-Generate a fresh challenge on the verifier. Return the challenge to the
-machine with the reader and run `prove` there. Send the resulting proof to
-the verifier, which uses its saved challenge and previously enrolled key.
-`verify` works without a reader.
-
-```sh
-challenge=$(./build/pylorosctl emv challenge)
-./build/pylorosctl emv prove "$challenge" > proof.txt
-./build/pylorosctl emv verify card-public.pem "$challenge" proof.txt
-```
-
-The verifier checks that the card signed its four-byte challenge. The reader
-also checks the original CDA transaction digest before returning the proof.
-The exported proof omits card account records and the CDA transaction input.
-Use each challenge once. The 32-bit challenge and legacy EMV RSA profiles
-are for demonstration. These RSA formats specify SHA-1 for verification. The
-Sonar exception for that operation applies only to the EMV digest source file.
-The PAM prototype uses the multi-token (`enroll-key` / `enroll-piv`) or legacy
-UID bindings described above.
-
-The bundled roots cover [Mastercard M/Chip index 06](https://www.mastercard.us/content/dam/mccom/en-us/issuers/Documents/mchip-payment-system-public-keys-12042018.pdf#page=2),
-[archived Visa index 08](https://www.eftlabs.com/knowledge-base/list-of-ca-public-keys),
-and [Visa index 09](https://docs.worldpay.com/assets/pdf/EMVNetworkKeys_Production3.pdf#page=4).
-
-## Try the loopback HTTP prototype
-
-Run the standalone example with Python 3 and the `cryptography` package
-(`python3-cryptography` on Ubuntu).
-
-```sh
-python3 -B examples/loopback/loopback.py
-python3 -B examples/loopback/test_loopback.py
-```
-
-The example starts a simulated Ed25519 signer on `127.0.0.1` with an ephemeral
-test key. The client sends a 32-byte random challenge over HTTP and verifies the
-response with the test public key it received before the exchange. A challenge
-expires after five seconds and the first verification attempt consumes it. The example runs
-without a reader or changes to the PAM configuration and stops its server on
-exit. Remote transport and host authentication are tracked in [#14](https://github.com/mateusz-klatt/pyloros/issues/14).
-
-## Roadmap
-
-[Remote reader access](https://github.com/mateusz-klatt/pyloros/issues/14)
-will define authenticated host identities, request deadlines and single-use
-challenge handling before EMV is used with PAM.
+Apache License 2.0 — see [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
