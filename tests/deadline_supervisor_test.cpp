@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <pthread.h>
 #include <stdexcept>
 #include <string>
@@ -1066,9 +1067,34 @@ void test_client_and_eintr()
     cfg.recovery_probe = [] { return true; };
 
     Supervisor sup(std::move(cfg));
+    struct ObservedSupervisorState {
+        bool busy{false};
+        bool quarantined{false};
+        int stop_calls{0};
+        std::uint64_t generation{0};
+    };
+    std::mutex observed_mutex;
+    ObservedSupervisorState observed{};
+    auto read_observed = [&] {
+        std::scoped_lock lock(observed_mutex);
+        return observed;
+    };
     std::thread server_thread([&] {
         while (!stop_server.load()) {
             sup.step(10ms);
+            // HeldWorker::stop() runs synchronously inside sup.step() on this thread,
+            // so publishing stop_calls alongside busy/quarantined guarantees each
+            // snapshot reflects state from the current request rather than an earlier step.
+            const bool busy_now = sup.busy();
+            const bool quarantined_now = sup.quarantined();
+            const int stops_now = live_stop_calls.load();
+            {
+                std::scoped_lock lock(observed_mutex);
+                observed.busy = busy_now;
+                observed.quarantined = quarantined_now;
+                observed.stop_calls = stops_now;
+                ++observed.generation;
+            }
         }
     });
 
@@ -1104,7 +1130,7 @@ void test_client_and_eintr()
 
     // Throwing std::exception or non-std::exception in on_accepted closes socket and stops worker.
     hold_worker.store(true);
-    live_stop_calls.store(0);
+    const int first_expected_stops = live_stop_calls.load() + 1;
     accepted_calls = 0;
     require(request_operation(sock_path, {"live-conv-err", *self_name, 500}, 500ms, {}, ::geteuid(),
                               [&] {
@@ -1114,14 +1140,16 @@ void test_client_and_eintr()
                 == Outcome::service_error
                 && accepted_calls == 1,
             "throwing on_accepted must abort with service_error");
-    for (int i = 0; i < 100 && (live_stop_calls.load() == 0 || sup.busy()); ++i) {
+    ObservedSupervisorState snap = read_observed();
+    for (int i = 0; i < 100 && (snap.stop_calls < first_expected_stops || snap.busy); ++i) {
         std::this_thread::sleep_for(5ms);
+        snap = read_observed();
     }
-    require(live_stop_calls.load() == 1 && !sup.busy() && sup.quarantined(),
+    require(snap.stop_calls == first_expected_stops && !snap.busy && snap.quarantined,
             "throwing on_accepted must close client socket so supervisor kills worker");
 
     hold_worker.store(true);
-    live_stop_calls.store(0);
+    const int second_expected_stops = first_expected_stops + 1;
     accepted_calls = 0;
     require(request_operation(sock_path, {"live-nonstd-err", *self_name, 500}, 500ms, {}, ::geteuid(),
                               [&] {
@@ -1131,10 +1159,12 @@ void test_client_and_eintr()
                 == Outcome::service_error
                 && accepted_calls == 1,
             "non-std exception in on_accepted must abort with service_error");
-    for (int i = 0; i < 100 && (live_stop_calls.load() == 0 || sup.busy()); ++i) {
+    snap = read_observed();
+    for (int i = 0; i < 100 && (snap.stop_calls < second_expected_stops || snap.busy); ++i) {
         std::this_thread::sleep_for(5ms);
+        snap = read_observed();
     }
-    require(live_stop_calls.load() == 1 && !sup.busy() && sup.quarantined(),
+    require(snap.stop_calls == second_expected_stops && !snap.busy && snap.quarantined,
             "non-std exception in on_accepted must close client socket so supervisor kills worker");
 
     // Client timeout while worker is held (poll returns 0).
@@ -1147,10 +1177,15 @@ void test_client_and_eintr()
             "live client timeout after accepted");
     hold_worker.store(false);
 
-    // Wait briefly for supervisor to finish cleanup/reap before next test.
-    for (int i = 0; i < 50 && sup.busy(); ++i) {
+    // Wait for at least one full step after releasing the held worker before next test.
+    const auto after_release_gen = read_observed().generation;
+    snap = read_observed();
+    for (int i = 0; i < 50 && (snap.generation < after_release_gen + 2 || snap.busy); ++i) {
         std::this_thread::sleep_for(5ms);
+        snap = read_observed();
     }
+    require(snap.generation >= after_release_gen + 2 && !snap.busy,
+            "supervisor did not finish cleanup after client timeout");
 
     // Client EINTR resilience: signal arrives during poll(), client retries and succeeds.
     struct sigaction sa{};
