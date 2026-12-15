@@ -13,12 +13,15 @@
 #include <openssl/ssl.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -30,7 +33,6 @@ using remote_transport::detail::AddrInfoPtr;
 using remote_transport::detail::OpenSslPtr;
 using remote_transport::detail::SockLen;
 using remote_transport::detail::SocketHandle;
-using remote_transport::detail::TlsHttpStream;
 using remote_transport::detail::configure_socket_cloexec;
 using remote_transport::detail::create_stream_socket;
 using remote_transport::detail::derive_comparison_code;
@@ -54,6 +56,7 @@ constexpr int kSendFlags = 0;
 #ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
 std::atomic<bool> g_fail_socket_creation{false};
 std::atomic<PollFault> g_poll_fault{PollFault::none};
+std::atomic<bool> g_fail_pin_library{false};
 #endif
 
 int invoke_poll_with_cancel(struct pollfd* pfds, nfds_t count, int timeout_ms) noexcept
@@ -283,6 +286,101 @@ SocketHandle connect_with_cancel(const addrinfo* addresses, AttemptSink& sink)
     return SocketHandle{};
 }
 
+std::optional<std::size_t> buffered_http_message_length(const piv::Bytes& raw)
+{
+    const std::string_view view(
+        static_cast<const char*>(static_cast<const void*>(raw.data())), raw.size());
+    const auto header_end = view.find("\r\n\r\n");
+    if (header_end == std::string_view::npos) {
+        return std::nullopt;
+    }
+
+    const std::size_t body_offset = header_end + 4U;
+    const auto head = view.substr(0, header_end);
+    std::size_t pos = head.find("\r\n");
+    while (pos != std::string_view::npos) {
+        pos += 2U;
+        const auto next = head.find("\r\n", pos);
+        const auto line = next == std::string_view::npos ? head.substr(pos) : head.substr(pos, next - pos);
+        const auto colon = line.find(':');
+        if (colon != std::string_view::npos
+            && remote_reader::detail::to_lower_ascii(line.substr(0, colon)) == "content-length") {
+            const auto value = remote_reader::detail::trim_ows(line.substr(colon + 1U));
+            std::size_t len = 0;
+            const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), len);
+            const bool valid = static_cast<bool>(
+                static_cast<int>(ec == std::errc{}) & static_cast<int>(ptr == value.data() + value.size())
+                & static_cast<int>(len <= remote_reader::max_http_message_size));
+            if (valid) {
+                return body_offset + len;
+            }
+            return body_offset;
+        }
+        pos = next;
+    }
+    return body_offset;
+}
+
+class BufferedTlsHttpStream {
+public:
+    explicit BufferedTlsHttpStream(SSL* ssl) noexcept
+        : ssl_(ssl)
+    {
+    }
+
+    [[nodiscard]] std::optional<piv::Bytes> try_take_buffered_message()
+    {
+        const auto expected = buffered_http_message_length(buffer_);
+        if (!expected.has_value()) {
+            return std::nullopt;
+        }
+        require_condition(*expected <= remote_reader::max_http_message_size,
+                          "Oversized HTTP payload over mTLS");
+        if (buffer_.size() < *expected) {
+            return std::nullopt;
+        }
+        return take_prefix(*expected);
+    }
+
+    [[nodiscard]] piv::Bytes read_message()
+    {
+        std::array<std::uint8_t, 1024> chunk{};
+        for (;;) {
+            if (auto complete = try_take_buffered_message(); complete.has_value()) {
+                return *complete;
+            }
+            require_condition(buffer_.size() < remote_reader::max_http_message_size,
+                              "Oversized HTTP payload over mTLS");
+            const std::size_t max_read = (std::min)(
+                chunk.size(), remote_reader::max_http_message_size - buffer_.size());
+            const int rd = SSL_read(ssl_, chunk.data(), static_cast<int>(max_read));
+            require_condition(rd > 0, "mTLS read failed or timed out");
+            buffer_.insert(buffer_.end(), chunk.begin(), chunk.begin() + rd);
+        }
+    }
+
+    [[nodiscard]] bool empty() const noexcept
+    {
+        return buffer_.empty();
+    }
+
+private:
+    [[nodiscard]] piv::Bytes take_prefix(std::size_t count)
+    {
+        piv::Bytes message(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(count));
+        discard_prefix(count);
+        return message;
+    }
+
+    void discard_prefix(std::size_t count) noexcept
+    {
+        buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(count));
+    }
+
+    SSL* ssl_;
+    piv::Bytes buffer_;
+};
+
 int parse_status_line_code(const piv::Bytes& raw_message)
 {
     const std::string_view text(
@@ -298,7 +396,7 @@ void exchange_http_v3(SSL* ssl, const AttemptTransportRequest& request, AttemptS
         request.host_header, request.challenge, request.requested_token_kinds);
     write_tls_message(ssl, request_bytes);
 
-    TlsHttpStream stream(ssl);
+    BufferedTlsHttpStream stream(ssl);
     for (;;) {
         auto message = stream.read_message();
         const int status = parse_status_line_code(message);
@@ -306,12 +404,11 @@ void exchange_http_v3(SSL* ssl, const AttemptTransportRequest& request, AttemptS
             require_condition(status == 102, "Unexpected HTTP 1xx informational response");
             const auto proxy_remaining = remote_reader::parse_processing_response_v3(message);
             const auto comparison_code = derive_comparison_code(ssl, request.challenge);
-            if (!stream.empty()) {
-                auto early_message = stream.read_message();
+            if (auto early_message = stream.try_take_buffered_message(); early_message.has_value()) {
                 const bool has_trailing = !stream.empty();
                 sink.on_reservation_and_response(
                     request.server_dns_name, comparison_code, proxy_remaining,
-                    std::move(early_message), has_trailing);
+                    std::move(*early_message), has_trailing);
                 static_cast<void>(SSL_shutdown(ssl));
                 return;
             }
@@ -379,10 +476,11 @@ void run_mtls_v3_transport_impl(const AttemptTransportRequest& request, AttemptS
 } // namespace
 
 #ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
-void set_transport_faults_for_tests(bool fail_socket, PollFault poll_fault) noexcept
+void set_transport_faults_for_tests(bool fail_socket, PollFault poll_fault, bool fail_pin) noexcept
 {
     g_fail_socket_creation.store(fail_socket);
     g_poll_fault.store(poll_fault);
+    g_fail_pin_library.store(fail_pin);
 }
 #endif
 
@@ -452,34 +550,53 @@ bool is_numeric_ip_literal(const std::string& host) noexcept
     return ::inet_pton(AF_INET6, host.c_str(), &v6) == 1;
 }
 
-void pin_dlopen_path(const char* path) noexcept
+bool pin_dlopen_path(const char* path) noexcept
 {
     if (path == nullptr) {
-        return;
+        return false;
+    }
+    void* self = ::dlopen(path, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
+    if (self == nullptr) {
+        return false;
     }
     // Retain one open dlopen handle without dlclose so both Linux ELF and macOS dyld4 keep the image mapped.
     static std::atomic<void*> pinned_handle{nullptr};
-    if (void* self = ::dlopen(path, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE); self != nullptr) {
-        void* expected = nullptr;
-        if (!pinned_handle.compare_exchange_strong(expected, self)) {
-            static_cast<void>(::dlclose(self));
-        }
+    void* expected = nullptr;
+    if (!pinned_handle.compare_exchange_strong(expected, self)) {
+        static_cast<void>(::dlclose(self));
     }
+    return true;
 }
 
-void pin_library_image(const void* address) noexcept
+bool pin_library_image(const void* address) noexcept
 {
     Dl_info info{};
-    if (::dladdr(address, &info) != 0) {
-        pin_dlopen_path(info.dli_fname);
+    if (::dladdr(address, &info) == 0) {
+        return false;
     }
+    return pin_dlopen_path(info.dli_fname);
 }
 
-void pin_library_once() noexcept
+bool pin_library_once() noexcept
 {
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+    if (g_fail_pin_library.load()) {
+        return false;
+    }
     static const int library_anchor = 0;
-    static std::once_flag pinned;
-    std::call_once(pinned, []() noexcept { pin_library_image(&library_anchor); });
+    static_cast<void>(pin_library_image(&library_anchor));
+    return true;
+#else
+    static std::atomic<bool> pinned{false};
+    if (pinned.load()) {
+        return true;
+    }
+    static const int library_anchor = 0;
+    const bool ok = pin_library_image(&library_anchor);
+    bool expected = false;
+    static_cast<void>(pinned.compare_exchange_strong(expected, ok));
+    return ok;
+#endif
 }
 
 void run_mtls_v3_transport(const AttemptTransportRequest& request, AttemptSink& sink) noexcept

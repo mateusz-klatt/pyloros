@@ -7,9 +7,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -20,6 +22,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -41,24 +44,32 @@ struct BufferedResponse {
     bool has_trailing_data{false};
 };
 
-int create_nonblocking_cloexec_pipe(int fds[2]) noexcept
+#if !defined(__linux__)
+int configure_pipe_fd(int fd) noexcept
+{
+    const int fd_flags = ::fcntl(fd, F_GETFD, 0);
+    const int fl_flags = ::fcntl(fd, F_GETFL, 0);
+    const int set_fd = ::fcntl(fd, F_SETFD, (fd_flags < 0 ? 0 : fd_flags) | FD_CLOEXEC);
+    const int set_fl = ::fcntl(fd, F_SETFL, (fl_flags < 0 ? 0 : fl_flags) | O_NONBLOCK);
+    return static_cast<int>(fd_flags < 0) | static_cast<int>(fl_flags < 0)
+        | static_cast<int>(set_fd != 0) | static_cast<int>(set_fl != 0);
+}
+#endif
+
+int create_nonblocking_cloexec_pipe(int fds[2], PipeFault fault) noexcept
 {
 #if defined(__linux__)
-    return ::pipe2(fds, O_NONBLOCK | O_CLOEXEC);
+    return fault != PipeFault::none ? -1 : ::pipe2(fds, O_NONBLOCK | O_CLOEXEC);
 #else
-    if (::pipe(fds) != 0) {
+    const int pipe_rc = fault == PipeFault::fail_pipe ? -1 : ::pipe(fds);
+    if (pipe_rc != 0) {
         return -1;
     }
-    for (int i = 0; i < 2; ++i) {
-        const int fd_flags = ::fcntl(fds[i], F_GETFD, 0);
-        const int fl_flags = ::fcntl(fds[i], F_GETFL, 0);
-        if (fd_flags < 0 || fl_flags < 0
-            || ::fcntl(fds[i], F_SETFD, fd_flags | FD_CLOEXEC) != 0
-            || ::fcntl(fds[i], F_SETFL, fl_flags | O_NONBLOCK) != 0) {
-            ::close(fds[0]);
-            ::close(fds[1]);
-            return -1;
-        }
+    const int cfg_fd0 = fault == PipeFault::fail_fcntl ? -1 : fds[0];
+    if ((configure_pipe_fd(cfg_fd0) | configure_pipe_fd(fds[1])) != 0) {
+        ::close(fds[0]);
+        ::close(fds[1]);
+        return -1;
     }
     return 0;
 #endif
@@ -77,10 +88,10 @@ public:
     CancelPipe(CancelPipe&&) = delete;
     CancelPipe& operator=(CancelPipe&&) = delete;
 
-    [[nodiscard]] bool open(bool force_fail) noexcept
+    [[nodiscard]] bool open(PipeFault fault) noexcept
     {
         int fds[2]{-1, -1};
-        const int rc = force_fail ? -1 : create_nonblocking_cloexec_pipe(fds);
+        const int rc = create_nonblocking_cloexec_pipe(fds, fault);
         if (rc != 0) {
             return false;
         }
@@ -301,6 +312,8 @@ private:
 
 class RuntimeState {
 public:
+    RuntimeState() noexcept = default;
+
     OpaqueHandleTable clients{1U};
     OpaqueHandleTable attempts{2U};
 
@@ -323,9 +336,13 @@ public:
 
     void release_worker(const std::shared_ptr<ClientState>& client) noexcept
     {
+        // Decrement global worker slot BEFORE notifying client drain so close_and_drain() returning OK
+        // establishes happens-before with active_workers_ being freed (lock order: never nested here).
+        {
+            std::lock_guard<std::mutex> lock(pool_mutex_);
+            --active_workers_;
+        }
         client->release_attempt();
-        std::lock_guard<std::mutex> lock(pool_mutex_);
-        --active_workers_;
     }
 
     [[nodiscard]] TransportRunner transport_runner() const
@@ -348,13 +365,13 @@ public:
 #endif
     }
 
-    [[nodiscard]] bool should_fail_pipe() const noexcept
+    [[nodiscard]] PipeFault pipe_fault() const noexcept
     {
 #ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
         std::lock_guard<std::mutex> lock(pool_mutex_);
-        return fail_pipe_creation_;
+        return pipe_fault_;
 #else
-        return false;
+        return PipeFault::none;
 #endif
     }
 
@@ -420,12 +437,13 @@ public:
             transport_ = std::move(overrides.transport);
             on_verify_outside_lock_ = std::move(overrides.on_verify_outside_lock);
             max_workers_ = overrides.max_workers;
-            fail_pipe_creation_ = overrides.fail_pipe_creation;
+            pipe_fault_ = overrides.pipe_fault;
             fail_thread_spawn_ = overrides.fail_thread_spawn;
             fail_verify_exception_ = overrides.fail_verify_exception;
             force_missing_key_index_ = overrides.force_missing_key_index;
         }
-        set_transport_faults_for_tests(overrides.fail_socket_creation, overrides.poll_fault);
+        set_transport_faults_for_tests(
+            overrides.fail_socket_creation, overrides.poll_fault, overrides.fail_pin_library);
         clients.configure_for_tests(overrides.max_client_handles, overrides.max_handle_gen);
         attempts.configure_for_tests(overrides.max_attempt_handles, overrides.max_handle_gen);
     }
@@ -444,7 +462,7 @@ private:
     std::atomic<std::uint64_t> next_prompt_id_{1};
 
 #ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
-    bool fail_pipe_creation_{false};
+    PipeFault pipe_fault_{PipeFault::none};
     bool fail_thread_spawn_{false};
     bool fail_verify_exception_{false};
     bool force_missing_key_index_{false};
@@ -454,10 +472,16 @@ private:
 #endif
 };
 
-// Immortal singleton: detached workers exiting during process teardown never lock a destroyed mutex.
+static_assert(std::is_nothrow_default_constructible_v<RuntimeState>,
+              "RuntimeState must be nothrow default-constructible for noexcept immortal storage");
+
+// Immortal in-place storage: never allocates on the heap (truly noexcept, cannot std::terminate on OOM)
+// and is intentionally never destroyed so detached workers cannot touch a destroyed mutex during teardown.
 RuntimeState& runtime() noexcept
 {
-    static auto* const state = std::make_unique<RuntimeState>().release();
+    alignas(RuntimeState) static std::array<std::byte, sizeof(RuntimeState)> storage{};
+    static RuntimeState* const state =
+        std::construct_at(static_cast<RuntimeState*>(static_cast<void*>(storage.data())));
     return *state;
 }
 
@@ -632,9 +656,9 @@ public:
     {
     }
 
-    [[nodiscard]] bool init_cancel_pipe(bool force_fail) noexcept
+    [[nodiscard]] bool init_cancel_pipe(PipeFault fault) noexcept
     {
-        return cancel_pipe_.open(force_fail);
+        return cancel_pipe_.open(fault);
     }
 
     void fill_transport_request(AttemptTransportRequest& out) const
@@ -929,6 +953,8 @@ private:
 
     mutable std::mutex mutex_;
     TimePoint deadline_;
+    // Used here solely as the challenge carrier (and wiped via abort() on terminal state);
+    // single-use proof consumption and deadline enforcement are owned exclusively by commit_proof_evaluation().
     remote_reader::PendingAttempt pending_attempt_;
     CancelPipe cancel_pipe_;
 
@@ -1265,7 +1291,7 @@ PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_attempt_start(
         auto attempt = std::make_shared<AttemptState>(
             client, std::move(target_account), std::move(eligible_keys), std::move(enrolled_keys),
             effective_profiles, challenge, budget, runtime().clock_snapshot());
-        if (!attempt->init_cancel_pipe(runtime().should_fail_pipe())) {
+        if (!attempt->init_cancel_pipe(runtime().pipe_fault())) {
             return PYLOROS_E_INTERNAL;
         }
 
@@ -1275,7 +1301,9 @@ PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_attempt_start(
         }
         AttemptHandleGuard handle_guard(attempt_handle);
 
-        pin_library_once();
+        if (!pin_library_once()) {
+            return PYLOROS_E_INTERNAL;
+        }
         AttemptTransportRequest request;
         attempt->fill_transport_request(request);
         auto runner = runtime().transport_runner();

@@ -58,11 +58,17 @@ protected:
 
 using TransportRunner = std::function<void(const AttemptTransportRequest&, AttemptSink&)>;
 
+enum class PipeFault {
+    none,
+    fail_pipe,
+    fail_fcntl,
+};
+
 // Transport & validation helpers (src/c_api_transport.cpp)
 void run_mtls_v3_transport(const AttemptTransportRequest& request, AttemptSink& sink) noexcept;
-void pin_library_once() noexcept;
-void pin_library_image(const void* address) noexcept;
-void pin_dlopen_path(const char* path) noexcept;
+[[nodiscard]] bool pin_library_once() noexcept;
+[[nodiscard]] bool pin_library_image(const void* address) noexcept;
+[[nodiscard]] bool pin_dlopen_path(const char* path) noexcept;
 [[nodiscard]] bool is_numeric_ip_literal(const std::string& host) noexcept;
 [[nodiscard]] bool is_valid_prompt_dns(std::string_view dns) noexcept;
 [[nodiscard]] bool is_valid_comparison_code(std::string_view code) noexcept;
@@ -85,7 +91,8 @@ struct RuntimeOverrides {
     std::size_t max_client_handles{max_handle_slots};
     std::size_t max_attempt_handles{max_handle_slots};
     std::uint64_t max_handle_gen{max_handle_generation};
-    bool fail_pipe_creation{false};
+    PipeFault pipe_fault{PipeFault::none};
+    bool fail_pin_library{false};
     bool fail_thread_spawn{false};
     bool fail_socket_creation{false};
     bool fail_verify_exception{false};
@@ -100,7 +107,7 @@ void reset_runtime_overrides_for_tests();
 [[nodiscard]] pyloros_rc_t open_test_client_for_tests(const remote_config::ClientConfig& config,
                                                       remote_reader::detail::SslCtxPtr ssl_ctx,
                                                       pyloros_client_t* out_client) noexcept;
-void set_transport_faults_for_tests(bool fail_socket, PollFault poll_fault) noexcept;
+void set_transport_faults_for_tests(bool fail_socket, PollFault poll_fault, bool fail_pin = false) noexcept;
 #endif
 
 } // namespace pyloros::c_api::detail

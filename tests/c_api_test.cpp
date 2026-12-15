@@ -376,14 +376,15 @@ void test_helpers_and_validation(const KeyBundle& keys, const PkiFixtures& pki)
     check(c_api::is_numeric_ip_literal("::1"), "IPv6 not detected");
     check(!c_api::is_numeric_ip_literal("localhost"), "Hostname misclassified as IP");
 
-    // Pinning helper branches (nullptr, nonexistent path, repeated call on loaded image).
+    // Pinning helper branches (nullptr, nonexistent path, loader error vs success).
     static const int pin_test_anchor = 0;
-    c_api::pin_dlopen_path(nullptr);
-    c_api::pin_dlopen_path("/nonexistent/libpyloros-missing.so");
-    c_api::pin_library_image(nullptr);
-    c_api::pin_library_once();
-    c_api::pin_library_image(&pin_test_anchor);
-    c_api::pin_library_image(&pin_test_anchor);
+    check(!c_api::pin_dlopen_path(nullptr), "pin_dlopen_path(nullptr) should return false");
+    check(!c_api::pin_dlopen_path("/nonexistent/libpyloros-missing.so"),
+          "pin_dlopen_path(nonexistent) should return false");
+    check(!c_api::pin_library_image(nullptr), "pin_library_image(nullptr) should return false");
+    check(c_api::pin_library_once(), "pin_library_once() failed in normal mode");
+    static_cast<void>(c_api::pin_library_image(&pin_test_anchor));
+    static_cast<void>(c_api::pin_library_image(&pin_test_anchor));
 
     // ABI version & null/bad-struct/bad-reserved checks on all C API functions.
     check(pyloros_abi_version() == PYLOROS_ABI_V1_0, "pyloros_abi_version mismatch");
@@ -571,28 +572,47 @@ void test_helpers_and_validation(const KeyBundle& keys, const PkiFixtures& pki)
               == PYLOROS_E_CAPACITY,
           "retired generation slot wrapped around!");
 
-    // Pipe failure -> E_INTERNAL; Attempt table full -> E_CAPACITY; worker exception -> INTERNAL_ERROR.
+    // Pipe failure (both pipe() and fcntl() paths on non-Linux) -> E_INTERNAL;
+    // Pinning failure -> E_INTERNAL (non-latching); thread spawn failure -> E_INTERNAL;
+    // Attempt table full -> E_CAPACITY; worker exception -> INTERNAL_ERROR.
     ov.max_client_handles = 4;
     ov.max_attempt_handles = 1;
     ov.max_handle_gen = 100;
-    ov.fail_pipe_creation = true;
-    c_api::set_runtime_overrides_for_tests(ov);
-
-    check(c_api::open_test_client_for_tests(
-              cfg, rr::detail::create_mtls_context(pki.client_creds(), false), &c1)
-              == PYLOROS_OK,
-          "open c1 for pipe fail");
     k.profile = PYLOROS_PROFILE_PIV_P256;
     k.public_key_pem = make_bytes(keys.piv0.pem);
     st.keys = &k;
     st.key_count = 1;
     st.allowed_profiles = PYLOROS_PROFILE_PIV_P256;
-    check(pyloros_attempt_start(c1, &st, &a1) == PYLOROS_E_INTERNAL && a1 == 0, "pipe failure not E_INTERNAL");
-    check(c_api::active_worker_count_for_tests() == 0U, "worker slot leaked on pipe failure");
+
+    for (const auto pf : {c_api::PipeFault::fail_pipe, c_api::PipeFault::fail_fcntl}) {
+        ov.pipe_fault = pf;
+        c_api::set_runtime_overrides_for_tests(ov);
+        check(c_api::open_test_client_for_tests(
+                  cfg, rr::detail::create_mtls_context(pki.client_creds(), false), &c1)
+                  == PYLOROS_OK,
+              "open c1 for pipe fail");
+        a1 = 0x1234;
+        check(pyloros_attempt_start(c1, &st, &a1) == PYLOROS_E_INTERNAL && a1 == 0,
+              "pipe failure not E_INTERNAL");
+        check(c_api::active_worker_count_for_tests() == 0U, "worker slot leaked on pipe failure");
+    }
+
+    // Loader pinning failure -> E_INTERNAL, handle + worker slot rolled back, failure NOT latched.
+    ov.pipe_fault = c_api::PipeFault::none;
+    ov.fail_pin_library = true;
+    c_api::set_runtime_overrides_for_tests(ov);
+    check(c_api::open_test_client_for_tests(
+              cfg, rr::detail::create_mtls_context(pki.client_creds(), false), &c1)
+              == PYLOROS_OK,
+          "open c1 for pin fail");
+    a1 = 0x4444;
+    check(pyloros_attempt_start(c1, &st, &a1) == PYLOROS_E_INTERNAL && a1 == 0,
+          "pin failure not E_INTERNAL with zero handle");
+    check(c_api::active_worker_count_for_tests() == 0U, "worker slot leaked on pin failure");
 
     // Fault injection #1 (Fable 1 / Neon Holzera 1): thread spawn failure inside noexcept pyloros_attempt_start
     // must return E_INTERNAL, zero *out_attempt, remove attempt handle from table, and release worker slot.
-    ov.fail_pipe_creation = false;
+    ov.fail_pin_library = false;
     ov.fail_thread_spawn = true;
     c_api::set_runtime_overrides_for_tests(ov);
     check(c_api::open_test_client_for_tests(
@@ -1821,7 +1841,10 @@ struct LoopbackTlsServer {
 
     using Handler = std::function<void(SSL*, const Challenge&, rr::TokenKindMask)>;
 
-    LoopbackTlsServer(const rr::TlsCredentials& creds, Handler handler, bool raw_tcp_only = false)
+    LoopbackTlsServer(const rr::TlsCredentials& creds,
+                      Handler handler,
+                      bool raw_tcp_only = false,
+                      int expected_connections = 1)
         : ctx(rr::detail::create_mtls_context(creds, true))
     {
         listen_fd = rt::detail::create_stream_socket(AF_INET, SOCK_STREAM, 0);
@@ -1841,44 +1864,46 @@ struct LoopbackTlsServer {
               "getsockname failed");
         port = ntohs(addr.sin_port);
 
-        worker = std::thread([this, h = std::move(handler), raw_tcp_only] {
-            const int client_fd = ::accept(listen_fd, nullptr, nullptr);
-            if (client_fd < 0) {
-                return;
-            }
-            if (raw_tcp_only) {
-                // Close immediately without TLS handshake -> TLS_ERROR on client.
-                ::close(client_fd);
-                return;
-            }
-            rt::detail::OpenSslPtr<SSL, SSL_free> ssl(SSL_new(ctx.get()), SSL_free);
-            SSL_set_fd(ssl.get(), client_fd);
-            if (SSL_accept(ssl.get()) != 1) {
-                ::close(client_fd);
-                return;
-            }
-            std::vector<std::uint8_t> req;
-            std::array<std::uint8_t, 4096> buf{};
-            while (req.size() < 4096) {
-                const int n = SSL_read(ssl.get(), buf.data(), static_cast<int>(buf.size()));
-                if (n <= 0) {
-                    break;
+        worker = std::thread([this, h = std::move(handler), raw_tcp_only, expected_connections] {
+            for (int conn = 0; conn < expected_connections; ++conn) {
+                const int client_fd = ::accept(listen_fd, nullptr, nullptr);
+                if (client_fd < 0) {
+                    return;
                 }
-                req.insert(req.end(), buf.data(), buf.data() + n);
-                const std::string_view sv(
-                    static_cast<const char*>(static_cast<const void*>(req.data())), req.size());
-                const auto sep = sv.find("\r\n\r\n");
-                if (sep != std::string_view::npos && req.size() >= sep + 4 + 32) {
-                    break;
+                if (raw_tcp_only) {
+                    // Close immediately without TLS handshake -> TLS_ERROR on client.
+                    ::close(client_fd);
+                    continue;
                 }
+                rt::detail::OpenSslPtr<SSL, SSL_free> ssl(SSL_new(ctx.get()), SSL_free);
+                SSL_set_fd(ssl.get(), client_fd);
+                if (SSL_accept(ssl.get()) != 1) {
+                    ::close(client_fd);
+                    continue;
+                }
+                std::vector<std::uint8_t> req;
+                std::array<std::uint8_t, 4096> buf{};
+                while (req.size() < 4096) {
+                    const int n = SSL_read(ssl.get(), buf.data(), static_cast<int>(buf.size()));
+                    if (n <= 0) {
+                        break;
+                    }
+                    req.insert(req.end(), buf.data(), buf.data() + n);
+                    const std::string_view sv(
+                        static_cast<const char*>(static_cast<const void*>(req.data())), req.size());
+                    const auto sep = sv.find("\r\n\r\n");
+                    if (sep != std::string_view::npos && req.size() >= sep + 4 + 32) {
+                        break;
+                    }
+                }
+                const auto parsed = rr::parse_versioned_challenge_request(
+                    req, "reader.capi.internal:" + std::to_string(port));
+                if (parsed.status == rr::RequestParseStatus::ok && parsed.requested_token_kinds.has_value()) {
+                    h(ssl.get(), parsed.challenge, *parsed.requested_token_kinds);
+                }
+                static_cast<void>(SSL_shutdown(ssl.get()));
+                ::close(client_fd);
             }
-            const auto parsed = rr::parse_versioned_challenge_request(
-                req, "reader.capi.internal:" + std::to_string(port));
-            if (parsed.status == rr::RequestParseStatus::ok && parsed.requested_token_kinds.has_value()) {
-                h(ssl.get(), parsed.challenge, *parsed.requested_token_kinds);
-            }
-            static_cast<void>(SSL_shutdown(ssl.get()));
-            ::close(client_fd);
         });
     }
 
@@ -2048,7 +2073,7 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         check(pyloros_client_release(client) == PYLOROS_OK, "v3 e2e client release failed");
     }
 
-    // 3. Single-read 102+200 in ONE SSL_write -> PROMPT -> ACK -> VERIFIED with RESPONSE_BEFORE_ACK!
+    // 3a. Single-read 102 + COMPLETE 200 in ONE SSL_write -> atomic PROMPT + buffered 200 -> RESPONSE_BEFORE_ACK!
     {
         LoopbackTlsServer server(pki.server_creds(), [&](SSL* ssl, const Challenge& ch, rr::TokenKindMask) {
             Bytes combined = rr::format_processing_response_v3(10000ms);
@@ -2073,8 +2098,89 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         check(pyloros_client_release(client) == PYLOROS_OK, "single-read client release");
     }
 
-    // 4. Unexpected 100 Continue 1xx, duplicate 102, and abrupt EOF -> PROTOCOL_ERROR.
-    for (const int mode : {0, 1, 2}) {
+    // 3b. Single-read 102 + PARTIAL 200 body in ONE SSL_write while server holds rest of 200:
+    //     client MUST publish PROMPT immediately and apply shorter proxy TTL without waiting for the rest of 200!
+    {
+        std::mutex part_mu;
+        std::condition_variable part_cv;
+        bool release_tail = false;
+        LoopbackTlsServer server(pki.server_creds(), [&](SSL* ssl, const Challenge& ch, rr::TokenKindMask) {
+            const auto proof_resp = rr::format_proof_response_v3(keys.piv0.sign(ch));
+            // Keep full 200 headers + first half of body in the same SSL_write as 102, hold final bytes.
+            const std::size_t split = proof_resp.size() - 8U;
+            Bytes first = rr::format_processing_response_v3(1500ms);
+            first.insert(first.end(), proof_resp.begin(),
+                         proof_resp.begin() + static_cast<std::ptrdiff_t>(split));
+            ssl_write_all(ssl, first);
+            {
+                std::unique_lock<std::mutex> lock(part_mu);
+                part_cv.wait_for(lock, 5s, [&] { return release_tail; });
+            }
+            const Bytes tail(proof_resp.begin() + static_cast<std::ptrdiff_t>(split), proof_resp.end());
+            ssl_write_all(ssl, tail);
+        });
+
+        const auto client = open_loopback_client("127.0.0.1", server.port, 5000ms);
+        pyloros_attempt_t attempt = 0;
+        check(pyloros_attempt_start(client, &start, &attempt) == PYLOROS_OK, "partial-200 start failed");
+        // Must reach PROMPT while server is STILL holding the remaining 8 bytes of 200!
+        poll_until_state(attempt, [](pyloros_state_t s) { return s == PYLOROS_PROMPT; });
+        auto prompt = make_prompt();
+        check(pyloros_attempt_get_prompt(attempt, &prompt) == PYLOROS_OK, "partial-200 get failed");
+        check(prompt.remaining_ms > 0U && prompt.remaining_ms <= 1600U,
+              "partial-200 did not apply shorter proxy TTL immediately");
+        check(pyloros_attempt_ack_prompt(attempt, prompt.prompt_id) == PYLOROS_OK, "partial-200 ack failed");
+        // Now release remaining 8 bytes of 200 -> verifies cleanly with flags == 0 (arrived AFTER ack).
+        {
+            std::lock_guard<std::mutex> lock(part_mu);
+            release_tail = true;
+        }
+        part_cv.notify_all();
+        const auto res = poll_until_state(attempt, [](pyloros_state_t s) { return s >= 100; });
+        check(res.state == PYLOROS_VERIFIED && res.key_index == 0U && res.flags == 0U,
+              "partial-200 did not verify cleanly after tail arrival");
+        check(pyloros_attempt_release(attempt) == PYLOROS_OK, "partial-200 release");
+        check(pyloros_client_close(client, 2000) == PYLOROS_OK, "partial-200 close");
+        check(pyloros_client_release(client) == PYLOROS_OK, "partial-200 client release");
+    }
+
+    // 3c. Single-read 102 + PARTIAL 200 headers (no \r\n\r\n) with short proxy TTL (180ms vs 5000ms budget):
+    //     proves PROMPT is published immediately and shortened proxy deadline expires -> PROMPT_NOT_SHOWN!
+    {
+        std::mutex part_mu;
+        std::condition_variable part_cv;
+        bool done_stall = false;
+        LoopbackTlsServer server(pki.server_creds(), [&](SSL* ssl, const Challenge&, rr::TokenKindMask) {
+            Bytes first = rr::format_processing_response_v3(180ms);
+            const std::string partial_hdr = "HTTP/1.1 200 OK\r\nX-Pyloros-Token-Kind: ";
+            first.insert(first.end(), partial_hdr.begin(), partial_hdr.end());
+            ssl_write_all(ssl, first);
+            std::unique_lock<std::mutex> lock(part_mu);
+            part_cv.wait_for(lock, 5s, [&] { return done_stall; });
+        });
+
+        const auto client = open_loopback_client("127.0.0.1", server.port, 5000ms);
+        pyloros_attempt_t attempt = 0;
+        check(pyloros_attempt_start(client, &start, &attempt) == PYLOROS_OK, "partial-hdr start failed");
+        poll_until_state(attempt, [](pyloros_state_t s) { return s == PYLOROS_PROMPT; });
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto res = poll_until_state(attempt, [](pyloros_state_t s) { return s >= 100; });
+        check(res.state == PYLOROS_PROMPT_NOT_SHOWN, "partial-hdr did not expire with PROMPT_NOT_SHOWN");
+        check(std::chrono::steady_clock::now() - t0 < 2000ms,
+              "partial-hdr did not honor shortened proxy deadline");
+        {
+            std::lock_guard<std::mutex> lock(part_mu);
+            done_stall = true;
+        }
+        part_cv.notify_all();
+        check(pyloros_attempt_release(attempt) == PYLOROS_OK, "partial-hdr release");
+        check(pyloros_client_close(client, 2000) == PYLOROS_OK, "partial-hdr close");
+        check(pyloros_client_release(client) == PYLOROS_OK, "partial-hdr client release");
+    }
+
+    // 4. Unexpected 100 Continue 1xx, duplicate 102, abrupt EOF, malformed Content-Length/headers,
+    //    oversized Content-Length, and oversized header without \r\n\r\n -> PROTOCOL_ERROR.
+    for (const int mode : {0, 1, 2, 3, 4, 5}) {
         LoopbackTlsServer server(pki.server_creds(), [mode](SSL* ssl, const Challenge&, rr::TokenKindMask) {
             if (mode == 0) {
                 const std::string s = "HTTP/1.1 100 Continue\r\n\r\n";
@@ -2083,6 +2189,15 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
                 const auto p102 = rr::format_processing_response_v3(5000ms);
                 ssl_write_all(ssl, p102);
                 ssl_write_all(ssl, p102);
+            } else if (mode == 3) {
+                const std::string s = "HTTP/1.1 200 OK\r\nmalformed-no-colon\r\nContent-Length: nope\r\n\r\n";
+                ssl_write_all(ssl, Bytes(s.begin(), s.end()));
+            } else if (mode == 4) {
+                const std::string s = "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n";
+                ssl_write_all(ssl, Bytes(s.begin(), s.end()));
+            } else if (mode == 5) {
+                const Bytes flood(rr::max_http_message_size, static_cast<std::uint8_t>('A'));
+                ssl_write_all(ssl, flood);
             }
             // mode == 2: close immediately without writing HTTP response -> EOF -> PROTOCOL_ERROR
         });
@@ -2449,14 +2564,18 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         std::mutex dl_mu;
         std::condition_variable dl_cv;
         bool release_dl_server = false;
-        LoopbackTlsServer server(pki.server_creds(), [&](SSL* ssl, const Challenge& ch, rr::TokenKindMask) {
-            ssl_write_all(ssl, rr::format_processing_response_v3(10000ms));
-            {
-                std::unique_lock<std::mutex> lock(dl_mu);
-                dl_cv.wait_for(lock, 5s, [&] { return release_dl_server; });
-            }
-            ssl_write_all(ssl, rr::format_proof_response_v3(keys.piv0.sign(ch)));
-        });
+        LoopbackTlsServer server(
+            pki.server_creds(),
+            [&](SSL* ssl, const Challenge& ch, rr::TokenKindMask) {
+                ssl_write_all(ssl, rr::format_processing_response_v3(10000ms));
+                {
+                    std::unique_lock<std::mutex> lock(dl_mu);
+                    dl_cv.wait_for(lock, 5s, [&] { return release_dl_server; });
+                }
+                ssl_write_all(ssl, rr::format_proof_response_v3(keys.piv0.sign(ch)));
+            },
+            false,
+            2);
 
         TempDir dir;
         write_file_mode(dir.path / "ca.pem", pki.ca.cert_pem, 0644);
@@ -2498,9 +2617,7 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         check(res.state == PYLOROS_PROMPT, "dlopen did not reach PROMPT");
 
         // Close the caller's dlopen handle WHILE the worker thread is still active inside libpyloros!
-        // Also exercise pin_dlopen_path twice on the loaded shared library path to cover both CAS branches.
-        c_api::pin_dlopen_path(PYLOROS_SHARED_LIB_PATH);
-        c_api::pin_dlopen_path(PYLOROS_SHARED_LIB_PATH);
+        // Rely EXCLUSIVELY on libpyloros's internal pin_library_once() — never call test-side pin_dlopen_path before dlclose.
         check(::dlclose(so) == 0, "dlclose failed");
         void* pinned = ::dlopen(PYLOROS_SHARED_LIB_PATH, RTLD_NOW | RTLD_NOLOAD);
         check(pinned != nullptr, "libpyloros was not self-pinned across dlclose while worker active");
@@ -2525,8 +2642,38 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         check(res.state == PYLOROS_VERIFIED && res.key_index == 0U && res.flags == 0U,
               "dlopen real E2E after dlclose did not verify cleanly");
         check(fn_rel_a(so_attempt) == PYLOROS_OK, "dlopen rel_a");
+
+        // Run a second attempt through the already-pinned shared library (exercises pin_library_once fast-path).
+        pyloros_attempt_t so_attempt2 = 0;
+        check(fn_start(so_client, &start, &so_attempt2) == PYLOROS_OK, "dlopen 2nd attempt start failed");
+        while (std::chrono::steady_clock::now() < end) {
+            check(fn_poll(so_attempt2, &res) == PYLOROS_OK, "dlopen 2nd poll failed");
+            if (res.state == PYLOROS_PROMPT) {
+                break;
+            }
+            std::this_thread::sleep_for(2ms);
+        }
+        check(res.state == PYLOROS_PROMPT, "dlopen 2nd attempt did not reach PROMPT");
+        auto p2 = make_prompt();
+        check(fn_get(so_attempt2, &p2) == PYLOROS_OK, "dlopen 2nd get_prompt failed");
+        check(fn_ack(so_attempt2, p2.prompt_id) == PYLOROS_OK, "dlopen 2nd ack failed");
+        while (std::chrono::steady_clock::now() < end) {
+            check(fn_poll(so_attempt2, &res) == PYLOROS_OK, "dlopen 2nd final poll failed");
+            if (res.state >= 100) {
+                break;
+            }
+            std::this_thread::sleep_for(2ms);
+        }
+        check(res.state == PYLOROS_VERIFIED && res.key_index == 0U,
+              "dlopen 2nd attempt did not verify cleanly");
+        check(fn_rel_a(so_attempt2) == PYLOROS_OK, "dlopen rel_a 2");
+
         check(fn_close_c(so_client, 2000) == PYLOROS_OK, "dlopen close_c");
         check(fn_rel_c(so_client) == PYLOROS_OK, "dlopen rel_c");
+
+        // AFTER proving self-pinning above, exercise c_api_test's own pin_dlopen_path twice (both CAS branches).
+        check(c_api::pin_dlopen_path(PYLOROS_SHARED_LIB_PATH), "pin_dlopen_path 1st call returned false");
+        check(c_api::pin_dlopen_path(PYLOROS_SHARED_LIB_PATH), "pin_dlopen_path 2nd call returned false");
     }
 }
 
