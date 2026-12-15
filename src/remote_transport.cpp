@@ -620,10 +620,9 @@ struct RemoteReaderServer::Impl {
             const auto response_bytes = dispatch_authorized_request(
                 ssl.get(), bio_ctx, client_socket.get(), raw_request, *authorized_host, request_deadline);
 
-            bio_ctx.deadline = (std::max)(
-                request_deadline,
-                std::chrono::steady_clock::now()
-                    + (std::min)(config.handshake_timeout, std::chrono::milliseconds(1000)));
+            const auto write_grace = (std::min)(config.handshake_timeout, std::chrono::milliseconds(1000));
+            const auto min_write_deadline = std::chrono::steady_clock::now() + write_grace;
+            bio_ctx.deadline = (std::max)(request_deadline, min_write_deadline);
             write_tls_message(ssl.get(), response_bytes);
             static_cast<void>(SSL_shutdown(ssl.get()));
             shutdown_socket_write(client_socket.get());
