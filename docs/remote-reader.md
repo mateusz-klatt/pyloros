@@ -179,7 +179,11 @@ The C++20 stack provides:
 On the client, set `connect_host` in `remote.conf` to an IP address or to a name that
 resolves to a single address, and keep `timeout_ms` longer than the proxy's
 `handshake_timeout_ms + request_timeout_ms` (the example uses `22000` against
-`5000 + 15000`).
+`5000 + 15000`). To reach a loopback-only `serve-proxy` without exposing a
+public IP or opening inbound firewall ports, see
+[Remote transport over Cloudflare Tunnel (TCP passthrough)](cloudflare-tunnel.md)
+for the `cloudflared access tcp` configuration and its shared pre-auth limit,
+loopback peer-IP, and CI precautions.
 
 Example `proxy.conf` (see also [`examples/config/proxy.conf.example`](../examples/config/proxy.conf.example), [`examples/systemd/pyloros-proxy.service`](../examples/systemd/pyloros-proxy.service), and [`examples/windows/`](../examples/windows/README.md)):
 
