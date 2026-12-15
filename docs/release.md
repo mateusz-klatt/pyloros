@@ -12,13 +12,54 @@ release archives because PAM modules couple to the host distribution's
 from source with `sudo cmake --install build` (see the
 [README](../README.md#build-and-install-from-source)).
 
-Runtime requirements of the archives:
+## Runtime requirements
 
-- `linux_amd64` / `linux_arm64`: glibc 2.38 or newer and `libpcsclite.so.1`
-  (for example Ubuntu 24.04 or newer). Ubuntu 22.04, Debian 12, and RHEL 9 are
-  too old; build from source there.
+- `linux_amd64` / `linux_arm64`: glibc 2.38 or newer, `libstdc++.so.6` with
+  `GLIBCXX_3.4.32`, and `libpcsclite.so.1`. Ubuntu 24.04 provides these
+  dependencies. Build from source on Ubuntu 22.04, Debian 12, or RHEL 9.
 - `darwin_arm64`: macOS 15 or newer.
 - `windows_amd64`: Windows 10 or newer on x64 (static OpenSSL and MSVC runtime).
+
+The `v1.0.0` CLI archives link OpenSSL statically. They embed OpenSSL 3.0.13
+on both Linux architectures, 3.5.10 on macOS, and 3.6.5 on Windows. Updating
+the embedded OpenSSL requires a rebuilt Pyloros archive.
+
+## Upgrading from a pilot installation
+
+If the pilot configured `/etc/pam.d/pyloros-test` with `remote=`, back up
+that file and install the matching test services from [`examples/pam.d/`](../examples/pam.d/).
+Use `pyloros-test` for a reader attached locally and `pyloros-remote-test`
+for the remote proxy. The remote service reads
+`/etc/pyloros/remote/remote.conf`. Keep its TLS files under
+`/etc/pyloros/remote/` and keep account bindings under
+`/etc/security/pyloros`. Follow the [remote-reader guide](remote-reader.md)
+to validate the client configuration before testing the PAM stack. The
+example services validate the Unix password before contacting the reader.
+
+Use LF line endings for Linux PAM files, systemd units, and shell scripts.
+When preparing those files from a Windows checkout, check that Git has
+preserved LF before copying them to Linux. In the pilot, PAM service files
+with CRLF failed to load `pam_unix.so`.
+
+On a Windows reader host, review the private key's NTFS permissions when
+reusing a pilot installation. Keep the key directory restricted to the
+account running the proxy and `SYSTEM`, as in the
+[Windows deployment example](../examples/windows/README.md#step-1--bootstrap-private-mtls-13-pki-and-configs).
+
+Upgrade the remote client and reader proxy together. Pyloros `v1.0.0` uses
+protocol 2. Verify the setup with `pyloros-remote-test` before changing any
+live PAM service. When the client and reader show the same code, present
+the token and hold it in place until the result appears.
+
+## Scope of the v1.0.0 hardware trial
+
+On commit `e56d558`, the operator reported successful authentication for
+PIV P-256, Mastercard CDA, and Visa fDDA in the remote, direct local, and
+supervised local modes (A1, B1, C1). The remote logs also recorded a
+password rejection (A0) and a signature mismatch against the enrolled keys
+(the expected A6 rejection). A2 remains unconfirmed because its log entry
+can also result from a code-display failure. The trial deferred A1a, A3–A5,
+B2–B3, and C2–C3. See the [hardware trial checklist](hardware-trial.md).
 
 ## Supply-chain security model
 
