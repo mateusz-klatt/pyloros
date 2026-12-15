@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Warn in `pylorosctl doctor` on Windows when a configured proxy or remote
+  private key file is a reparse point, owned by an untrusted SID, or readable
+  by accounts other than the current user, `SYSTEM`, and `Administrators`
+  (warning only; read-side enforcement is planned for `1.1.0`).
+
 ### Documentation
 
 - Document how to migrate pilot PAM services and remote TLS configuration,

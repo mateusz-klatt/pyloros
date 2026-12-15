@@ -297,27 +297,21 @@ void check_windows_key_acl(const std::string& key_path,
     }
     const auto& first = findings.front();
     using Kind = remote_config::detail::WindowsKeyAclFindingKind;
-    switch (first.kind) {
-    case Kind::readable_by_other:
+    if (first.kind == Kind::readable_by_other) {
         out << "[WARN] " << key_label << " ACL: readable by other accounts (" << first.detail
             << "); restrict to the " << account_label
             << ", SYSTEM and Administrators (see examples/windows/README.md)\n";
-        break;
-    case Kind::null_dacl:
+    } else if (first.kind == Kind::null_dacl) {
         out << "[WARN] " << key_label << " ACL: unrestricted (null DACL); restrict to the "
             << account_label << ", SYSTEM and Administrators (see examples/windows/README.md)\n";
-        break;
-    case Kind::reparse_point:
+    } else if (first.kind == Kind::reparse_point) {
         out << "[WARN] " << key_label << " ACL: is a reparse point; restrict to the "
             << account_label << ", SYSTEM and Administrators (see examples/windows/README.md)\n";
-        break;
-    case Kind::untrusted_owner:
+    } else if (first.kind == Kind::untrusted_owner) {
         out << "[WARN] " << key_label
             << " ACL: owner is not the current user, SYSTEM or Administrators\n";
-        break;
-    case Kind::inspect_failed:
+    } else {
         out << "[WARN] " << key_label << " ACL: could not check ACL\n";
-        break;
     }
     ++counts.warnings;
 }

@@ -513,15 +513,15 @@ std::vector<detail::WindowsKeyAclFinding> detail::inspect_windows_key_acl(const 
                 "Could not read key file security descriptor");
         const LocalMemory sd_guard(raw_sd);
 
+        require(owner_sid != nullptr, "Key file has no owner SID");
         const auto user_buf = query_current_user_token();
         const auto* token_user = static_cast<const TOKEN_USER*>(static_cast<const void*>(user_buf.data()));
         auto system_sid = make_well_known_sid(WinLocalSystemSid);
         auto admins_sid = make_well_known_sid(WinBuiltinAdministratorsSid);
         auto is_allowed_sid = [&](PSID sid) noexcept {
-            return sid != nullptr
-                   && (::EqualSid(sid, token_user->User.Sid) != 0
-                       || ::EqualSid(sid, system_sid.bytes.data()) != 0
-                       || ::EqualSid(sid, admins_sid.bytes.data()) != 0);
+            return ::EqualSid(sid, token_user->User.Sid) != 0
+                   || ::EqualSid(sid, system_sid.bytes.data()) != 0
+                   || ::EqualSid(sid, admins_sid.bytes.data()) != 0;
         };
 
         WellKnownSid injected_owner_sid;

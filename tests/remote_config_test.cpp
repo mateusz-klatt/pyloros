@@ -558,10 +558,16 @@ void test_load_tls_credentials(const TempDir& dir)
     apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;GA;;;BA)");
     check(rc::detail::inspect_windows_key_acl(acl_key).empty(), "user+SY+BA DACL should produce 0 findings");
 
-    // 2. Non-read ACE and inherit-only ACE for Everyone -> 0 findings.
-    apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;IO;GR;;;WD)(A;;0x00100100;;;WD)");
+    // 2. Non-read ACE on file and genuine INHERIT_ONLY_ACE on a directory -> 0 findings.
+    apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;0x00100100;;;WD)");
     check(rc::detail::inspect_windows_key_acl(acl_key).empty(),
-          "Inherit-only and non-read ACEs should produce 0 findings");
+          "Non-read ACE should produce 0 findings");
+    const auto io_dir = dir.path / "inherit-only-dir";
+    check(std::filesystem::create_directory(io_dir), "Failed to create inherit-only dir");
+    apply_protected_sddl(
+        io_dir, L"D:P(A;OICI;GA;;;" + me + L")(A;OICI;GA;;;SY)(A;OICIIO;GR;;;WD)");
+    check(rc::detail::inspect_windows_key_acl(io_dir).empty(),
+          "Inherit-only ACE on directory should produce 0 findings");
 
     // 3. BUILTIN\Users read, Everyone read, and Deny+Allow (conservative: deny does not cancel).
     apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;GR;;;BU)");
