@@ -31,7 +31,8 @@ policy. The default profile is PIV. Inputs and time are synthetic.
 | `http102+proof:N` | Deliver both messages in the same read. |
 | `http:N`, `net:reason` | Inject a final non-success status or connection, CA or DNS identity failure. |
 | `proof:N` | Deliver a synthetic valid response for the zero-based key index N. `other` is an unknown key, `outside-policy` a forbidden kind and `trailing` a malformed response. |
-| `proxy:no-profile-support`, `proxy:no-intersection` | Simulate an incompatible proxy or an empty policy intersection. |
+| `proxy:no-profile-support` | Simulate an incompatible proxy. |
+| `http:422`, `http:422-unversioned` | Profile denial with v3 confirmed or a 422 without a version header. |
 | `get`, `ack`, `ack_bad` | Fetch the prompt, report display with its ID, or use a different ID. A bare ACK before get uses a guessed ID. |
 | `poll:STATE[:N]` | Expect a successful call and state. For VERIFIED also check the original key index N and matching profile. Check result_flags (default 0, bit 1 for an early response). All other states carry NO_KEY, zero profile and zero flags. |
 | `cancel`, `release`, `client_release`, `start_same` | Call the named operation. The latter starts another attempt on the original client. |

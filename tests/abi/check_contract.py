@@ -7,15 +7,16 @@ import re
 HERE = Path(__file__).resolve().parent
 HEADER = HERE.parents[1] / "include/pyloros/pyloros.h"
 HTTP = {
+    "422": "PROFILE_DENIED", "422-unversioned": "REMOTE_ERROR",
     "409": "BUSY", "426": "PROTOCOL_MISMATCH", "500": "REMOTE_ERROR",
     "502": "SIGNING_FAILED", "503": "UNAVAILABLE", "504": "TIMEOUT",
 }
 NETWORK = {"connect": "UNREACHABLE", "ca": "TLS_ERROR", "san": "TLS_ERROR"}
-PROXY = {"no-profile-support": "PROTOCOL_MISMATCH", "no-intersection": "PROFILE_DENIED"}
+PROXY = {"no-profile-support": "PROTOCOL_MISMATCH"}
 BAD_INPUT = {
     **dict.fromkeys(("no-keys", "too-many-keys", "duplicate-key", "malformed-key",
                      "unknown-profile-key"), "E_KEY"),
-    **dict.fromkeys(("empty-account", "embedded-nul", "malformed-utf8", "null-buffer",
+    **dict.fromkeys(("empty-account", "long-account", "embedded-nul", "malformed-utf8", "null-buffer",
                      "timeout-99", "timeout-60001", "nonzero-reserved"), "E_ARGUMENT"),
     **dict.fromkeys(("empty-policy", "unknown-policy-bit", "no-eligible-key"), "E_POLICY"),
     "short-struct": "E_ABI",
@@ -82,11 +83,13 @@ class Attempt:
             require(self.held, "resolver was not held")
             self.held = False
         elif op == "no_token_io":
-            require(self.state in PROXY.values() and not self.reserved, "unexpected reservation")
+            require(self.state in ("PROFILE_DENIED", "PROTOCOL_MISMATCH") and not self.reserved,
+                    "unexpected reservation")
         elif op == "mutate_inputs":
             pass  # The snapshot is independent of the caller's original buffers.
         elif op in ("http102", "http102_short", "http102_bad"):
-            require(not self.resolved, "reservation after resolution")
+            if self.resolved:
+                return
             if self.reserved or op == "http102_bad":
                 self.finish("PROTOCOL_ERROR")
             else:

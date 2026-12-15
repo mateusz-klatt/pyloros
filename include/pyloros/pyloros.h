@@ -109,7 +109,7 @@ typedef struct pyloros_key_v1 {
 typedef struct pyloros_start_v1 {
     uint32_t struct_size;
     uint32_t timeout_ms; /* 0 uses remote.conf, otherwise 100..60000, capped by config */
-    pyloros_bytes_v1 account_utf8;
+    pyloros_bytes_v1 account_utf8; /* 1..256 bytes, local only, never sent or logged */
     const pyloros_key_v1 *keys; /* trusted account snapshot in original order */
     uint32_t key_count; /* 1..16 */
     uint32_t allowed_profiles; /* nonzero mask of known profiles */
@@ -139,7 +139,7 @@ typedef struct pyloros_prompt_v1 {
 /* ABI version = (major << 16) | minor. No connection or global initialization. */
 PYLOROS_API uint32_t PYLOROS_CALL pyloros_abi_version(void) PYLOROS_NOTHROW;
 
-/* Local config and credential I/O may block. Do this at application setup. */
+/* Absolute path of 1..4096 UTF-8 bytes required. Local file I/O may block. Open during application setup. */
 PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_client_open_remote(
     const uint8_t *config_path_utf8, uint32_t path_size,
     pyloros_client_t *out_client) PYLOROS_NOTHROW;

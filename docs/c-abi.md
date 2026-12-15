@@ -60,17 +60,25 @@ apply. CI uses synthetic fixtures only.
    Require a matching major and a minor at least as recent as the one needed
    by the binding. Resolve optional functions only after that check.
 2. Open one client at service initialization. This may block on local file I/O.
-   Decode paths strictly as UTF-8, including explicit conversion to UTF-16 on
-   Windows. Verify the owner, permissions and file type on the same open
-   handle used to read the key. Reject links and Windows reparse points.
-   Check the Windows ACL before reading. This enforcement belongs to 1.1.0.
-3. Build `pyloros_start_v1`. Supply a nonempty UTF-8 account, 1–16 distinct
-   trusted keys in registry order, and a nonzero mask of known profiles.
+   Require an absolute UTF-8 config path of 1–4096 bytes
+   (`E_ARGUMENT` for relative or oversized input),
+   and absolute paths for all TLS files (`E_CONFIG` for a bad setting).
+   Convert paths explicitly to UTF-16 on Windows. Use trusted parent
+   directories. For the config, CA certificate, client certificate and key
+   validate type, ownership and permissions on the same handle used for
+   reading. Reject links, reparse points and writes by untrusted identities.
+   Additionally reject private keys readable by unrelated principals. Check
+   Windows ACLs before reading. This enforcement belongs to 1.1.0.
+3. Build `pyloros_start_v1`. Supply a UTF-8 account reference of
+   1–256 bytes, 1–16 distinct trusted keys in registry order, and a nonzero mask of known profiles.
    Each key has exactly one supported profile and a single public PEM of at
    most 16384 bytes that parses for that profile. Reject invalid or duplicate
    keys, even in filtered entries. Intersect the mask with enrolled profiles
    locally. An empty intersection gives `E_POLICY` before any network access.
-   Preserve the original index of each eligible key. Client, account, key
+   Preserve the original index of each eligible key. The account field is a
+   local, opaque reference for the native pending attempt's target and its
+   key snapshot. Prefer a per-session pseudonym. The native library performs
+   no account lookup and must never transmit or log it. Client, account, key
    list and operation must remain associated in managed code until completion.
 4. Start copies inputs before returning. For every failed create or start with
    a writable output, set the handle to zero. Network operations run in the
@@ -80,8 +88,14 @@ apply. CI uses synthetic fixtures only.
 5. Poll without blocking. `PENDING` means no action is required. At `PROMPT`,
    get the server DNS name, comparison code, remaining time and opaque
    `prompt_id`. Repeated reads return the same ID with decreasing time left.
-   Show the prompt in the interactive UI. Acknowledge that exact ID only
-   after the handler has reported successful display. Never acknowledge
+   Use the configured DNS identity verified in the TLS handshake and the
+   locally derived TLS session comparison code. Never display proxy-provided
+   strings in these fields. Require an ASCII DNS name containing only letters,
+   digits, dots and hyphens, and exactly eight uppercase Crockford Base32
+   characters in two groups of four separated by a hyphen. Check lengths
+   against buffer capacities. Invalid prompt fields give `PROTOCOL_ERROR`
+   without display. Show the prompt in the interactive UI. Acknowledge that
+   exact ID only after the handler has reported successful display. Never acknowledge
    on queueing alone. On handler failure cancel and return a display error.
 6. On terminal state take one copy of the result, stop polling and release the
    attempt. The native result is immutable until release. Do not retry a
@@ -94,8 +108,9 @@ Never pass C++ types, exceptions, native `bool`, platform `long`, unbounded
 strings or allocator ownership across this boundary. All v1 structures have
 fixed layouts. Zero reserved fields, initialize size fields to the exact
 `sizeof` and clear caller-owned output buffers before each call. Use new
-types and entry points for layout changes. Treat byte lengths as excluding
-terminators. Reject embedded NUL in textual inputs and malformed UTF-8.
+types and entry points for layout changes. A minor version must not set
+new result bits without caller opt-in. Otherwise introduce a new structure.
+All byte lengths exclude terminators. Reject embedded NUL in textual inputs and malformed UTF-8.
 Validate every count and length before dereferencing or narrowing. Callers
 are responsible for supplying readable and writable storage for the declared
 extents until each call returns.
@@ -162,8 +177,11 @@ or enrolled keys to the proxy.
 Test against a pinned 1.0.0 proxy with a synthetic reader. The client must
 never downgrade to v2. Require the v3 response version on a successful
 exchange. Malformed requests may produce 400. Do not infer a version error
-from an arbitrary 400. The new server needs a distinct profile-denial signal
-that cannot be mistaken for host refusal or operator rejection.
+from an arbitrary 400. Use HTTP 422 with an explicit
+`X-Pyloros-Protocol: 3` for a profile denial. Before 102 this signals an
+empty intersection, with no reservation or token interaction. After 102
+it ends the attempt without a state-changing operation on the excluded
+token. Without confirmed v3, 422 maps to `REMOTE_ERROR`. Leave v2 unchanged.
 
 ### Prompt and terminal states
 
@@ -192,6 +210,7 @@ overridden. Warn operators to compare both codes before presenting a token.
 | Condition | State |
 | --- | --- |
 | 403 before / after 102 | `HOST_DENIED` / `REJECTED` (includes proxy display failure) |
+| 422 with / without confirmed v3 | `PROFILE_DENIED` / `REMOTE_ERROR` |
 | 409 / 426 | `BUSY` / `PROTOCOL_MISMATCH` |
 | 502 / 503 / 504 | `SIGNING_FAILED` / `UNAVAILABLE` / `TIMEOUT` |
 | Other well-formed remote failure | `REMOTE_ERROR` |
