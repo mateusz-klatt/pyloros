@@ -17,6 +17,16 @@
 
 #ifndef _WIN32
 #include <sys/stat.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #endif
 
 namespace {
@@ -502,6 +512,140 @@ void test_load_tls_credentials(const TempDir& dir)
 #else
     const auto own_ok = rc::load_tls_credentials(ca_path, leaf_path, key_path, rc::KeyFilePolicy::owner_only);
     check(own_ok.key_pem == key_pem, "Windows key rejected under owner_only");
+
+    auto current_user_sid_string = []() {
+        HANDLE raw_token = nullptr;
+        check(::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &raw_token) != 0,
+              "OpenProcessToken failed");
+        std::unique_ptr<void, decltype(&::CloseHandle)> token(raw_token, &::CloseHandle);
+        DWORD needed = 0;
+        static_cast<void>(::GetTokenInformation(token.get(), TokenUser, nullptr, 0, &needed));
+        std::vector<std::uint8_t> buf(needed);
+        check(::GetTokenInformation(token.get(), TokenUser, buf.data(), needed, &needed) != 0,
+              "GetTokenInformation failed");
+        const auto* user = static_cast<const TOKEN_USER*>(static_cast<const void*>(buf.data()));
+        LPWSTR raw_sid = nullptr;
+        check(::ConvertSidToStringSidW(user->User.Sid, &raw_sid) != 0, "ConvertSidToStringSidW failed");
+        std::unique_ptr<void, decltype(&::LocalFree)> guard(raw_sid, &::LocalFree);
+        return std::wstring(raw_sid);
+    };
+    auto apply_protected_sddl = [](const std::filesystem::path& target, const std::wstring& sddl) {
+        PSECURITY_DESCRIPTOR raw_sd = nullptr;
+        check(::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                  sddl.c_str(), SDDL_REVISION_1, &raw_sd, nullptr) != 0,
+              "ConvertStringSecurityDescriptorToSecurityDescriptorW failed");
+        std::unique_ptr<void, decltype(&::LocalFree)> guard(raw_sd, &::LocalFree);
+        BOOL present = FALSE;
+        BOOL defaulted = FALSE;
+        PACL dacl = nullptr;
+        check(::GetSecurityDescriptorDacl(raw_sd, &present, &dacl, &defaulted) != 0 && present != FALSE,
+              "GetSecurityDescriptorDacl failed");
+        std::wstring mutable_path = target.wstring();
+        check(::SetNamedSecurityInfoW(mutable_path.data(), SE_FILE_OBJECT,
+                                      DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                      nullptr, nullptr, dacl, nullptr) == ERROR_SUCCESS,
+              "SetNamedSecurityInfoW failed");
+    };
+
+    const std::wstring me = current_user_sid_string();
+    const std::wstring base_aces = L"(A;;GA;;;" + me + L")(A;;GA;;;SY)";
+    using Kind = rc::detail::WindowsKeyAclFindingKind;
+
+    // 1. Protected user+SY and user+SY+BA -> 0 findings.
+    const auto acl_key = dir.write("acl.key", key_pem);
+    apply_protected_sddl(acl_key, L"D:P" + base_aces);
+    check(rc::detail::inspect_windows_key_acl(acl_key).empty(), "user+SY DACL should produce 0 findings");
+    apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;GA;;;BA)");
+    check(rc::detail::inspect_windows_key_acl(acl_key).empty(), "user+SY+BA DACL should produce 0 findings");
+
+    // 2. Non-read ACE and inherit-only ACE for Everyone -> 0 findings.
+    apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;IO;GR;;;WD)(A;;0x00100100;;;WD)");
+    check(rc::detail::inspect_windows_key_acl(acl_key).empty(),
+          "Inherit-only and non-read ACEs should produce 0 findings");
+
+    // 3. BUILTIN\Users read, Everyone read, and Deny+Allow (conservative: deny does not cancel).
+    apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;GR;;;BU)");
+    {
+        const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
+        check(findings.size() == 1 && findings[0].kind == Kind::readable_by_other
+                  && findings[0].detail == "S-1-5-32-545",
+              "BUILTIN\\Users read ACE must be reported");
+    }
+    apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;GR;;;WD)");
+    {
+        const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
+        check(findings.size() == 1 && findings[0].kind == Kind::readable_by_other
+                  && findings[0].detail == "S-1-1-0",
+              "Everyone read ACE must be reported");
+    }
+    apply_protected_sddl(acl_key, L"D:P(D;;GR;;;AN)" + base_aces + L"(A;;GR;;;AN)");
+    {
+        const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
+        check(findings.size() == 1 && findings[0].kind == Kind::readable_by_other
+                  && findings[0].detail == "S-1-5-7",
+              "Deny ACE must not cancel outside read finding");
+    }
+
+    // 4. Inherited ACE for BUILTIN\Users from parent directory.
+    const auto inherited_dir = dir.path / "inherited-users";
+    check(std::filesystem::create_directory(inherited_dir), "Failed to create inherited dir");
+    apply_protected_sddl(inherited_dir,
+                         L"D:P(A;OICI;GA;;;" + me + L")(A;OICI;GA;;;SY)(A;OICI;GR;;;BU)");
+    const auto inherited_key = inherited_dir / "inherited.key";
+    {
+        std::ofstream out(inherited_key, std::ios::binary);
+        out << key_pem;
+    }
+    {
+        const auto findings = rc::detail::inspect_windows_key_acl(inherited_key);
+        check(findings.size() == 1 && findings[0].kind == Kind::readable_by_other
+                  && findings[0].detail == "S-1-5-32-545",
+              "Inherited BUILTIN\\Users ACE must be reported");
+    }
+
+    // 5. NULL DACL.
+    {
+        std::wstring mutable_path = acl_key.wstring();
+        check(::SetNamedSecurityInfoW(mutable_path.data(), SE_FILE_OBJECT,
+                                      DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                      nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS,
+              "Failed to apply NULL DACL");
+        const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
+        check(findings.size() == 1 && findings[0].kind == Kind::null_dacl,
+              "NULL DACL must be reported");
+        apply_protected_sddl(acl_key, L"D:P" + base_aces);
+    }
+
+    // 6. Reparse point (file symlink).
+    const auto symlink_key = dir.path / "acl-link.key";
+    const DWORD symlink_flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    check(::CreateSymbolicLinkW(symlink_key.c_str(), acl_key.c_str(), symlink_flags) != 0
+              || ::CreateSymbolicLinkW(symlink_key.c_str(), acl_key.c_str(), 0) != 0,
+          "CreateSymbolicLinkW failed");
+    {
+        const auto findings = rc::detail::inspect_windows_key_acl(symlink_key);
+        check(findings.size() == 1 && findings[0].kind == Kind::reparse_point,
+              "Reparse point must be reported");
+    }
+
+    // 7. Untrusted owner & failing GetSecurityInfo via test seams + missing file.
+    rc::detail::arm_next_windows_acl_fault_for_tests(rc::detail::WindowsAclFault::untrusted_owner_sid);
+    {
+        const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
+        check(findings.size() == 1 && findings[0].kind == Kind::untrusted_owner,
+              "Untrusted owner must be reported");
+    }
+    rc::detail::arm_next_windows_acl_fault_for_tests(rc::detail::WindowsAclFault::get_security_info_failed);
+    {
+        const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
+        check(findings.size() == 1 && findings[0].kind == Kind::inspect_failed,
+              "Failing GetSecurityInfo must report inspect_failed");
+    }
+    {
+        const auto findings = rc::detail::inspect_windows_key_acl(missing);
+        check(findings.size() == 1 && findings[0].kind == Kind::inspect_failed,
+              "Missing key path must report inspect_failed");
+    }
 #endif
 }
 

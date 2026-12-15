@@ -7,7 +7,18 @@
 #include <utility>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
+#include <atomic>
 #include <fstream>
+#include <memory>
 #else
 #include <array>
 #include <cerrno>
@@ -376,9 +387,161 @@ void apply_proxy_entry(std::string_view key,
     throw std::runtime_error("Unknown proxy configuration key");
 }
 
+#ifdef _WIN32
+std::atomic<detail::WindowsAclFault> next_windows_acl_fault{detail::WindowsAclFault::none};
+
+struct WinHandleCloser {
+    void operator()(HANDLE handle) const noexcept
+    {
+        ::CloseHandle(handle);
+    }
+};
+
+struct LocalFreeDeleter {
+    void operator()(void* ptr) const noexcept
+    {
+        ::LocalFree(ptr);
+    }
+};
+
+using WinHandle = std::unique_ptr<void, WinHandleCloser>;
+using LocalMemory = std::unique_ptr<void, LocalFreeDeleter>;
+
+std::vector<std::uint8_t> query_current_user_token()
+{
+    HANDLE raw_token = nullptr;
+    require(::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &raw_token) != 0,
+            "Could not open current process token");
+    const WinHandle token(raw_token);
+    DWORD needed = 0;
+    static_cast<void>(::GetTokenInformation(token.get(), TokenUser, nullptr, 0, &needed));
+    require(needed > 0, "Could not query token user size");
+    std::vector<std::uint8_t> buf(needed);
+    require(::GetTokenInformation(token.get(), TokenUser, buf.data(), needed, &needed) != 0,
+            "Could not query token user");
+    return buf;
+}
+
+std::vector<std::uint8_t> make_well_known_sid(WELL_KNOWN_SID_TYPE sid_type)
+{
+    DWORD size = SECURITY_MAX_SID_SIZE;
+    std::vector<std::uint8_t> buf(size);
+    require(::CreateWellKnownSid(sid_type, nullptr, buf.data(), &size) != 0,
+            "Could not construct well-known SID");
+    buf.resize(size);
+    return buf;
+}
+
+std::string format_sid_ascii(PSID sid)
+{
+    LPWSTR raw = nullptr;
+    require(::ConvertSidToStringSidW(sid, &raw) != 0, "Could not format SID");
+    const LocalMemory guard(raw);
+    std::string out;
+    for (const wchar_t* cursor = raw; *cursor != L'\0'; ++cursor) {
+        out.push_back(static_cast<char>(*cursor));
+    }
+    return out;
+}
+
+template<typename AllowedPred>
+void collect_readable_other_aces(PACL dacl,
+                                 const AllowedPred& is_allowed_sid,
+                                 std::vector<detail::WindowsKeyAclFinding>& findings)
+{
+    GENERIC_MAPPING file_map{
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    for (DWORD i = 0; i < dacl->AceCount; ++i) {
+        LPVOID raw_ace = nullptr;
+        require(::GetAce(dacl, i, &raw_ace) != 0, "Could not read DACL entry");
+        const auto* header = static_cast<const ACE_HEADER*>(raw_ace);
+        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE
+            || (header->AceFlags & INHERIT_ONLY_ACE) != 0) {
+            continue;
+        }
+        auto* allowed = static_cast<ACCESS_ALLOWED_ACE*>(raw_ace);
+        DWORD mask = allowed->Mask;
+        ::MapGenericMask(&mask, &file_map);
+        if ((mask & FILE_READ_DATA) == 0 || is_allowed_sid(&allowed->SidStart)) {
+            continue;
+        }
+        findings.push_back(
+            {detail::WindowsKeyAclFindingKind::readable_by_other, format_sid_ascii(&allowed->SidStart)});
+    }
+}
+
+#endif
+
 } // namespace
 
-#ifndef _WIN32
+#ifdef _WIN32
+void detail::arm_next_windows_acl_fault_for_tests(WindowsAclFault fault) noexcept
+{
+    next_windows_acl_fault.store(fault, std::memory_order_release);
+}
+
+std::vector<detail::WindowsKeyAclFinding> detail::inspect_windows_key_acl(const std::filesystem::path& path)
+{
+    const auto fault = next_windows_acl_fault.exchange(WindowsAclFault::none, std::memory_order_acq_rel);
+    try {
+        const HANDLE raw_handle = ::CreateFileW(
+            path.c_str(), READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            nullptr);
+        require(raw_handle != INVALID_HANDLE_VALUE, "Could not open key file");
+        const WinHandle handle(raw_handle);
+
+        BY_HANDLE_FILE_INFORMATION file_info{};
+        require(::GetFileInformationByHandle(handle.get(), &file_info) != 0,
+                "Could not inspect key file attributes");
+        if ((file_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            return {{WindowsKeyAclFindingKind::reparse_point, {}}};
+        }
+
+        require(fault != WindowsAclFault::get_security_info_failed, "Injected ACL inspection failure");
+        PSID owner_sid = nullptr;
+        PACL dacl = nullptr;
+        PSECURITY_DESCRIPTOR raw_sd = nullptr;
+        require(::GetSecurityInfo(handle.get(), SE_FILE_OBJECT,
+                                  OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                  &owner_sid, nullptr, &dacl, nullptr, &raw_sd) == ERROR_SUCCESS,
+                "Could not read key file security descriptor");
+        const LocalMemory sd_guard(raw_sd);
+
+        const auto user_buf = query_current_user_token();
+        const auto* token_user = static_cast<const TOKEN_USER*>(static_cast<const void*>(user_buf.data()));
+        auto system_sid = make_well_known_sid(WinLocalSystemSid);
+        auto admins_sid = make_well_known_sid(WinBuiltinAdministratorsSid);
+        auto is_allowed_sid = [&](PSID sid) noexcept {
+            return sid != nullptr
+                   && (::EqualSid(sid, token_user->User.Sid) != 0
+                       || ::EqualSid(sid, system_sid.data()) != 0
+                       || ::EqualSid(sid, admins_sid.data()) != 0);
+        };
+
+        std::vector<std::uint8_t> injected_owner_sid;
+        if (fault == WindowsAclFault::untrusted_owner_sid) {
+            injected_owner_sid = make_well_known_sid(WinWorldSid);
+            owner_sid = injected_owner_sid.data();
+        }
+
+        std::vector<WindowsKeyAclFinding> findings;
+        if (!is_allowed_sid(owner_sid)) {
+            findings.push_back({WindowsKeyAclFindingKind::untrusted_owner, {}});
+        }
+        if (dacl == nullptr) {
+            findings.push_back({WindowsKeyAclFindingKind::null_dacl, {}});
+            return findings;
+        }
+        collect_readable_other_aces(dacl, is_allowed_sid, findings);
+        return findings;
+    } catch (const std::exception&) {
+        return {{WindowsKeyAclFindingKind::inspect_failed, {}}};
+    }
+}
+#else
 void detail::validate_posix_file(const struct stat& st, KeyFilePolicy policy, uid_t effective_uid)
 {
     require(S_ISREG(st.st_mode), "Configuration or credential path must be a regular file");

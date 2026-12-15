@@ -1,4 +1,5 @@
 #include "doctor_cli.hpp"
+#include "remote_config_internal.hpp"
 
 #include "pyloros/pcsc.hpp"
 #include "pyloros/pki.hpp"
@@ -25,6 +26,16 @@
 
 #ifndef _WIN32
 #include <sys/stat.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #endif
 
 namespace {
@@ -43,6 +54,54 @@ void check(bool condition, const char* message)
         throw std::runtime_error(message);
     }
 }
+
+#ifdef _WIN32
+std::wstring current_user_sid_string()
+{
+    HANDLE raw_token = nullptr;
+    check(::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &raw_token) != 0,
+          "OpenProcessToken failed");
+    std::unique_ptr<void, decltype(&::CloseHandle)> token(raw_token, &::CloseHandle);
+    DWORD needed = 0;
+    static_cast<void>(::GetTokenInformation(token.get(), TokenUser, nullptr, 0, &needed));
+    std::vector<std::uint8_t> buf(needed);
+    check(::GetTokenInformation(token.get(), TokenUser, buf.data(), needed, &needed) != 0,
+          "GetTokenInformation failed");
+    const auto* user = static_cast<const TOKEN_USER*>(static_cast<const void*>(buf.data()));
+    LPWSTR raw_sid = nullptr;
+    check(::ConvertSidToStringSidW(user->User.Sid, &raw_sid) != 0, "ConvertSidToStringSidW failed");
+    std::unique_ptr<void, decltype(&::LocalFree)> guard(raw_sid, &::LocalFree);
+    return std::wstring(raw_sid);
+}
+
+void apply_protected_sddl(const fs::path& target, const std::wstring& sddl)
+{
+    PSECURITY_DESCRIPTOR raw_sd = nullptr;
+    check(::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+              sddl.c_str(), SDDL_REVISION_1, &raw_sd, nullptr) != 0,
+          "ConvertStringSecurityDescriptorToSecurityDescriptorW failed");
+    std::unique_ptr<void, decltype(&::LocalFree)> guard(raw_sd, &::LocalFree);
+    BOOL present = FALSE;
+    BOOL defaulted = FALSE;
+    PACL dacl = nullptr;
+    check(::GetSecurityDescriptorDacl(raw_sd, &present, &dacl, &defaulted) != 0 && present != FALSE,
+          "GetSecurityDescriptorDacl failed");
+    std::wstring mutable_path = target.wstring();
+    check(::SetNamedSecurityInfoW(mutable_path.data(), SE_FILE_OBJECT,
+                                  DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                  nullptr, nullptr, dacl, nullptr) == ERROR_SUCCESS,
+          "SetNamedSecurityInfoW failed");
+}
+
+void apply_null_dacl(const fs::path& target)
+{
+    std::wstring mutable_path = target.wstring();
+    check(::SetNamedSecurityInfoW(mutable_path.data(), SE_FILE_OBJECT,
+                                  DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                  nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS,
+          "Failed to apply NULL DACL");
+}
+#endif
 
 struct TempDir {
     fs::path path = fs::temp_directory_path() / ("pyloros-doctor-test-" + std::to_string(std::random_device{}()));
@@ -65,6 +124,10 @@ struct TempDir {
 #ifndef _WIN32
         const mode_t mode = name.ends_with(".key") ? 0600 : 0644;
         check(::chmod(file_path.c_str(), mode) == 0, "Could not set test file permissions");
+#else
+        if (name.ends_with(".key")) {
+            apply_protected_sddl(file_path, L"D:P(A;;GA;;;" + current_user_sid_string() + L")(A;;GA;;;SY)");
+        }
 #endif
         return file_path;
     }
@@ -480,6 +543,110 @@ int main()
                       && res.out.find("[FAIL] Remote config:") != std::string::npos,
                   "Missing proxy and remote configs must both report [FAIL]");
         }
+#ifdef _WIN32
+        // 6. Windows key-file ACL warnings in doctor (non-blocking: status stays 0).
+        {
+            const std::wstring me = current_user_sid_string();
+            const std::wstring base_aces = L"(A;;GA;;;" + me + L")(A;;GA;;;SY)";
+
+            // Protected user+SY+BA -> 0 warnings.
+            apply_protected_sddl(srv_key, L"D:P" + base_aces + L"(A;;GA;;;BA)");
+            const auto ok_ba = run_doctor({"--proxy-config", proxy_ok_cfg.string()}, ok_rt);
+            check(ok_ba.status == 0 && ok_ba.out.find("Doctor OK (0 warning(s)).") != std::string::npos,
+                  "user+SY+BA proxy key must produce 0 warnings");
+
+            // Proxy server key readable by BUILTIN\Users (S-1-5-32-545) -> 1 warning, exit 0.
+            apply_protected_sddl(srv_key, L"D:P" + base_aces + L"(A;;GR;;;BU)");
+            const auto users_warn = run_doctor({"--proxy-config", proxy_ok_cfg.string()}, ok_rt);
+            check(users_warn.status == 0
+                      && users_warn.out.find("[WARN] Proxy server key ACL: readable by other accounts (S-1-5-32-545);")
+                          != std::string::npos
+                      && users_warn.out.find("Doctor OK (1 warning(s)).") != std::string::npos,
+                  "Proxy key readable by BUILTIN\\Users must warn without changing exit code");
+
+            // Remote client key readable by Everyone (S-1-1-0) -> 1 warning, exit 0.
+            apply_protected_sddl(cli_key, L"D:P" + base_aces + L"(A;;GR;;;WD)");
+            const auto cli_warn = run_doctor({"--remote-config", remote_ok_cfg.string()}, ok_rt);
+            check(cli_warn.status == 0
+                      && cli_warn.out.find("[WARN] Remote client key ACL: readable by other accounts (S-1-1-0);")
+                          != std::string::npos
+                      && cli_warn.out.find("Doctor OK (1 warning(s)).") != std::string::npos,
+                  "Remote client key readable by Everyone must warn without changing exit code");
+
+            // Deny ACE for an outside account (S-1-5-7) does not cancel its Allow read ACE -> 1 warning, exit 0.
+            apply_protected_sddl(cli_key, L"D:P(D;;GR;;;AN)" + base_aces + L"(A;;GR;;;AN)");
+            const auto deny_warn = run_doctor({"--remote-config", remote_ok_cfg.string()}, ok_rt);
+            check(deny_warn.status == 0
+                      && deny_warn.out.find("[WARN] Remote client key ACL: readable by other accounts (S-1-5-7);")
+                          != std::string::npos
+                      && deny_warn.out.find("Doctor OK (1 warning(s)).") != std::string::npos,
+                  "Deny ACE must not cancel outside read warning in doctor");
+            apply_protected_sddl(cli_key, L"D:P" + base_aces);
+
+            // Inherited ACE for BUILTIN\Users on proxy server key -> 1 warning, exit 0.
+            const auto inh_dir = temp.path / "inh-proxy";
+            check(fs::create_directory(inh_dir), "Could not create inherited proxy directory");
+            apply_protected_sddl(inh_dir,
+                                 L"D:P(A;OICI;GA;;;" + me + L")(A;OICI;GA;;;SY)(A;OICI;GR;;;BU)");
+            const auto inh_key = inh_dir / "server.key";
+            {
+                std::ofstream out(inh_key, std::ios::binary | std::ios::trunc);
+                out << server.key_pem;
+            }
+            const auto inh_cfg = write_proxy("proxy_inh.conf", "127.0.0.1", "reader.home.internal:8443",
+                                             ca_pem, srv_pem, inh_key);
+            const auto inh_warn = run_doctor({"--proxy-config", inh_cfg.string()}, ok_rt);
+            check(inh_warn.status == 0
+                      && inh_warn.out.find("[WARN] Proxy server key ACL: readable by other accounts (S-1-5-32-545);")
+                          != std::string::npos
+                      && inh_warn.out.find("Doctor OK (1 warning(s)).") != std::string::npos,
+                  "Inherited BUILTIN\\Users ACE must warn");
+
+            // NULL DACL -> 1 warning, exit 0.
+            apply_null_dacl(srv_key);
+            const auto null_warn = run_doctor({"--proxy-config", proxy_ok_cfg.string()}, ok_rt);
+            check(null_warn.status == 0
+                      && null_warn.out.find("[WARN] Proxy server key ACL: unrestricted (null DACL);")
+                          != std::string::npos
+                      && null_warn.out.find("Doctor OK (1 warning(s)).") != std::string::npos,
+                  "NULL DACL must warn");
+            apply_protected_sddl(srv_key, L"D:P" + base_aces);
+
+            // Reparse point (file symlink) -> 1 warning, exit 0.
+            const auto link_key = temp.path / "server-link.key";
+            check(::CreateSymbolicLinkW(link_key.c_str(), srv_key.c_str(),
+                                        SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != 0
+                      || ::CreateSymbolicLinkW(link_key.c_str(), srv_key.c_str(), 0) != 0,
+                  "Could not create test key symlink");
+            const auto link_cfg = write_proxy("proxy_link.conf", "127.0.0.1", "reader.home.internal:8443",
+                                              ca_pem, srv_pem, link_key);
+            const auto link_warn = run_doctor({"--proxy-config", link_cfg.string()}, ok_rt);
+            check(link_warn.status == 0
+                      && link_warn.out.find("[WARN] Proxy server key ACL: is a reparse point;") != std::string::npos
+                      && link_warn.out.find("Doctor OK (1 warning(s)).") != std::string::npos,
+                  "Reparse point key must warn");
+
+            // Untrusted owner via test seam -> 1 warning, exit 0.
+            pyloros::remote_config::detail::arm_next_windows_acl_fault_for_tests(
+                pyloros::remote_config::detail::WindowsAclFault::untrusted_owner_sid);
+            const auto owner_warn = run_doctor({"--proxy-config", proxy_ok_cfg.string()}, ok_rt);
+            check(owner_warn.status == 0
+                      && owner_warn.out.find("[WARN] Proxy server key ACL: owner is not the current user, SYSTEM or Administrators")
+                          != std::string::npos
+                      && owner_warn.out.find("Doctor OK (1 warning(s)).") != std::string::npos,
+                  "Untrusted key owner must warn");
+
+            // Failing GetSecurityInfo via test seam -> 1 warning ("could not check ACL"), exit 0.
+            pyloros::remote_config::detail::arm_next_windows_acl_fault_for_tests(
+                pyloros::remote_config::detail::WindowsAclFault::get_security_info_failed);
+            const auto fail_acl_warn = run_doctor({"--proxy-config", proxy_ok_cfg.string()}, ok_rt);
+            check(fail_acl_warn.status == 0
+                      && fail_acl_warn.out.find("[WARN] Proxy server key ACL: could not check ACL")
+                          != std::string::npos
+                      && fail_acl_warn.out.find("Doctor OK (1 warning(s)).") != std::string::npos,
+                  "Failing ACL inspection must warn without failing doctor");
+        }
+#endif
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

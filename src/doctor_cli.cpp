@@ -1,4 +1,5 @@
 #include "doctor_cli.hpp"
+#include "remote_config_internal.hpp"
 #include "tls_credentials_guard.hpp"
 
 #include "pyloros/diagnostics.hpp"
@@ -18,6 +19,7 @@
 #include <cstdint>
 #include <ctime>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -282,6 +284,45 @@ void check_readers(const std::function<std::vector<std::string>()>& reader_liste
     }
 }
 
+#ifdef _WIN32
+void check_windows_key_acl(const std::string& key_path,
+                           std::string_view key_label,
+                           std::string_view account_label,
+                           std::ostream& out,
+                           CheckCounters& counts)
+{
+    const auto findings = remote_config::detail::inspect_windows_key_acl(std::filesystem::path(key_path));
+    if (findings.empty()) {
+        return;
+    }
+    const auto& first = findings.front();
+    using Kind = remote_config::detail::WindowsKeyAclFindingKind;
+    switch (first.kind) {
+    case Kind::readable_by_other:
+        out << "[WARN] " << key_label << " ACL: readable by other accounts (" << first.detail
+            << "); restrict to the " << account_label
+            << ", SYSTEM and Administrators (see examples/windows/README.md)\n";
+        break;
+    case Kind::null_dacl:
+        out << "[WARN] " << key_label << " ACL: unrestricted (null DACL); restrict to the "
+            << account_label << ", SYSTEM and Administrators (see examples/windows/README.md)\n";
+        break;
+    case Kind::reparse_point:
+        out << "[WARN] " << key_label << " ACL: is a reparse point; restrict to the "
+            << account_label << ", SYSTEM and Administrators (see examples/windows/README.md)\n";
+        break;
+    case Kind::untrusted_owner:
+        out << "[WARN] " << key_label
+            << " ACL: owner is not the current user, SYSTEM or Administrators\n";
+        break;
+    case Kind::inspect_failed:
+        out << "[WARN] " << key_label << " ACL: could not check ACL\n";
+        break;
+    }
+    ++counts.warnings;
+}
+#endif
+
 std::optional<std::string> check_proxy_config(const std::string& path,
                                               std::time_t now_ts,
                                               std::ostream& out,
@@ -299,6 +340,9 @@ std::optional<std::string> check_proxy_config(const std::string& path,
             out << "[INFO] Proxy listen_host '" << config.listen_host
                 << "' is network-bound; restrict access to a private LAN or VPN.\n";
         }
+#ifdef _WIN32
+        check_windows_key_acl(config.server_key_path, "Proxy server key", "proxy account", out, counts);
+#endif
         const auto expected_dns = host_from_header(config.expected_host_header);
         check_ca_and_leaf(creds, "Proxy", true, expected_dns, now_ts, out, counts);
         return config.reader;
@@ -327,6 +371,9 @@ void check_remote_config(const std::string& path,
         out << "[OK]   Remote config: connect " << config.connect_host << ':' << config.port
             << " (server " << config.server_dns_name << ")\n";
         out << "[OK]   Remote client fingerprint: " << fp << '\n';
+#ifdef _WIN32
+        check_windows_key_acl(config.client_key_path, "Remote client key", "client account", out, counts);
+#endif
         check_ca_and_leaf(creds, "Remote", false, std::nullopt, now_ts, out, counts);
     } catch (const std::exception& error) {
         out << "[FAIL] Remote config: " << error.what() << '\n';
