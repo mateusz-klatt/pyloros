@@ -3,6 +3,7 @@
 
 import argparse
 import configparser
+import csv
 import datetime
 import os
 from pathlib import Path
@@ -311,6 +312,27 @@ class BinaryConfigCheckTest(unittest.TestCase):
             srv_key_path.chmod(0o640)
             cli_cert_path.chmod(0o600)
             cli_key_path.chmod(0o600)
+        elif os.name == "nt":
+            whoami = subprocess.run(
+                ["whoami", "/user", "/fo", "csv", "/nh"],
+                capture_output=True,
+                check=True,
+            )
+            user_sid = next(csv.reader(whoami.stdout.decode("utf-8", errors="replace").splitlines()))[1]
+            for key_file in (srv_key_path, cli_key_path):
+                subprocess.run(
+                    [
+                        "icacls",
+                        str(key_file),
+                        "/inheritance:r",
+                        "/grant:r",
+                        "*S-1-5-18:(F)",
+                        "*S-1-5-32-544:(F)",
+                        f"*{user_sid}:(F)",
+                    ],
+                    capture_output=True,
+                    check=True,
+                )
         cli_fp = cli_cert.fingerprint(hashes.SHA256()).hex()
         return ca_path, srv_cert_path, srv_key_path, cli_cert_path, cli_key_path, cli_fp
 

@@ -176,6 +176,12 @@ void read_bounded_file(const std::filesystem::path& path,
     }
 }
 #else
+void read_bounded_windows_key_file(const std::filesystem::path& path,
+                                   std::size_t max_bytes,
+                                   const char* open_error,
+                                   const char* size_error,
+                                   std::string& out);
+
 void read_bounded_file(const std::filesystem::path& path,
                        std::size_t max_bytes,
                        const char* open_error,
@@ -183,7 +189,10 @@ void read_bounded_file(const std::filesystem::path& path,
                        std::string& out,
                        KeyFilePolicy policy = KeyFilePolicy::standard)
 {
-    static_cast<void>(policy);
+    if (policy != KeyFilePolicy::standard) {
+        read_bounded_windows_key_file(path, max_bytes, open_error, size_error, out);
+        return;
+    }
     std::ifstream input(path, std::ios::binary);
     require(input.is_open(), open_error);
     out.assign(max_bytes + 1, '\0');
@@ -473,41 +482,42 @@ void collect_readable_other_aces(PACL dacl,
     }
 }
 
-#endif
+struct StackBufferCleaner {
+    std::array<char, 4096>& buf;
 
-} // namespace
+    explicit StackBufferCleaner(std::array<char, 4096>& target) noexcept
+        : buf(target)
+    {
+    }
 
-#ifdef _WIN32
-void detail::arm_next_windows_acl_fault_for_tests(WindowsAclFault fault) noexcept
+    ~StackBufferCleaner() noexcept
+    {
+        SecureZeroMemory(buf.data(), buf.size());
+    }
+
+    StackBufferCleaner(const StackBufferCleaner&) = delete;
+    StackBufferCleaner& operator=(const StackBufferCleaner&) = delete;
+    StackBufferCleaner(StackBufferCleaner&&) = delete;
+    StackBufferCleaner& operator=(StackBufferCleaner&&) = delete;
+};
+
+std::vector<detail::WindowsKeyAclFinding> inspect_windows_key_acl_handle(
+    HANDLE handle,
+    detail::WindowsAclFault fault)
 {
-    next_windows_acl_fault.store(fault, std::memory_order_release);
-}
-
-std::vector<detail::WindowsKeyAclFinding> detail::inspect_windows_key_acl(const std::filesystem::path& path)
-{
-    const auto fault = next_windows_acl_fault.exchange(WindowsAclFault::none, std::memory_order_acq_rel);
     try {
-        const HANDLE raw_handle = ::CreateFileW(
-            path.c_str(), READ_CONTROL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr, OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            nullptr);
-        require(raw_handle != INVALID_HANDLE_VALUE, "Could not open key file");
-        const WinHandle handle(raw_handle);
-
         BY_HANDLE_FILE_INFORMATION file_info{};
-        require(::GetFileInformationByHandle(handle.get(), &file_info) != 0,
+        require(::GetFileInformationByHandle(handle, &file_info) != 0,
                 "Could not inspect key file attributes");
         if ((file_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-            return {{WindowsKeyAclFindingKind::reparse_point, {}}};
+            return {{detail::WindowsKeyAclFindingKind::reparse_point, {}}};
         }
 
-        require(fault != WindowsAclFault::get_security_info_failed, "Injected ACL inspection failure");
+        require(fault != detail::WindowsAclFault::get_security_info_failed, "Injected ACL inspection failure");
         PSID owner_sid = nullptr;
         PACL dacl = nullptr;
         PSECURITY_DESCRIPTOR raw_sd = nullptr;
-        require(::GetSecurityInfo(handle.get(), SE_FILE_OBJECT,
+        require(::GetSecurityInfo(handle, SE_FILE_OBJECT,
                                   OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                                   &owner_sid, nullptr, &dacl, nullptr, &raw_sd) == ERROR_SUCCESS,
                 "Could not read key file security descriptor");
@@ -525,24 +535,119 @@ std::vector<detail::WindowsKeyAclFinding> detail::inspect_windows_key_acl(const 
         };
 
         WellKnownSid injected_owner_sid;
-        if (fault == WindowsAclFault::untrusted_owner_sid) {
+        if (fault == detail::WindowsAclFault::untrusted_owner_sid) {
             injected_owner_sid = make_well_known_sid(WinWorldSid);
             owner_sid = injected_owner_sid.bytes.data();
         }
 
-        std::vector<WindowsKeyAclFinding> findings;
+        std::vector<detail::WindowsKeyAclFinding> findings;
         if (!is_allowed_sid(owner_sid)) {
-            findings.push_back({WindowsKeyAclFindingKind::untrusted_owner, {}});
+            findings.push_back({detail::WindowsKeyAclFindingKind::untrusted_owner, {}});
         }
         if (dacl == nullptr) {
-            findings.push_back({WindowsKeyAclFindingKind::null_dacl, {}});
+            findings.push_back({detail::WindowsKeyAclFindingKind::null_dacl, {}});
             return findings;
         }
         collect_readable_other_aces(dacl, is_allowed_sid, findings);
         return findings;
     } catch (const std::exception&) {
+        return {{detail::WindowsKeyAclFindingKind::inspect_failed, {}}};
+    }
+}
+
+[[noreturn]] void throw_windows_key_acl_error(const detail::WindowsKeyAclFinding& finding)
+{
+    using Kind = detail::WindowsKeyAclFindingKind;
+    if (finding.kind == Kind::reparse_point) {
+        throw std::runtime_error("Refusing to follow reparse point for private key file");
+    }
+    if (finding.kind == Kind::untrusted_owner) {
+        throw std::runtime_error(
+            "Private key file owner must be the current user, SYSTEM, or Administrators");
+    }
+    if (finding.kind == Kind::null_dacl) {
+        throw std::runtime_error(
+            "Private key file has an unrestricted (null) DACL; restrict it to the current user, "
+            "SYSTEM, and Administrators");
+    }
+    if (finding.kind == Kind::readable_by_other) {
+        throw std::runtime_error(
+            "Private key file is readable by other accounts (" + finding.detail
+            + "); restrict it to the current user, SYSTEM, and Administrators");
+    }
+    throw std::runtime_error("Could not verify private key file ACL");
+}
+
+void read_bounded_windows_key_file(const std::filesystem::path& path,
+                                   std::size_t max_bytes,
+                                   const char* open_error,
+                                   const char* size_error,
+                                   std::string& out)
+{
+    const auto fault =
+        next_windows_acl_fault.exchange(detail::WindowsAclFault::none, std::memory_order_acq_rel);
+    const HANDLE raw_handle = ::CreateFileW(
+        path.c_str(),
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    require(raw_handle != INVALID_HANDLE_VALUE, open_error);
+    const WinHandle handle(raw_handle);
+
+    const auto findings = inspect_windows_key_acl_handle(handle.get(), fault);
+    if (!findings.empty()) {
+        throw_windows_key_acl_error(findings.front());
+    }
+
+    BY_HANDLE_FILE_INFORMATION file_info{};
+    require(::GetFileInformationByHandle(handle.get(), &file_info) != 0, open_error);
+    require(::GetFileType(handle.get()) == FILE_TYPE_DISK, "Private key path must be a regular file");
+    require((file_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0,
+            "Private key path must be a regular file");
+
+    out.clear();
+    std::array<char, 4096> chunk{};
+    const StackBufferCleaner clean_chunk{chunk};
+    while (true) {
+        DWORD read_bytes = 0;
+        require(::ReadFile(handle.get(), chunk.data(), static_cast<DWORD>(chunk.size()), &read_bytes, nullptr) != 0,
+                open_error);
+        if (read_bytes == 0) {
+            break;
+        }
+        const auto bytes = static_cast<std::size_t>(read_bytes);
+        require(bytes <= max_bytes - out.size(), size_error);
+        out.append(chunk.data(), bytes);
+    }
+}
+
+#endif
+
+} // namespace
+
+#ifdef _WIN32
+void detail::arm_next_windows_acl_fault_for_tests(WindowsAclFault fault) noexcept
+{
+    next_windows_acl_fault.store(fault, std::memory_order_release);
+}
+
+std::vector<detail::WindowsKeyAclFinding> detail::inspect_windows_key_acl(const std::filesystem::path& path)
+{
+    const auto fault = next_windows_acl_fault.exchange(WindowsAclFault::none, std::memory_order_acq_rel);
+    const HANDLE raw_handle = ::CreateFileW(
+        path.c_str(), READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (raw_handle == INVALID_HANDLE_VALUE) {
         return {{WindowsKeyAclFindingKind::inspect_failed, {}}};
     }
+    const WinHandle handle(raw_handle);
+    return inspect_windows_key_acl_handle(handle.get(), fault);
 }
 #else
 void detail::validate_posix_file(const struct stat& st, KeyFilePolicy policy, uid_t effective_uid)

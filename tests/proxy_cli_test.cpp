@@ -2,6 +2,7 @@
 #include "emv_vectors.hpp"
 #include "proxy_cli.hpp"
 #include "pyloros/remote_config.hpp"
+#include "windows_acl_test_helper.hpp"
 
 #include <openssl/bio.h>
 #include <openssl/bn.h>
@@ -103,6 +104,10 @@ struct TempDir {
         out.close();
 #ifndef _WIN32
         check(::chmod(file.c_str(), 0600) == 0, "Failed to tighten temporary file permissions");
+#else
+        if (name.ends_with(".key")) {
+            pyloros::test_support::restrict_windows_key_file(file);
+        }
 #endif
         return file.string();
     }
@@ -553,6 +558,21 @@ int main()
             check(run_with_runtime({"--config", conf_path, "--check-config"}, rt_check).status == 0
                       && list_calls == 0,
                   "Group-readable key check failed or used PC/SC");
+#else
+            const std::wstring me = pyloros::test_support::current_user_sid_string();
+            const std::wstring base_aces = L"(A;;GA;;;" + me + L")(A;;GA;;;SY)";
+            pyloros::test_support::apply_protected_sddl(srv_key_path, L"D:P" + base_aces + L"(A;;GR;;;BU)");
+            expect_throws(
+                [&] { return run_with_runtime({"--config", conf_path, "--check-config"}, rt_check); },
+                "readable by other accounts (S-1-5-32-545)",
+                "Proxy --check-config accepted a Windows key readable by BUILTIN\\Users");
+            expect_throws([&] { return run_with_runtime({"--config", conf_path}, rt_check); },
+                          "readable by other accounts (S-1-5-32-545)",
+                          "Proxy startup accepted a Windows key readable by BUILTIN\\Users");
+            pyloros::test_support::apply_protected_sddl(srv_key_path, L"D:P" + base_aces + L"(A;;GA;;;BA)");
+            check(run_with_runtime({"--config", conf_path, "--check-config"}, rt_check).status == 0
+                      && list_calls == 0,
+                  "Protected user+SY+BA Windows key check failed or used PC/SC");
 #endif
         }
 

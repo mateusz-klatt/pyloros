@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Enforce Windows NTFS private key ACL checks at read time across TLS
+  credential loaders (`pylorosctl serve-proxy`, `pylorosctl remote`, and
+  `pylorosctl doctor`): private key files are opened without following reparse
+  points, and loaders reject reparse points, non-regular files, untrusted
+  owners, null DACLs, and read access by accounts other than the current user,
+  `SYSTEM`, and `Administrators` (upgrading the `1.0.1` `doctor` warning to
+  fail-closed enforcement).
+
 ## [1.0.1] - 2026-12-15
 
 ### Changed

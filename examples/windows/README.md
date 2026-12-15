@@ -23,15 +23,17 @@ ACLs (current user + `SYSTEM`, inheritance disabled directly from key creation i
 PowerShell 5.1 and PowerShell 7), and validated `proxy.conf` / `remote.conf` templates:
 
 > **Note on key ACL checks on Windows:** `pylorosctl.exe pki` enforces protected NTFS ACLs
-> when creating private keys, and starting in `v1.0.1` `pylorosctl.exe doctor` warns if a
-> private key file is a reparse point, owned by an untrusted SID, or readable by accounts
-> other than the current user, `SYSTEM`, and `Administrators` (read-side enforcement in the
-> loaders is planned for `v1.1.0`). Run `pylorosctl.exe doctor` under the same Windows
-> account that runs `serve-proxy`. To tighten an existing key file manually, disable
-> inheritance and grant access only to `SYSTEM`, `Administrators`, and the proxy account:
+> when creating private keys, and `pylorosctl.exe` enforces those checks when loading
+> private keys in `serve-proxy`, `remote`, and `doctor` — refusing to open a key file that
+> is a reparse point, not a regular file, owned by an untrusted SID, has a null DACL, or is
+> readable by accounts other than the current user, `SYSTEM`, and `Administrators`. Run
+> `pylorosctl.exe doctor` under the same Windows account that runs `serve-proxy`. To tighten
+> an existing key file manually, disable inheritance and grant access only to `SYSTEM`,
+> `Administrators`, and the proxy account:
 > `icacls "$env:ProgramData\Pyloros\pki\server.key" /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" "${env:USERDOMAIN}\${env:USERNAME}:(F)"`.
-> Then re-run `pylorosctl.exe doctor`; if the warning remains because of an explicit ACE,
-> remove the reported SID with `icacls "$env:ProgramData\Pyloros\pki\server.key" /remove:g "*<SID>"`.
+> Then re-run `pylorosctl.exe doctor`; if an outside account is still reported because of an
+> explicit ACE, remove the reported SID with
+> `icacls "$env:ProgramData\Pyloros\pki\server.key" /remove:g "*<SID>"`.
 
 ```powershell
 .\examples\windows\init-pki.ps1 `
