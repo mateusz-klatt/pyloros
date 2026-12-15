@@ -208,17 +208,16 @@ NativeSocket SocketHandle::get() const noexcept
 #ifdef _WIN32
 void ensure_socket_runtime()
 {
-    struct WinsockRuntime {
-        int status;
-        WinsockRuntime() noexcept
-        {
-            WSADATA data{};
-            status = ::WSAStartup(MAKEWORD(2, 2), &data);
-        }
-        ~WinsockRuntime() noexcept { static_cast<void>(::WSACleanup()); }
-    };
-    static const WinsockRuntime runtime;
-    require_condition(runtime.status == 0, "Could not initialize Winsock");
+    // Winsock is started once and never cleaned up. The library can live in a DLL that is pinned
+    // and never unloaded, where a static destructor would call WSACleanup from DllMain during
+    // process exit, under the loader lock and while a detached worker may still own a socket.
+    // A plain int has no destructor, so nothing runs at exit; Windows releases the process's
+    // Winsock state when the process ends. The pattern matches the immortal RuntimeState.
+    static const int status = [] {
+        WSADATA data{};
+        return ::WSAStartup(MAKEWORD(2, 2), &data);
+    }();
+    require_condition(status == 0, "Could not initialize Winsock");
 }
 
 int poll_native_socket(PollFd* fds, std::size_t count, int timeout_ms) noexcept

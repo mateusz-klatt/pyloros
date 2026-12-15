@@ -1,3 +1,4 @@
+#include "../src/remote_socket_internal.hpp"
 #include "pyloros/remote_client.hpp"
 #include "pyloros/piv.hpp"
 #include "pyloros/remote_reader.hpp"
@@ -6,6 +7,8 @@
 #include <openssl/evp.h>
 
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -54,11 +57,41 @@ pyloros::piv::P256PublicKey make_test_p256_public_key()
     return pub;
 }
 
+#ifdef _WIN32
+// Registered with atexit before the socket runtime is first used, so by [basic.start.term] it runs
+// after the destructor of any static that runtime might create. If that destructor called
+// WSACleanup, Winsock would be uninitialised here and socket() would fail with WSANOTINITIALISED.
+void check_winsock_alive_at_exit() noexcept
+{
+    const SOCKET probe = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (probe == INVALID_SOCKET) {
+        std::fprintf(stderr, "Winsock was cleaned up before process exit (error %d)\n", ::WSAGetLastError());
+        std::fflush(stderr);
+        std::_Exit(3);
+    }
+    static_cast<void>(::closesocket(probe));
+}
+
+void test_winsock_runtime_is_immortal()
+{
+    require(std::atexit(check_winsock_alive_at_exit) == 0, "Could not register exit check");
+    for (int i = 0; i < 3; ++i) {
+        pyloros::remote_transport::detail::ensure_socket_runtime();
+    }
+    const SOCKET probe = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    require(probe != INVALID_SOCKET, "Winsock not usable after ensure_socket_runtime");
+    static_cast<void>(::closesocket(probe));
+}
+#endif
+
 } // namespace
 
 int main()
 {
     try {
+#ifdef _WIN32
+        test_winsock_runtime_is_immortal();
+#endif
         const auto pub = make_test_p256_public_key();
         const pyloros::piv::Challenge challenge{
             0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
