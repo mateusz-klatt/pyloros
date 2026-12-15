@@ -564,11 +564,11 @@ int main()
             pyloros::test_support::apply_protected_sddl(srv_key_path, L"D:P" + base_aces + L"(A;;GR;;;BU)");
             expect_throws(
                 [&] { return run_with_runtime({"--config", conf_path, "--check-config"}, rt_check); },
-                "readable by other accounts (S-1-5-32-545)",
-                "Proxy --check-config accepted a Windows key readable by BUILTIN\\Users");
+                "accessible by other accounts (S-1-5-32-545)",
+                "Proxy --check-config accepted a Windows key accessible by BUILTIN\\Users");
             expect_throws([&] { return run_with_runtime({"--config", conf_path}, rt_check); },
-                          "readable by other accounts (S-1-5-32-545)",
-                          "Proxy startup accepted a Windows key readable by BUILTIN\\Users");
+                          "accessible by other accounts (S-1-5-32-545)",
+                          "Proxy startup accepted a Windows key accessible by BUILTIN\\Users");
             pyloros::test_support::apply_protected_sddl(srv_key_path, L"D:P" + base_aces + L"(A;;GA;;;BA)");
             check(run_with_runtime({"--config", conf_path, "--check-config"}, rt_check).status == 0
                       && list_calls == 0,

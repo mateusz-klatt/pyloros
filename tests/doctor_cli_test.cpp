@@ -506,25 +506,25 @@ int main()
             apply_protected_sddl(srv_key, L"D:P" + base_aces + L"(A;;GR;;;BU)");
             const auto users_fail = run_doctor({"--proxy-config", proxy_ok_cfg.string()}, ok_rt);
             check(users_fail.status == 1
-                      && users_fail.out.find("[FAIL] Proxy config: Private key file is readable by other accounts (S-1-5-32-545);")
+                      && users_fail.out.find("[FAIL] Proxy config: Private key file is accessible by other accounts (S-1-5-32-545);")
                           != std::string::npos,
-                  "Proxy key readable by BUILTIN\\Users must fail doctor");
+                  "Proxy key accessible by BUILTIN\\Users must fail doctor");
 
             // Remote client key readable by Everyone (S-1-1-0) -> [FAIL], exit 1.
             apply_protected_sddl(cli_key, L"D:P" + base_aces + L"(A;;GR;;;WD)");
             const auto cli_fail = run_doctor({"--remote-config", remote_ok_cfg.string()}, ok_rt);
             check(cli_fail.status == 1
-                      && cli_fail.out.find("[FAIL] Remote config: Private key file is readable by other accounts (S-1-1-0);")
+                      && cli_fail.out.find("[FAIL] Remote config: Private key file is accessible by other accounts (S-1-1-0);")
                           != std::string::npos,
-                  "Remote client key readable by Everyone must fail doctor");
+                  "Remote client key accessible by Everyone must fail doctor");
 
             // Deny ACE for an outside account (S-1-5-7) does not cancel its Allow read ACE -> [FAIL], exit 1.
             apply_protected_sddl(cli_key, L"D:P(D;;GR;;;AN)" + base_aces + L"(A;;GR;;;AN)");
             const auto deny_fail = run_doctor({"--remote-config", remote_ok_cfg.string()}, ok_rt);
             check(deny_fail.status == 1
-                      && deny_fail.out.find("[FAIL] Remote config: Private key file is readable by other accounts (S-1-5-7);")
+                      && deny_fail.out.find("[FAIL] Remote config: Private key file is accessible by other accounts (S-1-5-7);")
                           != std::string::npos,
-                  "Deny ACE must not cancel outside read failure in doctor");
+                  "Deny ACE must not cancel outside access failure in doctor");
             apply_protected_sddl(cli_key, L"D:P" + base_aces);
 
             // Inherited ACE for BUILTIN\Users on proxy server key -> [FAIL], exit 1.
@@ -541,7 +541,7 @@ int main()
                                              ca_pem, srv_pem, inh_key);
             const auto inh_fail = run_doctor({"--proxy-config", inh_cfg.string()}, ok_rt);
             check(inh_fail.status == 1
-                      && inh_fail.out.find("[FAIL] Proxy config: Private key file is readable by other accounts (S-1-5-32-545);")
+                      && inh_fail.out.find("[FAIL] Proxy config: Private key file is accessible by other accounts (S-1-5-32-545);")
                           != std::string::npos,
                   "Inherited BUILTIN\\Users ACE must fail doctor");
 

@@ -544,44 +544,68 @@ void test_load_tls_credentials(const TempDir& dir)
         [&] { return rc::load_tls_credentials(ca_path, leaf_path, io_dir, rc::KeyFilePolicy::owner_only); },
         "must be a regular file", "Directory accepted as private key under owner_only");
 
-    // 3. BUILTIN\Users read, Everyone read, and Deny+Allow (conservative: deny does not cancel).
+    // 3. BUILTIN\Users read, Everyone read, Deny+Allow (conservative: deny does not cancel),
+    //    and foreign non-read forbidden rights (FILE_WRITE_DATA, FILE_APPEND_DATA, DELETE, WRITE_DAC, WRITE_OWNER).
     apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;GR;;;BU)");
     {
         const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
-        check(findings.size() == 1 && findings[0].kind == Kind::readable_by_other
+        check(findings.size() == 1 && findings[0].kind == Kind::accessible_by_other
                   && findings[0].detail == "S-1-5-32-545",
               "BUILTIN\\Users read ACE must be reported");
         expect_rejection(
             [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_or_group_read); },
-            "readable by other accounts (S-1-5-32-545)",
+            "accessible by other accounts (S-1-5-32-545)",
             "BUILTIN\\Users readable key accepted under owner_or_group_read");
         expect_rejection(
             [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
-            "readable by other accounts (S-1-5-32-545)",
+            "accessible by other accounts (S-1-5-32-545)",
             "BUILTIN\\Users readable key accepted under owner_only");
     }
     apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;GR;;;WD)");
     {
         const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
-        check(findings.size() == 1 && findings[0].kind == Kind::readable_by_other
+        check(findings.size() == 1 && findings[0].kind == Kind::accessible_by_other
                   && findings[0].detail == "S-1-1-0",
               "Everyone read ACE must be reported");
         expect_rejection(
             [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
-            "readable by other accounts (S-1-1-0)",
+            "accessible by other accounts (S-1-1-0)",
             "Everyone readable key accepted under owner_only");
     }
     apply_protected_sddl(acl_key, L"D:P(D;;GR;;;AN)" + base_aces + L"(A;;GR;;;AN)");
     {
         const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
-        check(findings.size() == 1 && findings[0].kind == Kind::readable_by_other
+        check(findings.size() == 1 && findings[0].kind == Kind::accessible_by_other
                   && findings[0].detail == "S-1-5-7",
-              "Deny ACE must not cancel outside read finding");
+              "Deny ACE must not cancel outside access finding");
         expect_rejection(
             [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
-            "readable by other accounts (S-1-5-7)",
-            "Deny+Allow outside read key accepted under owner_only");
+            "accessible by other accounts (S-1-5-7)",
+            "Deny+Allow outside access key accepted under owner_only");
     }
+    for (const auto* forbidden_mask : {L"0x00000002", L"0x00000004", L"0x00010000", L"0x00040000", L"0x00080000"}) {
+        apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;" + forbidden_mask + L";;;BU)");
+        const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
+        check(findings.size() == 1 && findings[0].kind == Kind::accessible_by_other
+                  && findings[0].detail == "S-1-5-32-545",
+              "Foreign write/append/delete/WRITE_DAC/WRITE_OWNER ACE without read must be reported");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+            "accessible by other accounts (S-1-5-32-545)",
+            "Foreign write/append/delete/WRITE_DAC/WRITE_OWNER key accepted under owner_only");
+    }
+    // 3b. Conditional ACE (ACCESS_ALLOWED_CALLBACK_ACE_TYPE) -> closed-set fail closed (inspect_failed).
+    apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(XA;;GR;;;WD;(Member_of {SID(WD)}))");
+    {
+        const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
+        check(findings.size() == 1 && findings[0].kind == Kind::inspect_failed,
+              "Conditional ACE must fail closed as inspect_failed");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+            "Could not verify private key file ACL",
+            "Key with conditional ACE accepted under owner_only");
+    }
+    apply_protected_sddl(acl_key, L"D:P" + base_aces);
 
     // 4. Inherited ACE for BUILTIN\Users from parent directory.
     const auto inherited_dir = dir.path / "inherited-users";
@@ -595,12 +619,12 @@ void test_load_tls_credentials(const TempDir& dir)
     }
     {
         const auto findings = rc::detail::inspect_windows_key_acl(inherited_key);
-        check(findings.size() == 1 && findings[0].kind == Kind::readable_by_other
+        check(findings.size() == 1 && findings[0].kind == Kind::accessible_by_other
                   && findings[0].detail == "S-1-5-32-545",
               "Inherited BUILTIN\\Users ACE must be reported");
         expect_rejection(
             [&] { return rc::load_tls_credentials(ca_path, leaf_path, inherited_key, rc::KeyFilePolicy::owner_or_group_read); },
-            "readable by other accounts (S-1-5-32-545)",
+            "accessible by other accounts (S-1-5-32-545)",
             "Inherited BUILTIN\\Users key accepted under owner_or_group_read");
     }
 

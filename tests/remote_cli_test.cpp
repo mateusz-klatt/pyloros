@@ -506,10 +506,10 @@ int main()
                 permissive_key_path, L"D:P(A;;GA;;;" + me + L")(A;;GA;;;SY)(A;;GR;;;BU)");
             const auto permissive_conf_path = write_client_conf("permissive.conf", cli_cert_path, permissive_key_path);
             expect_throws([&] { return run({"check-config", "--config", permissive_conf_path}); },
-                          "readable by other accounts (S-1-5-32-545)",
+                          "accessible by other accounts (S-1-5-32-545)",
                           "Permissive Windows client key accepted in check-config");
             expect_throws([&] { return run({"verify", "--config", permissive_conf_path, "--key", piv_spec}); },
-                          "readable by other accounts (S-1-5-32-545)",
+                          "accessible by other accounts (S-1-5-32-545)",
                           "Permissive Windows client key accepted in verify");
 #endif
         }

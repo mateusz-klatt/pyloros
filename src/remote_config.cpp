@@ -456,10 +456,13 @@ std::string format_sid_ascii(PSID sid)
     return out;
 }
 
+constexpr DWORD forbidden_other_key_mask =
+    FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | WRITE_DAC | WRITE_OWNER;
+
 template<typename AllowedPred>
-void collect_readable_other_aces(PACL dacl,
-                                 const AllowedPred& is_allowed_sid,
-                                 std::vector<detail::WindowsKeyAclFinding>& findings)
+void collect_accessible_other_aces(PACL dacl,
+                                   const AllowedPred& is_allowed_sid,
+                                   std::vector<detail::WindowsKeyAclFinding>& findings)
 {
     GENERIC_MAPPING file_map{
         FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
@@ -467,18 +470,21 @@ void collect_readable_other_aces(PACL dacl,
         LPVOID raw_ace = nullptr;
         require(::GetAce(dacl, i, &raw_ace) != 0, "Could not read DACL entry");
         const auto* header = static_cast<const ACE_HEADER*>(raw_ace);
-        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE
-            || (header->AceFlags & INHERIT_ONLY_ACE) != 0) {
+        if (header->AceType == ACCESS_DENIED_ACE_TYPE) {
+            continue;
+        }
+        require(header->AceType == ACCESS_ALLOWED_ACE_TYPE, "Unsupported DACL entry type");
+        if ((header->AceFlags & INHERIT_ONLY_ACE) != 0) {
             continue;
         }
         auto* allowed = static_cast<ACCESS_ALLOWED_ACE*>(raw_ace);
         DWORD mask = allowed->Mask;
         ::MapGenericMask(&mask, &file_map);
-        if ((mask & FILE_READ_DATA) == 0 || is_allowed_sid(&allowed->SidStart)) {
+        if ((mask & forbidden_other_key_mask) == 0 || is_allowed_sid(&allowed->SidStart)) {
             continue;
         }
         findings.push_back(
-            {detail::WindowsKeyAclFindingKind::readable_by_other, format_sid_ascii(&allowed->SidStart)});
+            {detail::WindowsKeyAclFindingKind::accessible_by_other, format_sid_ascii(&allowed->SidStart)});
     }
 }
 
@@ -499,6 +505,29 @@ struct StackBufferCleaner {
     StackBufferCleaner& operator=(const StackBufferCleaner&) = delete;
     StackBufferCleaner(StackBufferCleaner&&) = delete;
     StackBufferCleaner& operator=(StackBufferCleaner&&) = delete;
+};
+
+struct StringBufferGuard {
+    std::string& target;
+    bool armed{true};
+
+    explicit StringBufferGuard(std::string& buf) noexcept
+        : target(buf)
+    {
+    }
+
+    ~StringBufferGuard() noexcept
+    {
+        if (armed) {
+            SecureZeroMemory(target.data(), target.size());
+            target.clear();
+        }
+    }
+
+    StringBufferGuard(const StringBufferGuard&) = delete;
+    StringBufferGuard& operator=(const StringBufferGuard&) = delete;
+    StringBufferGuard(StringBufferGuard&&) = delete;
+    StringBufferGuard& operator=(StringBufferGuard&&) = delete;
 };
 
 std::vector<detail::WindowsKeyAclFinding> inspect_windows_key_acl_handle(
@@ -548,7 +577,7 @@ std::vector<detail::WindowsKeyAclFinding> inspect_windows_key_acl_handle(
             findings.push_back({detail::WindowsKeyAclFindingKind::null_dacl, {}});
             return findings;
         }
-        collect_readable_other_aces(dacl, is_allowed_sid, findings);
+        collect_accessible_other_aces(dacl, is_allowed_sid, findings);
         return findings;
     } catch (const std::exception&) {
         return {{detail::WindowsKeyAclFindingKind::inspect_failed, {}}};
@@ -570,9 +599,9 @@ std::vector<detail::WindowsKeyAclFinding> inspect_windows_key_acl_handle(
             "Private key file has an unrestricted (null) DACL; restrict it to the current user, "
             "SYSTEM, and Administrators");
     }
-    if (finding.kind == Kind::readable_by_other) {
+    if (finding.kind == Kind::accessible_by_other) {
         throw std::runtime_error(
-            "Private key file is readable by other accounts (" + finding.detail
+            "Private key file is accessible by other accounts (" + finding.detail
             + "); restrict it to the current user, SYSTEM, and Administrators");
     }
     throw std::runtime_error("Could not verify private key file ACL");
@@ -609,6 +638,8 @@ void read_bounded_windows_key_file(const std::filesystem::path& path,
             "Private key path must be a regular file");
 
     out.clear();
+    out.reserve(max_bytes);
+    StringBufferGuard out_guard{out};
     std::array<char, 4096> chunk{};
     const StackBufferCleaner clean_chunk{chunk};
     while (true) {
@@ -622,6 +653,7 @@ void read_bounded_windows_key_file(const std::filesystem::path& path,
         require(bytes <= max_bytes - out.size(), size_error);
         out.append(chunk.data(), bytes);
     }
+    out_guard.armed = false;
 }
 
 #endif

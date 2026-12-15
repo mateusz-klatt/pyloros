@@ -13,7 +13,7 @@ enum class WindowsKeyAclFindingKind {
     reparse_point,
     untrusted_owner,
     null_dacl,
-    readable_by_other,
+    accessible_by_other,
     inspect_failed,
 };
 
