@@ -271,7 +271,8 @@ void test_windows_path_shapes()
     }
     for (const char* path : {"\\\\server\\share\\ca.pem", "//server/share/ca.pem", "\\/server/ca.pem",
                              "/\\server\\ca.pem", "\\\\?\\C:\\ca.pem", "\\\\.\\C:\\ca.pem", "//?/C:/ca.pem",
-                             "\\\\?\\UNC\\server\\share\\ca.pem"}) {
+                             "\\\\?\\UNC\\server\\share\\ca.pem", "\\??\\C:\\x", "\\??\\UNC\\server\\share\\x",
+                             "/?" "?/C:/x"}) { // split: ??/ is a trigraph spelling
         check(rc::detail::is_windows_unc_or_device_path(path), "UNC or device path not recognised");
         check(!rc::detail::is_windows_drive_absolute_path(path), "UNC or device path seen as drive-absolute");
     }
@@ -279,7 +280,8 @@ void test_windows_path_shapes()
                              "relative\\ca.pem"}) {
         check(!rc::detail::is_windows_drive_absolute_path(path), "Non drive-absolute path accepted");
     }
-    for (const char* path : {"", "\\", "/", "\\ca.pem", "/ca.pem", "C:\\ca.pem", "ca.pem"}) {
+    for (const char* path : {"", "\\", "/", "\\ca.pem", "/ca.pem", "C:\\ca.pem", "ca.pem", "\\?", "\\??",
+                             "\\??x", "\\?x\\", "\\x?\\", "?\\x"}) {
         check(!rc::detail::is_windows_unc_or_device_path(path), "Single-separator path seen as UNC");
     }
 }
@@ -335,6 +337,8 @@ void test_windows_credential_path_rules(const TempDir& dir)
                      "Proxy server_cert path must not be a UNC or device path", "UNC proxy server_cert accepted");
     expect_rejection([&] { return rc::parse_proxy_config(proxy_text("ca.pem", "s.pem", "\\\\?\\C:\\s.key")); },
                      "Proxy server_key path must not be a UNC or device path", "Device proxy server_key accepted");
+    expect_rejection([&] { return rc::parse_proxy_config(proxy_text("\\??\\UNC\\server\\share\\ca.pem", "s.pem", "s.key")); },
+                     "Proxy ca_cert path must not be a UNC or device path", "NT-prefix proxy ca_cert accepted");
 }
 #endif
 

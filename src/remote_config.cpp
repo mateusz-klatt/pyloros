@@ -823,7 +823,13 @@ bool detail::is_windows_drive_absolute_path(std::string_view path) noexcept
 bool detail::is_windows_unc_or_device_path(std::string_view path) noexcept
 {
     const auto is_separator = [](char ch) noexcept { return ch == '\\' || ch == '/'; };
-    return path.size() >= 2U && is_separator(path[0]) && is_separator(path[1]);
+    if (path.size() >= 2U && is_separator(path[0]) && is_separator(path[1])) {
+        return true;
+    }
+    // \??\ is the NT object namespace prefix: CreateFileW opens \??\C:\x and
+    // \??\UNC\host\share\x without normalisation. A relative path never contains '?'.
+    return path.size() >= 4U && is_separator(path[0]) && path[1] == '?' && path[2] == '?'
+        && is_separator(path[3]);
 }
 
 void require_absolute_client_paths(const ClientConfig& config)
