@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-15
+
+### Changed
+
+- `pylorosctl serve-proxy` now ends each `Failed:` console line with a
+  diagnostic reason from a closed list (`reader_unavailable`, `card_busy`,
+  `card_removed`, `card_reset`, `card_exchange_error`, `token_error`,
+  `unsupported_token`) and, for PC/SC errors, the status code, for example
+  `Failed: [host] code XXXX-XXXX (card_removed, PC/SC 0x80100069).` No card
+  data is printed, and HTTP status codes and client and PAM messages are
+  unchanged.
+
+### Fixed
+
+- Check out Linux PAM service files, systemd units and shell scripts with LF
+  line endings on every platform, so files copied from a Windows checkout work
+  on Linux.
+
 ### Security
 
 - Warn in `pylorosctl doctor` on Windows when a configured proxy or remote
