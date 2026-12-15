@@ -31,7 +31,9 @@ PowerShell 5.1 and PowerShell 7), and validated `proxy.conf` / `remote.conf` tem
 > a null DACL or an ACE type other than allow and deny. Other accounts may read `proxy.conf`,
 > `remote.conf`, `ca.pem` and the certificates, but must not hold write, append, delete,
 > `WRITE_DAC`, or `WRITE_OWNER` rights on them. A private key additionally must not be readable
-> by any other account. Only the file is checked, not its parent directories: keep
+> by any other account. An `OWNER RIGHTS` entry (which Python's `tempfile.mkdtemp()` adds)
+> counts as the owner and passes only when the owner does. Only the file is checked, not its
+> parent directories: keep
 > `%ProgramData%\Pyloros` writable only by `SYSTEM`, `Administrators`, and the proxy account.
 > Run `pylorosctl.exe doctor` under the same Windows account that runs `serve-proxy`.
 >
