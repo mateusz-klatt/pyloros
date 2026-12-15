@@ -1,5 +1,6 @@
 #include "remote_config_internal.hpp"
 
+#include <array>
 #include <charconv>
 #include <functional>
 #include <stdexcept>
@@ -20,7 +21,6 @@
 #include <fstream>
 #include <memory>
 #else
-#include <array>
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -422,14 +422,17 @@ std::vector<std::uint8_t> query_current_user_token()
     return buf;
 }
 
-std::vector<std::uint8_t> make_well_known_sid(WELL_KNOWN_SID_TYPE sid_type)
+struct WellKnownSid {
+    std::array<std::uint8_t, SECURITY_MAX_SID_SIZE> bytes{};
+};
+
+WellKnownSid make_well_known_sid(WELL_KNOWN_SID_TYPE sid_type)
 {
-    DWORD size = SECURITY_MAX_SID_SIZE;
-    std::vector<std::uint8_t> buf(size);
-    require(::CreateWellKnownSid(sid_type, nullptr, buf.data(), &size) != 0,
+    WellKnownSid sid;
+    DWORD size = static_cast<DWORD>(sid.bytes.size());
+    require(::CreateWellKnownSid(sid_type, nullptr, sid.bytes.data(), &size) != 0,
             "Could not construct well-known SID");
-    buf.resize(size);
-    return buf;
+    return sid;
 }
 
 std::string format_sid_ascii(PSID sid)
@@ -517,14 +520,14 @@ std::vector<detail::WindowsKeyAclFinding> detail::inspect_windows_key_acl(const 
         auto is_allowed_sid = [&](PSID sid) noexcept {
             return sid != nullptr
                    && (::EqualSid(sid, token_user->User.Sid) != 0
-                       || ::EqualSid(sid, system_sid.data()) != 0
-                       || ::EqualSid(sid, admins_sid.data()) != 0);
+                       || ::EqualSid(sid, system_sid.bytes.data()) != 0
+                       || ::EqualSid(sid, admins_sid.bytes.data()) != 0);
         };
 
-        std::vector<std::uint8_t> injected_owner_sid;
+        WellKnownSid injected_owner_sid;
         if (fault == WindowsAclFault::untrusted_owner_sid) {
             injected_owner_sid = make_well_known_sid(WinWorldSid);
-            owner_sid = injected_owner_sid.data();
+            owner_sid = injected_owner_sid.bytes.data();
         }
 
         std::vector<WindowsKeyAclFinding> findings;
