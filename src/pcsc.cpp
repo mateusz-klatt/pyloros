@@ -34,14 +34,36 @@ using StateWord = decltype(ReaderStateRecord::dwEventState);
 
 using PcscStatus = decltype(SCardReleaseContext(SCARDCONTEXT{}));
 
+PcscErrorCategory classify_pcsc_error(PcscStatus status) noexcept
+{
+    switch (static_cast<std::uint32_t>(status)) {
+    case static_cast<std::uint32_t>(SCARD_E_SHARING_VIOLATION):
+        return PcscErrorCategory::card_busy;
+    case static_cast<std::uint32_t>(SCARD_E_NO_SMARTCARD):
+    case static_cast<std::uint32_t>(SCARD_W_REMOVED_CARD):
+    case static_cast<std::uint32_t>(SCARD_W_UNRESPONSIVE_CARD):
+    case static_cast<std::uint32_t>(SCARD_W_UNPOWERED_CARD):
+        return PcscErrorCategory::card_removed;
+    case static_cast<std::uint32_t>(SCARD_W_RESET_CARD):
+        return PcscErrorCategory::card_reset;
+    case static_cast<std::uint32_t>(SCARD_E_NO_SERVICE):
+    case static_cast<std::uint32_t>(SCARD_E_SERVICE_STOPPED):
+    case static_cast<std::uint32_t>(SCARD_E_READER_UNAVAILABLE):
+    case static_cast<std::uint32_t>(SCARD_E_UNKNOWN_READER):
+        return PcscErrorCategory::reader_unavailable;
+    default:
+        return PcscErrorCategory::other;
+    }
+}
+
 void check_status(PcscStatus status, const char* operation)
 {
     if (status == SCARD_S_SUCCESS) {
         return;
     }
+    const auto status_code = static_cast<std::uint32_t>(status);
     std::ostringstream message;
-    message << operation << " failed (PC/SC 0x" << std::hex
-            << static_cast<std::uint32_t>(status) << ").";
+    message << operation << " failed (PC/SC 0x" << std::hex << status_code << ").";
     if (status == static_cast<PcscStatus>(SCARD_E_NO_SERVICE)
         || status == static_cast<PcscStatus>(SCARD_E_SERVICE_STOPPED)) {
         message << " Start the PC/SC smart card service.";
@@ -51,7 +73,7 @@ void check_status(PcscStatus status, const char* operation)
     } else if (status == static_cast<PcscStatus>(SCARD_W_SECURITY_VIOLATION)) {
         message << " Check access permissions for the PC/SC service and reader.";
     }
-    throw std::runtime_error(message.str());
+    throw PcscError(status_code, classify_pcsc_error(status), message.str());
 }
 
 class Context {

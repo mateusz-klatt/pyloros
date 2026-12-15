@@ -928,6 +928,8 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         request.comparison_code,
         remaining_until(request.deadline),
         numeric_id,
+        result.failure_category,
+        result.pcsc_status,
     });
     return response_from_pilot_result(result);
 }

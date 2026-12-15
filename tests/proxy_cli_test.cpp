@@ -1126,6 +1126,173 @@ int main()
         }
 #endif
 
+        // 6b. Proxy console Failed: reason categories (all closed categories + hex PC/SC status + none fallback).
+        {
+            const auto piv_key = generate_p256_key();
+            const auto piv_pub = pyloros::piv::read_public_key_pem(write_pubkey_pem(piv_key.get()));
+            const std::vector<EnrolledKey> account_keys{EnrolledKey{Kind::piv_p256, piv_pub}};
+            const auto select_piv = pyloros::piv::build_select_command();
+
+            enum class FailMode {
+                busy,
+                removed,
+                reset,
+                exchange_with_code,
+                exchange_plain,
+                reader_unavail_with_code,
+                token_err,
+                unsupported,
+            };
+            struct FailExpectation {
+                FailMode mode;
+                std::string_view expected_suffix;
+            };
+            const std::array<FailExpectation, 8> five_oh_two_cases{{
+                {FailMode::busy, " (card busy in another program, PC/SC 0x8010000b).\n"},
+                {FailMode::removed, " (card removed during exchange, PC/SC 0x80100069).\n"},
+                {FailMode::reset, " (card reset by another program, PC/SC 0x80100068).\n"},
+                {FailMode::exchange_with_code, " (card exchange error, PC/SC 0x8010002f).\n"},
+                {FailMode::exchange_plain, " (card exchange error).\n"},
+                {FailMode::reader_unavail_with_code, " (reader unavailable, PC/SC 0x80100017).\n"},
+                {FailMode::token_err, " (token returned an error).\n"},
+                {FailMode::unsupported, " (unsupported token).\n"},
+            }};
+
+            for (const auto& entry : five_oh_two_cases) {
+                std::string seen_code;
+                pyloros::ProxyRuntime rt_fail;
+                rt_fail.override_listen_port = static_cast<std::uint16_t>(0);
+                rt_fail.list_readers = [] { return std::vector<std::string>{kReaderA}; };
+                rt_fail.pilot_deps.watch_status =
+                    [](const std::string&, const std::function<void(const pyloros::ReaderStatusPoll&)>& observe) {
+                        int polls = 0;
+                        observe([&](std::chrono::milliseconds) -> pyloros::ReaderObservation {
+                            ++polls;
+                            return {polls == 1 ? pyloros::ReaderCardState::empty
+                                               : pyloros::ReaderCardState::present_usable,
+                                    false};
+                        });
+                    };
+                rt_fail.pilot_deps.with_card_session =
+                    [mode = entry.mode, &select_piv](const std::string&,
+                                                     const std::function<void(const pyloros::ApduExchange&)>& use) {
+                        if (mode == FailMode::busy) {
+                            throw pyloros::PcscError(0x8010000bU, pyloros::PcscErrorCategory::card_busy,
+                                                     "SENSITIVE_CARD_DATA_MUST_NOT_LEAK");
+                        }
+                        if (mode == FailMode::removed) {
+                            throw pyloros::PcscError(0x80100069U, pyloros::PcscErrorCategory::card_removed,
+                                                     "SENSITIVE_CARD_DATA_MUST_NOT_LEAK");
+                        }
+                        if (mode == FailMode::reset) {
+                            throw pyloros::PcscError(0x80100068U, pyloros::PcscErrorCategory::card_reset,
+                                                     "SENSITIVE_CARD_DATA_MUST_NOT_LEAK");
+                        }
+                        if (mode == FailMode::exchange_with_code) {
+                            throw pyloros::PcscError(0x8010002fU, pyloros::PcscErrorCategory::other,
+                                                     "SENSITIVE_CARD_DATA_MUST_NOT_LEAK");
+                        }
+                        if (mode == FailMode::exchange_plain) {
+                            throw std::runtime_error("SENSITIVE_CARD_DATA_MUST_NOT_LEAK");
+                        }
+                        if (mode == FailMode::reader_unavail_with_code) {
+                            throw pyloros::PcscError(0x80100017U, pyloros::PcscErrorCategory::reader_unavailable,
+                                                     "SENSITIVE_CARD_DATA_MUST_NOT_LEAK");
+                        }
+                        if (mode == FailMode::token_err) {
+                            use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                                if (cmd.size() == select_piv.size()
+                                    && std::equal(cmd.begin(), cmd.end(), select_piv.begin())) {
+                                    return {0x90, 0x00};
+                                }
+                                return {0x6a, 0x88};
+                            });
+                            return;
+                        }
+                        use([](std::span<const std::uint8_t>) -> Bytes { return {0x6a, 0x82}; });
+                    };
+                rt_fail.wait_until_stop = [&](const rt::RemoteReaderServer& server,
+                                              rt::ApprovalController&,
+                                              pyloros::ProxyConsole&) {
+                    rt::ClientEndpoint ep;
+                    ep.connect_host = "127.0.0.1";
+                    ep.port = server.bound_port();
+                    ep.server_dns_name = "reader.home.internal";
+                    ep.host_header = "reader.home.internal:8443";
+                    ep.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                    ep.on_approval_prompt = [&](const rt::ApprovalPrompt& prompt) {
+                        seen_code = prompt.comparison_code;
+                    };
+                    rr::PendingAttempt attempt("reader.home.internal", "mateusz", account_keys,
+                                               pyloros::piv::generate_challenge(), 5s);
+                    const auto r = rt::request_remote_proof(ep, attempt);
+                    check(!r.verified && r.reserved && r.http_status == 502,
+                          "Signing failure category must still return HTTP 502 after 102");
+                };
+                const auto res = run_with_runtime({"--config", conf_path}, std::move(rt_fail));
+                const std::string expected_line =
+                    "Failed: [workstation-1] code " + seen_code + std::string(entry.expected_suffix);
+                check(res.status == 0 && res.err.empty() && !seen_code.empty()
+                          && res.out.find(expected_line) != std::string::npos
+                          && res.out.find("SENSITIVE_CARD_DATA_MUST_NOT_LEAK") == std::string::npos,
+                      "Proxy console 502 failure category output mismatch");
+            }
+
+            // Cover FailureCategory::none fallback (client disconnects before tap) and verify hex flags reset.
+            {
+                std::string seen_code;
+                pyloros::ProxyRuntime rt_disc;
+                rt_disc.override_listen_port = static_cast<std::uint16_t>(0);
+                rt_disc.list_readers = [] { return std::vector<std::string>{kReaderA}; };
+                rt_disc.pilot_deps.watch_status =
+                    [](const std::string&, const std::function<void(const pyloros::ReaderStatusPoll&)>& observe) {
+                        int polls = 0;
+                        observe([&](std::chrono::milliseconds) -> pyloros::ReaderObservation {
+                            ++polls;
+                            return {polls == 1 ? pyloros::ReaderCardState::empty
+                                               : pyloros::ReaderCardState::unchanged,
+                                    polls > 1};
+                        });
+                    };
+                rt_disc.wait_until_stop = [&](const rt::RemoteReaderServer& server,
+                                              rt::ApprovalController&,
+                                              pyloros::ProxyConsole& console) {
+                    rt::ClientEndpoint ep;
+                    ep.connect_host = "127.0.0.1";
+                    ep.port = server.bound_port();
+                    ep.server_dns_name = "reader.home.internal";
+                    ep.host_header = "reader.home.internal:8443";
+                    ep.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                    ep.on_approval_prompt = [&](const rt::ApprovalPrompt& prompt) {
+                        seen_code = prompt.comparison_code;
+                        throw std::runtime_error("Simulated local prompt cancel");
+                    };
+                    rr::PendingAttempt attempt("reader.home.internal", "mateusz", account_keys,
+                                               pyloros::piv::generate_challenge(), 5s);
+                    expect_throws([&] { static_cast<void>(rt::request_remote_proof(ep, attempt)); },
+                                  "Simulated local prompt cancel",
+                                  "Local prompt abort did not interrupt request");
+                    const auto deadline = std::chrono::steady_clock::now() + 2s;
+                    while (std::chrono::steady_clock::now() < deadline) {
+                        {
+                            std::scoped_lock lock(console.mutex);
+                            const auto& output = static_cast<const std::ostringstream&>(console.out);
+                            if (output.str().find("Failed: [workstation-1] code " + seen_code + ".\n")
+                                != std::string::npos) {
+                                return;
+                            }
+                        }
+                        std::this_thread::sleep_for(10ms);
+                    }
+                    check(false, "Disconnected client did not emit bare Failed: line");
+                };
+                const auto res = run_with_runtime({"--config", conf_path}, std::move(rt_disc));
+                check(res.status == 0 && res.err.empty() && !seen_code.empty()
+                          && res.out.find("Failed: [workstation-1] code " + seen_code + ".\n") != std::string::npos,
+                      "Disconnected client Failed: line mismatch");
+            }
+        }
+
         // 7. Unwinding ServerStopGuard when wait_until_stop throws + port conflict.
         {
             pyloros::ProxyRuntime rt_throw;
