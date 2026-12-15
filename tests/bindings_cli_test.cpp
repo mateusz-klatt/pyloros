@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -92,15 +91,6 @@ GeneratedKey make_key(token::Kind kind, EVP_PKEY* raw_pkey)
         sha256[i * 2 + 1] = hex[digest[i] & 0x0f];
     }
     return GeneratedKey{std::move(enrolled), std::move(sha256)};
-}
-
-std::string to_upper(std::string_view text)
-{
-    std::string out(text);
-    for (char& ch : out) {
-        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    }
-    return out;
 }
 
 template<typename Fn>
@@ -294,8 +284,7 @@ void test_real_store_round_trip(const GeneratedKey& piv_key,
     // 2. Revoke PIV key using uppercase prefix with sha256: label -> 2 keys remain.
     {
         std::ostringstream out, err;
-        const std::string selector = "sha256:" + to_upper(piv_key.expected_sha256.substr(0, 10));
-        const std::vector<std::string_view> args{"alice", selector};
+        const std::vector<std::string_view> args{"alice", "sha256:D0B625A642"};
         require(run_revoke_key_cli(args, out, err, rt) == 0 && err.str().empty()
                     && out.str().find("2 key(s) remaining.") != std::string::npos,
                 "Failed to revoke middle key by uppercase sha256: prefix");
@@ -405,7 +394,16 @@ void test_real_store_round_trip(const GeneratedKey& piv_key,
 int main()
 {
     try {
-        const auto piv_key = make_key(token::Kind::piv_p256, EVP_EC_gen("P-256"));
+        // Fixed test public key so the revoke prefix always contains hex letters.
+        constexpr char piv_pem[] =
+            "-----BEGIN PUBLIC KEY-----\n"
+            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEmleRfgUnNA9YTaiZ0CYZSBINKAKB\n"
+            "EQmpjlC6281/PowbBS4ONa1/r10sVzjxTUVtLGIAy4t/aXH6S2pL8HUZYg==\n"
+            "-----END PUBLIC KEY-----\n";
+        const BioPtr piv_bio(BIO_new_mem_buf(piv_pem, -1), &BIO_free);
+        require(piv_bio != nullptr, "Could not open test PIV public key PEM");
+        const auto piv_key = make_key(
+            token::Kind::piv_p256, PEM_read_bio_PUBKEY(piv_bio.get(), nullptr, nullptr, nullptr));
         const auto mc_key = make_key(token::Kind::emv_mastercard_cda, EVP_RSA_gen(1024));
         const auto visa_key = make_key(token::Kind::emv_visa_fdda, EVP_RSA_gen(2048));
         test_fingerprints_and_arg_validation(piv_key, mc_key, visa_key);
