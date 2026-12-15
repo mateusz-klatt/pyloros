@@ -67,10 +67,11 @@ sequenceDiagram
 - **Reader:** Automatic reader selection picks only an ACS ACR1252 contactless (PICC) slot. For any other PC/SC reader, pass its exact name from `pylorosctl readers` with `--reader` (CLI), `reader =` (`proxy.conf`), or `reader=` (local PAM). SAM slots are always rejected.
 - **Fresh presentation:** Every PAM or proxy request needs a token presented *after* the request reserved the reader; a token already on the reader must be lifted and presented again. A token permanently plugged in over USB (for example a YubiKey in CCID mode) therefore never completes a login. Use a contactless slot, or a contact reader with a removable card, where inserting the card counts as the tap. USB CCID names are useful for one-shot commands such as `pylorosctl piv export-key --reader ...`.
 - **Linux reader host or PAM host:** `pcscd` and `libpcsclite1`; `pamtester` for testing PAM services. On hosts with polkit, PC/SC status `0x8010006a` means access was denied; see the [pcsc-lite polkit policy](https://github.com/LudovicRousseau/PCSC/blob/master/doc/org.debian.pcsc-lite.policy).
-- **Release archives** contain only `pylorosctl` and the license files. Linux archives need glibc 2.38 or newer and `libpcsclite.so.1` (for example Ubuntu 24.04 or newer; not Ubuntu 22.04, Debian 12, or RHEL 9 — build from source there). macOS archives need macOS 15 or newer.
+- **Release archives** contain `pylorosctl` and the license files. The Linux archives require glibc 2.38 or newer, `libstdc++.so.6` providing `GLIBCXX_3.4.32`, and `libpcsclite.so.1`. Ubuntu 24.04 provides these dependencies. Build from source on Ubuntu 22.04, Debian 12, or RHEL 9. macOS archives need macOS 15 or newer. See [release requirements](docs/release.md#runtime-requirements).
 - **PAM module:** `pam_pyloros.so` is not in the release archives. Build and install it from source on each Linux host that authenticates; see [Build and install from source](#build-and-install-from-source).
 - **Displaying the code:** the module cannot tell whether the PAM application actually showed the code. It fails closed only when there is no conversation function or the conversation reports an error, not when the application queues or drops the message (some screen lockers, older `sshd`; see below).
 - **Upgrades:** Upgrade `pam_pyloros.so` together with the reader proxy (`serve-proxy`) and the deadline supervisor (`serve-deadline`), then restart those services. Mixed versions fail closed with an error. A `remote=` client older than the proxy may still show the code and tap prompt before the proxy rejects it with `426`.
+- **Pilot installations:** If your installed `/etc/pam.d/pyloros-test` has a `remote=` option from the pilot, follow the [pilot migration instructions](docs/release.md#upgrading-from-a-pilot-installation).
 
 ## Quickstart: remote Linux `sudo` via Windows, macOS, or Linux reader proxy
 
@@ -137,7 +138,7 @@ sudo pylorosctl remote check-config --config /etc/pyloros/remote/remote.conf
 sudo pylorosctl remote verify --config /etc/pyloros/remote/remote.conf --key piv-p256:piv-p256.pem
 ```
 
-The proxy console shows the client's host alias and the code; the Linux terminal shows the same code and the reader's DNS name. Tap your token only if the two codes match. To check rejection, type `r` + Enter on the proxy console instead: the client reports HTTP `403`.
+The proxy console shows the client's host alias and the code. The Linux terminal shows the same code and the reader's DNS name. Tap your token only if the two codes match, then hold it on the reader until the result appears. To check rejection, type `r` + Enter on the proxy console. The client reports HTTP `403`.
 
 ### 5. Enable on a dedicated test PAM service
 

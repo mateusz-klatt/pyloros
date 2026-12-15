@@ -5,6 +5,14 @@ All notable changes to Pyloros are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Documentation
+
+- Document how to migrate pilot PAM services and remote TLS configuration,
+  the required Linux runtime symbols, the statically linked OpenSSL versions,
+  and the scope of the v1.0.0 hardware trial.
+
 ## [1.0.0] - 2026-12-14
 
 ### Added
