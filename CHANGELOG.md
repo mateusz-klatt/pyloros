@@ -12,12 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `pylorosctl serve-proxy` now ends each `Failed:` console line with a
-  diagnostic reason from a closed list (`reader_unavailable`, `card_busy`,
-  `card_removed`, `card_reset`, `card_exchange_error`, `token_error`,
-  `unsupported_token`) and, for PC/SC errors, the status code, for example
-  `Failed: [host] code XXXX-XXXX (card_removed, PC/SC 0x80100069).` No card
-  data is printed, and HTTP status codes and client and PAM messages are
-  unchanged.
+  reason from a closed list and, for PC/SC errors, the status code. The
+  reasons are `reader unavailable`, `card busy in another program`,
+  `card removed during exchange`, `card reset by another program`,
+  `card exchange error`, `token returned an error`, and `unsupported token`.
+  Example: `Failed: [host] code XXXX-XXXX (card removed during exchange, PC/SC 0x80100069).`
+  The reason is a diagnostic hint, not an authentication result. No card data
+  is printed, and HTTP status codes and client and PAM messages are unchanged.
 
 ### Fixed
 
