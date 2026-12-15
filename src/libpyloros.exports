@@ -1,0 +1,10 @@
+_pyloros_abi_version
+_pyloros_client_open_remote
+_pyloros_attempt_start
+_pyloros_attempt_poll
+_pyloros_attempt_get_prompt
+_pyloros_attempt_ack_prompt
+_pyloros_attempt_cancel
+_pyloros_attempt_release
+_pyloros_client_close
+_pyloros_client_release
