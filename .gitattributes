@@ -1,0 +1,5 @@
+# Keep Linux PAM, systemd, and POSIX shell files using LF line endings even
+# when checked out or archived on Windows with core.autocrlf=true.
+examples/pam.d/* text eol=lf
+examples/systemd/* text eol=lf
+*.sh text eol=lf
