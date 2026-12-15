@@ -1286,6 +1286,391 @@ void test_mtls_exchange()
     }
 }
 
+void test_protocol_v3_framing()
+{
+    using pyloros::remote_reader::ProtocolVersion;
+    using pyloros::remote_reader::RequestParseStatus;
+    using pyloros::remote_reader::TokenKindMask;
+    using pyloros::remote_reader::token_kind_mask_all;
+    using pyloros::remote_reader::token_kind_mask_emv_mastercard_cda;
+    using pyloros::remote_reader::token_kind_mask_emv_visa_fdda;
+    using pyloros::remote_reader::token_kind_mask_piv_p256;
+
+    // 1. Canonical profile bit values match ABI 1.0 (1, 2, 4).
+    check(pyloros::remote_reader::token_kind_bit(Kind::piv_p256) == token_kind_mask_piv_p256,
+          "Unexpected PIV token kind bit");
+    check(pyloros::remote_reader::token_kind_bit(Kind::emv_mastercard_cda) == token_kind_mask_emv_mastercard_cda,
+          "Unexpected Mastercard CDA token kind bit");
+    check(pyloros::remote_reader::token_kind_bit(Kind::emv_visa_fdda) == token_kind_mask_emv_visa_fdda,
+          "Unexpected Visa fDDA token kind bit");
+    check(pyloros::remote_reader::token_kind_bit(static_cast<Kind>(99)) == 0U,
+          "Unknown token kind value must map to zero bitmask");
+
+    // 2. All 7 non-empty profile subsets round-trip in canonical bit order.
+    const std::array<std::pair<TokenKindMask, std::string_view>, 7> canonical_masks{{
+        {token_kind_mask_piv_p256, "piv-p256"},
+        {token_kind_mask_emv_mastercard_cda, "emv-mastercard-cda"},
+        {token_kind_mask_piv_p256 | token_kind_mask_emv_mastercard_cda, "piv-p256,emv-mastercard-cda"},
+        {token_kind_mask_emv_visa_fdda, "emv-visa-fdda"},
+        {token_kind_mask_piv_p256 | token_kind_mask_emv_visa_fdda, "piv-p256,emv-visa-fdda"},
+        {token_kind_mask_emv_mastercard_cda | token_kind_mask_emv_visa_fdda, "emv-mastercard-cda,emv-visa-fdda"},
+        {token_kind_mask_all, "piv-p256,emv-mastercard-cda,emv-visa-fdda"},
+    }};
+    for (const auto& [mask, expected_header] : canonical_masks) {
+        const auto formatted = pyloros::remote_reader::format_token_kinds_header(mask);
+        check(formatted == expected_header, "Non-canonical X-Pyloros-Token-Kinds formatting");
+        check(pyloros::remote_reader::parse_token_kinds_header(formatted) == mask,
+              "X-Pyloros-Token-Kinds round-trip mismatch");
+    }
+
+    expect_rejection([] { static_cast<void>(pyloros::remote_reader::format_token_kinds_header(0U)); },
+                     "must not be empty", "Empty token kind mask formatted");
+    expect_rejection([] { static_cast<void>(pyloros::remote_reader::format_token_kinds_header(8U)); },
+                     "unknown profile bits", "Unknown token kind mask bit formatted");
+    expect_rejection(
+        [] { static_cast<void>(pyloros::remote_reader::format_token_kinds_header(token_kind_mask_all | 8U)); },
+        "unknown profile bits", "Mixed unknown token kind mask formatted");
+
+    expect_rejection([] { static_cast<void>(pyloros::remote_reader::parse_token_kinds_header("")); },
+                     "Empty X-Pyloros-Token-Kinds", "Empty X-Pyloros-Token-Kinds accepted");
+    for (const std::string_view empty_entry : {",", ",piv-p256", "piv-p256,", "piv-p256,,emv-visa-fdda"}) {
+        expect_rejection([&] { static_cast<void>(pyloros::remote_reader::parse_token_kinds_header(empty_entry)); },
+                         "Empty entry", "Empty comma entry in X-Pyloros-Token-Kinds accepted");
+    }
+    for (const std::string_view bad_kind :
+         {"piv-p256, emv-visa-fdda", " piv-p256", "PIV-P256", "piv-p256,fido2"}) {
+        expect_rejection([&] { static_cast<void>(pyloros::remote_reader::parse_token_kinds_header(bad_kind)); },
+                         "Unsupported token credential kind", "Malformed or unknown token kind accepted");
+    }
+    for (const std::string_view duplicate : {"piv-p256,piv-p256", "emv-visa-fdda,emv-visa-fdda"}) {
+        expect_rejection([&] { static_cast<void>(pyloros::remote_reader::parse_token_kinds_header(duplicate)); },
+                         "Duplicate entry", "Duplicate token kind accepted");
+    }
+    for (const std::string_view unordered :
+         {"emv-mastercard-cda,piv-p256", "emv-visa-fdda,piv-p256", "piv-p256,emv-visa-fdda,emv-mastercard-cda"}) {
+        expect_rejection([&] { static_cast<void>(pyloros::remote_reader::parse_token_kinds_header(unordered)); },
+                         "Out-of-order entry", "Out-of-order token kinds accepted");
+    }
+
+    // 3. Policy intersection: legacy v2 never widens proxy policy; v3 intersects strictly.
+    check(pyloros::remote_reader::intersect_token_kinds(token_kind_mask_piv_p256, std::nullopt)
+              == token_kind_mask_piv_p256,
+          "Legacy v2 request altered proxy policy");
+    check(pyloros::remote_reader::intersect_token_kinds(token_kind_mask_piv_p256 | 0xf0U, std::nullopt)
+              == token_kind_mask_piv_p256,
+          "Unknown proxy policy bits were not masked");
+    check(pyloros::remote_reader::intersect_token_kinds(token_kind_mask_all, token_kind_mask_piv_p256)
+              == token_kind_mask_piv_p256,
+          "v3 subset intersection failed");
+    check(pyloros::remote_reader::intersect_token_kinds(
+              token_kind_mask_piv_p256, token_kind_mask_emv_mastercard_cda | token_kind_mask_emv_visa_fdda)
+              == 0U,
+          "Disjoint v3 policy intersection was not empty");
+    check(pyloros::remote_reader::intersect_token_kinds(
+              token_kind_mask_piv_p256 | token_kind_mask_emv_visa_fdda,
+              token_kind_mask_emv_mastercard_cda | token_kind_mask_emv_visa_fdda)
+              == token_kind_mask_emv_visa_fdda,
+          "Mixed v3 policy intersection mismatch");
+
+    // 4. Request v3 framing, v1.0.x compatibility, and versioned request parsing.
+    const auto challenge = pyloros::piv::generate_challenge();
+    const std::string_view host = "reader.home.internal:8443";
+    const auto v2_req = pyloros::remote_reader::format_challenge_request(host, challenge);
+    {
+        const auto parsed_v2 = pyloros::remote_reader::parse_versioned_challenge_request(v2_req, host);
+        check(parsed_v2.status == RequestParseStatus::ok && parsed_v2.version == ProtocolVersion::v2
+                  && parsed_v2.challenge == challenge && !parsed_v2.requested_token_kinds.has_value(),
+              "Valid v2 request failed versioned parse");
+    }
+
+    for (const auto& [mask, expected_header] : canonical_masks) {
+        const auto v3_req = pyloros::remote_reader::format_challenge_request_v3(host, challenge, mask);
+        const std::string req_text(v3_req.begin(), v3_req.end());
+        check(req_text.find("X-Pyloros-Protocol: 3\r\n") != std::string::npos,
+              "v3 request missing X-Pyloros-Protocol: 3");
+        check(req_text.find(std::string("X-Pyloros-Token-Kinds: ") + std::string(expected_header) + "\r\n")
+                  != std::string::npos,
+              "v3 request missing canonical X-Pyloros-Token-Kinds");
+
+        // 1.0.x proxy compatibility: existing body/header parser succeeds so 1.0.x returns 426, not 400.
+        check(pyloros::remote_reader::parse_challenge_request(v3_req, host) == challenge,
+              "v3 request broke 1.0.x request parser compatibility");
+
+        const auto parsed_v3 = pyloros::remote_reader::parse_versioned_challenge_request(v3_req, host);
+        check(parsed_v3.status == RequestParseStatus::ok && parsed_v3.version == ProtocolVersion::v3
+                  && parsed_v3.challenge == challenge && parsed_v3.requested_token_kinds == mask,
+              "Valid v3 request failed versioned parse");
+    }
+
+    expect_rejection(
+        [&] {
+            static_cast<void>(
+                pyloros::remote_reader::format_challenge_request_v3("bad host", challenge, token_kind_mask_piv_p256));
+        },
+        "Invalid Host", "v3 request accepted bad Host header");
+    expect_rejection(
+        [&] { static_cast<void>(pyloros::remote_reader::format_challenge_request_v3(host, challenge, 0U)); },
+        "must not be empty", "v3 request accepted empty mask");
+
+    auto make_raw_request = [&](std::string_view extra_headers, std::size_t body_len) {
+        std::string head = "POST /v1/pyloros/challenge HTTP/1.1\r\nHost: ";
+        head += host;
+        head += "\r\n";
+        head += extra_headers;
+        head += "Content-Type: application/octet-stream\r\nContent-Length: ";
+        head += std::to_string(body_len);
+        head += "\r\nConnection: close\r\n\r\n";
+        Bytes raw = to_bytes(head);
+        raw.insert(raw.end(), challenge.begin(), challenge.begin() + static_cast<std::ptrdiff_t>(body_len));
+        return raw;
+    };
+
+    // Missing or unsupported protocol version -> upgrade_required (426).
+    check(pyloros::remote_reader::parse_versioned_challenge_request(make_raw_request("", 32), host).status
+              == RequestParseStatus::upgrade_required,
+          "Missing protocol header did not require upgrade");
+    check(pyloros::remote_reader::parse_versioned_challenge_request(
+              make_raw_request("X-Pyloros-Protocol: 1\r\n", 32), host)
+                  .status
+              == RequestParseStatus::upgrade_required,
+          "Protocol v1 did not require upgrade");
+    check(pyloros::remote_reader::parse_versioned_challenge_request(
+              make_raw_request("X-Pyloros-Protocol: 4\r\n", 32), host)
+                  .status
+              == RequestParseStatus::upgrade_required,
+          "Protocol v4 did not require upgrade");
+
+    // Malformed body/framing -> bad_request (400) before version check, and empty/oversized inputs fail closed.
+    check(pyloros::remote_reader::parse_versioned_challenge_request(
+              make_raw_request("X-Pyloros-Protocol: 4\r\n", 16), host)
+                  .status
+              == RequestParseStatus::bad_request,
+          "Short challenge body with unknown version did not yield bad_request");
+    check(pyloros::remote_reader::parse_versioned_challenge_request({}, host).status
+              == RequestParseStatus::bad_request,
+          "Empty request did not yield bad_request");
+    check(pyloros::remote_reader::parse_versioned_challenge_request(
+              Bytes(pyloros::remote_reader::max_http_message_size + 1, 0x41), host)
+                  .status
+              == RequestParseStatus::bad_request,
+          "Oversized request did not yield bad_request");
+
+    // v2 with unexpected X-Pyloros-Token-Kinds -> bad_request (400).
+    check(pyloros::remote_reader::parse_versioned_challenge_request(
+              make_raw_request("X-Pyloros-Protocol: 2\r\nX-Pyloros-Token-Kinds: piv-p256\r\n", 32), host)
+                  .status
+              == RequestParseStatus::bad_request,
+          "v2 request carrying X-Pyloros-Token-Kinds was not rejected");
+
+    // v3 missing, duplicated, or malformed X-Pyloros-Token-Kinds -> consistent bad_request (400).
+    {
+        const auto missing_kinds = pyloros::remote_reader::parse_versioned_challenge_request(
+            make_raw_request("X-Pyloros-Protocol: 3\r\n", 32), host);
+        check(missing_kinds.status == RequestParseStatus::bad_request
+                  && missing_kinds.version == ProtocolVersion::v2
+                  && missing_kinds.challenge == Challenge{}
+                  && !missing_kinds.requested_token_kinds.has_value(),
+              "v3 request missing X-Pyloros-Token-Kinds was not consistently rejected");
+    }
+    check(pyloros::remote_reader::parse_versioned_challenge_request(
+              make_raw_request(
+                  "X-Pyloros-Protocol: 3\r\nX-Pyloros-Token-Kinds: piv-p256\r\n"
+                  "X-Pyloros-Token-Kinds: emv-visa-fdda\r\n",
+                  32),
+              host)
+                  .status
+              == RequestParseStatus::bad_request,
+          "v3 request with repeated X-Pyloros-Token-Kinds headers was not rejected");
+    {
+        const auto unordered_kinds = pyloros::remote_reader::parse_versioned_challenge_request(
+            make_raw_request("X-Pyloros-Protocol: 3\r\nX-Pyloros-Token-Kinds: emv-visa-fdda,piv-p256\r\n", 32),
+            host);
+        check(unordered_kinds.status == RequestParseStatus::bad_request
+                  && unordered_kinds.version == ProtocolVersion::v2
+                  && unordered_kinds.challenge == Challenge{}
+                  && !unordered_kinds.requested_token_kinds.has_value(),
+              "v3 request with out-of-order X-Pyloros-Token-Kinds was not consistently rejected");
+    }
+
+    // RFC 9112 §5.1 field-name validation on versioned/v3 paths (preserve OWS after colon, reject whitespace/invalid chars before colon).
+    {
+        const auto valid_tchars = pyloros::remote_reader::parse_versioned_challenge_request(
+            make_raw_request(
+                "X-Pyloros-Protocol: \t 3 \t\r\n"
+                "X-Pyloros-Token-Kinds:  piv-p256  \r\n"
+                "X-Trace~1: ok\r\n",
+                32),
+            host);
+        check(valid_tchars.status == RequestParseStatus::ok && valid_tchars.version == ProtocolVersion::v3
+                  && valid_tchars.requested_token_kinds == token_kind_mask_piv_p256,
+              "Valid RFC 9112 tchar field names with OWS after colon were rejected");
+    }
+    for (const std::string_view bad_header : {
+             "X-Pyloros-Protocol : 3\r\nX-Pyloros-Token-Kinds: piv-p256\r\n",
+             "X-Pyloros-Protocol\t: 3\r\nX-Pyloros-Token-Kinds: piv-p256\r\n",
+             "X-Bad{Name: 1\r\nX-Pyloros-Protocol: 3\r\nX-Pyloros-Token-Kinds: piv-p256\r\n",
+         }) {
+        const auto rejected = pyloros::remote_reader::parse_versioned_challenge_request(
+            make_raw_request(bad_header, 32), host);
+        check(rejected.status == RequestParseStatus::bad_request
+                  && rejected.version == ProtocolVersion::v2
+                  && !rejected.requested_token_kinds.has_value(),
+              "Invalid HTTP header field name was not rejected on versioned request path");
+    }
+
+    // 5. v3 HTTP 102 Processing framing & strict version verification.
+    {
+        const auto v3_102 = pyloros::remote_reader::format_processing_response_v3(15000ms);
+        const std::string text_102(v3_102.begin(), v3_102.end());
+        check(text_102.find("X-Pyloros-Protocol: 3\r\n") != std::string::npos,
+              "v3 102 response missing X-Pyloros-Protocol: 3");
+        check(pyloros::remote_reader::parse_processing_response_v3(v3_102) == 15000ms,
+              "v3 102 response round-trip mismatch");
+
+        const auto v2_102 = pyloros::remote_reader::format_processing_response(15000ms);
+        expect_rejection([&] { static_cast<void>(pyloros::remote_reader::parse_processing_response_v3(v2_102)); },
+                         "X-Pyloros-Protocol v3", "v3 102 parser accepted v2 102 without version header");
+        expect_rejection(
+            [] {
+                static_cast<void>(pyloros::remote_reader::parse_processing_response_v3(to_bytes(
+                    "HTTP/1.1 102 Processing\r\nX-Pyloros-Protocol: 2\r\n"
+                    "X-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: 5000\r\n\r\n")));
+            },
+            "X-Pyloros-Protocol v3", "v3 102 parser accepted protocol v2");
+    }
+
+    // 6. v3 HTTP 200 proof framing & strict version verification (no downgrade to v2).
+    {
+        const Proof piv_proof{Kind::piv_p256, Bytes(64, 0x30), {}};
+        const Proof mc_proof{Kind::emv_mastercard_cda, Bytes(128, 0xaa), {}};
+        const Proof visa_proof{Kind::emv_visa_fdda, Bytes(128, 0xbb), Bytes{0x01, 0x02, 0x03, 0x04, 0x05}};
+        for (const auto& proof : {piv_proof, mc_proof, visa_proof}) {
+            const auto raw_v3 = pyloros::remote_reader::format_proof_response_v3(proof);
+            const std::string text_v3(raw_v3.begin(), raw_v3.end());
+            check(text_v3.find("X-Pyloros-Protocol: 3\r\n") != std::string::npos,
+                  "v3 200 response missing X-Pyloros-Protocol: 3");
+            const auto parsed = pyloros::remote_reader::parse_proof_response_v3(raw_v3);
+            check(parsed.kind == proof.kind && parsed.signature == proof.signature
+                      && parsed.card_authentication_data == proof.card_authentication_data,
+                  "v3 proof response round-trip mismatch");
+
+            const auto raw_v2 = pyloros::remote_reader::format_proof_response(proof);
+            expect_rejection([&] { static_cast<void>(pyloros::remote_reader::parse_proof_response_v3(raw_v2)); },
+                             "X-Pyloros-Protocol v3", "v3 proof parser silently accepted v2 response");
+        }
+        expect_rejection(
+            [] {
+                Bytes raw = to_bytes(
+                    "HTTP/1.1 200 OK\r\nX-Pyloros-Protocol: 2\r\nContent-Type: application/octet-stream\r\n"
+                    "X-Pyloros-Token-Kind: piv-p256\r\nContent-Length: 4\r\n\r\n");
+                raw.insert(raw.end(), {0x30, 0x02, 0x01, 0x01});
+                static_cast<void>(pyloros::remote_reader::parse_proof_response_v3(raw));
+            },
+            "X-Pyloros-Protocol v3", "v3 proof parser accepted X-Pyloros-Protocol: 2");
+    }
+
+    // 7. PYL-4: HTTP 422 + confirmed v3 -> PROFILE_DENIED; 422 without v3 -> REMOTE_ERROR.
+    {
+        const auto denied_v3 = pyloros::remote_reader::format_profile_denied_response();
+        const auto parsed_denied = pyloros::remote_reader::parse_error_response(denied_v3);
+        check(parsed_denied.status_code == 422 && parsed_denied.protocol_v3_confirmed
+                  && pyloros::remote_reader::is_v3_profile_denied_response(parsed_denied),
+              "v3 422 response was not recognized as PROFILE_DENIED");
+
+        const auto raw_422_no_v3 = pyloros::remote_reader::format_error_response(422, "Unprocessable Content");
+        const auto parsed_422_no_v3 = pyloros::remote_reader::parse_error_response(raw_422_no_v3);
+        check(parsed_422_no_v3.status_code == 422 && !parsed_422_no_v3.protocol_v3_confirmed
+                  && !pyloros::remote_reader::is_v3_profile_denied_response(parsed_422_no_v3),
+              "422 without v3 header was misclassified as PROFILE_DENIED");
+
+        const auto parsed_422_v2 = pyloros::remote_reader::parse_error_response(to_bytes(
+            "HTTP/1.1 422 Unprocessable Content\r\nX-Pyloros-Protocol: 2\r\nContent-Length: 0\r\n\r\n"));
+        check(parsed_422_v2.status_code == 422 && !parsed_422_v2.protocol_v3_confirmed
+                  && !pyloros::remote_reader::is_v3_profile_denied_response(parsed_422_v2),
+              "422 with protocol v2 was misclassified as PROFILE_DENIED");
+
+        const auto raw_403_v3 = pyloros::remote_reader::format_error_response_v3(403, "Forbidden");
+        const auto parsed_403_v3 = pyloros::remote_reader::parse_error_response(raw_403_v3);
+        check(parsed_403_v3.status_code == 403 && parsed_403_v3.protocol_v3_confirmed
+                  && !pyloros::remote_reader::is_v3_profile_denied_response(parsed_403_v3),
+              "v3 403 response was misclassified as PROFILE_DENIED");
+
+        const auto raw_426_v1 = pyloros::remote_reader::format_error_response(426, "Upgrade Required");
+        const auto parsed_426 = pyloros::remote_reader::parse_error_response(raw_426_v1);
+        check(parsed_426.status_code == 426 && !parsed_426.protocol_v3_confirmed,
+              "Legacy 426 response failed parse_error_response");
+
+        // Malformed v3 request -> HTTP 400 Bad Request is emitted without X-Pyloros-Protocol: 3.
+        const auto raw_400 = pyloros::remote_reader::format_error_response(400, "Bad Request");
+        const auto parsed_400 = pyloros::remote_reader::parse_error_response(raw_400);
+        check(parsed_400.status_code == 400 && !parsed_400.protocol_v3_confirmed
+                  && !pyloros::remote_reader::is_v3_profile_denied_response(parsed_400),
+              "HTTP 400 error response unexpectedly confirmed protocol v3");
+
+        // Error response without Content-Length and empty body succeeds; with trailing body rejects.
+        const auto parsed_no_cl = pyloros::remote_reader::parse_error_response(
+            to_bytes("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"));
+        check(parsed_no_cl.status_code == 503 && !parsed_no_cl.protocol_v3_confirmed,
+              "503 response without Content-Length failed parse");
+
+        expect_rejection(
+            [] {
+                static_cast<void>(pyloros::remote_reader::parse_error_response(
+                    to_bytes("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\nbody")));
+            },
+            "without Content-Length", "Error response with unexpected body accepted");
+        expect_rejection(
+            [] {
+                static_cast<void>(pyloros::remote_reader::parse_error_response(
+                    to_bytes("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nab")));
+            },
+            "length mismatch", "Error response with Content-Length mismatch accepted");
+        expect_rejection(
+            [] {
+                static_cast<void>(pyloros::remote_reader::parse_error_response(
+                    to_bytes("HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\n\r\n")));
+            },
+            "Transfer-Encoding", "Error response with Transfer-Encoding accepted");
+        expect_rejection(
+            [] {
+                static_cast<void>(pyloros::remote_reader::parse_error_response(
+                    to_bytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")));
+            },
+            "non-error", "200 status accepted by parse_error_response");
+        expect_rejection(
+            [] {
+                static_cast<void>(pyloros::remote_reader::parse_error_response(
+                    to_bytes("HTTP/1.1 600 Invalid\r\nContent-Length: 0\r\n\r\n")));
+            },
+            "out-of-range", "600 status accepted by parse_error_response");
+
+        // RFC 9112 §5.1 invalid field name on v3 102/200/422 fails framing without reservation or PROFILE_DENIED.
+        expect_rejection(
+            [] {
+                static_cast<void>(pyloros::remote_reader::parse_processing_response_v3(to_bytes(
+                    "HTTP/1.1 102 Processing\r\nX-Pyloros-Protocol : 3\r\n"
+                    "X-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: 5000\r\n\r\n")));
+            },
+            "Invalid HTTP header field name", "v3 102 accepted whitespace before colon");
+        expect_rejection(
+            [] {
+                Bytes raw = to_bytes(
+                    "HTTP/1.1 200 OK\r\nX-Pyloros-Protocol : 3\r\nContent-Type: application/octet-stream\r\n"
+                    "X-Pyloros-Token-Kind: piv-p256\r\nContent-Length: 4\r\n\r\n");
+                raw.insert(raw.end(), {0x30, 0x02, 0x01, 0x01});
+                static_cast<void>(pyloros::remote_reader::parse_proof_response_v3(raw));
+            },
+            "Invalid HTTP header field name", "v3 200 accepted whitespace before colon");
+        expect_rejection(
+            [] {
+                static_cast<void>(pyloros::remote_reader::parse_error_response(to_bytes(
+                    "HTTP/1.1 422 Unprocessable Content\r\nX-Pyloros-Protocol : 3\r\n"
+                    "Content-Length: 0\r\n\r\n")));
+            },
+            "Invalid HTTP header field name", "422 with malformed header name escaped framing error");
+    }
+}
+
 } // namespace
 
 int main()
@@ -1293,6 +1678,7 @@ int main()
     try {
         test_fingerprints_and_allowlist();
         test_http_framing();
+        test_protocol_v3_framing();
         test_pending_attempt();
         test_mtls_exchange();
         return 0;
