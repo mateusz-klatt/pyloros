@@ -20,7 +20,7 @@ from source with `sudo cmake --install build` (see the
 - `darwin_arm64`: macOS 15 or newer.
 - `windows_amd64`: Windows 10 or newer on x64 (static OpenSSL and MSVC runtime).
 
-The `v1.0.0` CLI archives link OpenSSL statically. They embed OpenSSL 3.0.13
+The CLI archives link OpenSSL statically. The `v1.0.0` archives embed OpenSSL 3.0.13
 on both Linux architectures, 3.5.10 on macOS, and 3.6.5 on Windows. Updating
 the embedded OpenSSL requires a rebuilt Pyloros archive.
 
@@ -46,7 +46,7 @@ reusing a pilot installation. Keep the key directory restricted to the
 account running the proxy and `SYSTEM`, as in the
 [Windows deployment example](../examples/windows/README.md#step-1--bootstrap-private-mtls-13-pki-and-configs).
 
-Upgrade the remote client and reader proxy together. Pyloros `v1.0.0` uses
+Upgrade the remote client and reader proxy together. Pyloros `1.0.x` uses
 protocol 2. Verify the setup with `pyloros-remote-test` before changing any
 live PAM service. When the client and reader show the same code, present
 the token and hold it in place until the result appears.
@@ -121,7 +121,7 @@ Trial the pipeline with a release candidate before the first final release.
 prerelease.
 
 ```sh
-gh workflow run release.yml --ref master -f version=1.0.0-rc.1
+gh workflow run release.yml --ref master -f version=1.0.1-rc.1
 ```
 
 Approve the `release` environment deployment when prompted (`sign-macos` and
