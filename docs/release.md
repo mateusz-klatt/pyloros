@@ -56,9 +56,9 @@ the token and hold it in place until the result appears.
 On commit `e56d558`, the operator reported successful authentication for
 PIV P-256, Mastercard CDA, and Visa fDDA in the remote, direct local, and
 supervised local modes (A1, B1, C1). The remote logs also recorded a
-password rejection on Holzera (A0) and a signature mismatch against the
-enrolled keys (the expected A6 rejection). An A2-type log entry was observed.
-The console outcome remains unconfirmed. The trial deferred A1a, A3–A5,
+password rejection (A0) and a signature mismatch against the enrolled keys
+(the expected A6 rejection). A2 remains unconfirmed because its log entry
+can also result from a code-display failure. The trial deferred A1a, A3–A5,
 B2–B3, and C2–C3. See the [hardware trial checklist](hardware-trial.md).
 
 ## Supply-chain security model
