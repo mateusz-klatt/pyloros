@@ -13,11 +13,13 @@
 #include <openssl/ssl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <exception>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -42,6 +44,43 @@ constexpr std::string_view dns_label_chars =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-";
 constexpr std::string_view crockford_base32_upper = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 constexpr std::int64_t max_poll_wait_ms = 60000;
+
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
+
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+std::atomic<bool> g_fail_socket_creation{false};
+std::atomic<PollFault> g_poll_fault{PollFault::none};
+#endif
+
+int invoke_poll_with_cancel(struct pollfd* pfds, nfds_t count, int timeout_ms) noexcept
+{
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+    const auto fault = g_poll_fault.load();
+    if (fault == PollFault::eintr_once) {
+        g_poll_fault.store(PollFault::none);
+        errno = EINTR;
+        return -1;
+    }
+    if (fault == PollFault::permanent_error) {
+        errno = ENOMEM;
+        return -1;
+    }
+#endif
+    return ::poll(pfds, count, timeout_ms);
+}
+
+void maybe_throw_socket_fault()
+{
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+    if (g_fail_socket_creation.load()) {
+        throw std::runtime_error("Injected client TCP socket creation failure");
+    }
+#endif
+}
 
 struct CancelBioContext {
     int fd{invalid_socket};
@@ -108,8 +147,12 @@ bool wait_socket_or_cancel(int fd, short events, const AttemptSink& sink, TimePo
             {fd, events, 0},
             {sink.cancel_read_fd(), POLLIN, 0},
         };
-        if (::poll(pfds, 2, timeout_ms) > 0) {
+        const int rc = invoke_poll_with_cancel(pfds, 2, timeout_ms);
+        if (rc > 0) {
             return pfds[1].revents == 0;
+        }
+        if (rc < 0 && errno != EINTR) {
+            return false;
         }
     }
     return false;
@@ -124,7 +167,7 @@ bool is_retryable_io_error() noexcept
 int invoke_send(int fd, const void* raw_args) noexcept
 {
     const auto* args = static_cast<const SendArgs*>(raw_args);
-    return static_cast<int>(::send(fd, args->data, static_cast<std::size_t>(args->len), MSG_NOSIGNAL));
+    return static_cast<int>(::send(fd, args->data, static_cast<std::size_t>(args->len), kSendFlags));
 }
 
 int invoke_recv(int fd, const void* raw_args) noexcept
@@ -209,11 +252,15 @@ SocketHandle connect_with_cancel(const addrinfo* addresses, AttemptSink& sink)
 {
     std::size_t remaining_addrs = count_addrinfo(addresses);
     for (const addrinfo* p = addresses; p != nullptr; p = p->ai_next, --remaining_addrs) {
+        if (sink.is_cancelled_or_resolved()) {
+            return SocketHandle{};
+        }
         const auto now = sink.now();
         const auto overall_deadline = sink.deadline();
         const auto remaining = (std::max)(TimePoint::duration::zero(), overall_deadline - now);
         const auto addr_deadline = now + (remaining / static_cast<TimePoint::duration::rep>(remaining_addrs));
 
+        maybe_throw_socket_fault();
         SocketHandle sock(create_stream_socket(p->ai_family, p->ai_socktype, p->ai_protocol));
         require_condition(sock.get() != invalid_socket, "Could not create client TCP socket");
         configure_socket_cloexec(sock.get());
@@ -259,19 +306,85 @@ void exchange_http_v3(SSL* ssl, const AttemptTransportRequest& request, AttemptS
             require_condition(status == 102, "Unexpected HTTP 1xx informational response");
             const auto proxy_remaining = remote_reader::parse_processing_response_v3(message);
             const auto comparison_code = derive_comparison_code(ssl, request.challenge);
+            if (!stream.empty()) {
+                auto early_message = stream.read_message();
+                const bool has_trailing = !stream.empty();
+                sink.on_reservation_and_response(
+                    request.server_dns_name, comparison_code, proxy_remaining,
+                    std::move(early_message), has_trailing);
+                static_cast<void>(SSL_shutdown(ssl));
+                return;
+            }
             if (!sink.on_reservation(request.server_dns_name, comparison_code, proxy_remaining)) {
                 return;
             }
             continue;
         }
         const bool has_trailing = !stream.empty();
-        static_cast<void>(SSL_shutdown(ssl));
         sink.on_http_response(std::move(message), has_trailing);
+        static_cast<void>(SSL_shutdown(ssl));
         return;
     }
 }
 
+void run_mtls_v3_transport_impl(const AttemptTransportRequest& request, AttemptSink& sink)
+{
+    const auto addresses = resolve_target_addresses(request.connect_host, request.port);
+    if (sink.is_cancelled_or_resolved()) {
+        return;
+    }
+    if (!addresses) {
+        sink.on_transport_error(PYLOROS_UNREACHABLE);
+        return;
+    }
+
+    SocketHandle sock = connect_with_cancel(addresses.get(), sink);
+    if (sink.is_cancelled_or_resolved()) {
+        return;
+    }
+    if (sock.get() == invalid_socket) {
+        sink.on_transport_error(PYLOROS_UNREACHABLE);
+        return;
+    }
+
+    OpenSslPtr<BIO_METHOD, BIO_meth_free> bio_method(nullptr, BIO_meth_free);
+    init_cancel_bio_method(bio_method);
+    CancelBioContext bio_ctx{sock.get(), &sink};
+    OpenSslPtr<SSL, SSL_free> ssl(SSL_new(request.ssl_ctx), SSL_free);
+    require_condition(ssl != nullptr, "Could not allocate OpenSSL client SSL session");
+    BIO* bio = BIO_new(bio_method.get());
+    require_condition(bio != nullptr, "Could not allocate cancel-aware BIO");
+    BIO_set_data(bio, &bio_ctx);
+    BIO_set_init(bio, 1);
+    SSL_set_bio(ssl.get(), bio, bio);
+    remote_reader::detail::configure_client_hostname_check(ssl.get(), request.server_dns_name);
+
+    if (SSL_connect(ssl.get()) != 1) {
+        if (!sink.is_cancelled_or_resolved()) {
+            sink.on_transport_error(PYLOROS_TLS_ERROR);
+        }
+        return;
+    }
+    require_condition(SSL_version(ssl.get()) == TLS1_3_VERSION, "Client did not negotiate TLS 1.3");
+
+    try {
+        exchange_http_v3(ssl.get(), request, sink);
+    } catch (const std::exception&) {
+        if (!sink.is_cancelled_or_resolved()) {
+            sink.on_transport_error(PYLOROS_PROTOCOL_ERROR);
+        }
+    }
+}
+
 } // namespace
+
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+void set_transport_faults_for_tests(bool fail_socket, PollFault poll_fault) noexcept
+{
+    g_fail_socket_creation.store(fail_socket);
+    g_poll_fault.store(poll_fault);
+}
+#endif
 
 bool is_valid_utf8_no_nul(const std::uint8_t* data, std::uint32_t size) noexcept
 {
@@ -344,8 +457,13 @@ void pin_dlopen_path(const char* path) noexcept
     if (path == nullptr) {
         return;
     }
+    // Retain one open dlopen handle without dlclose so both Linux ELF and macOS dyld4 keep the image mapped.
+    static std::atomic<void*> pinned_handle{nullptr};
     if (void* self = ::dlopen(path, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE); self != nullptr) {
-        static_cast<void>(::dlclose(self));
+        void* expected = nullptr;
+        if (!pinned_handle.compare_exchange_strong(expected, self)) {
+            static_cast<void>(::dlclose(self));
+        }
     }
 }
 
@@ -366,49 +484,11 @@ void pin_library_once() noexcept
 
 void run_mtls_v3_transport(const AttemptTransportRequest& request, AttemptSink& sink) noexcept
 {
-    const auto addresses = resolve_target_addresses(request.connect_host, request.port);
-    if (sink.is_cancelled_or_resolved()) {
-        return;
-    }
-    if (!addresses) {
-        sink.on_transport_error(PYLOROS_UNREACHABLE);
-        return;
-    }
-
-    SocketHandle sock = connect_with_cancel(addresses.get(), sink);
-    if (sink.is_cancelled_or_resolved()) {
-        return;
-    }
-    if (sock.get() == invalid_socket) {
-        sink.on_transport_error(PYLOROS_UNREACHABLE);
-        return;
-    }
-
-    OpenSslPtr<BIO_METHOD, BIO_meth_free> bio_method(nullptr, BIO_meth_free);
-    init_cancel_bio_method(bio_method);
-    CancelBioContext bio_ctx{sock.get(), &sink};
-    OpenSslPtr<SSL, SSL_free> ssl(SSL_new(request.ssl_ctx), SSL_free);
-    require_condition(ssl != nullptr, "Could not allocate OpenSSL client SSL session");
-    BIO* bio = BIO_new(bio_method.get());
-    require_condition(bio != nullptr, "Could not allocate cancel-aware BIO");
-    BIO_set_data(bio, &bio_ctx);
-    BIO_set_init(bio, 1);
-    SSL_set_bio(ssl.get(), bio, bio);
-    remote_reader::detail::configure_client_hostname_check(ssl.get(), request.server_dns_name);
-
-    if (SSL_connect(ssl.get()) != 1) {
-        if (!sink.is_cancelled_or_resolved()) {
-            sink.on_transport_error(PYLOROS_TLS_ERROR);
-        }
-        return;
-    }
-    require_condition(SSL_version(ssl.get()) == TLS1_3_VERSION, "Client did not negotiate TLS 1.3");
-
     try {
-        exchange_http_v3(ssl.get(), request, sink);
-    } catch (const std::exception&) {
+        run_mtls_v3_transport_impl(request, sink);
+    } catch (...) {
         if (!sink.is_cancelled_or_resolved()) {
-            sink.on_transport_error(PYLOROS_PROTOCOL_ERROR);
+            sink.on_transport_error(PYLOROS_INTERNAL_ERROR);
         }
     }
 }

@@ -18,16 +18,18 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace pyloros::c_api::detail {
-
 namespace {
 
 using remote_reader::TokenKindMask;
+
+static_assert(sizeof(std::uintptr_t) == 8, "Handle encoding requires 64-bit uintptr_t");
 
 struct IndexedKey {
     std::uint32_t original_index{0};
@@ -38,6 +40,29 @@ struct BufferedResponse {
     piv::Bytes raw_response;
     bool has_trailing_data{false};
 };
+
+int create_nonblocking_cloexec_pipe(int fds[2]) noexcept
+{
+#if defined(__linux__)
+    return ::pipe2(fds, O_NONBLOCK | O_CLOEXEC);
+#else
+    if (::pipe(fds) != 0) {
+        return -1;
+    }
+    for (int i = 0; i < 2; ++i) {
+        const int fd_flags = ::fcntl(fds[i], F_GETFD, 0);
+        const int fl_flags = ::fcntl(fds[i], F_GETFL, 0);
+        if (fd_flags < 0 || fl_flags < 0
+            || ::fcntl(fds[i], F_SETFD, fd_flags | FD_CLOEXEC) != 0
+            || ::fcntl(fds[i], F_SETFL, fl_flags | O_NONBLOCK) != 0) {
+            ::close(fds[0]);
+            ::close(fds[1]);
+            return -1;
+        }
+    }
+    return 0;
+#endif
+}
 
 class CancelPipe {
 public:
@@ -55,7 +80,7 @@ public:
     [[nodiscard]] bool open(bool force_fail) noexcept
     {
         int fds[2]{-1, -1};
-        const int rc = force_fail ? -1 : ::pipe2(fds, O_NONBLOCK | O_CLOEXEC);
+        const int rc = force_fail ? -1 : create_nonblocking_cloexec_pipe(fds);
         if (rc != 0) {
             return false;
         }
@@ -100,6 +125,7 @@ public:
     {
     }
 
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
     void configure_for_tests(std::size_t max_slots, std::uint64_t max_generation)
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -108,6 +134,7 @@ public:
         max_slots_ = max_slots;
         max_generation_ = max_generation;
     }
+#endif
 
     [[nodiscard]] std::uintptr_t insert(std::shared_ptr<void> object)
     {
@@ -122,6 +149,8 @@ public:
             if (slots_.size() >= max_slots_) {
                 return 0;
             }
+            // Reserve free_slots_ upfront so noexcept take() can never throw std::bad_alloc.
+            free_slots_.reserve(slots_.size() + 1U);
             idx = slots_.size();
             slots_.push_back(Slot{1U, true, std::move(object)});
         }
@@ -162,10 +191,11 @@ private:
         std::shared_ptr<void> object;
     };
 
-    static constexpr unsigned tag_shift = 62;
+    // Keep bit 63 always zero so all handles are strictly positive (<= INT64_MAX) in jlong/nint bindings.
+    static constexpr unsigned tag_shift = 61;
     static constexpr unsigned gen_shift = 16;
     static constexpr std::uint64_t index_mask = 0xFFFFU;
-    static constexpr std::uint64_t gen_mask = (UINT64_C(1) << 46) - 1U;
+    static constexpr std::uint64_t gen_mask = (UINT64_C(1) << 45) - 1U;
 
     [[nodiscard]] std::uintptr_t encode(std::uint64_t generation, std::size_t idx) const noexcept
     {
@@ -201,51 +231,234 @@ private:
     std::uint64_t max_generation_{max_handle_generation};
 };
 
-struct ClientState {
-    remote_config::ClientConfig config;
-    remote_reader::detail::SslCtxPtr ssl_ctx{nullptr, SSL_CTX_free};
+class ClientState {
+public:
+    ClientState(remote_config::ClientConfig config, remote_reader::detail::SslCtxPtr ssl_ctx)
+        : config_(std::move(config)),
+          ssl_ctx_(std::move(ssl_ctx))
+    {
+    }
 
-    mutable std::mutex drain_mutex;
-    std::condition_variable drain_cv;
-    bool closed{false};
-    std::size_t in_flight_attempts{0};
+    [[nodiscard]] const remote_config::ClientConfig& config() const noexcept
+    {
+        return config_;
+    }
+
+    [[nodiscard]] SSL_CTX* ssl_ctx() const noexcept
+    {
+        return ssl_ctx_.get();
+    }
+
+    template<typename PoolAdmit>
+    [[nodiscard]] pyloros_rc_t admit_attempt(PoolAdmit&& pool_admit) noexcept
+    {
+        std::lock_guard<std::mutex> lock(drain_mutex_);
+        if (closed_) {
+            return PYLOROS_E_CLOSED;
+        }
+        const auto rc = pool_admit();
+        if (rc != PYLOROS_OK) {
+            return rc;
+        }
+        ++in_flight_attempts_;
+        return PYLOROS_OK;
+    }
+
+    void release_attempt() noexcept
+    {
+        {
+            std::lock_guard<std::mutex> lock(drain_mutex_);
+            --in_flight_attempts_;
+        }
+        drain_cv_.notify_all();
+    }
+
+    [[nodiscard]] pyloros_rc_t close_and_drain(std::uint32_t max_wait_ms) noexcept
+    {
+        std::unique_lock<std::mutex> lock(drain_mutex_);
+        closed_ = true;
+        if (in_flight_attempts_ == 0U) {
+            return PYLOROS_OK;
+        }
+        if (max_wait_ms == 0U) {
+            return PYLOROS_E_DRAIN_TIMEOUT;
+        }
+        const bool drained = drain_cv_.wait_for(
+            lock, std::chrono::milliseconds(max_wait_ms),
+            [&] { return in_flight_attempts_ == 0U; });
+        return drained ? PYLOROS_OK : PYLOROS_E_DRAIN_TIMEOUT;
+    }
+
+private:
+    remote_config::ClientConfig config_;
+    remote_reader::detail::SslCtxPtr ssl_ctx_{nullptr, SSL_CTX_free};
+
+    mutable std::mutex drain_mutex_;
+    std::condition_variable drain_cv_;
+    bool closed_{false};
+    std::size_t in_flight_attempts_{0};
 };
 
-struct RuntimeState {
+class RuntimeState {
+public:
     OpaqueHandleTable clients{1U};
     OpaqueHandleTable attempts{2U};
 
-    mutable std::mutex pool_mutex;
-    std::size_t active_workers{0};
-    std::size_t max_workers{default_max_workers};
-    bool fail_pipe_creation{false};
-    ClockFn clock;
-    TransportRunner transport;
-    std::atomic<std::uint64_t> next_prompt_id{1};
+    [[nodiscard]] std::uint64_t next_prompt_id() noexcept
+    {
+        return next_prompt_id_.fetch_add(1U);
+    }
+
+    [[nodiscard]] pyloros_rc_t admit_worker(const std::shared_ptr<ClientState>& client) noexcept
+    {
+        return client->admit_attempt([this]() noexcept {
+            std::lock_guard<std::mutex> lock(pool_mutex_);
+            if (active_workers_ >= max_workers_) {
+                return PYLOROS_E_CAPACITY;
+            }
+            ++active_workers_;
+            return PYLOROS_OK;
+        });
+    }
+
+    void release_worker(const std::shared_ptr<ClientState>& client) noexcept
+    {
+        client->release_attempt();
+        std::lock_guard<std::mutex> lock(pool_mutex_);
+        --active_workers_;
+    }
 
     [[nodiscard]] TransportRunner transport_runner() const
     {
-        std::lock_guard<std::mutex> lock(pool_mutex);
-        return transport ? transport : TransportRunner{run_mtls_v3_transport};
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+        std::lock_guard<std::mutex> lock(pool_mutex_);
+        return transport_ ? transport_ : TransportRunner{run_mtls_v3_transport};
+#else
+        return TransportRunner{run_mtls_v3_transport};
+#endif
     }
 
     [[nodiscard]] ClockFn clock_snapshot() const
     {
-        std::lock_guard<std::mutex> lock(pool_mutex);
-        return clock;
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+        std::lock_guard<std::mutex> lock(pool_mutex_);
+        return clock_;
+#else
+        return {};
+#endif
     }
 
     [[nodiscard]] bool should_fail_pipe() const noexcept
     {
-        std::lock_guard<std::mutex> lock(pool_mutex);
-        return fail_pipe_creation;
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+        std::lock_guard<std::mutex> lock(pool_mutex_);
+        return fail_pipe_creation_;
+#else
+        return false;
+#endif
     }
+
+    void maybe_throw_thread_spawn_fault() const
+    {
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+        bool trigger = false;
+        {
+            std::lock_guard<std::mutex> lock(pool_mutex_);
+            trigger = fail_thread_spawn_;
+        }
+        if (trigger) {
+            throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again),
+                                    "Injected worker thread creation failure");
+        }
+#endif
+    }
+
+    void maybe_throw_verify_fault() const
+    {
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+        bool trigger = false;
+        {
+            std::lock_guard<std::mutex> lock(pool_mutex_);
+            trigger = fail_verify_exception_;
+        }
+        if (trigger) {
+            throw 42;
+        }
+#endif
+    }
+
+    void invoke_verify_hook_outside_lock() const
+    {
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+        VerifyHookFn hook;
+        {
+            std::lock_guard<std::mutex> lock(pool_mutex_);
+            hook = on_verify_outside_lock_;
+        }
+        if (hook) {
+            hook();
+        }
+#endif
+    }
+
+    [[nodiscard]] bool should_drop_matched_key_index() const noexcept
+    {
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+        std::lock_guard<std::mutex> lock(pool_mutex_);
+        return force_missing_key_index_;
+#else
+        return false;
+#endif
+    }
+
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+    void apply_overrides_for_tests(RuntimeOverrides overrides)
+    {
+        {
+            std::lock_guard<std::mutex> lock(pool_mutex_);
+            clock_ = std::move(overrides.clock);
+            transport_ = std::move(overrides.transport);
+            on_verify_outside_lock_ = std::move(overrides.on_verify_outside_lock);
+            max_workers_ = overrides.max_workers;
+            fail_pipe_creation_ = overrides.fail_pipe_creation;
+            fail_thread_spawn_ = overrides.fail_thread_spawn;
+            fail_verify_exception_ = overrides.fail_verify_exception;
+            force_missing_key_index_ = overrides.force_missing_key_index;
+        }
+        set_transport_faults_for_tests(overrides.fail_socket_creation, overrides.poll_fault);
+        clients.configure_for_tests(overrides.max_client_handles, overrides.max_handle_gen);
+        attempts.configure_for_tests(overrides.max_attempt_handles, overrides.max_handle_gen);
+    }
+
+    [[nodiscard]] std::size_t active_worker_count() const noexcept
+    {
+        std::lock_guard<std::mutex> lock(pool_mutex_);
+        return active_workers_;
+    }
+#endif
+
+private:
+    mutable std::mutex pool_mutex_;
+    std::size_t active_workers_{0};
+    std::size_t max_workers_{default_max_workers};
+    std::atomic<std::uint64_t> next_prompt_id_{1};
+
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+    bool fail_pipe_creation_{false};
+    bool fail_thread_spawn_{false};
+    bool fail_verify_exception_{false};
+    bool force_missing_key_index_{false};
+    ClockFn clock_;
+    TransportRunner transport_;
+    VerifyHookFn on_verify_outside_lock_;
+#endif
 };
 
+// Immortal singleton: detached workers exiting during process teardown never lock a destroyed mutex.
 RuntimeState& runtime() noexcept
 {
-    static RuntimeState state;
-    return state;
+    static auto* const state = std::make_unique<RuntimeState>().release();
+    return *state;
 }
 
 bool is_terminal_state(pyloros_state_t state) noexcept
@@ -297,7 +510,8 @@ int extract_http_status(const piv::Bytes& raw_response) noexcept
     }
 }
 
-pyloros_state_t map_error_response_state(const remote_reader::ParsedErrorResponse& parsed, bool saw_reservation) noexcept
+pyloros_state_t map_error_response_state(const remote_reader::ParsedErrorResponse& parsed,
+                                         bool saw_reservation) noexcept
 {
     if (parsed.status_code == 403) {
         return saw_reservation ? PYLOROS_REJECTED : PYLOROS_HOST_DENIED;
@@ -325,6 +539,74 @@ pyloros_state_t map_error_response_state(const remote_reader::ParsedErrorRespons
     return PYLOROS_REMOTE_ERROR;
 }
 
+struct ProofEvaluation {
+    pyloros_state_t state{PYLOROS_INTERNAL_ERROR};
+    std::uint32_t key_index{PYLOROS_NO_KEY};
+    std::uint32_t profile{0};
+};
+
+// Perform proof parsing, profile enforcement, and single-pass cryptographic verification
+// strictly WITHOUT holding AttemptState::mutex_ so concurrent poll/cancel/release never block.
+ProofEvaluation evaluate_proof_offline(const piv::Bytes& raw_response,
+                                       bool has_trailing_data,
+                                       TokenKindMask effective_profiles,
+                                       const std::vector<IndexedKey>& eligible_keys,
+                                       const token::Challenge& challenge) noexcept
+{
+    if (has_trailing_data) {
+        return ProofEvaluation{PYLOROS_PROTOCOL_ERROR, PYLOROS_NO_KEY, 0U};
+    }
+    token::Proof proof;
+    try {
+        proof = remote_reader::parse_proof_response_v3(raw_response);
+    } catch (const std::exception&) {
+        return ProofEvaluation{PYLOROS_PROTOCOL_ERROR, PYLOROS_NO_KEY, 0U};
+    }
+    const auto proof_bit = remote_reader::token_kind_bit(proof.kind);
+    if ((proof_bit & effective_profiles) == 0U) {
+        return ProofEvaluation{PYLOROS_PROFILE_DENIED, PYLOROS_NO_KEY, 0U};
+    }
+    try {
+        runtime().invoke_verify_hook_outside_lock();
+        runtime().maybe_throw_verify_fault();
+        std::uint32_t matched_index = PYLOROS_NO_KEY;
+        for (const auto& entry : eligible_keys) {
+            if (matched_index == PYLOROS_NO_KEY
+                && verify_single_key(entry.key, challenge, proof)) {
+                matched_index = entry.original_index;
+            }
+        }
+        if (matched_index == PYLOROS_NO_KEY) {
+            return ProofEvaluation{PYLOROS_NOT_VERIFIED, PYLOROS_NO_KEY, 0U};
+        }
+        if (runtime().should_drop_matched_key_index()) {
+            matched_index = PYLOROS_NO_KEY;
+        }
+        return ProofEvaluation{PYLOROS_VERIFIED, matched_index, proof_bit};
+    } catch (...) {
+        return ProofEvaluation{PYLOROS_INTERNAL_ERROR, PYLOROS_NO_KEY, 0U};
+    }
+}
+
+bool has_single_public_key_pem_block(std::string_view pem) noexcept
+{
+    constexpr std::string_view begin_marker = "-----BEGIN PUBLIC KEY-----";
+    constexpr std::string_view end_marker = "-----END PUBLIC KEY-----";
+    constexpr std::string_view whitespace = " \t\r\n";
+    const auto first = pem.find_first_not_of(whitespace);
+    if (first == std::string_view::npos) {
+        return false;
+    }
+    const auto last = pem.find_last_not_of(whitespace);
+    const auto trimmed = pem.substr(first, last - first + 1U);
+    if (!trimmed.starts_with(begin_marker) || !trimmed.ends_with(end_marker)) {
+        return false;
+    }
+    const auto end_pos = trimmed.find(end_marker);
+    return end_pos == trimmed.size() - end_marker.size()
+           && trimmed.find(begin_marker, begin_marker.size()) == std::string_view::npos;
+}
+
 class AttemptState final : public AttemptSink {
 public:
     AttemptState(std::shared_ptr<ClientState> client,
@@ -336,7 +618,7 @@ public:
                  std::chrono::milliseconds budget,
                  ClockFn clock_fn)
         : client_(std::move(client)),
-          expected_server_dns_(client_->config.server_dns_name),
+          expected_server_dns_(client_->config().server_dns_name),
           eligible_keys_(std::move(eligible_keys)),
           effective_profiles_(effective_profiles),
           clock_fn_(std::move(clock_fn)),
@@ -355,17 +637,15 @@ public:
         return cancel_pipe_.open(force_fail);
     }
 
-    [[nodiscard]] AttemptTransportRequest make_transport_request() const
+    void fill_transport_request(AttemptTransportRequest& out) const
     {
-        return AttemptTransportRequest{
-            client_->config.connect_host,
-            client_->config.port,
-            client_->config.server_dns_name,
-            client_->config.host_header,
-            client_->ssl_ctx.get(),
-            pending_attempt_.challenge(),
-            effective_profiles_,
-        };
+        out.connect_host = client_->config().connect_host;
+        out.port = client_->config().port;
+        out.server_dns_name = client_->config().server_dns_name;
+        out.host_header = client_->config().host_header;
+        out.ssl_ctx = client_->ssl_ctx();
+        out.challenge = pending_attempt_.challenge();
+        out.requested_token_kinds = effective_profiles_;
     }
 
     [[nodiscard]] std::shared_ptr<ClientState> client() const noexcept
@@ -378,34 +658,23 @@ public:
                         std::chrono::milliseconds proxy_remaining) noexcept override
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        check_expiry_locked();
-        if (is_terminal_state(state_)) {
-            return false;
-        }
-        if (saw_reservation_ || !is_valid_prompt_dns(server_dns) || !is_valid_comparison_code(comparison_code)) {
-            finish_locked(PYLOROS_PROTOCOL_ERROR);
-            return false;
-        }
-        saw_reservation_ = true;
-        const auto shortened = current_time() + proxy_remaining;
-        deadline_ = (std::min)(deadline_, shortened);
-        prompt_server_dns_ = std::move(server_dns);
-        prompt_code_ = std::move(comparison_code);
-        prompt_id_ = runtime().next_prompt_id.fetch_add(1U, std::memory_order_relaxed);
-        state_ = PYLOROS_PROMPT;
-        return true;
+        return apply_reservation_locked(std::move(server_dns), std::move(comparison_code), proxy_remaining);
     }
 
-    void on_http_response(piv::Bytes raw_response, bool has_trailing_data) noexcept override
+    void on_reservation_and_response(std::string server_dns,
+                                     std::string comparison_code,
+                                     std::chrono::milliseconds proxy_remaining,
+                                     piv::Bytes raw_response,
+                                     bool has_trailing_data) noexcept override
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        check_expiry_locked();
-        if (is_terminal_state(state_)) {
+        if (!apply_reservation_locked(std::move(server_dns), std::move(comparison_code), proxy_remaining)) {
             return;
         }
         const int status = extract_http_status(raw_response);
         if (status == 200) {
-            handle_ok_response_locked(std::move(raw_response), has_trailing_data);
+            early_response_ = true;
+            buffered_response_ = BufferedResponse{std::move(raw_response), has_trailing_data};
             return;
         }
         if (status < 400 || status > 599 || has_trailing_data) {
@@ -413,6 +682,39 @@ public:
             return;
         }
         handle_error_response_locked(raw_response);
+    }
+
+    void on_http_response(piv::Bytes raw_response, bool has_trailing_data) noexcept override
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            check_expiry_locked();
+            if (is_terminal_state(state_)) {
+                return;
+            }
+            const int status = extract_http_status(raw_response);
+            if (status == 200) {
+                if (!saw_reservation_ || buffered_response_.has_value()) {
+                    finish_locked(PYLOROS_PROTOCOL_ERROR);
+                    return;
+                }
+                if (!prompt_acknowledged_) {
+                    early_response_ = true;
+                    buffered_response_ = BufferedResponse{std::move(raw_response), has_trailing_data};
+                    return;
+                }
+            } else if (status < 400 || status > 599 || has_trailing_data) {
+                finish_locked(PYLOROS_PROTOCOL_ERROR);
+                return;
+            } else {
+                handle_error_response_locked(raw_response);
+                return;
+            }
+        }
+        const auto eval = evaluate_proof_offline(
+            raw_response, has_trailing_data, effective_profiles_, eligible_keys_,
+            pending_attempt_.challenge());
+        commit_proof_evaluation(eval);
     }
 
     void on_transport_error(pyloros_state_t terminal_state) noexcept override
@@ -491,23 +793,31 @@ public:
 
     [[nodiscard]] pyloros_rc_t ack_prompt(std::uint64_t prompt_id) noexcept
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        check_expiry_locked();
-        if (is_terminal_state(state_)) {
-            return PYLOROS_E_RESOLVED;
+        std::optional<BufferedResponse> saved;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            check_expiry_locked();
+            if (is_terminal_state(state_)) {
+                return PYLOROS_E_RESOLVED;
+            }
+            if (state_ != PYLOROS_PROMPT || !prompt_fetched_) {
+                return PYLOROS_E_NO_PROMPT;
+            }
+            if (prompt_id == 0U || prompt_id != prompt_id_) {
+                return PYLOROS_E_PROMPT_ID;
+            }
+            prompt_acknowledged_ = true;
+            state_ = PYLOROS_PENDING;
+            if (buffered_response_.has_value()) {
+                saved = std::move(*buffered_response_);
+                buffered_response_.reset();
+            }
         }
-        if (state_ != PYLOROS_PROMPT || !prompt_fetched_) {
-            return PYLOROS_E_NO_PROMPT;
-        }
-        if (prompt_id == 0U || prompt_id != prompt_id_) {
-            return PYLOROS_E_PROMPT_ID;
-        }
-        prompt_acknowledged_ = true;
-        state_ = PYLOROS_PENDING;
-        if (buffered_response_.has_value()) {
-            auto saved = std::move(*buffered_response_);
-            buffered_response_.reset();
-            evaluate_proof_locked(saved.raw_response, saved.has_trailing_data);
+        if (saved.has_value()) {
+            const auto eval = evaluate_proof_offline(
+                saved->raw_response, saved->has_trailing_data, effective_profiles_, eligible_keys_,
+                pending_attempt_.challenge());
+            commit_proof_evaluation(eval);
         }
         return PYLOROS_OK;
     }
@@ -555,6 +865,28 @@ private:
         cancel_pipe_.signal();
     }
 
+    bool apply_reservation_locked(std::string server_dns,
+                                  std::string comparison_code,
+                                  std::chrono::milliseconds proxy_remaining) noexcept
+    {
+        check_expiry_locked();
+        if (is_terminal_state(state_)) {
+            return false;
+        }
+        if (saw_reservation_ || !is_valid_prompt_dns(server_dns) || !is_valid_comparison_code(comparison_code)) {
+            finish_locked(PYLOROS_PROTOCOL_ERROR);
+            return false;
+        }
+        saw_reservation_ = true;
+        const auto shortened = current_time() + proxy_remaining;
+        deadline_ = (std::min)(deadline_, shortened);
+        prompt_server_dns_ = std::move(server_dns);
+        prompt_code_ = std::move(comparison_code);
+        prompt_id_ = runtime().next_prompt_id();
+        state_ = PYLOROS_PROMPT;
+        return true;
+    }
+
     void handle_error_response_locked(const piv::Bytes& raw_response) noexcept
     {
         try {
@@ -565,52 +897,25 @@ private:
         }
     }
 
-    void handle_ok_response_locked(piv::Bytes raw_response, bool has_trailing_data) noexcept
+    void commit_proof_evaluation(const ProofEvaluation& eval) noexcept
     {
-        if (!saw_reservation_ || buffered_response_.has_value()) {
-            finish_locked(PYLOROS_PROTOCOL_ERROR);
+        std::lock_guard<std::mutex> lock(mutex_);
+        check_expiry_locked();
+        if (is_terminal_state(state_)) {
             return;
         }
-        if (!prompt_acknowledged_) {
-            early_response_ = true;
-            buffered_response_ = BufferedResponse{std::move(raw_response), has_trailing_data};
+        if (eval.state != PYLOROS_VERIFIED) {
+            finish_locked(eval.state);
             return;
         }
-        evaluate_proof_locked(raw_response, has_trailing_data);
-    }
-
-    void evaluate_proof_locked(const piv::Bytes& raw_response, bool has_trailing_data) noexcept
-    {
-        if (has_trailing_data) {
-            finish_locked(PYLOROS_PROTOCOL_ERROR);
+        if (eval.key_index == PYLOROS_NO_KEY) {
+            finish_locked(PYLOROS_INTERNAL_ERROR);
             return;
         }
-        token::Proof proof;
-        try {
-            proof = remote_reader::parse_proof_response_v3(raw_response);
-        } catch (const std::exception&) {
-            finish_locked(PYLOROS_PROTOCOL_ERROR);
-            return;
-        }
-        const auto proof_bit = remote_reader::token_kind_bit(proof.kind);
-        if ((proof_bit & effective_profiles_) == 0U) {
-            finish_locked(PYLOROS_PROFILE_DENIED);
-            return;
-        }
-        if (!pending_attempt_.verify(proof, expected_server_dns_)) {
-            finish_locked(PYLOROS_NOT_VERIFIED);
-            return;
-        }
-        std::uint32_t matched_index = PYLOROS_NO_KEY;
-        for (const auto& entry : eligible_keys_) {
-            if (matched_index == PYLOROS_NO_KEY
-                && verify_single_key(entry.key, pending_attempt_.challenge(), proof)) {
-                matched_index = entry.original_index;
-            }
-        }
+        pending_attempt_.abort();
         state_ = PYLOROS_VERIFIED;
-        matched_key_index_ = matched_index;
-        matched_profile_ = proof_bit;
+        matched_key_index_ = eval.key_index;
+        matched_profile_ = eval.profile;
         result_flags_ = early_response_ ? PYLOROS_RESULT_RESPONSE_BEFORE_ACK : 0U;
         buffered_response_.reset();
         cancel_pipe_.signal();
@@ -642,18 +947,6 @@ private:
     std::uint32_t result_flags_{0};
 };
 
-void release_worker_slot(const std::shared_ptr<ClientState>& client) noexcept
-{
-    {
-        std::lock_guard<std::mutex> lock(client->drain_mutex);
-        --client->in_flight_attempts;
-    }
-    client->drain_cv.notify_all();
-
-    std::lock_guard<std::mutex> pool_lock(runtime().pool_mutex);
-    --runtime().active_workers;
-}
-
 class WorkerSlotGuard {
 public:
     explicit WorkerSlotGuard(std::shared_ptr<ClientState> client) noexcept
@@ -664,7 +957,7 @@ public:
     ~WorkerSlotGuard()
     {
         if (armed_) {
-            release_worker_slot(client_);
+            runtime().release_worker(client_);
         }
     }
 
@@ -681,6 +974,34 @@ public:
 private:
     std::shared_ptr<ClientState> client_;
     bool armed_{true};
+};
+
+class AttemptHandleGuard {
+public:
+    explicit AttemptHandleGuard(pyloros_attempt_t handle) noexcept
+        : handle_(handle)
+    {
+    }
+
+    ~AttemptHandleGuard()
+    {
+        if (handle_ != 0U) {
+            static_cast<void>(runtime().attempts.take(handle_));
+        }
+    }
+
+    AttemptHandleGuard(const AttemptHandleGuard&) = delete;
+    AttemptHandleGuard& operator=(const AttemptHandleGuard&) = delete;
+    AttemptHandleGuard(AttemptHandleGuard&&) = delete;
+    AttemptHandleGuard& operator=(AttemptHandleGuard&&) = delete;
+
+    void disarm() noexcept
+    {
+        handle_ = 0U;
+    }
+
+private:
+    pyloros_attempt_t handle_{0};
 };
 
 pyloros_rc_t validate_start_header_and_account(const pyloros_start_v1* input) noexcept
@@ -724,7 +1045,7 @@ pyloros_rc_t parse_single_key(const pyloros_key_v1& raw_key,
     const std::string_view pem(
         static_cast<const char*>(static_cast<const void*>(raw_key.public_key_pem.data)),
         raw_key.public_key_pem.size);
-    if (pem.find('\0') != std::string_view::npos) {
+    if (pem.find('\0') != std::string_view::npos || !has_single_public_key_pem_block(pem)) {
         return PYLOROS_E_KEY;
     }
     try {
@@ -764,7 +1085,7 @@ pyloros_rc_t validate_and_select_keys(const pyloros_start_v1& input,
         if (key_rc != PYLOROS_OK) {
             return key_rc;
         }
-        enrolled_mask |= input.keys[i].profile;
+        enrolled_mask |= remote_reader::token_kind_bit(parsed.kind);
         parsed_all.push_back(IndexedKey{i, std::move(parsed)});
     }
 
@@ -789,20 +1110,6 @@ pyloros_rc_t validate_and_select_keys(const pyloros_start_v1& input,
     return PYLOROS_OK;
 }
 
-pyloros_rc_t admit_worker_slot(const std::shared_ptr<ClientState>& client) noexcept
-{
-    std::scoped_lock lock(client->drain_mutex, runtime().pool_mutex);
-    if (client->closed) {
-        return PYLOROS_E_CLOSED;
-    }
-    if (runtime().active_workers >= runtime().max_workers) {
-        return PYLOROS_E_CAPACITY;
-    }
-    ++client->in_flight_attempts;
-    ++runtime().active_workers;
-    return PYLOROS_OK;
-}
-
 std::shared_ptr<ClientState> lookup_client(pyloros_client_t handle) noexcept
 {
     return std::static_pointer_cast<ClientState>(runtime().clients.lookup(handle));
@@ -820,12 +1127,12 @@ void run_attempt_worker(const std::shared_ptr<AttemptState>& attempt,
     WorkerSlotGuard slot_guard(attempt->client());
     try {
         runner(request, *attempt);
-    } catch (const std::exception&) {
+    } catch (...) {
         attempt->on_transport_error(PYLOROS_INTERNAL_ERROR);
     }
 }
 
-pyloros_rc_t insert_client_state(std::shared_ptr<ClientState> client, pyloros_client_t* out_client) noexcept
+pyloros_rc_t insert_client_state(std::shared_ptr<ClientState> client, pyloros_client_t* out_client)
 {
     const auto handle = runtime().clients.insert(std::move(client));
     if (handle == 0U) {
@@ -837,17 +1144,10 @@ pyloros_rc_t insert_client_state(std::shared_ptr<ClientState> client, pyloros_cl
 
 } // namespace
 
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
 void set_runtime_overrides_for_tests(RuntimeOverrides overrides)
 {
-    {
-        std::lock_guard<std::mutex> lock(runtime().pool_mutex);
-        runtime().clock = std::move(overrides.clock);
-        runtime().transport = std::move(overrides.transport);
-        runtime().max_workers = overrides.max_workers;
-        runtime().fail_pipe_creation = overrides.fail_pipe_creation;
-    }
-    runtime().clients.configure_for_tests(overrides.max_client_handles, overrides.max_handle_gen);
-    runtime().attempts.configure_for_tests(overrides.max_attempt_handles, overrides.max_handle_gen);
+    runtime().apply_overrides_for_tests(std::move(overrides));
 }
 
 void reset_runtime_overrides_for_tests()
@@ -857,8 +1157,7 @@ void reset_runtime_overrides_for_tests()
 
 std::size_t active_worker_count_for_tests() noexcept
 {
-    std::lock_guard<std::mutex> lock(runtime().pool_mutex);
-    return runtime().active_workers;
+    return runtime().active_worker_count();
 }
 
 pyloros_rc_t open_test_client_for_tests(const remote_config::ClientConfig& config,
@@ -866,11 +1165,10 @@ pyloros_rc_t open_test_client_for_tests(const remote_config::ClientConfig& confi
                                         pyloros_client_t* out_client) noexcept
 {
     *out_client = 0;
-    auto client = std::make_shared<ClientState>();
-    client->config = config;
-    client->ssl_ctx = std::move(ssl_ctx);
+    auto client = std::make_shared<ClientState>(config, std::move(ssl_ctx));
     return insert_client_state(std::move(client), out_client);
 }
+#endif
 
 } // namespace pyloros::c_api::detail
 
@@ -910,11 +1208,9 @@ PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_client_open_remote(
         auto ssl_ctx = pyloros::remote_reader::detail::create_mtls_context(creds, false);
         pyloros::remote_reader::cleanse_credentials(creds);
 
-        auto client = std::make_shared<ClientState>();
-        client->config = std::move(config);
-        client->ssl_ctx = std::move(ssl_ctx);
+        auto client = std::make_shared<ClientState>(std::move(config), std::move(ssl_ctx));
         return insert_client_state(std::move(client), out_client);
-    } catch (const std::exception&) {
+    } catch (...) {
         pyloros::remote_reader::cleanse_credentials(creds);
         return PYLOROS_E_CONFIG;
     }
@@ -941,51 +1237,60 @@ PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_attempt_start(
         return header_rc;
     }
 
-    std::vector<IndexedKey> eligible_keys;
-    std::vector<pyloros::token::EnrolledKey> enrolled_keys;
-    pyloros::remote_reader::TokenKindMask effective_profiles = 0U;
-    const auto keys_rc = validate_and_select_keys(*input, eligible_keys, enrolled_keys, effective_profiles);
-    if (keys_rc != PYLOROS_OK) {
-        return keys_rc;
-    }
+    try {
+        std::vector<IndexedKey> eligible_keys;
+        std::vector<pyloros::token::EnrolledKey> enrolled_keys;
+        pyloros::remote_reader::TokenKindMask effective_profiles = 0U;
+        const auto keys_rc = validate_and_select_keys(*input, eligible_keys, enrolled_keys, effective_profiles);
+        if (keys_rc != PYLOROS_OK) {
+            return keys_rc;
+        }
 
-    const auto admit_rc = admit_worker_slot(client);
-    if (admit_rc != PYLOROS_OK) {
-        return admit_rc;
-    }
-    WorkerSlotGuard slot_guard(client);
+        const auto admit_rc = runtime().admit_worker(client);
+        if (admit_rc != PYLOROS_OK) {
+            return admit_rc;
+        }
+        WorkerSlotGuard slot_guard(client);
 
-    const auto requested = input->timeout_ms == 0U
-        ? client->config.timeout
-        : std::chrono::milliseconds(input->timeout_ms);
-    const auto budget = (std::min)(client->config.timeout, requested);
+        const auto requested = input->timeout_ms == 0U
+            ? client->config().timeout
+            : std::chrono::milliseconds(input->timeout_ms);
+        const auto budget = (std::min)(client->config().timeout, requested);
 
-    std::string target_account(
-        static_cast<const char*>(static_cast<const void*>(input->account_utf8.data)),
-        input->account_utf8.size);
-    const auto challenge = pyloros::piv::generate_challenge();
+        std::string target_account(
+            static_cast<const char*>(static_cast<const void*>(input->account_utf8.data)),
+            input->account_utf8.size);
+        const auto challenge = pyloros::piv::generate_challenge();
 
-    auto attempt = std::make_shared<AttemptState>(
-        client, std::move(target_account), std::move(eligible_keys), std::move(enrolled_keys),
-        effective_profiles, challenge, budget, runtime().clock_snapshot());
-    if (!attempt->init_cancel_pipe(runtime().should_fail_pipe())) {
+        auto attempt = std::make_shared<AttemptState>(
+            client, std::move(target_account), std::move(eligible_keys), std::move(enrolled_keys),
+            effective_profiles, challenge, budget, runtime().clock_snapshot());
+        if (!attempt->init_cancel_pipe(runtime().should_fail_pipe())) {
+            return PYLOROS_E_INTERNAL;
+        }
+
+        const auto attempt_handle = runtime().attempts.insert(attempt);
+        if (attempt_handle == 0U) {
+            return PYLOROS_E_CAPACITY;
+        }
+        AttemptHandleGuard handle_guard(attempt_handle);
+
+        pin_library_once();
+        AttemptTransportRequest request;
+        attempt->fill_transport_request(request);
+        auto runner = runtime().transport_runner();
+        runtime().maybe_throw_thread_spawn_fault();
+        std::thread worker(run_attempt_worker, attempt, std::move(request), std::move(runner));
+        worker.detach();
+
+        handle_guard.disarm();
+        slot_guard.disarm();
+        *out_attempt = attempt_handle;
+        return PYLOROS_OK;
+    } catch (...) {
+        *out_attempt = 0;
         return PYLOROS_E_INTERNAL;
     }
-
-    const auto attempt_handle = runtime().attempts.insert(attempt);
-    if (attempt_handle == 0U) {
-        return PYLOROS_E_CAPACITY;
-    }
-
-    pin_library_once();
-    auto request = attempt->make_transport_request();
-    auto runner = runtime().transport_runner();
-    std::thread worker(run_attempt_worker, attempt, std::move(request), std::move(runner));
-    worker.detach();
-    slot_guard.disarm();
-
-    *out_attempt = attempt_handle;
-    return PYLOROS_OK;
 }
 
 PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_attempt_poll(
@@ -1069,18 +1374,7 @@ PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_client_close(
     if (!client) {
         return PYLOROS_E_HANDLE;
     }
-    std::unique_lock<std::mutex> lock(client->drain_mutex);
-    client->closed = true;
-    if (client->in_flight_attempts == 0U) {
-        return PYLOROS_OK;
-    }
-    if (max_wait_ms == 0U) {
-        return PYLOROS_E_DRAIN_TIMEOUT;
-    }
-    const bool drained = client->drain_cv.wait_for(
-        lock, std::chrono::milliseconds(max_wait_ms),
-        [&] { return client->in_flight_attempts == 0U; });
-    return drained ? PYLOROS_OK : PYLOROS_E_DRAIN_TIMEOUT;
+    return client->close_and_drain(max_wait_ms);
 }
 
 PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_client_release(pyloros_client_t client_handle) PYLOROS_NOTHROW

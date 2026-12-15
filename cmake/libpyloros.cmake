@@ -4,21 +4,14 @@ if(BUILD_TESTING)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_library(pyloros_c_api_core OBJECT src/c_api.cpp src/c_api_transport.cpp)
-    target_include_directories(pyloros_c_api_core PRIVATE include src)
-    target_compile_definitions(pyloros_c_api_core PRIVATE PYLOROS_BUILDING_LIBRARY)
-    set_target_properties(pyloros_c_api_core PROPERTIES
+    # Shipped libpyloros.so is built strictly WITHOUT test hooks or fault injection.
+    add_library(pyloros SHARED src/c_api.cpp src/c_api_transport.cpp)
+    target_include_directories(pyloros PUBLIC include PRIVATE src)
+    target_compile_definitions(pyloros PRIVATE PYLOROS_BUILDING_LIBRARY)
+    set_target_properties(pyloros PROPERTIES
         CXX_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN ON
         POSITION_INDEPENDENT_CODE ON)
-    target_link_libraries(pyloros_c_api_core PRIVATE
-        pyloros_remote_client pyloros_remote_config OpenSSL::SSL OpenSSL::Crypto Threads::Threads "${CMAKE_DL_LIBS}")
-
-    add_library(pyloros SHARED $<TARGET_OBJECTS:pyloros_c_api_core>)
-    target_include_directories(pyloros PUBLIC include)
-    set_target_properties(pyloros PROPERTIES
-        CXX_VISIBILITY_PRESET hidden
-        VISIBILITY_INLINES_HIDDEN ON)
     target_link_libraries(pyloros PRIVATE
         pyloros_remote_client pyloros_remote_config OpenSSL::SSL OpenSSL::Crypto Threads::Threads "${CMAKE_DL_LIBS}")
     target_link_options(pyloros PRIVATE
@@ -58,10 +51,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
                     --executable "$<TARGET_FILE:pyloros>"
                     --system "${CMAKE_SYSTEM_NAME}")
 
-        add_executable(c_api_test tests/c_api_test.cpp $<TARGET_OBJECTS:pyloros_c_api_core>)
+        # Dedicated test binary with test hooks isolated outside the shipped shared library.
+        add_executable(c_api_test tests/c_api_test.cpp src/c_api.cpp src/c_api_transport.cpp)
         target_include_directories(c_api_test PRIVATE src include)
         target_compile_definitions(c_api_test PRIVATE
             PYLOROS_BUILDING_LIBRARY
+            PYLOROS_ENABLE_C_API_TEST_HOOKS
             PYLOROS_ABI_CASES_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/cases.json"
             PYLOROS_SHARED_LIB_PATH="$<TARGET_FILE:pyloros>")
         target_link_libraries(c_api_test PRIVATE

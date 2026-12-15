@@ -9,7 +9,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <string>
 #include <string_view>
 
@@ -20,7 +19,7 @@ using ClockFn = std::function<TimePoint()>;
 
 inline constexpr std::size_t default_max_workers = 64;
 inline constexpr std::size_t max_handle_slots = 65536;
-inline constexpr std::uint64_t max_handle_generation = (UINT64_C(1) << 46) - 1U;
+inline constexpr std::uint64_t max_handle_generation = (UINT64_C(1) << 45) - 1U;
 inline constexpr std::uint32_t max_config_path_bytes = 4096;
 inline constexpr std::uint32_t max_account_bytes = 256;
 inline constexpr std::uint32_t min_attempt_timeout_ms = 100;
@@ -41,6 +40,11 @@ public:
     [[nodiscard]] virtual bool on_reservation(std::string server_dns,
                                               std::string comparison_code,
                                               std::chrono::milliseconds proxy_remaining) noexcept = 0;
+    virtual void on_reservation_and_response(std::string server_dns,
+                                             std::string comparison_code,
+                                             std::chrono::milliseconds proxy_remaining,
+                                             piv::Bytes raw_response,
+                                             bool has_trailing_data) noexcept = 0;
     virtual void on_http_response(piv::Bytes raw_response, bool has_trailing_data) noexcept = 0;
     virtual void on_transport_error(pyloros_state_t terminal_state) noexcept = 0;
     [[nodiscard]] virtual bool is_cancelled_or_resolved() const noexcept = 0;
@@ -54,17 +58,7 @@ protected:
 
 using TransportRunner = std::function<void(const AttemptTransportRequest&, AttemptSink&)>;
 
-struct RuntimeOverrides {
-    ClockFn clock;
-    TransportRunner transport;
-    std::size_t max_workers{default_max_workers};
-    std::size_t max_client_handles{max_handle_slots};
-    std::size_t max_attempt_handles{max_handle_slots};
-    std::uint64_t max_handle_gen{max_handle_generation};
-    bool fail_pipe_creation{false};
-};
-
-// Transport implementation (src/c_api_transport.cpp)
+// Transport & validation helpers (src/c_api_transport.cpp)
 void run_mtls_v3_transport(const AttemptTransportRequest& request, AttemptSink& sink) noexcept;
 void pin_library_once() noexcept;
 void pin_library_image(const void* address) noexcept;
@@ -74,12 +68,39 @@ void pin_dlopen_path(const char* path) noexcept;
 [[nodiscard]] bool is_valid_comparison_code(std::string_view code) noexcept;
 [[nodiscard]] bool is_valid_utf8_no_nul(const std::uint8_t* data, std::uint32_t size) noexcept;
 
-// Internal testing hooks (not exported by libpyloros.so; hidden visibility)
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+enum class PollFault {
+    none,
+    eintr_once,
+    permanent_error,
+};
+
+using VerifyHookFn = std::function<void()>;
+
+struct RuntimeOverrides {
+    ClockFn clock;
+    TransportRunner transport;
+    VerifyHookFn on_verify_outside_lock;
+    std::size_t max_workers{default_max_workers};
+    std::size_t max_client_handles{max_handle_slots};
+    std::size_t max_attempt_handles{max_handle_slots};
+    std::uint64_t max_handle_gen{max_handle_generation};
+    bool fail_pipe_creation{false};
+    bool fail_thread_spawn{false};
+    bool fail_socket_creation{false};
+    bool fail_verify_exception{false};
+    bool force_missing_key_index{false};
+    PollFault poll_fault{PollFault::none};
+};
+
+// Test-only hooks (strictly omitted from the shipped libpyloros shared library)
 void set_runtime_overrides_for_tests(RuntimeOverrides overrides);
 void reset_runtime_overrides_for_tests();
 [[nodiscard]] std::size_t active_worker_count_for_tests() noexcept;
 [[nodiscard]] pyloros_rc_t open_test_client_for_tests(const remote_config::ClientConfig& config,
                                                       remote_reader::detail::SslCtxPtr ssl_ctx,
                                                       pyloros_client_t* out_client) noexcept;
+void set_transport_faults_for_tests(bool fail_socket, PollFault poll_fault) noexcept;
+#endif
 
 } // namespace pyloros::c_api::detail

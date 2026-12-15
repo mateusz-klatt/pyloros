@@ -182,19 +182,27 @@ struct SyntheticEmvKey {
     Bytes build_dynamic_signature(std::uint8_t format, const Bytes& dynamic_data, const Bytes& context_tail) const
     {
         const std::size_t mod_len = pub.modulus.size();
+        check(mod_len >= 25U && dynamic_data.size() <= mod_len - 25U && dynamic_data.size() <= 255U,
+              "Invalid synthetic EMV dynamic data size");
         const std::size_t pad_body_len = mod_len - 21;
         Bytes block(mod_len, 0xbb);
         block[0] = 0x6a;
         block[1] = format;
         block[2] = 0x01;
         block[3] = static_cast<std::uint8_t>(dynamic_data.size());
-        std::copy(dynamic_data.begin(), dynamic_data.end(), block.begin() + 4);
+        for (std::size_t i = 0; i < dynamic_data.size(); ++i)
+        {
+            block[4U + i] = dynamic_data[i];
+        }
 
         Bytes to_hash(block.begin() + 1, block.begin() + static_cast<std::ptrdiff_t>(pad_body_len));
         to_hash.insert(to_hash.end(), context_tail.begin(), context_tail.end());
         std::array<std::uint8_t, SHA_DIGEST_LENGTH> digest{};
         SHA1(to_hash.data(), to_hash.size(), digest.data());
-        std::copy(digest.begin(), digest.end(), block.begin() + static_cast<std::ptrdiff_t>(pad_body_len));
+        for (std::size_t i = 0; i < digest.size(); ++i)
+        {
+            block[pad_body_len + i] = digest[i];
+        }
         block.back() = 0xbc;
         return sign_raw_rsa(block);
     }
@@ -202,8 +210,13 @@ struct SyntheticEmvKey {
     Proof sign_mastercard(const Challenge& challenge) const
     {
         const auto un = pyloros::token::derive_emv_challenge(challenge);
-        Bytes dyn{0x04, 0x11, 0x22, 0x33, 0x44, 0x80};
-        dyn.insert(dyn.end(), 28, 0x55);
+        Bytes dyn(34U, 0x55);
+        dyn[0] = 0x04;
+        dyn[1] = 0x11;
+        dyn[2] = 0x22;
+        dyn[3] = 0x33;
+        dyn[4] = 0x44;
+        dyn[5] = 0x80;
         const Bytes context(un.begin(), un.end());
         return Proof{Kind::emv_mastercard_cda, build_dynamic_signature(0x05, dyn, context), {}};
     }
@@ -363,11 +376,14 @@ void test_helpers_and_validation(const KeyBundle& keys, const PkiFixtures& pki)
     check(c_api::is_numeric_ip_literal("::1"), "IPv6 not detected");
     check(!c_api::is_numeric_ip_literal("localhost"), "Hostname misclassified as IP");
 
-    // Pinning helper branches (nullptr, nonexistent path, real shared library).
+    // Pinning helper branches (nullptr, nonexistent path, repeated call on loaded image).
+    static const int pin_test_anchor = 0;
     c_api::pin_dlopen_path(nullptr);
     c_api::pin_dlopen_path("/nonexistent/libpyloros-missing.so");
     c_api::pin_library_image(nullptr);
     c_api::pin_library_once();
+    c_api::pin_library_image(&pin_test_anchor);
+    c_api::pin_library_image(&pin_test_anchor);
 
     // ABI version & null/bad-struct/bad-reserved checks on all C API functions.
     check(pyloros_abi_version() == PYLOROS_ABI_V1_0, "pyloros_abi_version mismatch");
@@ -419,8 +435,8 @@ void test_helpers_and_validation(const KeyBundle& keys, const PkiFixtures& pki)
         check(pyloros_attempt_poll(0, &bad) == PYLOROS_E_ARGUMENT, "nonzero result reserved");
         bad = make_result();
         check(pyloros_attempt_poll(UINTPTR_MAX, &bad) == PYLOROS_E_HANDLE, "UINTPTR_MAX attempt poll");
-        // Out-of-range slot index with valid attempt tag (2ULL << 62 | 1ULL << 16 | 999)
-        const auto bad_idx_handle = static_cast<pyloros_attempt_t>((UINT64_C(2) << 62) | (UINT64_C(1) << 16) | 999U);
+        // Out-of-range slot index with valid attempt tag (2ULL << 61 | 1ULL << 16 | 999)
+        const auto bad_idx_handle = static_cast<pyloros_attempt_t>((UINT64_C(2) << 61) | (UINT64_C(1) << 16) | 999U);
         check(pyloros_attempt_poll(bad_idx_handle, &bad) == PYLOROS_E_HANDLE, "out-of-range attempt index");
     }
     check(pyloros_attempt_get_prompt(0, nullptr) == PYLOROS_E_ARGUMENT, "null out_prompt");
@@ -461,8 +477,9 @@ void test_helpers_and_validation(const KeyBundle& keys, const PkiFixtures& pki)
     pyloros_client_t c2 = 0;
     check(c_api::open_test_client_for_tests(
               cfg, rr::detail::create_mtls_context(pki.client_creds(), false), &c1)
-              == PYLOROS_OK,
-          "open c1 failed");
+              == PYLOROS_OK
+              && c1 > 0U && c1 <= static_cast<std::uintptr_t>(INT64_MAX),
+          "open c1 failed or handle bit 63 set");
     // Client table full -> E_CAPACITY
     check(c_api::open_test_client_for_tests(
               cfg, rr::detail::create_mtls_context(pki.client_creds(), false), &c2)
@@ -512,6 +529,19 @@ void test_helpers_and_validation(const KeyBundle& keys, const PkiFixtures& pki)
     k.public_key_pem = make_bytes(nul_pem);
     check(pyloros_attempt_start(c1, &st, &a1) == PYLOROS_E_KEY, "pem with embedded NUL");
 
+    // Strict single PEM block enforcement + malformed base64 inside valid PEM wrapper (hits parse_public_key_pem catch).
+    for (const std::string& bad_pem : {
+             std::string("   \r\n\t "),
+             std::string("leading\n") + keys.piv0.pem,
+             keys.piv0.pem + "\ntrailing",
+             keys.piv0.pem + "\n" + keys.piv1.pem,
+             std::string("-----BEGIN PUBLIC KEY-----\n-----BEGIN PUBLIC KEY-----\n-----END PUBLIC KEY-----"),
+             std::string("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----"),
+         }) {
+        k.public_key_pem = make_bytes(bad_pem);
+        check(pyloros_attempt_start(c1, &st, &a1) == PYLOROS_E_KEY, "non-single PEM accepted");
+    }
+
     // Duplicate key in filtered-out profile (policy allows only PIV, duplicate EMV keys must still fail E_KEY).
     pyloros_key_v1 filtered_dup[3]{};
     filtered_dup[0].profile = PYLOROS_PROFILE_PIV_P256;
@@ -560,8 +590,21 @@ void test_helpers_and_validation(const KeyBundle& keys, const PkiFixtures& pki)
     check(pyloros_attempt_start(c1, &st, &a1) == PYLOROS_E_INTERNAL && a1 == 0, "pipe failure not E_INTERNAL");
     check(c_api::active_worker_count_for_tests() == 0U, "worker slot leaked on pipe failure");
 
-    // Attempt handle table cap + worker exception -> INTERNAL_ERROR.
+    // Fault injection #1 (Fable 1 / Neon Holzera 1): thread spawn failure inside noexcept pyloros_attempt_start
+    // must return E_INTERNAL, zero *out_attempt, remove attempt handle from table, and release worker slot.
     ov.fail_pipe_creation = false;
+    ov.fail_thread_spawn = true;
+    c_api::set_runtime_overrides_for_tests(ov);
+    check(c_api::open_test_client_for_tests(
+              cfg, rr::detail::create_mtls_context(pki.client_creds(), false), &c1)
+              == PYLOROS_OK,
+          "open c1 for thread spawn fail");
+    a1 = 0x5555;
+    check(pyloros_attempt_start(c1, &st, &a1) == PYLOROS_E_INTERNAL && a1 == 0,
+          "thread spawn failure not E_INTERNAL with zero handle");
+    check(c_api::active_worker_count_for_tests() == 0U, "worker slot leaked on thread spawn failure");
+    // Attempt table capacity is 1; starting again now proves the rolled-back handle slot was freed!
+    ov.fail_thread_spawn = false;
     ov.transport = [](const c_api::AttemptTransportRequest&, c_api::AttemptSink&) {
         throw std::runtime_error("simulated invariant failure");
     };
@@ -570,7 +613,9 @@ void test_helpers_and_validation(const KeyBundle& keys, const PkiFixtures& pki)
               cfg, rr::detail::create_mtls_context(pki.client_creds(), false), &c1)
               == PYLOROS_OK,
           "open c1 for throw test");
-    check(pyloros_attempt_start(c1, &st, &a1) == PYLOROS_OK, "start throwing attempt");
+    check(pyloros_attempt_start(c1, &st, &a1) == PYLOROS_OK
+              && a1 > 0U && a1 <= static_cast<std::uintptr_t>(INT64_MAX),
+          "start throwing attempt failed or handle bit 63 set");
     pyloros_attempt_t a2 = 0;
     check(pyloros_attempt_start(c1, &st, &a2) == PYLOROS_E_CAPACITY && a2 == 0, "attempt table cap");
     wait_workers_zero();
@@ -1414,22 +1459,162 @@ void test_integration_and_races(const KeyBundle& keys, const PkiFixtures& pki)
             wait_workers_zero();
             check(pyloros_client_release(c) == PYLOROS_OK, "expiry sink client release");
         }
+
+        // Fault injection #3 & #4 (Fable 3 & 4): non-std::exception from verification and missing key index
+        // must both produce INTERNAL_ERROR, never VERIFIED and never std::terminate.
+        for (const bool missing_idx_mode : {false, true}) {
+            auto w = std::make_shared<ControlledWorker>();
+            c_api::RuntimeOverrides ov_v;
+            ov_v.fail_verify_exception = !missing_idx_mode;
+            ov_v.force_missing_key_index = missing_idx_mode;
+            ov_v.transport = [w](const c_api::AttemptTransportRequest& req, c_api::AttemptSink& sink) {
+                w->run(req, sink);
+            };
+            c_api::set_runtime_overrides_for_tests(ov_v);
+            pyloros_client_t cv = 0;
+            check(c_api::open_test_client_for_tests(
+                      cfg, rr::detail::create_mtls_context(pki.client_creds(), false), &cv)
+                      == PYLOROS_OK,
+                  "open verify fault client");
+            pyloros_attempt_t av = 0;
+            check(pyloros_attempt_start(cv, &start, &av) == PYLOROS_OK, "start verify fault attempt");
+            w->wait_attached();
+            w->exec([&](c_api::AttemptSink& s, const Challenge&) {
+                check(s.on_reservation(cfg.server_dns_name, "2345-ABCD", 5000ms), "102 verify fault");
+            });
+            auto p = make_prompt();
+            check(pyloros_attempt_get_prompt(av, &p) == PYLOROS_OK, "get verify fault");
+            check(pyloros_attempt_ack_prompt(av, p.prompt_id) == PYLOROS_OK, "ack verify fault");
+            w->exec([&](c_api::AttemptSink& s, const Challenge& ch) {
+                s.on_http_response(rr::format_proof_response_v3(keys.emv1.sign_visa(ch)), false);
+            });
+            auto rv = make_result();
+            check(pyloros_attempt_poll(av, &rv) == PYLOROS_OK && rv.state == PYLOROS_INTERNAL_ERROR
+                      && rv.key_index == PYLOROS_NO_KEY,
+                  "verify fault did not yield INTERNAL_ERROR");
+            w->finish();
+            check(pyloros_attempt_release(av) == PYLOROS_OK, "release verify fault");
+            wait_workers_zero();
+            check(pyloros_client_release(cv) == PYLOROS_OK, "release verify fault client");
+        }
+
+        // Atomic single-read 102+response error paths (102+403 -> REJECTED, 102+102/600/trailing -> PROTOCOL_ERROR,
+        // bad DNS + 200 -> PROTOCOL_ERROR).
+        run_raw_case([&](c_api::AttemptSink& s, const Challenge&) {
+            s.on_reservation_and_response(
+                cfg.server_dns_name, "2345-ABCD", 5000ms, rr::format_error_response_v3(403, "Forbidden"), false);
+        }, PYLOROS_REJECTED);
+        run_raw_case([&](c_api::AttemptSink& s, const Challenge&) {
+            s.on_reservation_and_response(
+                cfg.server_dns_name, "2345-ABCD", 5000ms, rr::format_processing_response_v3(5000ms), false);
+        }, PYLOROS_PROTOCOL_ERROR);
+        run_raw_case([&](c_api::AttemptSink& s, const Challenge&) {
+            const std::string raw600 = "HTTP/1.1 600 Bad\r\nContent-Length: 0\r\n\r\n";
+            s.on_reservation_and_response(
+                cfg.server_dns_name, "2345-ABCD", 5000ms, Bytes(raw600.begin(), raw600.end()), false);
+        }, PYLOROS_PROTOCOL_ERROR);
+        run_raw_case([&](c_api::AttemptSink& s, const Challenge&) {
+            s.on_reservation_and_response(
+                cfg.server_dns_name, "2345-ABCD", 5000ms, rr::format_error_response_v3(403, "Forbidden"), true);
+        }, PYLOROS_PROTOCOL_ERROR);
+        run_raw_case([&](c_api::AttemptSink& s, const Challenge&) {
+            s.on_reservation_and_response(
+                "bad_dns", "2345-ABCD", 5000ms, rr::format_error_response_v3(403, "Forbidden"), false);
+        }, PYLOROS_PROTOCOL_ERROR);
+
+        // Verification runs OUTSIDE AttemptState::mutex_: concurrent poll() never blocks during verify,
+        // and effective shortened deadline expiring during verify yields TIMEOUT (not VERIFIED/NOT_VERIFIED).
+        for (const bool release_instead_of_timeout : {false, true}) {
+            const auto base_t = c_api::TimePoint{600s};
+            std::atomic<std::int64_t> clock_ms{0};
+            std::mutex vmu;
+            std::condition_variable vcv;
+            bool entered_verify = false;
+            bool resume_verify = false;
+
+            auto w = std::make_shared<ControlledWorker>();
+            c_api::RuntimeOverrides ov_off;
+            ov_off.clock = [&] { return base_t + std::chrono::milliseconds(clock_ms.load()); };
+            ov_off.transport = [w](const c_api::AttemptTransportRequest& req, c_api::AttemptSink& sink) {
+                w->run(req, sink);
+            };
+            ov_off.on_verify_outside_lock = [&] {
+                std::unique_lock<std::mutex> lock(vmu);
+                entered_verify = true;
+                vcv.notify_all();
+                vcv.wait(lock, [&] { return resume_verify; });
+            };
+            c_api::set_runtime_overrides_for_tests(ov_off);
+
+            pyloros_client_t cv = 0;
+            check(c_api::open_test_client_for_tests(
+                      cfg, rr::detail::create_mtls_context(pki.client_creds(), false), &cv)
+                      == PYLOROS_OK,
+                  "offline verify open failed");
+            pyloros_attempt_t av = 0;
+            check(pyloros_attempt_start(cv, &start, &av) == PYLOROS_OK, "offline verify start failed");
+            w->wait_attached();
+            w->exec([&](c_api::AttemptSink& s, const Challenge& ch) {
+                s.on_reservation_and_response(
+                    cfg.server_dns_name, "2345-ABCD", 5000ms,
+                    rr::format_proof_response_v3(keys.emv1.sign_visa(ch)), false);
+            });
+            auto p = make_prompt();
+            check(pyloros_attempt_get_prompt(av, &p) == PYLOROS_OK, "offline verify get failed");
+
+            std::thread ack_thread([&] {
+                check(pyloros_attempt_ack_prompt(av, p.prompt_id) == PYLOROS_OK, "offline verify ack failed");
+            });
+            {
+                std::unique_lock<std::mutex> lock(vmu);
+                check(vcv.wait_for(lock, 5s, [&] { return entered_verify; }), "verify hook not reached");
+            }
+            // While verify is paused, poll() returns PENDING immediately (proving AttemptState::mutex_ is NOT held!).
+            auto r_mid = make_result();
+            check(pyloros_attempt_poll(av, &r_mid) == PYLOROS_OK && r_mid.state == PYLOROS_PENDING,
+                  "poll blocked or wrong state while verify ran outside lock");
+
+            if (release_instead_of_timeout) {
+                check(pyloros_attempt_release(av) == PYLOROS_OK, "non-blocking release during verify failed");
+            } else {
+                // Advance clock past the 102-shortened 5000ms deadline BEFORE verify finishes -> TIMEOUT wins!
+                clock_ms.store(5000);
+            }
+            {
+                std::lock_guard<std::mutex> lock(vmu);
+                resume_verify = true;
+            }
+            vcv.notify_all();
+            ack_thread.join();
+
+            if (!release_instead_of_timeout) {
+                auto r_end = make_result();
+                check(pyloros_attempt_poll(av, &r_end) == PYLOROS_OK && r_end.state == PYLOROS_TIMEOUT,
+                      "shortened deadline expiry during verify did not win over VERIFIED");
+                check(pyloros_attempt_release(av) == PYLOROS_OK, "offline verify release");
+            }
+            w->finish();
+            wait_workers_zero();
+            check(pyloros_client_release(cv) == PYLOROS_OK, "offline verify client release");
+        }
     }
 
-    // B. bounded-close, release-latency, cross-prompt, two-releases, prompt-race, cancel-race.
+    // B. bounded-close, real busy-worker pool saturation, barrier-proven non-blocking release, two-releases.
     {
         std::mutex barrier_mu;
         std::condition_variable barrier_cv;
         bool release_dns = false;
-        std::atomic<int> in_dns{0};
+        int in_dns = 0;
 
         c_api::RuntimeOverrides ov;
         ov.max_workers = 2;
         ov.transport = [&](const c_api::AttemptTransportRequest&, c_api::AttemptSink& sink) {
-            in_dns.fetch_add(1);
-            barrier_cv.notify_all();
-            std::unique_lock<std::mutex> lock(barrier_mu);
-            barrier_cv.wait(lock, [&] { return release_dns; });
+            {
+                std::unique_lock<std::mutex> lock(barrier_mu);
+                ++in_dns;
+                barrier_cv.notify_all();
+                barrier_cv.wait(lock, [&] { return release_dns; });
+            }
             // Late transport error after cancel/release must be ignored cleanly.
             sink.on_transport_error(PYLOROS_UNREACHABLE);
         };
@@ -1452,12 +1637,29 @@ void test_integration_and_races(const KeyBundle& keys, const PkiFixtures& pki)
         start.key_count = 1;
         start.allowed_profiles = PYLOROS_PROFILE_PIV_P256;
 
+        // Fill BOTH slots of max_workers=2 with real blocked workers -> 3rd start hits real E_CAPACITY!
         pyloros_attempt_t a1 = 0;
-        check(pyloros_attempt_start(client, &start, &a1) == PYLOROS_OK, "bounded-close start failed");
+        pyloros_attempt_t a2 = 0;
+        pyloros_attempt_t a3 = 9;
+        check(pyloros_attempt_start(client, &start, &a1) == PYLOROS_OK, "bounded-close start 1 failed");
+        check(pyloros_attempt_start(client, &start, &a2) == PYLOROS_OK, "bounded-close start 2 failed");
         {
             std::unique_lock<std::mutex> lock(barrier_mu);
-            barrier_cv.wait(lock, [&] { return in_dns.load() == 1; });
+            check(barrier_cv.wait_for(lock, 5s, [&] { return in_dns == 2; }), "blocked DNS workers timed out");
         }
+        check(c_api::active_worker_count_for_tests() == 2U, "expected 2 active workers");
+        check(pyloros_attempt_start(client, &start, &a3) == PYLOROS_E_CAPACITY && a3 == 0,
+              "real busy pool saturation did not return E_CAPACITY");
+
+        // Release a1 while DNS barrier is STILL held -> proves release never joins AND slot stays counted until exit!
+        check(pyloros_attempt_release(a1) == PYLOROS_OK, "attempt_release a1 failed");
+        {
+            std::lock_guard<std::mutex> lock(barrier_mu);
+            check(!release_dns, "DNS barrier was unexpectedly released");
+        }
+        check(c_api::active_worker_count_for_tests() == 2U, "released DNS worker dropped slot prematurely");
+        check(pyloros_attempt_start(client, &start, &a3) == PYLOROS_E_CAPACITY && a3 == 0,
+              "released DNS worker freed capacity before exit");
 
         // bounded-close: 0ms and 10ms timeout return E_DRAIN_TIMEOUT, new start returns E_CLOSED.
         check(pyloros_client_close(client, 0) == PYLOROS_E_DRAIN_TIMEOUT, "close(0) did not timeout");
@@ -1466,11 +1668,7 @@ void test_integration_and_races(const KeyBundle& keys, const PkiFixtures& pki)
         check(pyloros_attempt_start(client, &start, &a_closed) == PYLOROS_E_CLOSED && a_closed == 0,
               "start after close not E_CLOSED");
 
-        // release-latency: release returns <50ms while DNS barrier is still held!
-        const auto t0 = std::chrono::steady_clock::now();
-        check(pyloros_attempt_release(a1) == PYLOROS_OK, "attempt_release failed");
-        const auto elapsed = std::chrono::steady_clock::now() - t0;
-        check(elapsed < 50ms, "attempt_release blocked waiting on DNS worker");
+        check(pyloros_attempt_release(a2) == PYLOROS_OK, "attempt_release a2 failed");
 
         // Unblock DNS; retry client_close(2000) succeeds!
         {
@@ -1479,6 +1677,7 @@ void test_integration_and_races(const KeyBundle& keys, const PkiFixtures& pki)
         }
         barrier_cv.notify_all();
         check(pyloros_client_close(client, 2000) == PYLOROS_OK, "retry close after drain failed");
+        check(c_api::active_worker_count_for_tests() == 0U, "workers still active after drain");
 
         // two-releases race on client handle.
         std::atomic<int> ready_count{0};
@@ -1625,8 +1824,9 @@ struct LoopbackTlsServer {
     LoopbackTlsServer(const rr::TlsCredentials& creds, Handler handler, bool raw_tcp_only = false)
         : ctx(rr::detail::create_mtls_context(creds, true))
     {
-        listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        listen_fd = rt::detail::create_stream_socket(AF_INET, SOCK_STREAM, 0);
         check(listen_fd >= 0, "server socket failed");
+        rt::detail::configure_socket_cloexec(listen_fd);
         int one = 1;
         ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
         sockaddr_in addr{};
@@ -1935,6 +2135,8 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         const auto client = open_loopback_client("127.0.0.1", server.port, 120ms);
         pyloros_attempt_t attempt = 0;
         check(pyloros_attempt_start(client, &start, &attempt) == PYLOROS_OK, "real timeout start");
+        // Wait past 120ms before polling so worker's ::poll() genuinely expires with rc == 0!
+        std::this_thread::sleep_for(200ms);
         const auto res = poll_until_state(attempt, [](pyloros_state_t s) { return s >= 100; });
         check(res.state == PYLOROS_TIMEOUT, "real stall did not yield TIMEOUT");
         check(pyloros_client_close(client, 1500) == PYLOROS_OK, "real timeout close");
@@ -1961,10 +2163,51 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         check(pyloros_client_release(client) == PYLOROS_OK, "tls error client release");
     }
 
+    // 7b. TLS 1.2-only server -> PYLOROS_TLS_ERROR (never std::terminate!).
+    {
+        auto tls12_ctx = rr::detail::create_mtls_context(pki.server_creds(), true);
+        check(SSL_CTX_set_min_proto_version(tls12_ctx.get(), TLS1_2_VERSION) == 1
+                  && SSL_CTX_set_max_proto_version(tls12_ctx.get(), TLS1_2_VERSION) == 1,
+              "TLS 1.2 server ctx setup failed");
+        int lfd = rt::detail::create_stream_socket(AF_INET, SOCK_STREAM, 0);
+        rt::detail::configure_socket_cloexec(lfd);
+        int one = 1;
+        ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        check(::bind(lfd, static_cast<sockaddr*>(static_cast<void*>(&addr)), sizeof(addr)) == 0, "bind tls12");
+        check(::listen(lfd, 4) == 0, "listen tls12");
+        socklen_t len = sizeof(addr);
+        check(::getsockname(lfd, static_cast<sockaddr*>(static_cast<void*>(&addr)), &len) == 0, "getsockname tls12");
+        const std::uint16_t port = ntohs(addr.sin_port);
+        std::thread srv_t([lfd, ctx = tls12_ctx.get()] {
+            const int cfd = ::accept(lfd, nullptr, nullptr);
+            if (cfd >= 0) {
+                rt::detail::OpenSslPtr<SSL, SSL_free> ssl(SSL_new(ctx), SSL_free);
+                SSL_set_fd(ssl.get(), cfd);
+                static_cast<void>(SSL_accept(ssl.get()));
+                ::close(cfd);
+            }
+        });
+        const auto client = open_loopback_client("127.0.0.1", port, 2000ms);
+        pyloros_attempt_t attempt = 0;
+        check(pyloros_attempt_start(client, &start, &attempt) == PYLOROS_OK, "tls12 start");
+        const auto res = poll_until_state(attempt, [](pyloros_state_t s) { return s >= 100; });
+        check(res.state == PYLOROS_TLS_ERROR, "TLS 1.2 server did not yield TLS_ERROR");
+        check(pyloros_attempt_release(attempt) == PYLOROS_OK, "tls12 release");
+        check(pyloros_client_close(client, 2000) == PYLOROS_OK, "tls12 close");
+        check(pyloros_client_release(client) == PYLOROS_OK, "tls12 client release");
+        ::shutdown(lfd, SHUT_RDWR);
+        ::close(lfd);
+        srv_t.join();
+    }
+
     // 8. Real UNREACHABLE (closed port on 127.0.0.1 + unresolvable hostname + cancel during TLS handshake).
     {
         // Closed ephemeral port
-        int tmp = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        int tmp = rt::detail::create_stream_socket(AF_INET, SOCK_STREAM, 0);
+        rt::detail::configure_socket_cloexec(tmp);
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -2008,6 +2251,8 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
                 ::close(pipe_fds[1]);
             }
             bool on_reservation(std::string, std::string, std::chrono::milliseconds) noexcept override { return true; }
+            void on_reservation_and_response(std::string, std::string, std::chrono::milliseconds,
+                                             Bytes, bool) noexcept override {}
             void on_http_response(Bytes, bool) noexcept override {}
             void on_transport_error(pyloros_state_t s) noexcept override { err = s; }
             bool is_cancelled_or_resolved() const noexcept override
@@ -2032,10 +2277,11 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
             check(!sink.err.has_value(), "post-resolve cancel reported error");
         }
 
-        // Cancel at wait_socket_or_cancel entry (#2), right after connect (#3),
-        // and right at SSL_connect entry (#4 -> hits cancel_bio_io early exit & SSL_connect cancel skip).
-        for (const int cancel_step : {2, 3, 4}) {
-            int lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        // Cancel right after DNS resolution (#1), at connect loop entry (#2), at wait_socket_or_cancel (#3),
+        // right after connect (#4), and right at SSL_connect entry (#5 -> cancel_bio_io early exit).
+        for (const int cancel_step : {2, 3, 4, 5}) {
+            int lfd = rt::detail::create_stream_socket(AF_INET, SOCK_STREAM, 0);
+            rt::detail::configure_socket_cloexec(lfd);
             int one = 1;
             ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
             sockaddr_in addr{};
@@ -2064,10 +2310,66 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
             acc_t.join();
         }
 
+        // Fault injection #2 (Fable 2 / Neon Holzera 1): socket creation exception (e.g. EMFILE) inside
+        // noexcept run_mtls_v3_transport must yield INTERNAL_ERROR (never std::terminate), and if already
+        // cancelled, must not report an error.
+        {
+            c_api::set_transport_faults_for_tests(true, c_api::PollFault::none);
+            ScriptedSink sink(0);
+            c_api::AttemptTransportRequest req{
+                "127.0.0.1", 8443, "reader.capi.internal", "reader.capi.internal:8443",
+                client_ctx.get(), pyloros::piv::generate_challenge(), rr::token_kind_mask_piv_p256};
+            c_api::run_mtls_v3_transport(req, sink);
+            check(sink.err == PYLOROS_INTERNAL_ERROR, "socket fault did not yield INTERNAL_ERROR");
+
+            ScriptedSink cancelled_sink(3); // #1 post-resolve, #2 connect loop entry, #3 inside catch
+            c_api::run_mtls_v3_transport(req, cancelled_sink);
+            check(!cancelled_sink.err.has_value(), "cancelled socket fault reported error");
+            c_api::set_transport_faults_for_tests(false, c_api::PollFault::none);
+        }
+
+        // Fault injection (Fable e / Neon Holzera 4): poll EINTR retries cleanly, permanent poll error exits immediately.
+        {
+            // EINTR once -> retries poll and connects/completes cleanly.
+            LoopbackTlsServer server(pki.server_creds(), [&](SSL* ssl, const Challenge& ch, rr::TokenKindMask) {
+                Bytes combined = rr::format_processing_response_v3(10000ms);
+                const auto proof_resp = rr::format_proof_response_v3(keys.piv0.sign(ch));
+                combined.insert(combined.end(), proof_resp.begin(), proof_resp.end());
+                ssl_write_all(ssl, combined);
+            });
+            c_api::set_transport_faults_for_tests(false, c_api::PollFault::eintr_once);
+            const auto client = open_loopback_client("127.0.0.1", server.port, 2000ms);
+            pyloros_attempt_t attempt = 0;
+            check(pyloros_attempt_start(client, &start, &attempt) == PYLOROS_OK, "eintr start");
+            poll_until_state(attempt, [](pyloros_state_t s) { return s == PYLOROS_PROMPT; });
+            auto p = make_prompt();
+            check(pyloros_attempt_get_prompt(attempt, &p) == PYLOROS_OK, "eintr get");
+            check(pyloros_attempt_ack_prompt(attempt, p.prompt_id) == PYLOROS_OK, "eintr ack");
+            const auto res = poll_until_state(attempt, [](pyloros_state_t s) { return s >= 100; });
+            check(res.state == PYLOROS_VERIFIED && res.flags == PYLOROS_RESULT_RESPONSE_BEFORE_ACK,
+                  "poll EINTR retry did not recover cleanly");
+            check(pyloros_attempt_release(attempt) == PYLOROS_OK, "eintr release");
+            check(pyloros_client_close(client, 2000) == PYLOROS_OK, "eintr close");
+            check(pyloros_client_release(client) == PYLOROS_OK, "eintr client release");
+
+            // Permanent poll error (ENOMEM) -> exits poll loop immediately instead of spinning to deadline.
+            c_api::set_transport_faults_for_tests(false, c_api::PollFault::permanent_error);
+            const auto client2 = open_loopback_client("127.0.0.1", server.port, 5000ms);
+            pyloros_attempt_t attempt2 = 0;
+            check(pyloros_attempt_start(client2, &start, &attempt2) == PYLOROS_OK, "perm poll start");
+            const auto res2 = poll_until_state(attempt2, [](pyloros_state_t s) { return s >= 100; });
+            check(res2.state == PYLOROS_UNREACHABLE, "permanent poll error did not abort connect cleanly");
+            check(pyloros_attempt_release(attempt2) == PYLOROS_OK, "perm poll release");
+            check(pyloros_client_close(client2, 2000) == PYLOROS_OK, "perm poll close");
+            check(pyloros_client_release(client2) == PYLOROS_OK, "perm poll client release");
+            c_api::set_transport_faults_for_tests(false, c_api::PollFault::none);
+        }
+
         // TCP RST (SO_LINGER {1, 0}) right after TLS handshake -> ECONNRESET (non-retryable BIO error -> PROTOCOL_ERROR).
         {
             auto srv_ctx = rr::detail::create_mtls_context(pki.server_creds(), true);
-            int lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            int lfd = rt::detail::create_stream_socket(AF_INET, SOCK_STREAM, 0);
+            rt::detail::configure_socket_cloexec(lfd);
             int one = 1;
             ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
             sockaddr_in addr{};
@@ -2138,15 +2440,22 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         check(fn_abi() == PYLOROS_ABI_V1_0, "dlopen abi_version mismatch");
         Dl_info ssl_info{};
         void* ssl_sym = ::dlsym(so, "SSL_CTX_new");
-        check(ssl_sym != nullptr && ::dladdr(ssl_sym, &ssl_info) != 0
-                  && std::string_view(ssl_info.dli_fname).find("libpyloros") == std::string_view::npos,
-              "libpyloros.so defined OpenSSL symbol directly");
+        check(ssl_sym == nullptr
+                  || (::dladdr(ssl_sym, &ssl_info) != 0
+                      && std::string_view(ssl_info.dli_fname).find("libpyloros") == std::string_view::npos),
+              "libpyloros defined OpenSSL symbol directly");
 
+        // Hold server after 102 so we can call dlclose(so) WHILE a live worker is running inside libpyloros!
+        std::mutex dl_mu;
+        std::condition_variable dl_cv;
+        bool release_dl_server = false;
         LoopbackTlsServer server(pki.server_creds(), [&](SSL* ssl, const Challenge& ch, rr::TokenKindMask) {
-            Bytes combined = rr::format_processing_response_v3(10000ms);
-            const auto proof = rr::format_proof_response_v3(keys.piv0.sign(ch));
-            combined.insert(combined.end(), proof.begin(), proof.end());
-            ssl_write_all(ssl, combined);
+            ssl_write_all(ssl, rr::format_processing_response_v3(10000ms));
+            {
+                std::unique_lock<std::mutex> lock(dl_mu);
+                dl_cv.wait_for(lock, 5s, [&] { return release_dl_server; });
+            }
+            ssl_write_all(ssl, rr::format_proof_response_v3(keys.piv0.sign(ch)));
         });
 
         TempDir dir;
@@ -2168,32 +2477,56 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         pyloros_client_t so_client = 0;
         check(fn_open(static_cast<const std::uint8_t*>(static_cast<const void*>(conf_s.data())),
                       static_cast<std::uint32_t>(conf_s.size()), &so_client)
-                  == PYLOROS_OK,
+                  == PYLOROS_OK
+                  && so_client > 0U && so_client <= static_cast<std::uintptr_t>(INT64_MAX),
               "dlopen client open failed");
         pyloros_attempt_t so_attempt = 0;
-        check(fn_start(so_client, &start, &so_attempt) == PYLOROS_OK, "dlopen attempt start failed");
+        check(fn_start(so_client, &start, &so_attempt) == PYLOROS_OK
+                  && so_attempt > 0U && so_attempt <= static_cast<std::uintptr_t>(INT64_MAX),
+              "dlopen attempt start failed");
 
+        // Wait until live worker publishes PROMPT (worker is now blocked inside libpyloros waiting for 200!).
         const auto end = std::chrono::steady_clock::now() + 5s;
         auto res = make_result();
         while (std::chrono::steady_clock::now() < end) {
             check(fn_poll(so_attempt, &res) == PYLOROS_OK, "dlopen poll failed");
             if (res.state == PYLOROS_PROMPT) {
-                auto p = make_prompt();
-                check(fn_get(so_attempt, &p) == PYLOROS_OK, "dlopen get_prompt failed");
-                check(fn_ack(so_attempt, p.prompt_id) == PYLOROS_OK, "dlopen ack failed");
+                break;
             }
+            std::this_thread::sleep_for(2ms);
+        }
+        check(res.state == PYLOROS_PROMPT, "dlopen did not reach PROMPT");
+
+        // Close the caller's dlopen handle WHILE the worker thread is still active inside libpyloros!
+        // Also exercise pin_dlopen_path twice on the loaded shared library path to cover both CAS branches.
+        c_api::pin_dlopen_path(PYLOROS_SHARED_LIB_PATH);
+        c_api::pin_dlopen_path(PYLOROS_SHARED_LIB_PATH);
+        check(::dlclose(so) == 0, "dlclose failed");
+        void* pinned = ::dlopen(PYLOROS_SHARED_LIB_PATH, RTLD_NOW | RTLD_NOLOAD);
+        check(pinned != nullptr, "libpyloros was not self-pinned across dlclose while worker active");
+        check(::dlclose(pinned) == 0, "dlclose pinned check failed");
+
+        // Complete the live attempt after dlclose -> proves library code stayed mapped and functional!
+        auto p = make_prompt();
+        check(fn_get(so_attempt, &p) == PYLOROS_OK, "dlopen get_prompt failed");
+        check(fn_ack(so_attempt, p.prompt_id) == PYLOROS_OK, "dlopen ack failed");
+        {
+            std::lock_guard<std::mutex> lock(dl_mu);
+            release_dl_server = true;
+        }
+        dl_cv.notify_all();
+        while (std::chrono::steady_clock::now() < end) {
+            check(fn_poll(so_attempt, &res) == PYLOROS_OK, "dlopen final poll failed");
             if (res.state >= 100) {
                 break;
             }
             std::this_thread::sleep_for(2ms);
         }
-        check(res.state == PYLOROS_VERIFIED && res.key_index == 0U
-                  && res.flags == PYLOROS_RESULT_RESPONSE_BEFORE_ACK,
-              "dlopen real E2E did not verify cleanly");
+        check(res.state == PYLOROS_VERIFIED && res.key_index == 0U && res.flags == 0U,
+              "dlopen real E2E after dlclose did not verify cleanly");
         check(fn_rel_a(so_attempt) == PYLOROS_OK, "dlopen rel_a");
         check(fn_close_c(so_client, 2000) == PYLOROS_OK, "dlopen close_c");
         check(fn_rel_c(so_client) == PYLOROS_OK, "dlopen rel_c");
-        check(::dlclose(so) == 0, "dlclose failed");
     }
 }
 
