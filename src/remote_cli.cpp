@@ -4,7 +4,7 @@
 #include "pyloros/piv.hpp"
 #include "pyloros/remote_config.hpp"
 #include "pyloros/remote_reader.hpp"
-#include "pyloros/remote_transport.hpp"
+#include "pyloros/remote_client.hpp"
 #include "pyloros/token.hpp"
 
 #include <algorithm>

@@ -1,0 +1,196 @@
+#include "pyloros/remote_client.hpp"
+#include "remote_socket_internal.hpp"
+#include "remote_tls_internal.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace pyloros::remote_transport {
+namespace {
+
+using detail::BioContext;
+using detail::OpenSslPtr;
+using detail::SockLen;
+using detail::SocketHandle;
+using detail::TimePoint;
+using detail::TlsHttpStream;
+using detail::View;
+using detail::attach_socket_bio;
+using detail::configure_socket_cloexec;
+using detail::create_stream_socket;
+using detail::derive_comparison_code;
+using detail::disable_socket_sigpipe;
+using detail::ensure_socket_runtime;
+using detail::init_socket_bio_method;
+using detail::invalid_socket;
+using detail::remaining_until;
+using detail::require_condition;
+using detail::resolve_tcp_addresses;
+using detail::set_socket_nonblocking;
+using detail::wait_socket_ready;
+using detail::write_tls_message;
+
+class AttemptAbortGuard {
+public:
+    explicit AttemptAbortGuard(remote_reader::PendingAttempt& attempt) noexcept : attempt_(attempt) {}
+    ~AttemptAbortGuard()
+    {
+        if (!released_) {
+            attempt_.abort();
+        }
+    }
+    AttemptAbortGuard(const AttemptAbortGuard&) = delete;
+    AttemptAbortGuard& operator=(const AttemptAbortGuard&) = delete;
+    AttemptAbortGuard(AttemptAbortGuard&&) = delete;
+    AttemptAbortGuard& operator=(AttemptAbortGuard&&) = delete;
+
+    void release() noexcept { released_ = true; }
+
+private:
+    remote_reader::PendingAttempt& attempt_;
+    bool released_{false};
+};
+
+int extract_http_status_code(View raw)
+{
+    std::string text(raw.size(), '\0');
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        text[i] = static_cast<char>(raw[i]);
+    }
+    const std::string_view view(text);
+    const auto line_end = view.find("\r\n");
+    require_condition(line_end != std::string_view::npos, "Malformed HTTP response status line");
+    return remote_reader::detail::parse_http_status_code(view.substr(0, line_end));
+}
+
+std::size_t count_addresses(const addrinfo* head) noexcept
+{
+    std::size_t count = 0;
+    for (const addrinfo* p = head; p != nullptr; p = p->ai_next) {
+        ++count;
+    }
+    return count;
+}
+
+SocketHandle connect_tcp(const std::string& host, std::uint16_t port, TimePoint deadline)
+{
+    ensure_socket_runtime();
+    require_condition(std::chrono::steady_clock::now() < deadline, "Remote reader operation timed out");
+    const auto addresses = resolve_tcp_addresses(host, port, false);
+    std::size_t remaining_addrs = count_addresses(addresses.get());
+    for (const addrinfo* p = addresses.get(); p != nullptr; p = p->ai_next, --remaining_addrs) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto remaining = (std::max)(TimePoint::duration::zero(), deadline - now);
+        const auto addr_deadline =
+            now + (remaining / static_cast<TimePoint::duration::rep>(remaining_addrs));
+
+        SocketHandle sock(create_stream_socket(p->ai_family, p->ai_socktype, p->ai_protocol));
+        require_condition(sock.get() != invalid_socket, "Could not create TCP client socket");
+        configure_socket_cloexec(sock.get());
+        disable_socket_sigpipe(sock.get());
+        set_socket_nonblocking(sock.get());
+
+        static_cast<void>(::connect(sock.get(), p->ai_addr, static_cast<SockLen>(p->ai_addrlen)));
+        const BioContext connect_ctx{sock.get(), addr_deadline, nullptr};
+        const bool ready = wait_socket_ready(connect_ctx, POLLOUT);
+        int so_error = 0;
+        SockLen so_len = static_cast<SockLen>(sizeof(so_error));
+        sockaddr_storage peer{};
+        SockLen peer_len = static_cast<SockLen>(sizeof(peer));
+        const int opt = ::getsockopt(sock.get(), SOL_SOCKET, SO_ERROR,
+                                     static_cast<char*>(static_cast<void*>(&so_error)), &so_len);
+        const int got_peer = ::getpeername(
+            sock.get(), static_cast<sockaddr*>(static_cast<void*>(&peer)), &peer_len);
+        if ((static_cast<int>(!ready) | opt | so_error | got_peer) == 0) {
+            return sock;
+        }
+    }
+    throw std::runtime_error("Could not connect to remote reader");
+}
+
+} // namespace
+
+remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoint,
+                                                   remote_reader::PendingAttempt& attempt)
+{
+    AttemptAbortGuard abort_guard(attempt);
+    require_condition(remote_reader::detail::is_clean_header_token(endpoint.connect_host),
+                      "Invalid remote reader connect host");
+    require_condition(endpoint.port != 0, "Remote reader port must be non-zero");
+    require_condition(remote_reader::detail::is_clean_header_token(endpoint.server_dns_name),
+                      "Invalid remote reader DNS name");
+    const std::string host_header = endpoint.host_header.empty()
+        ? (endpoint.server_dns_name + ":" + std::to_string(endpoint.port))
+        : endpoint.host_header;
+    require_condition(remote_reader::detail::is_clean_header_token(host_header),
+                      "Invalid remote reader Host header");
+
+    const auto client_ctx = remote_reader::detail::create_mtls_context(endpoint.credentials, false);
+    OpenSslPtr<BIO_METHOD, BIO_meth_free> bio_method(nullptr, BIO_meth_free);
+    init_socket_bio_method(bio_method);
+    const auto deadline = attempt.deadline();
+    SocketHandle sock = connect_tcp(endpoint.connect_host, endpoint.port, deadline);
+
+    BioContext bio_ctx{sock.get(), deadline, nullptr};
+    OpenSslPtr<SSL, SSL_free> ssl(SSL_new(client_ctx.get()), SSL_free);
+    require_condition(ssl != nullptr, "Could not allocate OpenSSL client SSL session");
+    attach_socket_bio(ssl.get(), bio_method.get(), bio_ctx);
+    remote_reader::detail::configure_client_hostname_check(ssl.get(), endpoint.server_dns_name);
+
+    require_condition(SSL_connect(ssl.get()) == 1, "mTLS client handshake failed");
+    require_condition(SSL_version(ssl.get()) == TLS1_3_VERSION, "Client did not negotiate TLS 1.3");
+
+    const auto request_bytes = remote_reader::format_challenge_request(host_header, attempt.challenge());
+    write_tls_message(ssl.get(), request_bytes);
+
+    TlsHttpStream stream(ssl.get());
+    bool saw_reserved_102 = false;
+    piv::Bytes response_bytes;
+    for (;;) {
+        auto message = stream.read_message();
+        const int status = extract_http_status_code(message);
+        if (status >= 100 && status <= 199) {
+            require_condition(status == 102, "Unexpected HTTP 1xx informational response");
+            require_condition(!saw_reserved_102, "Duplicate HTTP 102 Processing response");
+            const auto proxy_remaining = remote_reader::parse_processing_response(message);
+            saw_reserved_102 = true;
+            if (endpoint.on_approval_prompt) {
+                const auto prompt_remaining = (std::min)(remaining_until(deadline), proxy_remaining);
+                endpoint.on_approval_prompt(ApprovalPrompt{
+                    endpoint.server_dns_name,
+                    derive_comparison_code(ssl.get(), attempt.challenge()),
+                    prompt_remaining,
+                    0,
+                });
+            }
+            continue;
+        }
+        response_bytes = std::move(message);
+        break;
+    }
+    static_cast<void>(SSL_shutdown(ssl.get()));
+
+    const int status_code = extract_http_status_code(response_bytes);
+    if (status_code != 200) {
+        return remote_reader::ExchangeResult{false, status_code, {}, std::nullopt, saw_reserved_102};
+    }
+
+    require_condition(saw_reserved_102, "Remote reader returned HTTP 200 without reservation confirmation");
+    const auto proof = remote_reader::parse_proof_response(response_bytes);
+    abort_guard.release();
+    return remote_reader::ExchangeResult{
+        attempt.verify(proof, endpoint.server_dns_name),
+        200,
+        {},
+        proof.kind,
+        true,
+    };
+}
+
+} // namespace pyloros::remote_transport

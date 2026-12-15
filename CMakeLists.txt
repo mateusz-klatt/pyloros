@@ -58,9 +58,17 @@ add_library(pyloros_pilot_reader STATIC src/pilot_reader.cpp)
 target_include_directories(pyloros_pilot_reader PUBLIC include)
 target_link_libraries(pyloros_pilot_reader PUBLIC pyloros_presentation pyloros_pcsc pyloros_token)
 
+add_library(pyloros_remote_client STATIC src/remote_socket.cpp src/remote_client.cpp)
+target_include_directories(pyloros_remote_client PUBLIC include)
+target_link_libraries(pyloros_remote_client PUBLIC pyloros_remote_reader
+                                            PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+if(WIN32)
+    target_link_libraries(pyloros_remote_client PRIVATE ws2_32)
+endif()
+
 add_library(pyloros_remote_transport STATIC src/remote_transport.cpp)
 target_include_directories(pyloros_remote_transport PUBLIC include)
-target_link_libraries(pyloros_remote_transport PUBLIC pyloros_remote_reader pyloros_pilot_reader
+target_link_libraries(pyloros_remote_transport PUBLIC pyloros_remote_client pyloros_pilot_reader
                                                PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 if(WIN32)
     target_link_libraries(pyloros_remote_transport PRIVATE ws2_32)
@@ -117,8 +125,8 @@ if(PYLOROS_BUILD_PAM)
     set_target_properties(pam_pyloros PROPERTIES PREFIX "")
     target_include_directories(pam_pyloros PRIVATE src "${PAM_INCLUDE_DIR}")
     target_link_libraries(pam_pyloros PRIVATE
-        pyloros_diagnostics pyloros_pcsc pyloros_bindings pyloros_deadline pyloros_token
-        pyloros_remote_config pyloros_remote_transport "${PAM_LIBRARY}")
+        pyloros_diagnostics pyloros_pcsc pyloros_pilot_reader pyloros_bindings pyloros_deadline pyloros_token
+        pyloros_remote_config pyloros_remote_client "${PAM_LIBRARY}")
     target_link_options(pam_pyloros PRIVATE
         "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/pam_pyloros.map")
     set_property(TARGET pam_pyloros APPEND PROPERTY LINK_DEPENDS
@@ -128,6 +136,7 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_subdirectory(tests/pcsc)
     add_executable(diagnostics_test tests/diagnostics_test.cpp)
     target_link_libraries(diagnostics_test PRIVATE pyloros_diagnostics)
@@ -160,6 +169,17 @@ if(BUILD_TESTING)
     add_executable(pilot_reader_test tests/pilot_reader_test.cpp)
     target_link_libraries(pilot_reader_test PRIVATE pyloros_pilot_reader OpenSSL::Crypto Threads::Threads)
     add_test(NAME pilot_reader COMMAND pilot_reader_test)
+
+    add_executable(remote_client_test tests/remote_client_test.cpp)
+    target_link_libraries(remote_client_test PRIVATE pyloros_remote_client OpenSSL::SSL OpenSSL::Crypto)
+    if(WIN32)
+        target_link_libraries(remote_client_test PRIVATE ws2_32)
+    endif()
+    add_test(NAME remote_client COMMAND remote_client_test)
+    add_test(NAME remote_client_no_pcsc
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_no_pcsc_deps.py"
+                --executable "$<TARGET_FILE:remote_client_test>"
+                --system "${CMAKE_SYSTEM_NAME}")
 
     add_executable(remote_transport_test tests/remote_transport_test.cpp)
     target_link_libraries(remote_transport_test PRIVATE pyloros_remote_transport OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
@@ -259,8 +279,8 @@ if(BUILD_TESTING)
         add_library(pam_test_module SHARED src/pam.cpp tests/pam_fake.cpp)
         target_include_directories(pam_test_module PRIVATE src "${PAM_INCLUDE_DIR}")
         target_link_libraries(pam_test_module PRIVATE
-            pyloros_diagnostics pyloros_account_name pyloros_deadline pyloros_token
-            pyloros_remote_config pyloros_remote_transport OpenSSL::Crypto "${PAM_LIBRARY}")
+            pyloros_diagnostics pyloros_account_name pyloros_pilot_reader pyloros_deadline pyloros_token
+            pyloros_remote_config pyloros_remote_client OpenSSL::Crypto "${PAM_LIBRARY}")
         target_link_options(pam_test_module PRIVATE "LINKER:--wrap=pam_get_user" "LINKER:--wrap=pam_syslog")
         add_executable(pam_test tests/pam_test.cpp)
         target_include_directories(pam_test PRIVATE src "${PAM_INCLUDE_DIR}")
