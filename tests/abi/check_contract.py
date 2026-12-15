@@ -111,6 +111,8 @@ class Attempt:
 
     def call(self, op):
         if op == "client_release":
+            if self.client_released:
+                return "E_HANDLE"
             self.client_released = True
             return "OK"
         if op == "start_same":

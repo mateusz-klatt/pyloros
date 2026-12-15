@@ -10,6 +10,9 @@ printf '#include <pyloros/pyloros.h>\n' | cc -std=c11 -Iinclude -pedantic-errors
 printf '#include <pyloros/pyloros.h>\n' | c++ -std=c++20 -Iinclude -pedantic-errors -x c++ -fsyntax-only -
 ```
 
+The [C11 and C++20 consumer](consumer/README.md) checks signatures, field
+types, offsets and alignment. Its CTest target also runs the model.
+
 The checker validates the fixture against the header and a deterministic model.
 It does not load a library or evaluate a real proof. Each binding will need
 its own runner using the same steps against a controlled backend. Record

@@ -126,6 +126,27 @@ matching that key and known flags can establish the factor. Fail closed on
 zero state, unknown states, malformed lengths or unexpected fields. For all
 other states the index is `PYLOROS_NO_KEY` and the profile is zero.
 
+### Calls on the same handle
+
+Calls may overlap on any thread. Give each call its own output storage.
+Each observation or state change takes effect at a single point between
+entry and return. A snapshot can already be stale when the caller uses it.
+Only one component of the binding should deliver prompts for each attempt.
+
+| Concurrent calls | Observable results |
+| --- | --- |
+| Two polls | Each sees a complete snapshot. Once terminal, all subsequent successful polls agree. |
+| Poll and cancel | A poll before a winning cancel can see the previous state. Subsequent polls see `CANCELLED`. If completion wins, cancel returns `E_RESOLVED`. |
+| Get prompt and ACK | A read before the ACK can still return the prompt. After a successful ACK, the prompt is consumed. See [prompt states](#prompt-and-terminal-states). |
+| Two valid ACKs after a read | At most one succeeds. The other sees `E_NO_PROMPT` while pending or `E_RESOLVED` once terminal. |
+| Start and client close | A start admitted before close participates in draining. Close blocks later starts with `E_CLOSED`. |
+| Two releases of one live handle | One returns `OK`, the other `E_HANDLE`. |
+| Release and another call | Lookups after invalidation return `E_HANDLE`. A call that already holds an internal reference can finish on the original object, even if its slot has since been reused. |
+
+Keep the managed owner alive until the call returns. A cleanup path and
+explicit disposal must share one release operation. Discard stale UI work
+after cancellation or disposal, even if a concurrent read returned a prompt.
+
 ### Deadline, cancellation and shutdown
 
 Use one monotonic budget from start, including resolution, connect, handshake,
@@ -188,8 +209,12 @@ token. Without confirmed v3, 422 maps to `REMOTE_ERROR`. Leave v2 unchanged.
 Require exactly one well-formed HTTP 102 reservation before any success.
 Only then expose the DNS name, session comparison code and time remaining.
 Reading the prompt never acknowledges it. Scope every nonzero prompt ID to
-one attempt. Reject unread or duplicate ACKs with `E_NO_PROMPT`, a different
-ID after reading with `E_PROMPT_ID`, and a late ACK with `E_RESOLVED`.
+one attempt. While unresolved, reject an ACK before the first read with
+`E_NO_PROMPT` and a different ID after reading with `E_PROMPT_ID`.
+A successful ACK consumes the prompt once. The next poll sees `PENDING`
+or a terminal state if completion has already occurred. A binding must not
+wait for an intermediate `PENDING` observation. Further reads and ACKs
+return `E_NO_PROMPT` while pending and `E_RESOLVED` once terminal.
 A display ACK is a local statement from the application. It cannot prove
 that a person read, compared or accepted the codes.
 
