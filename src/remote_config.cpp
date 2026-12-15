@@ -810,14 +810,49 @@ ClientConfig load_client_config(const std::filesystem::path& path)
     return parse_client_config(text);
 }
 
+bool detail::is_windows_drive_absolute_path(std::string_view path) noexcept
+{
+    if (path.size() < 3U) {
+        return false;
+    }
+    const auto drive = static_cast<unsigned char>(path[0]);
+    const bool letter = (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z');
+    return letter && path[1] == ':' && (path[2] == '\\' || path[2] == '/');
+}
+
+bool detail::is_windows_unc_or_device_path(std::string_view path) noexcept
+{
+    const auto is_separator = [](char ch) noexcept { return ch == '\\' || ch == '/'; };
+    return path.size() >= 2U && is_separator(path[0]) && is_separator(path[1]);
+}
+
 void require_absolute_client_paths(const ClientConfig& config)
 {
+#ifdef _WIN32
+    // std::filesystem::path::is_absolute() accepts UNC and \\?\ paths on Windows. A UNC path
+    // names a host straight from the configuration, and Windows signs in to that host before
+    // any of our checks run; \\?\ and \\.\ skip path normalisation. Drive letters, including
+    // mapped ones, stay accepted. The C ABI path to remote.conf follows the same rule.
+    require(!detail::is_windows_unc_or_device_path(config.ca_cert_path),
+            "Remote ca_cert path must not be a UNC or device path (\\\\server\\share, \\\\?\\, \\\\.\\)");
+    require(!detail::is_windows_unc_or_device_path(config.client_cert_path),
+            "Remote client_cert path must not be a UNC or device path (\\\\server\\share, \\\\?\\, \\\\.\\)");
+    require(!detail::is_windows_unc_or_device_path(config.client_key_path),
+            "Remote client_key path must not be a UNC or device path (\\\\server\\share, \\\\?\\, \\\\.\\)");
+    require(detail::is_windows_drive_absolute_path(config.ca_cert_path),
+            "Remote ca_cert path must be absolute and start with a drive letter, for example C:\\ProgramData\\Pyloros\\ca.pem");
+    require(detail::is_windows_drive_absolute_path(config.client_cert_path),
+            "Remote client_cert path must be absolute and start with a drive letter, for example C:\\ProgramData\\Pyloros\\client.pem");
+    require(detail::is_windows_drive_absolute_path(config.client_key_path),
+            "Remote client_key path must be absolute and start with a drive letter, for example C:\\ProgramData\\Pyloros\\client.key");
+#else
     require(std::filesystem::path(config.ca_cert_path).is_absolute(),
             "Remote ca_cert path must be absolute");
     require(std::filesystem::path(config.client_cert_path).is_absolute(),
             "Remote client_cert path must be absolute");
     require(std::filesystem::path(config.client_key_path).is_absolute(),
             "Remote client_key path must be absolute");
+#endif
 }
 
 ProxyConfig parse_proxy_config(std::string_view text)
@@ -835,6 +870,16 @@ ProxyConfig parse_proxy_config(std::string_view text)
     require(!config.server_cert_path.empty(), "Missing required server_cert");
     require(!config.server_key_path.empty(), "Missing required server_key");
     require(!config.allowed_clients.empty(), "At least one allow_client entry is required");
+#ifdef _WIN32
+    // Proxy paths may stay relative to the working directory, as in 1.0.x, but never point at
+    // another host or a device namespace.
+    require(!detail::is_windows_unc_or_device_path(config.ca_cert_path),
+            "Proxy ca_cert path must not be a UNC or device path (\\\\server\\share, \\\\?\\, \\\\.\\)");
+    require(!detail::is_windows_unc_or_device_path(config.server_cert_path),
+            "Proxy server_cert path must not be a UNC or device path (\\\\server\\share, \\\\?\\, \\\\.\\)");
+    require(!detail::is_windows_unc_or_device_path(config.server_key_path),
+            "Proxy server_key path must not be a UNC or device path (\\\\server\\share, \\\\?\\, \\\\.\\)");
+#endif
     return config;
 }
 

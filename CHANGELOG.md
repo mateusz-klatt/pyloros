@@ -42,6 +42,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `%ProgramData%` that keep the default inherited ACL still load when the
   account that created them also runs Pyloros; see `examples/windows/README.md`
   for `icacls` repair steps.
+- **Windows:** `ca_cert`, `client_cert` and `client_key` in a client
+  configuration must start with a drive letter (`C:\...` or `C:/...`). UNC
+  paths (`\\server\share\...`) and the `\\?\` and `\\.\` namespaces, which 1.0.x
+  accepted as absolute, are rejected. In a proxy configuration relative paths
+  still work, but UNC and device paths are rejected too. Files on a mapped
+  network drive still load.
 - A non-ASCII character in a configuration file is now reported as such
   ("values, including paths, must be ASCII") instead of as an invalid control
   character. Configuration files were already ASCII-only.

@@ -71,6 +71,8 @@ enum class KeyFilePolicy {
 [[nodiscard]] ClientConfig load_client_config(const std::filesystem::path& path);
 
 // Require ca_cert, client_cert and client_key paths in a client config to be absolute.
+// On Windows they must start with a drive letter (C:\ or C:/); UNC paths (\\server\share)
+// and the device namespaces (\\?\, \\.\) are rejected. Mapped drive letters are accepted.
 void require_absolute_client_paths(const ClientConfig& config);
 
 // Parse and strictly validate a stateless HTTPS mTLS proxy server configuration.

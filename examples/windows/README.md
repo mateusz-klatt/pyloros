@@ -63,6 +63,12 @@ PowerShell 5.1 and PowerShell 7), and validated `proxy.conf` / `remote.conf` tem
 > **Paths in the configuration must be ASCII** on every platform. On Windows keep the
 > configuration and credentials under `%ProgramData%\Pyloros`, not under a user profile whose
 > name contains non-ASCII characters.
+>
+> **Credential paths start with a drive letter.** In `remote.conf`, `ca_cert`, `client_cert` and
+> `client_key` must look like `C:\ProgramData\Pyloros\ca.pem`. A UNC path (`\\server\share\...`)
+> or a `\\?\` or `\\.\` path is rejected, in `proxy.conf` as well. A UNC path names a host
+> straight from the configuration file, and Windows signs in to that host to open it. A drive
+> letter you have mapped yourself still works.
 
 ```powershell
 .\examples\windows\init-pki.ps1 `
