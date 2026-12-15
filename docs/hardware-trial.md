@@ -1,4 +1,4 @@
-# Hardware trial checklist (`v1.0.0`)
+# Hardware trial checklist
 
 A short manual check with real readers and tokens before a release. Run it on
 the merged `master` commit that will be released (`pylorosctl --version` prints
@@ -24,7 +24,8 @@ the release version). It takes about 15 minutes for the required parts.
 - **Reader host** (Windows, macOS, or Linux): `pylorosctl serve-proxy --config
   <proxy.conf>` with `handshake_timeout_ms = 5000` and `request_timeout_ms = 15000`,
   built from the **same tested commit** as the Linux client. `pylorosctl --version`
-  cannot show this, because earlier builds also print `1.0.0`. A proxy built
+  cannot show this, because builds from other commits of the same release
+  print the same version. A proxy built
   before the reservation confirmation (`102`) never shows the code on the client:
   A1 then fails with `cannot reach the reader` after a tap, or with
   `no token was presented in time` without one.
