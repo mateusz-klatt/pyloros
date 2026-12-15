@@ -376,13 +376,24 @@ void test_helpers_and_validation(const KeyBundle& keys, const PkiFixtures& pki)
     check(c_api::is_numeric_ip_literal("::1"), "IPv6 not detected");
     check(!c_api::is_numeric_ip_literal("localhost"), "Hostname misclassified as IP");
 
-    // Pinning helper branches (nullptr, nonexistent path, loader error vs success).
+    // Pinning helper branches (nullptr, nonexistent path, loader error vs success, unified pin_library_once).
     static const int pin_test_anchor = 0;
+    void* const ssl_probe = ::dlsym(RTLD_DEFAULT, "SSL_CTX_new");
+    check(ssl_probe != nullptr, "dlsym(RTLD_DEFAULT, SSL_CTX_new) failed");
     check(!c_api::pin_dlopen_path(nullptr), "pin_dlopen_path(nullptr) should return false");
     check(!c_api::pin_dlopen_path("/nonexistent/libpyloros-missing.so"),
           "pin_dlopen_path(nonexistent) should return false");
     check(!c_api::pin_library_image(nullptr), "pin_library_image(nullptr) should return false");
-    check(c_api::pin_library_once(), "pin_library_once() failed in normal mode");
+    c_api::configure_pin_for_tests(true, nullptr, true);
+    check(!c_api::pin_library_once(), "pin_library_once() should return false on injected loader error");
+    c_api::configure_pin_for_tests(false, nullptr, true);
+    static_cast<void>(c_api::pin_library_once());
+    c_api::configure_pin_for_tests(false, ssl_probe, true);
+    check(c_api::pin_library_once(), "pin_library_once() failed on loaded DSO");
+    // Once pinned succeeds, the fast-path stays latched even if loader injection is toggled on.
+    c_api::configure_pin_for_tests(true, ssl_probe, false);
+    check(c_api::pin_library_once(), "pin_library_once() fast-path did not remain latched");
+    c_api::configure_pin_for_tests(false, ssl_probe, false);
     static_cast<void>(c_api::pin_library_image(&pin_test_anchor));
     static_cast<void>(c_api::pin_library_image(&pin_test_anchor));
 
@@ -599,8 +610,10 @@ void test_helpers_and_validation(const KeyBundle& keys, const PkiFixtures& pki)
 
     // Loader pinning failure -> E_INTERNAL, handle + worker slot rolled back, failure NOT latched.
     ov.pipe_fault = c_api::PipeFault::none;
-    ov.fail_pin_library = true;
     c_api::set_runtime_overrides_for_tests(ov);
+    void* const pin_probe = ::dlsym(RTLD_DEFAULT, "SSL_CTX_new");
+    check(pin_probe != nullptr, "dlsym(RTLD_DEFAULT, SSL_CTX_new) failed in pin fault test");
+    c_api::configure_pin_for_tests(true, pin_probe, true);
     check(c_api::open_test_client_for_tests(
               cfg, rr::detail::create_mtls_context(pki.client_creds(), false), &c1)
               == PYLOROS_OK,
@@ -612,7 +625,8 @@ void test_helpers_and_validation(const KeyBundle& keys, const PkiFixtures& pki)
 
     // Fault injection #1 (Fable 1 / Neon Holzera 1): thread spawn failure inside noexcept pyloros_attempt_start
     // must return E_INTERNAL, zero *out_attempt, remove attempt handle from table, and release worker slot.
-    ov.fail_pin_library = false;
+    // Disable fail_pin WITHOUT resetting pinned state -> proves prior pin failure was NOT latched!
+    c_api::configure_pin_for_tests(false, pin_probe, false);
     ov.fail_thread_spawn = true;
     c_api::set_runtime_overrides_for_tests(ov);
     check(c_api::open_test_client_for_tests(

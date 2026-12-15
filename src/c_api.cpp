@@ -442,8 +442,7 @@ public:
             fail_verify_exception_ = overrides.fail_verify_exception;
             force_missing_key_index_ = overrides.force_missing_key_index;
         }
-        set_transport_faults_for_tests(
-            overrides.fail_socket_creation, overrides.poll_fault, overrides.fail_pin_library);
+        set_transport_faults_for_tests(overrides.fail_socket_creation, overrides.poll_fault);
         clients.configure_for_tests(overrides.max_client_handles, overrides.max_handle_gen);
         attempts.configure_for_tests(overrides.max_attempt_handles, overrides.max_handle_gen);
     }
@@ -953,7 +952,7 @@ private:
 
     mutable std::mutex mutex_;
     TimePoint deadline_;
-    // Used here solely as the challenge carrier (and wiped via abort() on terminal state);
+    // Used here solely as the challenge carrier (abort() marks it consumed_, without wiping the challenge);
     // single-use proof consumption and deadline enforcement are owned exclusively by commit_proof_evaluation().
     remote_reader::PendingAttempt pending_attempt_;
     CancelPipe cancel_pipe_;

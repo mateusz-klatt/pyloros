@@ -53,10 +53,13 @@ constexpr int kSendFlags = MSG_NOSIGNAL;
 constexpr int kSendFlags = 0;
 #endif
 
+std::atomic<bool> g_library_pinned{false};
+
 #ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
 std::atomic<bool> g_fail_socket_creation{false};
 std::atomic<PollFault> g_poll_fault{PollFault::none};
 std::atomic<bool> g_fail_pin_library{false};
+std::atomic<const void*> g_pin_probe_address{nullptr};
 #endif
 
 int invoke_poll_with_cancel(struct pollfd* pfds, nfds_t count, int timeout_ms) noexcept
@@ -476,11 +479,19 @@ void run_mtls_v3_transport_impl(const AttemptTransportRequest& request, AttemptS
 } // namespace
 
 #ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
-void set_transport_faults_for_tests(bool fail_socket, PollFault poll_fault, bool fail_pin) noexcept
+void set_transport_faults_for_tests(bool fail_socket, PollFault poll_fault) noexcept
 {
     g_fail_socket_creation.store(fail_socket);
     g_poll_fault.store(poll_fault);
+}
+
+void configure_pin_for_tests(bool fail_pin, const void* probe_address, bool reset_pinned) noexcept
+{
     g_fail_pin_library.store(fail_pin);
+    g_pin_probe_address.store(probe_address);
+    if (reset_pinned) {
+        g_library_pinned.store(false);
+    }
 }
 #endif
 
@@ -579,24 +590,25 @@ bool pin_library_image(const void* address) noexcept
 
 bool pin_library_once() noexcept
 {
-#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
-    if (g_fail_pin_library.load()) {
-        return false;
-    }
-    static const int library_anchor = 0;
-    static_cast<void>(pin_library_image(&library_anchor));
-    return true;
-#else
-    static std::atomic<bool> pinned{false};
-    if (pinned.load()) {
+    if (g_library_pinned.load()) {
         return true;
     }
     static const int library_anchor = 0;
-    const bool ok = pin_library_image(&library_anchor);
-    bool expected = false;
-    static_cast<void>(pinned.compare_exchange_strong(expected, ok));
-    return ok;
+    const void* target = &library_anchor;
+    bool ok = false;
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+    if (!g_fail_pin_library.load()) {
+        if (const void* probe = g_pin_probe_address.load(); probe != nullptr) {
+            target = probe;
+        }
+        ok = pin_library_image(target);
+    }
+#else
+    ok = pin_library_image(target);
 #endif
+    bool expected = false;
+    static_cast<void>(g_library_pinned.compare_exchange_strong(expected, ok));
+    return ok;
 }
 
 void run_mtls_v3_transport(const AttemptTransportRequest& request, AttemptSink& sink) noexcept

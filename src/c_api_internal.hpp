@@ -92,7 +92,6 @@ struct RuntimeOverrides {
     std::size_t max_attempt_handles{max_handle_slots};
     std::uint64_t max_handle_gen{max_handle_generation};
     PipeFault pipe_fault{PipeFault::none};
-    bool fail_pin_library{false};
     bool fail_thread_spawn{false};
     bool fail_socket_creation{false};
     bool fail_verify_exception{false};
@@ -107,7 +106,8 @@ void reset_runtime_overrides_for_tests();
 [[nodiscard]] pyloros_rc_t open_test_client_for_tests(const remote_config::ClientConfig& config,
                                                       remote_reader::detail::SslCtxPtr ssl_ctx,
                                                       pyloros_client_t* out_client) noexcept;
-void set_transport_faults_for_tests(bool fail_socket, PollFault poll_fault, bool fail_pin = false) noexcept;
+void set_transport_faults_for_tests(bool fail_socket, PollFault poll_fault) noexcept;
+void configure_pin_for_tests(bool fail_pin, const void* probe_address, bool reset_pinned) noexcept;
 #endif
 
 } // namespace pyloros::c_api::detail
