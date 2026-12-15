@@ -858,6 +858,37 @@ void test_windows_public_file_integrity(const TempDir& dir)
               "Untrusted owner of a public file must be reported");
     }
     check(load_all().ca_pem == cert_pem, "Fault seams must not leak into the next read");
+
+    // 5. OWNER RIGHTS (S-1-3-4), as Python 3.13+ puts on mkdtemp() directories, grants rights to
+    //    the file's owner. With a trusted owner it is accepted on public files and on the key;
+    //    with an untrusted owner it is rejected, and it never hides another account's right.
+    const std::wstring owner_rights_dacl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)";
+    apply_protected_sddl(ca_path, owner_rights_dacl);
+    apply_protected_sddl(key_path, owner_rights_dacl);
+    check(rc::detail::inspect_windows_file_acl(ca_path, false).empty(),
+          "OWNER RIGHTS with a trusted owner must produce 0 findings");
+    check(rc::detail::inspect_windows_key_acl(key_path).empty(),
+          "OWNER RIGHTS on a key with a trusted owner must produce 0 findings");
+    check(rc::load_tls_credentials(ca_path, leaf_path, key_path, rc::KeyFilePolicy::owner_only).key_pem
+              == key_pem,
+          "Key and CA with OWNER RIGHTS and a trusted owner rejected");
+    rc::detail::arm_next_windows_acl_fault_for_tests(rc::detail::WindowsAclFault::untrusted_owner_sid);
+    {
+        const auto findings = rc::detail::inspect_windows_file_acl(ca_path, false);
+        check(findings.size() == 2 && findings[0].kind == Kind::untrusted_owner
+                  && findings[1].kind == Kind::accessible_by_other && findings[1].detail == "S-1-3-4",
+              "OWNER RIGHTS with an untrusted owner must be reported");
+    }
+    rc::detail::arm_next_windows_acl_fault_for_tests(rc::detail::WindowsAclFault::untrusted_owner_sid);
+    expect_rejection(
+        [&] { return rc::load_tls_credentials(ca_path, leaf_path, key_path, rc::KeyFilePolicy::owner_only); },
+        "owner must be the current user, SYSTEM, or Administrators",
+        "Key with OWNER RIGHTS and an untrusted owner accepted");
+    apply_protected_sddl(ca_path, owner_rights_dacl + L"(A;;GW;;;BU)");
+    expect_rejection(load_all, "CA certificate PEM file is writable by other accounts (S-1-5-32-545)",
+                     "OWNER RIGHTS hid another account's write right");
+    apply_protected_sddl(ca_path, L"D:P" + base_aces);
+    apply_protected_sddl(key_path, L"D:P" + base_aces);
 }
 
 void test_windows_share_mode_and_rotation(const TempDir& dir)

@@ -577,14 +577,23 @@ std::vector<detail::WindowsKeyAclFinding> inspect_windows_file_handle(
         }
 
         std::vector<detail::WindowsKeyAclFinding> findings;
-        if (!is_allowed_sid(owner_sid)) {
+        const bool owner_trusted = is_allowed_sid(owner_sid);
+        if (!owner_trusted) {
             findings.push_back({detail::WindowsKeyAclFindingKind::untrusted_owner, {}});
         }
         if (dacl == nullptr) {
             findings.push_back({detail::WindowsKeyAclFindingKind::null_dacl, {}});
             return findings;
         }
-        collect_accessible_other_aces(dacl, forbidden_other_mask, is_allowed_sid, findings);
+        // OWNER RIGHTS (S-1-3-4) grants rights to whoever owns the file, which was checked above
+        // on the same handle. It is trusted only when that owner is trusted. CREATOR OWNER
+        // (S-1-3-0) is not special: on a file it only appears as an ordinary entry.
+        auto owner_rights_sid = make_well_known_sid(WinCreatorOwnerRightsSid);
+        auto is_allowed_ace_sid = [&](PSID sid) noexcept {
+            return is_allowed_sid(sid)
+                   || (owner_trusted && ::EqualSid(sid, owner_rights_sid.bytes.data()) != 0);
+        };
+        collect_accessible_other_aces(dacl, forbidden_other_mask, is_allowed_ace_sid, findings);
         return findings;
     } catch (const std::exception&) {
         return {{detail::WindowsKeyAclFindingKind::inspect_failed, {}}};

@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other accounts. Other accounts may still read these files. Only ACEs that
   apply to the file count, so inherit-only entries and the right to create
   files in the parent directory are not treated as write access.
+- Treat an `OWNER RIGHTS` (`S-1-3-4`) entry as the file's owner on Windows:
+  it is accepted only when the owner passes the owner check, on every file
+  including private keys. Python 3.13 and later put this entry on
+  `tempfile.mkdtemp()` directories. A file with an untrusted owner is still
+  rejected, and the entry never hides another account's rights.
 - Open every configuration and credential file on Windows without write
   sharing, so its content cannot change while it is read. A read fails with
   "is open for writing or locked by another process" while another program has the file
