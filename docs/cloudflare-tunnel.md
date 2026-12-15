@@ -37,6 +37,17 @@ Cloudflare carries encrypted TCP bytes only. Inside the tunnel:
 - Both ends independently derive the same `XXXX-XXXX` comparison code from the
   TLS 1.3 session exporter and the fresh 32-byte challenge.
 
+### Trust model
+
+Cloudflare — and any party controlling the tunnel account or the DNS record for
+`reader.example.net` — is treated as an **untrusted network path**. It cannot
+decrypt, alter, or forge the mTLS exchange (protected by the private CA, exact
+`server_dns_name` DNS SAN match, and `allow_client` allowlist), but it **can
+deny service** and **observe metadata** including connection timing, client
+source IP addresses reaching Cloudflare, and the TLS SNI hostname. A Cloudflare
+Access Service Token is an additional edge gate only; it does **not** replace
+Pyloros mTLS or `allow_client`.
+
 ## Reader host configuration (`serve-proxy` + `cloudflared`)
 
 1. Bind `serve-proxy` to loopback only in `proxy.conf` (see
@@ -53,7 +64,6 @@ Cloudflare carries encrypted TCP bytes only. Inside the tunnel:
    max_connections = 8
    handshake_timeout_ms = 5000
    request_timeout_ms = 15000
-   poll_slice_ms = 250
    ```
 
    Ensure the server certificate includes `DNS:reader.example.net` in its
@@ -129,12 +139,23 @@ Because `cloudflared` connects locally to `127.0.0.1:8443`, **every tunneled
 connection arrives from `127.0.0.1` and shares the same 2 pre-auth slots**. If
 the hostname is exposed without edge access control, any party that knows
 `reader.example.net` can open unauthenticated TCP/TLS connections and exhaust
-both slots, blocking legitimate authentications.
+both slots, blocking legitimate authentications. In addition, both local
+loopback listeners (`127.0.0.1:18443` on the client host and `127.0.0.1:8443`
+on the reader host) are reachable by any local process or user on those hosts;
+local callers cannot authenticate without an enrolled client private key, but
+they can still occupy both pre-authentication slots. On a multi-user client
+host, restrict the `cloudflared access tcp` listener and its Cloudflare Access
+Service Token credentials to the account that uses Pyloros.
 
 **Recommendation before production use:** Protect the TCP route with
 **Cloudflare Access** and require a **Service Token** (with no unauthenticated
 bypass) so unauthorized connections are rejected at the Cloudflare edge before
-they reach `cloudflared` and `127.0.0.1:8443`.
+they reach `cloudflared` and `127.0.0.1:8443`. This **narrows** the pre-auth
+denial-of-service surface to holders of that Service Token rather than
+eliminating it completely, because all authorized tunneled callers still share
+`127.0.0.1`. When the route is not protected by Cloudflare Access, run the
+`cloudflared` tunnel and `serve-proxy` only while actively needed and stop them
+afterward.
 
 ### 2. Loopback peer IP in logs and proxy console (`127.0.0.1`)
 
@@ -169,3 +190,12 @@ runner:
   possession over mTLS; by itself it does **not** bind approval to a commit
   SHA, release tag, or package SHA-256 digest (see
   [`SECURITY.md`](../SECURITY.md#known-limitations)).
+
+### 4. Availability and emergency access for Linux-PAM
+
+Authentication over this transport depends on `cloudflared` running on both the
+reader host and the client host, as well as the external Cloudflare service.
+When using this transport with `pam_pyloros.so`, always keep an independent
+emergency access path (as described in the rollout guidance in
+[`README.md`](../README.md)) so a tunnel or external service outage cannot lock
+out the account.
