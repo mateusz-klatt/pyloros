@@ -41,12 +41,13 @@ Cloudflare carries encrypted TCP bytes only. Inside the tunnel:
 
 Cloudflare — and any party controlling the tunnel account or the DNS record for
 `reader.example.net` — is treated as an **untrusted network path**. It cannot
-decrypt, alter, or forge the mTLS exchange (protected by the private CA, exact
-`server_dns_name` DNS SAN match, and `allow_client` allowlist), but it **can
-deny service** and **observe metadata** including connection timing, client
-source IP addresses reaching Cloudflare, and the TLS SNI hostname. A Cloudflare
-Access Service Token is an additional edge gate only; it does **not** replace
-Pyloros mTLS or `allow_client`.
+decrypt or forge the mTLS exchange, and any alteration is detected and aborts
+the session (protected by the private CA, exact `server_dns_name` DNS SAN
+match, and `allow_client` allowlist), but it **can deny service** and **observe
+metadata** including connection timing, client source IP addresses reaching
+Cloudflare, and the TLS SNI hostname. A Cloudflare Access Service Token is an
+additional edge gate only; it does **not** replace Pyloros mTLS or
+`allow_client`.
 
 ## Reader host configuration (`serve-proxy` + `cloudflared`)
 
