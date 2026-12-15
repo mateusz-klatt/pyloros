@@ -4,10 +4,34 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace pyloros {
+
+enum class PcscErrorCategory {
+    other,
+    card_busy,
+    card_removed,
+    card_reset,
+    reader_unavailable,
+};
+
+class PcscError : public std::runtime_error {
+public:
+    PcscError(std::uint32_t status_code, PcscErrorCategory category, const std::string& message)
+        : std::runtime_error(message), status_code_(status_code), category_(category)
+    {
+    }
+
+    [[nodiscard]] std::uint32_t status_code() const noexcept { return status_code_; }
+    [[nodiscard]] PcscErrorCategory category() const noexcept { return category_; }
+
+private:
+    std::uint32_t status_code_;
+    PcscErrorCategory category_;
+};
 
 enum class ReaderCardState {
     empty,

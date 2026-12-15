@@ -356,6 +356,41 @@ void test_with_card()
         });
     }, "Connecting to the card");
     check_resources(1, 0, 0);
+
+    // Typed PcscError classification covers every mapped status code and fallback category.
+    struct ErrorCase {
+        Status status;
+        pyloros::PcscErrorCategory category;
+    };
+    const std::array<ErrorCase, 11> error_cases{{
+        {static_cast<Status>(SCARD_E_SHARING_VIOLATION), pyloros::PcscErrorCategory::card_busy},
+        {static_cast<Status>(SCARD_E_NO_SMARTCARD), pyloros::PcscErrorCategory::card_removed},
+        {static_cast<Status>(SCARD_W_REMOVED_CARD), pyloros::PcscErrorCategory::card_removed},
+        {static_cast<Status>(SCARD_W_UNRESPONSIVE_CARD), pyloros::PcscErrorCategory::card_removed},
+        {static_cast<Status>(SCARD_W_UNPOWERED_CARD), pyloros::PcscErrorCategory::card_removed},
+        {static_cast<Status>(SCARD_W_RESET_CARD), pyloros::PcscErrorCategory::card_reset},
+        {static_cast<Status>(SCARD_E_NO_SERVICE), pyloros::PcscErrorCategory::reader_unavailable},
+        {static_cast<Status>(SCARD_E_SERVICE_STOPPED), pyloros::PcscErrorCategory::reader_unavailable},
+        {static_cast<Status>(SCARD_E_READER_UNAVAILABLE), pyloros::PcscErrorCategory::reader_unavailable},
+        {static_cast<Status>(SCARD_E_UNKNOWN_READER), pyloros::PcscErrorCategory::reader_unavailable},
+        {static_cast<Status>(SCARD_E_COMM_DATA_LOST), pyloros::PcscErrorCategory::other},
+    }};
+    for (const auto& entry : error_cases) {
+        service = {};
+        service.expected_sharing = SCARD_SHARE_EXCLUSIVE;
+        service.connect_result = entry.status;
+        bool caught = false;
+        try {
+            pyloros::with_card(name, [](const pyloros::ApduExchange&) {});
+        } catch (const pyloros::PcscError& error) {
+            caught = true;
+            check(error.status_code() == static_cast<std::uint32_t>(entry.status),
+                  "PcscError status_code mismatch");
+            check(error.category() == entry.category, "PcscError category mismatch");
+        }
+        check(caught, "Expected typed PcscError from with_card");
+        check_resources(1, 0, 0);
+    }
 }
 
 void test_watch_reader_status()

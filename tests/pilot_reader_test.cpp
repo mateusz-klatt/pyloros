@@ -936,6 +936,283 @@ void test_on_reserved_hook_and_immediate_cancel()
     }
 }
 
+void test_failure_category_classification()
+{
+    using pyloros::PcscError;
+    using pyloros::PcscErrorCategory;
+    using pyloros::pilot_reader::FailureCategory;
+
+    FakeClock clock;
+    const auto piv_select = pyloros::piv::build_select_command();
+    const auto make_pilot = [&](std::function<void(const std::string&,
+                                                   const std::function<void(const pyloros::ApduExchange&)>&)> session,
+                                std::function<void(const std::string&,
+                                                   const std::function<void(const pyloros::ReaderStatusPoll&)>&)> watch = {}) {
+        Dependencies deps;
+        deps.clock = clock.callable();
+        deps.watch_status = watch ? std::move(watch)
+                                  : [&](const std::string&,
+                                        const std::function<void(const pyloros::ReaderStatusPoll&)>& observe) {
+                                        int polls = 0;
+                                        observe([&](std::chrono::milliseconds) -> ReaderObservation {
+                                            ++polls;
+                                            return {polls == 1 ? ReaderCardState::empty
+                                                               : ReaderCardState::present_usable,
+                                                    false};
+                                        });
+                                    };
+        deps.with_card_session = std::move(session);
+        return PilotReader(std::string(kReader), std::move(deps));
+    };
+
+    // 1. Typed PcscError maps every PC/SC category and preserves the hex status code.
+    struct PcscCase {
+        std::uint32_t status;
+        PcscErrorCategory pcsc_cat;
+        FailureCategory expected;
+    };
+    const std::array<PcscCase, 5> pcsc_cases{{
+        {0x8010000bU, PcscErrorCategory::card_busy, FailureCategory::card_busy},
+        {0x80100069U, PcscErrorCategory::card_removed, FailureCategory::card_removed},
+        {0x80100068U, PcscErrorCategory::card_reset, FailureCategory::card_reset},
+        {0x80100017U, PcscErrorCategory::reader_unavailable, FailureCategory::reader_unavailable},
+        {0x8010002fU, PcscErrorCategory::other, FailureCategory::card_exchange_error},
+    }};
+    for (const auto& entry : pcsc_cases) {
+        auto pilot = make_pilot([entry](const std::string&, const std::function<void(const pyloros::ApduExchange&)>&) {
+            throw PcscError(entry.status, entry.pcsc_cat, "Synthetic PC/SC failure");
+        });
+        const auto res = pilot.sign_fresh_presentation(make_request("pcsc-cat", clock() + 1000ms));
+        require(res.outcome == Outcome::signing_failed && res.failure_category == entry.expected
+                    && res.pcsc_status == entry.status,
+                "PcscError signing classification mismatch");
+    }
+
+    // 2. PcscError thrown by watch_status preserves reader_unavailable + status code.
+    {
+        auto pilot = make_pilot(
+            [](const std::string&, const std::function<void(const pyloros::ApduExchange&)>&) {},
+            [](const std::string&, const std::function<void(const pyloros::ReaderStatusPoll&)>&) {
+                throw PcscError(0x8010001dU, PcscErrorCategory::reader_unavailable, "PC/SC service down");
+            });
+        const auto res = pilot.sign_fresh_presentation(make_request("watch-pcsc", clock() + 1000ms));
+        require(res.outcome == Outcome::unavailable
+                    && res.failure_category == FailureCategory::reader_unavailable
+                    && res.pcsc_status == 0x8010001dU,
+                "Watch PcscError did not preserve reader_unavailable status");
+    }
+
+    // 3. Non-PcscError thrown during APDU exchange (after SELECT PIV) -> card_exchange_error.
+    {
+        auto pilot = make_pilot([&](const std::string&, const std::function<void(const pyloros::ApduExchange&)>& use) {
+            use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                if (cmd.size() == piv_select.size() && std::equal(cmd.begin(), cmd.end(), piv_select.begin())) {
+                    return {0x90, 0x00};
+                }
+                throw std::runtime_error("Oversized PC/SC response");
+            });
+        });
+        const auto res = pilot.sign_fresh_presentation(make_request("apdu-throw", clock() + 1000ms));
+        require(res.outcome == Outcome::signing_failed
+                    && res.failure_category == FailureCategory::card_exchange_error
+                    && !res.pcsc_status.has_value(),
+                "APDU exchange throw must map to card_exchange_error");
+    }
+
+    // 4. Card session returning without invoking callback -> default card_exchange_error.
+    {
+        auto pilot = make_pilot([](const std::string&, const std::function<void(const pyloros::ApduExchange&)>&) {});
+        const auto res = pilot.sign_fresh_presentation(make_request("empty-session", clock() + 1000ms));
+        require(res.outcome == Outcome::signing_failed
+                    && res.failure_category == FailureCategory::card_exchange_error
+                    && !res.pcsc_status.has_value(),
+                "No-op card session must default to card_exchange_error");
+    }
+
+    // 5. Supported PIV app selected (90 00) then authenticate fails -> token_error.
+    {
+        auto pilot = make_pilot([&](const std::string&, const std::function<void(const pyloros::ApduExchange&)>& use) {
+            use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                if (cmd.size() == piv_select.size() && std::equal(cmd.begin(), cmd.end(), piv_select.begin())) {
+                    return {0x90, 0x00};
+                }
+                return {0x6a, 0x88};
+            });
+        });
+        const auto res = pilot.sign_fresh_presentation(make_request("piv-token-err", clock() + 1000ms));
+        require(res.outcome == Outcome::signing_failed && res.failure_category == FailureCategory::token_error
+                    && !res.pcsc_status.has_value(),
+                "PIV signing error must map to token_error");
+    }
+
+    // 6. Supported EMV app advertised in PPSE: SELECT AID failure status differentiates token_error vs unsupported_token,
+    //    and chained 61xx -> GET RESPONSE -> 90 00 completes selection before a later failure.
+    const Bytes mc_ppse{0x6f, 0x13, 0xa5, 0x11, 0xbf, 0x0c, 0x0e, 0x61, 0x0c, 0x4f, 0x07,
+                        0xa0, 0x00, 0x00, 0x00, 0x04, 0x10, 0x10, 0x87, 0x01, 0x01, 0x90, 0x00};
+    {
+        // 6a. SELECT AID rejected with 69 85 (conditions not satisfied) -> token_error.
+        auto pilot = make_pilot([&](const std::string&, const std::function<void(const pyloros::ApduExchange&)>& use) {
+            int calls = 0;
+            use([&](std::span<const std::uint8_t>) -> Bytes {
+                ++calls;
+                if (calls == 1) {
+                    return {0x6a, 0x82}; // SELECT PIV rejected
+                }
+                if (calls == 2) {
+                    return mc_ppse; // SELECT PPSE advertises Mastercard AID
+                }
+                return {0x69, 0x85}; // SELECT AID rejected by token
+            });
+        });
+        const auto res = pilot.sign_fresh_presentation(make_request("emv-token-err-6985", clock() + 1000ms));
+        require(res.outcome == Outcome::signing_failed && res.failure_category == FailureCategory::token_error
+                    && !res.pcsc_status.has_value(),
+                "EMV SELECT AID 69 85 must map to token_error");
+    }
+    {
+        // 6b. SELECT AID rejected with 6A 82 (application not found) -> unsupported_token.
+        auto pilot = make_pilot([&](const std::string&, const std::function<void(const pyloros::ApduExchange&)>& use) {
+            int calls = 0;
+            use([&](std::span<const std::uint8_t>) -> Bytes {
+                ++calls;
+                if (calls == 1) {
+                    return {0x6a, 0x82}; // SELECT PIV rejected
+                }
+                if (calls == 2) {
+                    return mc_ppse; // SELECT PPSE advertises Mastercard AID
+                }
+                return {0x6a, 0x82}; // SELECT AID missing on card
+            });
+        });
+        const auto res = pilot.sign_fresh_presentation(make_request("emv-unsupported-6a82", clock() + 1000ms));
+        require(res.outcome == Outcome::signing_failed && res.failure_category == FailureCategory::unsupported_token
+                    && !res.pcsc_status.has_value(),
+                "EMV SELECT AID 6A 82 must map to unsupported_token");
+    }
+    {
+        // 6c. SELECT AID returns truncated 1-byte reply -> token_error.
+        auto pilot = make_pilot([&](const std::string&, const std::function<void(const pyloros::ApduExchange&)>& use) {
+            int calls = 0;
+            use([&](std::span<const std::uint8_t>) -> Bytes {
+                ++calls;
+                if (calls == 1) {
+                    return {0x6a, 0x82};
+                }
+                if (calls == 2) {
+                    return mc_ppse;
+                }
+                return {0x61};
+            });
+        });
+        const auto res = pilot.sign_fresh_presentation(make_request("emv-truncated-select", clock() + 1000ms));
+        require(res.outcome == Outcome::signing_failed && res.failure_category == FailureCategory::token_error
+                    && !res.pcsc_status.has_value(),
+                "EMV SELECT AID truncated reply must map to token_error");
+    }
+    {
+        // 6d. Chained SELECT AID -> 61 02 -> GET RESPONSE -> 6F 00 90 00 -> GPO error -> token_error.
+        int calls = 0;
+        auto pilot = make_pilot([&](const std::string&, const std::function<void(const pyloros::ApduExchange&)>& use) {
+            use([&](std::span<const std::uint8_t>) -> Bytes {
+                ++calls;
+                if (calls == 1) {
+                    return {0x6a, 0x82}; // SELECT PIV rejected
+                }
+                if (calls == 2) {
+                    return mc_ppse; // SELECT PPSE
+                }
+                if (calls == 3) {
+                    return {0x61, 0x02}; // SELECT AID more data available
+                }
+                if (calls == 4) {
+                    return {0x6f, 0x00, 0x90, 0x00}; // GET RESPONSE completes SELECT AID
+                }
+                return {0x69, 0x85}; // Subsequent EMV command fails
+            });
+        });
+        const auto res = pilot.sign_fresh_presentation(make_request("emv-chained-token-err", clock() + 1000ms));
+        require(calls == 5 && res.outcome == Outcome::signing_failed
+                    && res.failure_category == FailureCategory::token_error && !res.pcsc_status.has_value(),
+                "Chained EMV SELECT AID followed by command error must map to token_error");
+    }
+    {
+        // 6e. Chained SELECT AID -> 61 02 -> GET RESPONSE -> 6A 82 -> unsupported_token.
+        auto pilot = make_pilot([&](const std::string&, const std::function<void(const pyloros::ApduExchange&)>& use) {
+            int calls = 0;
+            use([&](std::span<const std::uint8_t>) -> Bytes {
+                ++calls;
+                if (calls == 1) {
+                    return {0x6a, 0x82};
+                }
+                if (calls == 2) {
+                    return mc_ppse;
+                }
+                if (calls == 3) {
+                    return {0x61, 0x02};
+                }
+                return {0x6a, 0x82};
+            });
+        });
+        const auto res = pilot.sign_fresh_presentation(make_request("emv-chained-6a82", clock() + 1000ms));
+        require(res.outcome == Outcome::signing_failed && res.failure_category == FailureCategory::unsupported_token
+                    && !res.pcsc_status.has_value(),
+                "Chained EMV SELECT AID ending in 6A 82 must map to unsupported_token");
+    }
+
+    // 7. Unsupported tokens (neither PIV nor supported EMV app), including oversized (>258 B), truncated, & non-00 PIV replies.
+    Bytes oversized_piv_reply(259, 0x00);
+    oversized_piv_reply[257] = 0x90;
+    oversized_piv_reply[258] = 0x00;
+    const std::array<Bytes, 4> non_piv_replies{{Bytes{0x6a, 0x82}, Bytes{0x90, 0x01}, Bytes{0x90}, oversized_piv_reply}};
+    for (const auto& first_reply : non_piv_replies) {
+        auto pilot = make_pilot([&](const std::string&, const std::function<void(const pyloros::ApduExchange&)>& use) {
+            int calls = 0;
+            use([&](std::span<const std::uint8_t>) -> Bytes {
+                ++calls;
+                return calls == 1 ? first_reply : Bytes{0x6a, 0x82};
+            });
+        });
+        const auto res = pilot.sign_fresh_presentation(make_request("unsupported", clock() + 1000ms));
+        require(res.outcome == Outcome::signing_failed && res.failure_category == FailureCategory::unsupported_token
+                    && !res.pcsc_status.has_value(),
+                "Token with neither PIV nor EMV PPSE must map to unsupported_token");
+    }
+
+    // 8. ExchangeStageTracker safely handles short (<2 B) and non-GET-RESPONSE commands without out-of-bounds reads.
+    {
+        pyloros::pilot_reader::detail::ExchangeStageTracker tracker;
+        const auto echo_6a82 = [](std::span<const std::uint8_t>) -> Bytes { return {0x6a, 0x82}; };
+        const auto echo_6102 = [](std::span<const std::uint8_t>) -> Bytes { return {0x61, 0x02}; };
+        const auto echo_9000 = [](std::span<const std::uint8_t>) -> Bytes { return {0x90, 0x00}; };
+        static_cast<void>(tracker.invoke(echo_6a82, piv_select));
+        const std::array<std::uint8_t, 1> short_cmd{0x00};
+        static_cast<void>(tracker.invoke(echo_9000, std::span<const std::uint8_t>{}));
+        static_cast<void>(tracker.invoke(echo_9000, short_cmd));
+        require(tracker.classify_exception() == FailureCategory::unsupported_token,
+                "Short commands must not trigger EMV selection");
+
+        const std::array<std::uint8_t, 6> select_aid{0x00, 0xa4, 0x04, 0x00, 0x00, 0x00};
+        static_cast<void>(tracker.invoke(echo_6102, select_aid));
+        static_cast<void>(tracker.invoke(echo_9000, short_cmd));
+        const std::array<std::uint8_t, 2> non_get_response{0x80, 0xa8};
+        static_cast<void>(tracker.invoke(echo_9000, non_get_response));
+        require(tracker.classify_exception() == FailureCategory::unsupported_token,
+                "Short or non-GET-RESPONSE commands during chained SELECT must not mark app selected");
+    }
+
+    // 9. PcscError during signing when deadline already expired -> deadline outcome clears failure_category/status.
+    {
+        auto pilot = make_pilot([&](const std::string&, const std::function<void(const pyloros::ApduExchange&)>&) {
+            clock.advance(5000ms);
+            throw PcscError(0x80100069U, PcscErrorCategory::card_removed, "Late removal after deadline");
+        });
+        const auto res = pilot.sign_fresh_presentation(make_request("late-pcsc-exp", clock() + 1000ms));
+        require(res.outcome == Outcome::deadline && res.failure_category == FailureCategory::none
+                    && !res.pcsc_status.has_value(),
+                "Deadline outcome must clear signing failure_category and pcsc_status");
+    }
+}
+
 } // namespace
 
 int main()
@@ -946,6 +1223,7 @@ int main()
     test_deadlines_disconnect_signing_failure_and_quarantine();
     test_multithreaded_busy_rejection_and_owner_continuity();
     test_on_reserved_hook_and_immediate_cancel();
+    test_failure_category_classification();
     std::cout << "Pilot reader tests passed.\n";
     return 0;
 }

@@ -2625,6 +2625,46 @@ void test_k1_protocol_framing_and_k6_preauth_cap()
             check(foreign_ok_r.verified && foreign_ok_r.http_status == 200,
                   "Proxy must keep serving after a non-std handler exception");
             foreign_server.stop();
+
+            // Verify ApprovalController propagates FailureCategory and PC/SC status into ApprovalEvent
+            // without changing HTTP 502 status or client behavior.
+            {
+                std::vector<pyloros::remote_transport::ApprovalEvent> events;
+                pyloros::pilot_reader::Dependencies fail_deps;
+                fail_deps.watch_status = [](const std::string&,
+                                            const std::function<void(const pyloros::ReaderStatusPoll&)>& observe) {
+                    int polls = 0;
+                    observe([&](std::chrono::milliseconds) -> pyloros::ReaderObservation {
+                        ++polls;
+                        return {polls == 1 ? pyloros::ReaderCardState::empty
+                                           : pyloros::ReaderCardState::present_usable,
+                                false};
+                    });
+                };
+                fail_deps.with_card_session = [](const std::string&,
+                                                 const std::function<void(const pyloros::ApduExchange&)>&) {
+                    throw pyloros::PcscError(0x8010000bU, pyloros::PcscErrorCategory::card_busy,
+                                             "Synthetic exclusive sharing conflict");
+                };
+                pyloros::pilot_reader::PilotReader fail_pilot("Synthetic ACR1252U PICC", std::move(fail_deps));
+                pyloros::remote_transport::ApprovalController fail_controller(
+                    fail_pilot,
+                    [&](const pyloros::remote_transport::ApprovalEvent& ev) { events.push_back(ev); },
+                    pyloros::remote_transport::ApprovalControllerOptions{{}, 0ms});
+                ApprovalRequest fail_req;
+                fail_req.challenge = pyloros::piv::generate_challenge();
+                fail_req.authorized_client_host = "workstation-1";
+                fail_req.comparison_code = "ABCD-EFGH";
+                fail_req.deadline = std::chrono::steady_clock::now() + 2s;
+                const auto resp = fail_controller.handle_request(fail_req);
+                check(resp.http_status == 502 && !resp.proof.has_value(),
+                      "Signing PcscError must preserve HTTP 502 Bad Gateway");
+                check(events.size() == 2
+                          && events[1].kind == pyloros::remote_transport::ApprovalEventKind::failed
+                          && events[1].failure_category == pyloros::pilot_reader::FailureCategory::card_busy
+                          && events[1].pcsc_status == 0x8010000bU,
+                      "ApprovalEvent must propagate FailureCategory and PC/SC status");
+            }
         }
     }
 }

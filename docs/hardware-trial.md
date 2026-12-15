@@ -106,8 +106,11 @@ and `Authentication failure`. Start `serve-proxy` again.
 
 **A6. Token that is not enrolled.** Use a token of your own of a supported kind
 (it must be able to sign) that is not enrolled for `<user>`. A token that
-cannot sign gives `Failed:` on the proxy and `the reader could not get a
-signature from the token.` on the client: correct behaviour, but not this test.
+cannot sign gives `Failed: [<host-alias>] code <XXXX-XXXX> (<reason>).`
+(for example `(unsupported token)` or `(token returned an error)`) on the proxy
+and `the reader could not get a signature from the token.` on the client:
+correct behaviour, but not this test. The parenthesized reason is a diagnostic
+hint for the operator, not an authentication result.
 With only one token, use the temporary account from
 [One token only](#one-token-only) instead of `<user>`, or mark A6 `SKIPPED`.
 Confirm the code, then tap it.

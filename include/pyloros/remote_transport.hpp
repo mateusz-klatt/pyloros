@@ -85,6 +85,8 @@ struct ApprovalEvent {
     std::string comparison_code;
     std::chrono::milliseconds remaining{0};
     std::uint64_t request_id{0};
+    pilot_reader::FailureCategory failure_category{pilot_reader::FailureCategory::none};
+    std::optional<std::uint32_t> pcsc_status{};
 };
 
 using ApprovalEventObserver = std::function<void(const ApprovalEvent&)>;

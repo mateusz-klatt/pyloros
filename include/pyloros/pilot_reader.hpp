@@ -6,11 +6,14 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace pyloros::pilot_reader {
 
@@ -43,11 +46,24 @@ struct SignRequest {
     std::function<bool()> check_disconnected{};
 };
 
+enum class FailureCategory {
+    none,
+    reader_unavailable,
+    card_busy,
+    card_removed,
+    card_reset,
+    card_exchange_error,
+    token_error,
+    unsupported_token,
+};
+
 struct SignResult {
     std::string request_id;
     presentation::Outcome outcome{presentation::Outcome::invalid};
     std::optional<token::Proof> proof;
     unsigned int sign_calls{0};
+    FailureCategory failure_category{FailureCategory::none};
+    std::optional<std::uint32_t> pcsc_status{};
 };
 
 // Bridge presentation::ReaderCoordinator (#17), bounded PC/SC reader status
@@ -97,7 +113,8 @@ private:
     [[nodiscard]] WatchStep expire_if_needed();
     [[nodiscard]] bool probe_backend_recovery() const;
     void finish_cleanup_unlocked(std::unique_lock<std::mutex>& lock);
-    [[nodiscard]] SignResult handle_watch_exception(const std::string& request_id);
+    [[nodiscard]] SignResult handle_watch_exception(const std::string& request_id,
+                                                    std::optional<std::uint32_t> pcsc_status = std::nullopt);
     [[nodiscard]] std::optional<SignResult> wait_for_fresh_presentation(const SignRequest& request);
     [[nodiscard]] SignResult execute_signing(const SignRequest& request);
 
@@ -111,5 +128,24 @@ private:
     std::optional<std::string> reserving_id_;
     bool reserving_disconnected_{false};
 };
+
+namespace detail {
+
+class ExchangeStageTracker {
+public:
+    std::vector<std::uint8_t> invoke(const ApduExchange& exchange,
+                                     std::span<const std::uint8_t> command);
+    [[nodiscard]] FailureCategory classify_exception() const noexcept;
+
+private:
+    void update_emv_selection(std::span<const std::uint8_t> reply) noexcept;
+
+    bool in_apdu_exchange_{false};
+    bool saw_select_piv_{false};
+    bool selecting_emv_app_{false};
+    bool app_selected_{false};
+};
+
+} // namespace detail
 
 } // namespace pyloros::pilot_reader

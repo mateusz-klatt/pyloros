@@ -8,6 +8,7 @@
 #include <chrono>
 #include <csignal>
 #include <deque>
+#include <iomanip>
 #include <iostream>
 #include <istream>
 #include <map>
@@ -327,6 +328,47 @@ struct RejectionLog {
     }
 };
 
+std::string_view failure_category_label(pilot_reader::FailureCategory category) noexcept
+{
+    switch (category) {
+    case pilot_reader::FailureCategory::reader_unavailable:
+        return "reader unavailable";
+    case pilot_reader::FailureCategory::card_busy:
+        return "card busy in another program";
+    case pilot_reader::FailureCategory::card_removed:
+        return "card removed during exchange";
+    case pilot_reader::FailureCategory::card_reset:
+        return "card reset by another program";
+    case pilot_reader::FailureCategory::card_exchange_error:
+        return "card exchange error";
+    case pilot_reader::FailureCategory::token_error:
+        return "token returned an error";
+    case pilot_reader::FailureCategory::unsupported_token:
+        return "unsupported token";
+    default:
+        return {};
+    }
+}
+
+void write_failure_reason(std::ostream& out,
+                          pilot_reader::FailureCategory category,
+                          std::optional<std::uint32_t> pcsc_status)
+{
+    const auto label = failure_category_label(category);
+    if (label.empty()) {
+        return;
+    }
+    out << " (" << label;
+    if (pcsc_status.has_value()) {
+        const auto flags = out.flags();
+        const auto fill = out.fill();
+        out << ", PC/SC 0x" << std::hex << std::nouppercase << std::setw(8) << std::setfill('0') << *pcsc_status;
+        out.fill(fill);
+        out.flags(flags);
+    }
+    out << ')';
+}
+
 bool write_approval_event(const remote_transport::ApprovalEvent& event,
                           ProxyConsole& console,
                           RejectionLog& rejections)
@@ -363,7 +405,9 @@ bool write_approval_event(const remote_transport::ApprovalEvent& event,
             << event.comparison_code << ".\n";
     } else {
         out << "Failed: [" << event.authorized_client_host << "] code "
-            << event.comparison_code << ".\n";
+            << event.comparison_code;
+        write_failure_reason(out, event.failure_category, event.pcsc_status);
+        out << ".\n";
     }
     out.flush();
     return static_cast<bool>(out);
