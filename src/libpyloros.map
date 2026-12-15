@@ -1,0 +1,15 @@
+{
+    global:
+        pyloros_abi_version;
+        pyloros_client_open_remote;
+        pyloros_attempt_start;
+        pyloros_attempt_poll;
+        pyloros_attempt_get_prompt;
+        pyloros_attempt_ack_prompt;
+        pyloros_attempt_cancel;
+        pyloros_attempt_release;
+        pyloros_client_close;
+        pyloros_client_release;
+    local:
+        *;
+};

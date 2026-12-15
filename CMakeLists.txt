@@ -292,3 +292,5 @@ if(BUILD_TESTING)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/pam_exports.cmake")
     endif()
 endif()
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/libpyloros.cmake")
