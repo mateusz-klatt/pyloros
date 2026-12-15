@@ -168,7 +168,32 @@ struct ParsedHttp {
     View body;
 };
 
-ParsedHttp split_http_message(View raw)
+bool is_http_tchar(unsigned char ch) noexcept
+{
+    constexpr std::string_view extra_tchars{"!#$%&'*+-.^_`|~"};
+    if (ch >= '0' && ch <= '9') {
+        return true;
+    }
+    if (ch >= 'A' && ch <= 'Z') {
+        return true;
+    }
+    if (ch >= 'a' && ch <= 'z') {
+        return true;
+    }
+    return extra_tchars.find(static_cast<char>(ch)) != std::string_view::npos;
+}
+
+bool is_valid_http_field_name(std::string_view name) noexcept
+{
+    for (unsigned char ch : name) {
+        if (!is_http_tchar(ch)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+ParsedHttp split_http_message(View raw, bool strict_field_names = false)
 {
     require(!raw.empty(), "Empty HTTP message");
     require(raw.size() <= max_http_message_size, "Oversized HTTP message");
@@ -192,7 +217,11 @@ ParsedHttp split_http_message(View raw)
         const auto colon = line.find(':');
         require(colon != std::string_view::npos, "Malformed HTTP header line");
         require(colon > 0, "Empty HTTP header name");
-        const auto name = detail::to_lower_ascii(line.substr(0, colon));
+        const auto raw_name = line.substr(0, colon);
+        if (strict_field_names) {
+            require(is_valid_http_field_name(raw_name), "Invalid HTTP header field name");
+        }
+        const auto name = detail::to_lower_ascii(raw_name);
         const auto value = std::string(detail::trim_ows(line.substr(colon + 1)));
         require(parsed.headers.emplace(name, value).second, "Duplicate HTTP header");
         if (next == std::string_view::npos) {
@@ -296,13 +325,191 @@ piv::Bytes transfer_tls_message(SSL* writer, View outbound, SSL* reader, bool cl
     }
 }
 
-ParsedHttp parse_ok_octet_response(View raw)
+ParsedHttp parse_ok_octet_response(View raw, bool strict_field_names = false)
 {
-    auto http = split_http_message(raw);
+    auto http = split_http_message(raw, strict_field_names);
     require(detail::parse_http_status_code(http.start_line) == 200, "Remote reader returned non-200 status");
     require(require_header(http, "content-type") == content_type, "Unexpected response Content-Type");
     require(!http.headers.contains("transfer-encoding"), "Response Transfer-Encoding is not permitted");
     return http;
+}
+
+bool has_protocol_v3(const ParsedHttp& http)
+{
+    const auto it = http.headers.find("x-pyloros-protocol");
+    return it != http.headers.end() && it->second == protocol_version_v3;
+}
+
+struct ValidatedChallengeHttp {
+    ParsedHttp http;
+    piv::Challenge challenge{};
+};
+
+ValidatedChallengeHttp parse_challenge_request_http(View raw,
+                                                    std::string_view expected_host,
+                                                    bool strict_field_names = false)
+{
+    auto http = split_http_message(raw, strict_field_names);
+    require(http.start_line == "POST /v1/pyloros/challenge HTTP/1.1", "Unexpected HTTP request line");
+    require(require_header(http, "host") == expected_host, "Mismatched Host header");
+    require(require_header(http, "content-type") == content_type, "Unsupported Content-Type header");
+    require(!http.headers.contains("transfer-encoding"), "Transfer-Encoding is not permitted");
+    require(parse_decimal_size(require_header(http, "content-length")) == sizeof(piv::Challenge),
+            "Unexpected Content-Length for challenge request");
+    require(http.body.size() == sizeof(piv::Challenge), "Challenge body size mismatch");
+
+    piv::Challenge challenge{};
+    std::ranges::copy(http.body, challenge.begin());
+    return ValidatedChallengeHttp{std::move(http), challenge};
+}
+
+piv::Bytes format_challenge_request_impl(std::string_view host_header,
+                                         const piv::Challenge& challenge,
+                                         std::string_view protocol_version,
+                                         std::optional<TokenKindMask> allowed_token_kinds)
+{
+    require(detail::is_clean_header_token(host_header), "Invalid Host header");
+    std::string header = "POST ";
+    header += challenge_path;
+    header += " HTTP/1.1\r\nHost: ";
+    header += host_header;
+    header += "\r\n";
+    header += protocol_version_header;
+    header += ": ";
+    header += protocol_version;
+    if (allowed_token_kinds.has_value()) {
+        header += "\r\n";
+        header += token_kinds_header;
+        header += ": ";
+        header += format_token_kinds_header(*allowed_token_kinds);
+    }
+    header += "\r\nContent-Type: ";
+    header += content_type;
+    header += "\r\nContent-Length: 32\r\nConnection: close\r\n\r\n";
+
+    return ascii_to_bytes(header, challenge);
+}
+
+piv::Bytes format_proof_response_impl(const token::Proof& proof, bool include_protocol_v3)
+{
+    validate_proof_shape(proof.kind, proof.signature.size(), proof.card_authentication_data.size());
+    std::string header = "HTTP/1.1 200 OK\r\n";
+    if (include_protocol_v3) {
+        header += protocol_version_header;
+        header += ": ";
+        header += protocol_version_v3;
+        header += "\r\n";
+    }
+    header += "Content-Type: ";
+    header += content_type;
+    header += "\r\n";
+    header += token_kind_header;
+    header += ": ";
+    header += token::kind_name(proof.kind);
+    if (proof.kind == token::Kind::emv_visa_fdda) {
+        header += "\r\n";
+        header += card_auth_data_header;
+        header += ": ";
+        header += encode_hex(proof.card_authentication_data);
+    }
+    header += "\r\nContent-Length: ";
+    header += std::to_string(proof.signature.size());
+    header += "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+
+    return ascii_to_bytes(header, proof.signature);
+}
+
+piv::Bytes format_processing_response_impl(std::chrono::milliseconds remaining, bool include_protocol_v3)
+{
+    require(remaining.count() >= 0, "Processing remaining time must be non-negative");
+    require(remaining <= max_processing_remaining, "Processing remaining time exceeds limit");
+    std::string response = "HTTP/1.1 102 Processing\r\n";
+    if (include_protocol_v3) {
+        response += protocol_version_header;
+        response += ": ";
+        response += protocol_version_v3;
+        response += "\r\n";
+    }
+    response += reserved_header;
+    response += ": 1\r\n";
+    response += remaining_ms_header;
+    response += ": ";
+    response += std::to_string(remaining.count());
+    response += "\r\n\r\n";
+
+    return ascii_to_bytes(response);
+}
+
+piv::Bytes format_error_response_impl(int status_code, std::string_view reason, bool include_protocol_v3)
+{
+    require(status_code >= 400, "HTTP error status code must be >= 400");
+    require(status_code <= 599, "HTTP error status code must be <= 599");
+    require(is_clean_reason_phrase(reason), "Invalid HTTP error reason phrase");
+    std::string response = "HTTP/1.1 ";
+    response += std::to_string(status_code);
+    response += ' ';
+    response += reason;
+    response += "\r\n";
+    if (include_protocol_v3) {
+        response += protocol_version_header;
+        response += ": ";
+        response += protocol_version_v3;
+        response += "\r\n";
+    }
+    response += "Content-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+
+    return ascii_to_bytes(response);
+}
+
+token::Proof parse_proof_response_impl(View raw, bool require_protocol_v3)
+{
+    const auto http = parse_ok_octet_response(raw, require_protocol_v3);
+    if (require_protocol_v3) {
+        require(has_protocol_v3(http), "Missing or invalid X-Pyloros-Protocol v3 header");
+    }
+    const auto kind = token::parse_kind(require_header(http, "x-pyloros-token-kind"));
+    piv::Bytes card_auth_data;
+    const auto auth_it = http.headers.find("x-pyloros-card-auth-data");
+    if (kind == token::Kind::emv_visa_fdda) {
+        require(auth_it != http.headers.end(), "Missing Visa card authentication data header");
+        card_auth_data = parse_hex_bytes(auth_it->second);
+    } else {
+        require(auth_it == http.headers.end(), "Unexpected card authentication data header");
+    }
+    const auto declared_length = parse_decimal_size(require_header(http, "content-length"));
+    validate_proof_shape(kind, declared_length, card_auth_data.size());
+    require(http.body.size() == declared_length, "Response body length mismatch");
+
+    token::Proof proof;
+    proof.kind = kind;
+    proof.signature.assign(http.body.begin(), http.body.end());
+    proof.card_authentication_data = std::move(card_auth_data);
+    return proof;
+}
+
+std::chrono::milliseconds parse_processing_response_impl(View raw, bool require_protocol_v3)
+{
+    const auto http = split_http_message(raw, require_protocol_v3);
+    require(detail::parse_http_status_code(http.start_line) == 102,
+            "Unexpected HTTP informational status");
+    if (require_protocol_v3) {
+        require(has_protocol_v3(http), "Missing or invalid X-Pyloros-Protocol v3 header");
+    }
+    require(!http.headers.contains("transfer-encoding"),
+            "Informational Transfer-Encoding is not permitted");
+    require(!http.headers.contains("content-length"),
+            "Informational Content-Length is not permitted");
+    require(http.body.empty(), "Unexpected body in HTTP 102 response");
+    require(require_header(http, "x-pyloros-reserved") == "1",
+            "Missing or invalid reservation confirmation header");
+    const auto remaining_ms = parse_decimal_header(
+        require_header(http, "x-pyloros-remaining-ms"),
+        "Empty X-Pyloros-Remaining-Ms header",
+        "Invalid X-Pyloros-Remaining-Ms header",
+        "Trailing characters in X-Pyloros-Remaining-Ms header");
+    require(remaining_ms <= static_cast<std::size_t>(max_processing_remaining.count()),
+            "Processing remaining time exceeds limit");
+    return std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(remaining_ms));
 }
 
 } // namespace
@@ -461,38 +668,114 @@ Fingerprint parse_fingerprint_hex(std::string_view hex)
     return out;
 }
 
+TokenKindMask token_kind_bit(token::Kind kind) noexcept
+{
+    switch (kind) {
+    case token::Kind::piv_p256:
+        return token_kind_mask_piv_p256;
+    case token::Kind::emv_mastercard_cda:
+        return token_kind_mask_emv_mastercard_cda;
+    case token::Kind::emv_visa_fdda:
+        return token_kind_mask_emv_visa_fdda;
+    }
+    return 0U;
+}
+
+std::string format_token_kinds_header(TokenKindMask mask)
+{
+    require(mask != 0U, "Token kind mask must not be empty");
+    require((mask & ~token_kind_mask_all) == 0U, "Token kind mask contains unknown profile bits");
+    static constexpr std::array<std::string_view, 8> canonical_headers{{
+        "",
+        "piv-p256",
+        "emv-mastercard-cda",
+        "piv-p256,emv-mastercard-cda",
+        "emv-visa-fdda",
+        "piv-p256,emv-visa-fdda",
+        "emv-mastercard-cda,emv-visa-fdda",
+        "piv-p256,emv-mastercard-cda,emv-visa-fdda",
+    }};
+    return std::string(canonical_headers[mask]);
+}
+
+TokenKindMask parse_token_kinds_header(std::string_view value)
+{
+    require(!value.empty(), "Empty X-Pyloros-Token-Kinds header");
+    TokenKindMask mask = 0U;
+    TokenKindMask max_bit = 0U;
+    std::size_t pos = 0;
+    for (;;) {
+        const auto comma = value.find(',', pos);
+        const auto entry = comma == std::string_view::npos
+            ? value.substr(pos)
+            : value.substr(pos, comma - pos);
+        require(!entry.empty(), "Empty entry in X-Pyloros-Token-Kinds header");
+        const auto bit = token_kind_bit(token::parse_kind(entry));
+        require((mask & bit) == 0U, "Duplicate entry in X-Pyloros-Token-Kinds header");
+        require(bit > max_bit, "Out-of-order entry in X-Pyloros-Token-Kinds header");
+        mask |= bit;
+        max_bit = bit;
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+    return mask;
+}
+
+TokenKindMask intersect_token_kinds(TokenKindMask proxy_policy,
+                                    std::optional<TokenKindMask> requested) noexcept
+{
+    const TokenKindMask bounded_policy = proxy_policy & token_kind_mask_all;
+    if (!requested.has_value()) {
+        return bounded_policy;
+    }
+    return bounded_policy & *requested;
+}
+
 piv::Bytes format_challenge_request(std::string_view host_header, const piv::Challenge& challenge)
 {
-    require(detail::is_clean_header_token(host_header), "Invalid Host header");
-    std::string header = "POST ";
-    header += challenge_path;
-    header += " HTTP/1.1\r\nHost: ";
-    header += host_header;
-    header += "\r\n";
-    header += protocol_version_header;
-    header += ": ";
-    header += protocol_version_v2;
-    header += "\r\nContent-Type: ";
-    header += content_type;
-    header += "\r\nContent-Length: 32\r\nConnection: close\r\n\r\n";
-
-    return ascii_to_bytes(header, challenge);
+    return format_challenge_request_impl(host_header, challenge, protocol_version_v2, std::nullopt);
 }
 
 piv::Challenge parse_challenge_request(View raw, std::string_view expected_host)
 {
-    const auto http = split_http_message(raw);
-    require(http.start_line == "POST /v1/pyloros/challenge HTTP/1.1", "Unexpected HTTP request line");
-    require(require_header(http, "host") == expected_host, "Mismatched Host header");
-    require(require_header(http, "content-type") == content_type, "Unsupported Content-Type header");
-    require(!http.headers.contains("transfer-encoding"), "Transfer-Encoding is not permitted");
-    require(parse_decimal_size(require_header(http, "content-length")) == sizeof(piv::Challenge),
-            "Unexpected Content-Length for challenge request");
-    require(http.body.size() == sizeof(piv::Challenge), "Challenge body size mismatch");
+    return parse_challenge_request_http(raw, expected_host).challenge;
+}
 
-    piv::Challenge challenge{};
-    std::ranges::copy(http.body, challenge.begin());
-    return challenge;
+piv::Bytes format_challenge_request_v3(std::string_view host_header,
+                                       const piv::Challenge& challenge,
+                                       TokenKindMask allowed_token_kinds)
+{
+    return format_challenge_request_impl(host_header, challenge, protocol_version_v3, allowed_token_kinds);
+}
+
+VersionedChallengeRequest parse_versioned_challenge_request(View raw, std::string_view expected_host)
+{
+    try {
+        const auto validated = parse_challenge_request_http(raw, expected_host, true);
+        const auto proto_it = validated.http.headers.find("x-pyloros-protocol");
+        if (proto_it == validated.http.headers.end()) {
+            return {RequestParseStatus::upgrade_required, ProtocolVersion::v2, {}, std::nullopt};
+        }
+        const auto kinds_it = validated.http.headers.find("x-pyloros-token-kinds");
+        if (proto_it->second == protocol_version_v2) {
+            if (kinds_it != validated.http.headers.end()) {
+                return {RequestParseStatus::bad_request, ProtocolVersion::v2, {}, std::nullopt};
+            }
+            return {RequestParseStatus::ok, ProtocolVersion::v2, validated.challenge, std::nullopt};
+        }
+        if (proto_it->second == protocol_version_v3) {
+            if (kinds_it == validated.http.headers.end()) {
+                return {RequestParseStatus::bad_request, ProtocolVersion::v2, {}, std::nullopt};
+            }
+            const auto requested = parse_token_kinds_header(kinds_it->second);
+            return {RequestParseStatus::ok, ProtocolVersion::v3, validated.challenge, requested};
+        }
+        return {RequestParseStatus::upgrade_required, ProtocolVersion::v2, {}, std::nullopt};
+    } catch (const std::runtime_error&) {
+        return {RequestParseStatus::bad_request, ProtocolVersion::v2, {}, std::nullopt};
+    }
 }
 
 piv::Bytes format_challenge_response(View der_signature)
@@ -510,53 +793,37 @@ piv::Bytes format_challenge_response(View der_signature)
 
 piv::Bytes format_proof_response(const token::Proof& proof)
 {
-    validate_proof_shape(proof.kind, proof.signature.size(), proof.card_authentication_data.size());
-    std::string header = "HTTP/1.1 200 OK\r\nContent-Type: ";
-    header += content_type;
-    header += "\r\n";
-    header += token_kind_header;
-    header += ": ";
-    header += token::kind_name(proof.kind);
-    if (proof.kind == token::Kind::emv_visa_fdda) {
-        header += "\r\n";
-        header += card_auth_data_header;
-        header += ": ";
-        header += encode_hex(proof.card_authentication_data);
-    }
-    header += "\r\nContent-Length: ";
-    header += std::to_string(proof.signature.size());
-    header += "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+    return format_proof_response_impl(proof, false);
+}
 
-    return ascii_to_bytes(header, proof.signature);
+piv::Bytes format_proof_response_v3(const token::Proof& proof)
+{
+    return format_proof_response_impl(proof, true);
 }
 
 piv::Bytes format_processing_response(std::chrono::milliseconds remaining)
 {
-    require(remaining.count() >= 0, "Processing remaining time must be non-negative");
-    require(remaining <= max_processing_remaining, "Processing remaining time exceeds limit");
-    std::string response = "HTTP/1.1 102 Processing\r\n";
-    response += reserved_header;
-    response += ": 1\r\n";
-    response += remaining_ms_header;
-    response += ": ";
-    response += std::to_string(remaining.count());
-    response += "\r\n\r\n";
+    return format_processing_response_impl(remaining, false);
+}
 
-    return ascii_to_bytes(response);
+piv::Bytes format_processing_response_v3(std::chrono::milliseconds remaining)
+{
+    return format_processing_response_impl(remaining, true);
 }
 
 piv::Bytes format_error_response(int status_code, std::string_view reason)
 {
-    require(status_code >= 400, "HTTP error status code must be >= 400");
-    require(status_code <= 599, "HTTP error status code must be <= 599");
-    require(is_clean_reason_phrase(reason), "Invalid HTTP error reason phrase");
-    std::string response = "HTTP/1.1 ";
-    response += std::to_string(status_code);
-    response += ' ';
-    response += reason;
-    response += "\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+    return format_error_response_impl(status_code, reason, false);
+}
 
-    return ascii_to_bytes(response);
+piv::Bytes format_error_response_v3(int status_code, std::string_view reason)
+{
+    return format_error_response_impl(status_code, reason, true);
+}
+
+piv::Bytes format_profile_denied_response()
+{
+    return format_error_response_v3(http_status_profile_denied, "Unprocessable Content");
 }
 
 piv::Bytes parse_challenge_response(View raw)
@@ -571,47 +838,42 @@ piv::Bytes parse_challenge_response(View raw)
 
 token::Proof parse_proof_response(View raw)
 {
-    const auto http = parse_ok_octet_response(raw);
-    const auto kind = token::parse_kind(require_header(http, "x-pyloros-token-kind"));
-    piv::Bytes card_auth_data;
-    const auto auth_it = http.headers.find("x-pyloros-card-auth-data");
-    if (kind == token::Kind::emv_visa_fdda) {
-        require(auth_it != http.headers.end(), "Missing Visa card authentication data header");
-        card_auth_data = parse_hex_bytes(auth_it->second);
-    } else {
-        require(auth_it == http.headers.end(), "Unexpected card authentication data header");
-    }
-    const auto declared_length = parse_decimal_size(require_header(http, "content-length"));
-    validate_proof_shape(kind, declared_length, card_auth_data.size());
-    require(http.body.size() == declared_length, "Response body length mismatch");
+    return parse_proof_response_impl(raw, false);
+}
 
-    token::Proof proof;
-    proof.kind = kind;
-    proof.signature.assign(http.body.begin(), http.body.end());
-    proof.card_authentication_data = std::move(card_auth_data);
-    return proof;
+token::Proof parse_proof_response_v3(View raw)
+{
+    return parse_proof_response_impl(raw, true);
 }
 
 std::chrono::milliseconds parse_processing_response(View raw)
 {
-    const auto http = split_http_message(raw);
-    require(detail::parse_http_status_code(http.start_line) == 102,
-            "Unexpected HTTP informational status");
-    require(!http.headers.contains("transfer-encoding"),
-            "Informational Transfer-Encoding is not permitted");
-    require(!http.headers.contains("content-length"),
-            "Informational Content-Length is not permitted");
-    require(http.body.empty(), "Unexpected body in HTTP 102 response");
-    require(require_header(http, "x-pyloros-reserved") == "1",
-            "Missing or invalid reservation confirmation header");
-    const auto remaining_ms = parse_decimal_header(
-        require_header(http, "x-pyloros-remaining-ms"),
-        "Empty X-Pyloros-Remaining-Ms header",
-        "Invalid X-Pyloros-Remaining-Ms header",
-        "Trailing characters in X-Pyloros-Remaining-Ms header");
-    require(remaining_ms <= static_cast<std::size_t>(max_processing_remaining.count()),
-            "Processing remaining time exceeds limit");
-    return std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(remaining_ms));
+    return parse_processing_response_impl(raw, false);
+}
+
+std::chrono::milliseconds parse_processing_response_v3(View raw)
+{
+    return parse_processing_response_impl(raw, true);
+}
+
+ParsedErrorResponse parse_error_response(View raw)
+{
+    const auto http = split_http_message(raw, true);
+    const int status = detail::parse_http_status_code(http.start_line);
+    require(status >= 400, "Unexpected non-error HTTP status code");
+    require(status <= 599, "Unexpected out-of-range HTTP status code");
+    require(!http.headers.contains("transfer-encoding"), "Response Transfer-Encoding is not permitted");
+    if (const auto cl_it = http.headers.find("content-length"); cl_it != http.headers.end()) {
+        require(parse_decimal_size(cl_it->second) == http.body.size(), "Response body length mismatch");
+    } else {
+        require(http.body.empty(), "Unexpected response body without Content-Length");
+    }
+    return ParsedErrorResponse{status, has_protocol_v3(http)};
+}
+
+bool is_v3_profile_denied_response(const ParsedErrorResponse& response) noexcept
+{
+    return response.status_code == http_status_profile_denied && response.protocol_v3_confirmed;
 }
 
 namespace {
