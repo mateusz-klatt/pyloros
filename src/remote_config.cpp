@@ -721,9 +721,11 @@ detail::WindowsFileHandle detail::open_windows_file_for_read(const std::filesyst
         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
         nullptr);
     if (raw_handle == INVALID_HANDLE_VALUE) {
-        // Without FILE_SHARE_WRITE the open fails while another process holds the file open for
-        // writing. Report that plainly and never retry with weaker sharing.
-        require(::GetLastError() != ERROR_SHARING_VIOLATION,
+        // Read the error before anything else can allocate and overwrite it. Without
+        // FILE_SHARE_WRITE the open fails while another process holds the file open for writing;
+        // report that plainly and never retry with weaker sharing.
+        const DWORD open_status = ::GetLastError();
+        require(open_status != ERROR_SHARING_VIOLATION,
                 (subject + " is open for writing or locked by another process; retry after it is closed").c_str());
         throw std::runtime_error(open_error);
     }

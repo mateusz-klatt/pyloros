@@ -43,10 +43,13 @@ PowerShell 5.1 and PowerShell 7), and validated `proxy.conf` / `remote.conf` tem
 > `icacls "$env:ProgramData\Pyloros\pki\server.key" /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" "${env:USERDOMAIN}\${env:USERNAME}:(F)"`.
 > A file created by one account and loaded by another (for example created by an
 > administrator's own account and read by a service account) is refused because of its owner
-> or the creator's write right; recreate it, or take ownership with `icacls "<file>" /setowner
-> "*S-1-5-32-544"`. Then re-run `pylorosctl.exe doctor`; if an outside account is still
-> reported because of an explicit ACE, remove the reported SID with
-> `icacls "<file>" /remove:g "*<SID>"`.
+> or because the creator holds full control through the inherited `CREATOR OWNER` entry.
+> Recreate it as the account that loads it, or repair it from an elevated prompt (`/setowner`
+> needs one). An inherited entry cannot be removed directly, so first turn the inherited
+> entries into explicit ones, then remove the account that `doctor` reports:
+> `icacls "<file>" /setowner "*S-1-5-32-544"`,
+> `icacls "<file>" /inheritance:d`, and
+> `icacls "<file>" /remove:g "*<SID>"`. Then re-run `pylorosctl.exe doctor`.
 >
 > **Rotating a file:** write the new content to a temporary file in the same directory and
 > rename it over the old one (as `pylorosctl.exe pki` does), never overwrite it in place.
