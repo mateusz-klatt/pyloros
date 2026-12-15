@@ -78,10 +78,13 @@ void require_absolute_client_paths(const ClientConfig& config);
 [[nodiscard]] ProxyConfig load_proxy_config(const std::filesystem::path& path);
 
 // Read bounded PEM files for CA anchor, leaf certificate and private key, rejecting
-// symlinks, non-regular or group/world-writable files on POSIX, reparse points (final
-// path component), non-regular files, untrusted owners, null DACLs, unsupported ACE
-// types, or foreign read/write/delete/ACL-modify private-key ACLs on Windows, and
-// missing, empty, oversized (> max_pem_size), malformed, or mismatched certificate/key PEMs.
+// symlinks, non-regular or group/world-writable files on POSIX; on Windows rejecting
+// reparse points (final path component), non-regular files, untrusted owners, null DACLs,
+// unsupported ACE types, foreign write/delete/ACL-modify rights on every file, and foreign
+// read rights on the private key; and rejecting missing, empty, oversized (> max_pem_size),
+// malformed, or mismatched certificate/key PEMs. Configuration files are checked the same
+// way as the CA anchor and certificate. Configuration text is ASCII-only, so paths taken
+// from it convert to the same path in every Windows ANSI code page.
 [[nodiscard]] remote_reader::TlsCredentials load_tls_credentials(
     const std::filesystem::path& ca_cert_path,
     const std::filesystem::path& cert_path,

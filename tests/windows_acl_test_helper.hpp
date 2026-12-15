@@ -74,6 +74,15 @@ inline void apply_null_dacl(const std::filesystem::path& target)
     }
 }
 
+// Gives a test directory a protected DACL (current user, SYSTEM, Administrators, inherited by
+// new files and subdirectories), so configuration and credential files written there pass the
+// Windows integrity checks whatever ACL the host's %TEMP% carries.
+inline void restrict_windows_test_dir(const std::filesystem::path& target)
+{
+    apply_protected_sddl(target, L"D:P(A;OICI;GA;;;" + current_user_sid_string()
+                                     + L")(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)");
+}
+
 inline void restrict_windows_key_file(const std::filesystem::path& target)
 {
     apply_protected_sddl(target, L"D:P(A;;GA;;;" + current_user_sid_string() + L")(A;;GA;;;SY)");
