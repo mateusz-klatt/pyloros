@@ -12,6 +12,8 @@ on:
       - cmake/**
       - include/**
       - src/**
+      - tests/c_api_exports.cmake
+      - tests/c_api_exports_macos.cmake
       - tests/c_api_exports_windows.cmake
       - tests/verify_windows_resources.ps1
       - tests/windows_resources.cmake
@@ -75,7 +77,7 @@ jobs:
           brew install openssl@3
           echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
 
-      - name: Build unsigned Release CLI (Linux)
+      - name: Build unsigned Release CLI and SDK library (Linux)
         if: matrix.target_os == 'linux'
         shell: bash
         env:
@@ -86,27 +88,50 @@ jobs:
           cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SKIP_RPATH=ON -DPYLOROS_BUILD_PAM=OFF -DBUILD_TESTING=OFF \
             -DOPENSSL_USE_STATIC_LIBS=ON
-          cmake --build "$build_dir" --target pylorosctl --parallel
+          cmake --build "$build_dir" --target pylorosctl pyloros --parallel
+          bin="$build_dir/pylorosctl"
+          lib="$build_dir/libpyloros.so"
+          test -f "$bin"
+          test -f "$lib"
           if [[ "$TARGET_ARCH" == "arm64" ]]; then
-            readelf -h "$build_dir/pylorosctl" | grep -q 'AArch64'
+            expected_arch='AArch64'
           else
-            readelf -h "$build_dir/pylorosctl" | grep -q 'X86-64'
+            expected_arch='X86-64'
           fi
-          if readelf -d "$build_dir/pylorosctl" | grep -Eq 'RPATH|RUNPATH'; then
-            echo "::error::Linux pylorosctl unexpectedly contains RPATH/RUNPATH"
-            exit 1
-          fi
-          echo "BINARY_PATH=$build_dir/pylorosctl" >> "$GITHUB_ENV"
+          for elf in "$bin" "$lib"; do
+            readelf -h "$elf" | grep -q "$expected_arch"
+            if readelf -d "$elf" | grep -Eq 'RPATH|RUNPATH'; then
+              echo "::error::Linux $(basename "$elf") unexpectedly contains RPATH/RUNPATH"
+              exit 1
+            fi
+          done
+          cmake \
+            "-DMODULE=$lib" \
+            "-DHEADER=include/pyloros/pyloros.h" \
+            -P tests/c_api_exports.cmake
+          echo "BINARY_PATH=$bin" >> "$GITHUB_ENV"
+          echo "SDK_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
 
-      - name: Build unsigned Release CLI (macOS)
+      - name: Build unsigned Release CLI and SDK library (macOS)
         if: matrix.target_os == 'darwin'
         shell: bash
         run: |
+          set -euo pipefail
           build_dir="$RUNNER_TEMP/pyloros-release"
           cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF -DOPENSSL_USE_STATIC_LIBS=ON
-          cmake --build "$build_dir" --target pylorosctl --parallel
-          echo "BINARY_PATH=$build_dir/pylorosctl" >> "$GITHUB_ENV"
+          cmake --build "$build_dir" --target pylorosctl pyloros --parallel
+          bin="$build_dir/pylorosctl"
+          lib="$build_dir/libpyloros.dylib"
+          test -f "$bin"
+          test -f "$lib"
+          lipo -archs "$lib" | grep -Fx 'arm64'
+          cmake \
+            "-DMODULE=$lib" \
+            "-DHEADER=include/pyloros/pyloros.h" \
+            -P tests/c_api_exports_macos.cmake
+          echo "BINARY_PATH=$bin" >> "$GITHUB_ENV"
+          echo "SDK_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
 
       - name: Build unsigned Release CLI and verify Windows DLL (Windows)
         if: matrix.target_os == 'windows'
@@ -156,6 +181,7 @@ jobs:
             -ExpectedConfig Release \
             -TargetKind Dll
           echo "BINARY_PATH=$bin" >> "$GITHUB_ENV"
+          echo "SDK_LIBRARY_PATH=$dll" >> "$GITHUB_ENV"
 
       - name: Stage and verify final CLI archive
         shell: bash
@@ -178,6 +204,27 @@ jobs:
             --run-binary
           cat "$stage_dir/checksums.txt" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Stage and verify SDK library archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_stage_dir="$RUNNER_TEMP/pyloros-sdk-staged"
+          ${{ matrix.python }} -B .github/scripts/stage_prerelease.py stage-sdk \
+            --repo . \
+            --library "$SDK_LIBRARY_PATH" \
+            --os "${{ matrix.target_os }}" \
+            --arch "${{ matrix.target_arch }}" \
+            --out-dir "$sdk_stage_dir"
+          sdk_archive=$(ls "$sdk_stage_dir"/libpyloros_*_"${{ matrix.target_os }}"_"${{ matrix.target_arch }}".*)
+          ${{ matrix.python }} -B .github/scripts/stage_prerelease.py verify-sdk \
+            --repo . \
+            --archive "$sdk_archive" \
+            --checksums "$sdk_stage_dir/checksums.txt" \
+            --os "${{ matrix.target_os }}" \
+            --arch "${{ matrix.target_arch }}" \
+            --check-links
+          cat "$sdk_stage_dir/checksums.txt" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Verify pinned Cosign release tool digest from release.yml
         if: matrix.target_os == 'linux' && matrix.target_arch == 'amd64'
         shell: bash
@@ -199,5 +246,12 @@ jobs:
         with:
           name: prerelease-unsigned-${{ matrix.target_os }}-${{ matrix.target_arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/pyloros-staged
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prerelease-sdk-unsigned-${{ matrix.target_os }}-${{ matrix.target_arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pyloros-sdk-staged
           if-no-files-found: error
           retention-days: 1
