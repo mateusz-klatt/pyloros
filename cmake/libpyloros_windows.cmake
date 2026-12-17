@@ -1,7 +1,26 @@
+enable_language(RC)
+if(NOT DEFINED PYLOROS_VERSION_TWEAK OR PYLOROS_VERSION_TWEAK STREQUAL "")
+    set(PYLOROS_VERSION_TWEAK "${PROJECT_VERSION_TWEAK}")
+    if(PYLOROS_VERSION_TWEAK STREQUAL "")
+        set(PYLOROS_VERSION_TWEAK 0)
+    endif()
+endif()
+set(PYLOROS_DLL_WINRES_DIR "${CMAKE_CURRENT_BINARY_DIR}/winres")
+set(PYLOROS_DLL_WINDOWS_RC "${PYLOROS_DLL_WINRES_DIR}/pyloros.rc")
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/windows/pyloros.rc.in"
+    "${PYLOROS_DLL_WINDOWS_RC}"
+    @ONLY
+)
+set_source_files_properties("${PYLOROS_DLL_WINDOWS_RC}" PROPERTIES
+    COMPILE_DEFINITIONS "$<$<CONFIG:Debug>:PYLOROS_DEBUG_BUILD>"
+)
+
 # Shipped pyloros.dll is built strictly WITHOUT test hooks or fault injection.
 add_library(pyloros SHARED
     src/c_api.cpp
     src/c_api_transport.cpp
+    "${PYLOROS_DLL_WINDOWS_RC}"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/libpyloros.def")
 target_include_directories(pyloros PUBLIC include PRIVATE src)
 target_compile_definitions(pyloros PRIVATE PYLOROS_BUILDING_LIBRARY)
@@ -69,6 +88,21 @@ if(BUILD_TESTING)
         "-DSYSTEM_DLLS_ONLY=${PYLOROS_SYSTEM_DLLS_ONLY}"
         "-DREQUIRE_DEPENDENT_LOAD_FLAG=${PYLOROS_EXPECT_DEPENDENT_LOAD_FLAG}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_api_exports_windows.cmake")
+
+    add_test(NAME windows_dll_resources COMMAND "${CMAKE_COMMAND}"
+        "-DEXECUTABLE=$<TARGET_FILE:pyloros>"
+        "-DEXPECTED_VERSION=${PROJECT_VERSION}"
+        "-DEXPECTED_CONFIG=$<CONFIG>"
+        "-DTARGET_KIND=Dll"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/windows_resources.cmake")
+
+    if(MSVC AND NOT OPENSSL_USE_STATIC_LIBS AND NOT PYLOROS_SYSTEM_DLLS_ONLY AND NOT PYLOROS_EXPECT_DEPENDENT_LOAD_FLAG)
+        add_test(NAME c_api_exports_rejects_non_release_dll COMMAND "${CMAKE_COMMAND}"
+            "-DMODULE=$<TARGET_FILE:pyloros>"
+            "-DHEADER=${CMAKE_CURRENT_SOURCE_DIR}/include/pyloros/pyloros.h"
+            "-DCOMPILER_DIR=${PYLOROS_CXX_TOOL_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_api_exports_windows_negative.cmake")
+    endif()
 
     add_test(NAME c_api_no_pcsc
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_no_pcsc_deps.py"

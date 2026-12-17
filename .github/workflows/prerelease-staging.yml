@@ -9,8 +9,12 @@ on:
       - NOTICE
       - THIRD_PARTY_NOTICES.md
       - assets/**
+      - cmake/**
       - include/**
       - src/**
+      - tests/c_api_exports_windows.cmake
+      - tests/verify_windows_resources.ps1
+      - tests/windows_resources.cmake
       - .github/scripts/stage_prerelease.py
       - .github/scripts/test_stage_prerelease.py
       - .github/scripts/release_assets.py
@@ -104,7 +108,7 @@ jobs:
           cmake --build "$build_dir" --target pylorosctl --parallel
           echo "BINARY_PATH=$build_dir/pylorosctl" >> "$GITHUB_ENV"
 
-      - name: Build unsigned Release CLI (Windows)
+      - name: Build unsigned Release CLI and verify Windows DLL (Windows)
         if: matrix.target_os == 'windows'
         shell: bash
         env:
@@ -115,14 +119,42 @@ jobs:
           cmake -S . -B "$build_dir" -G "Visual Studio 17 2022" -A x64 \
             -DBUILD_TESTING=OFF -DOPENSSL_USE_STATIC_LIBS=ON \
             -DOPENSSL_MSVC_STATIC_RT=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
-          cmake --build "$build_dir" --config Release --target pylorosctl --parallel
+          cmake --build "$build_dir" --config Release --target pylorosctl pyloros --parallel
           bin="$build_dir/Release/pylorosctl.exe"
-          base_version="$(python -B -c 'from pathlib import Path; import sys; sys.path.insert(0, ".github/scripts"); import stage_prerelease; print(stage_prerelease.read_cmake_version(Path(".")))')"
+          dll="$build_dir/Release/pyloros.dll"
+          test -f "$bin"
+          test -f "$dll"
+          base_version="$(python -B -c 'from pathlib import Path; import sys; sys.path.insert(0, ".github/scripts"); import stage_prerelease; print(stage_prerelease.read_cmake_version(Path(".")))' | tr -d '\r')"
           powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
             -File tests/verify_windows_resources.ps1 \
             -Executable "$bin" \
             -ExpectedVersion "$base_version" \
             -ExpectedConfig Release
+          dll_out="$(python -B .github/scripts/stage_prerelease.py verify-windows-dll \
+            --repo . \
+            --build-dir "$build_dir" \
+            --dll "$dll" \
+            --expected-version "$base_version" | tr -d '\r')"
+          printf '%s\n' "$dll_out"
+          compiler_dir_line="$(printf '%s\n' "$dll_out" | tail -n 1)"
+          [[ "$compiler_dir_line" == compiler_dir=* ]]
+          compiler_dir="${compiler_dir_line#compiler_dir=}"
+          test -n "$compiler_dir"
+          test -f "$compiler_dir/dumpbin.exe"
+          cmake \
+            "-DMODULE=$dll" \
+            "-DHEADER=include/pyloros/pyloros.h" \
+            "-DCOMPILER_DIR=$compiler_dir" \
+            -DOPENSSL_STATIC=ON \
+            -DSYSTEM_DLLS_ONLY=ON \
+            -DREQUIRE_DEPENDENT_LOAD_FLAG=ON \
+            -P tests/c_api_exports_windows.cmake
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+            -File tests/verify_windows_resources.ps1 \
+            -Executable "$dll" \
+            -ExpectedVersion "$base_version" \
+            -ExpectedConfig Release \
+            -TargetKind Dll
           echo "BINARY_PATH=$bin" >> "$GITHUB_ENV"
 
       - name: Stage and verify final CLI archive

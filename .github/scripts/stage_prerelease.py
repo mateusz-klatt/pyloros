@@ -49,6 +49,31 @@ DISALLOWED_WINDOWS_IMPORT_PREFIXES = (
     "vcomp",
 )
 DISALLOWED_LINUX_LIBRARY_PREFIXES = ("libcrypto", "libssl")
+WINDOWS_DLL_NAME = "pyloros.dll"
+IMAGE_FILE_MACHINE_AMD64 = 0x8664
+IMAGE_FILE_DLL = 0x2000
+ALLOWED_WINDOWS_DLL_SYSTEM_IMPORTS = frozenset(
+    {
+        "advapi32.dll",
+        "bcrypt.dll",
+        "bcryptprimitives.dll",
+        "crypt32.dll",
+        "gdi32.dll",
+        "iphlpapi.dll",
+        "kernel32.dll",
+        "ntdll.dll",
+        "ole32.dll",
+        "rpcrt4.dll",
+        "secur32.dll",
+        "user32.dll",
+        "ws2_32.dll",
+    }
+)
+DISALLOWED_WINDOWS_DLL_IMPORT_SUBSTRINGS = ("winscard", "pcsclite", "pcsc", "libpam")
+CMAKE_TRUTHY_VALUES = frozenset({"1", "on", "true", "yes"})
+CMAKE_CXX_COMPILER_PATTERN = re.compile(
+    r'^set\s*\(\s*CMAKE_CXX_COMPILER\s+"([^"]+)"\s*\)$'
+)
 
 
 def read_cmake_version(repo_root: Path) -> str:
@@ -277,31 +302,52 @@ def _extract_verified(
                 os.chmod(target, member.mode & 0o777)
 
 
-def parse_pe_imports(data: bytes) -> list[str]:
-    """Return imported DLL names from a PE32/PE32+ binary."""
+def _parse_pe_headers(data: bytes) -> tuple[int, int, int, int, int, int]:
+    """Parse common COFF and PE32/PE32+ optional header fields."""
     if len(data) < 0x40 or data[:2] != b"MZ":
         raise ValueError("Invalid Windows PE header (missing MZ signature)")
     e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
     if e_lfanew + 24 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
         raise ValueError("Invalid Windows PE signature")
     coff = e_lfanew + 4
-    _, num_sections, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", data, coff)
+    machine, num_sections, _, _, _, opt_size, characteristics = struct.unpack_from(
+        "<HHIIIHH", data, coff
+    )
     opt = coff + 20
     if opt + opt_size > len(data) or opt_size < 112:
         raise ValueError("Truncated Windows PE optional header")
     magic = struct.unpack_from("<H", data, opt)[0]
+    if magic not in (0x10B, 0x20B):
+        raise ValueError(f"Unsupported Windows PE optional header magic: 0x{magic:x}")
+    return machine, characteristics, magic, opt, opt_size, num_sections
+
+
+def parse_pe_header_info(data: bytes) -> tuple[int, int, int]:
+    """Return (machine, characteristics, optional_magic) from a PE32/PE32+ image."""
+    machine, characteristics, magic, _, _, _ = _parse_pe_headers(data)
+    return machine, characteristics, magic
+
+
+def parse_pe_imports(data: bytes) -> list[str]:
+    """Return imported DLL names from a PE32/PE32+ binary."""
+    _, _, magic, opt, opt_size, num_sections = _parse_pe_headers(data)
     if magic == 0x20B:  # PE32+
         dd_count_off, dd_off = opt + 108, opt + 112
-    elif magic == 0x10B:  # PE32
+    else:  # PE32
         dd_count_off, dd_off = opt + 92, opt + 96
-    else:
-        raise ValueError(f"Unsupported Windows PE optional header magic: 0x{magic:x}")
     num_rva = struct.unpack_from("<I", data, dd_count_off)[0]
     if num_rva < 2 or dd_off + 16 > opt + opt_size:
         raise ValueError("Windows PE binary has no import data directory")
     import_rva, import_size = struct.unpack_from("<II", data, dd_off + 8)
     if import_rva == 0 or import_size == 0:
         raise ValueError("Windows PE import directory is empty")
+    if num_rva > 13 and dd_off + 14 * 8 <= opt + opt_size:
+        delay_rva, delay_size = struct.unpack_from("<II", data, dd_off + 13 * 8)
+        if delay_rva != 0 or delay_size != 0:
+            raise ValueError(
+                "Disallowed non-empty Windows PE delay-load import directory "
+                f"(rva=0x{delay_rva:x}, size=0x{delay_size:x})"
+            )
 
     sections: list[tuple[int, int, int, int]] = []
     sec_table = opt + opt_size
@@ -344,6 +390,128 @@ def check_pe_import_policy(imports: list[str]) -> list[str]:
         if any(lower.startswith(prefix) for prefix in DISALLOWED_WINDOWS_IMPORT_PREFIXES):
             raise ValueError(f"Disallowed dynamic Windows runtime/OpenSSL import: {dll}")
     return imports
+
+
+def check_windows_dll_import_policy(imports: list[str]) -> list[str]:
+    check_pe_import_policy(imports)
+    for dll in imports:
+        lower = dll.lower()
+        if any(token in lower for token in DISALLOWED_WINDOWS_DLL_IMPORT_SUBSTRINGS):
+            raise ValueError(f"Forbidden PC/SC or PAM DLL import in {WINDOWS_DLL_NAME}: {dll}")
+        if lower not in ALLOWED_WINDOWS_DLL_SYSTEM_IMPORTS:
+            raise ValueError(f"Non-system DLL import in release {WINDOWS_DLL_NAME}: {dll}")
+    return imports
+
+
+def check_windows_dll_pe(dll_path: Path) -> list[str]:
+    _validate_regular_file(dll_path, "Windows DLL")
+    if dll_path.name != WINDOWS_DLL_NAME:
+        raise ValueError(f"Expected Windows DLL named {WINDOWS_DLL_NAME}, got {dll_path.name}")
+    data = dll_path.read_bytes()
+    machine, characteristics, magic = parse_pe_header_info(data)
+    if machine != IMAGE_FILE_MACHINE_AMD64 or magic != 0x20B:
+        raise ValueError(
+            f"Expected PE32+ x64 image for {WINDOWS_DLL_NAME}, "
+            f"got machine=0x{machine:x}, magic=0x{magic:x}"
+        )
+    if (characteristics & IMAGE_FILE_DLL) == 0:
+        raise ValueError(f"Windows binary is not a PE DLL (missing IMAGE_FILE_DLL): {dll_path}")
+    return check_windows_dll_import_policy(parse_pe_imports(data))
+
+
+def parse_cmake_cache(cache_path: Path) -> dict[str, str]:
+    _validate_regular_file(cache_path, "CMake cache")
+    entries: dict[str, str] = {}
+    for raw in cache_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("//") or "=" not in line:
+            continue
+        key_part, value = line.split("=", maxsplit=1)
+        key = key_part.split(":", maxsplit=1)[0].strip()
+        if key:
+            entries[key] = value.strip()
+    return entries
+
+
+def _select_release_cmake_library(value: str) -> str:
+    parts = [part.strip() for part in value.split(";") if part.strip()]
+    for idx, part in enumerate(parts):
+        if part.lower() == "optimized" and idx + 1 < len(parts):
+            return parts[idx + 1]
+    return parts[0] if parts else ""
+
+
+def _validate_static_mt_openssl_lib(value: str, label: str) -> str:
+    lib_path = _select_release_cmake_library(value)
+    if not lib_path or "notfound" in lib_path.lower():
+        raise ValueError(f"Missing static Release OpenSSL library for {label}: {value!r}")
+    if not lib_path.lower().endswith(".lib"):
+        raise ValueError(f"Expected static .lib archive for {label}, got {lib_path!r}")
+    components = {part.lower() for part in re.split(r"[\\/]+", lib_path) if part}
+    if components & {"md", "mdd", "mtd"}:
+        raise ValueError(
+            f"OpenSSL library for {label} uses non-/MT runtime directory: {lib_path!r}"
+        )
+    return lib_path
+
+
+def verify_windows_static_mt_cmake_cache(build_dir: Path) -> dict[str, str]:
+    entries = parse_cmake_cache(build_dir / "CMakeCache.txt")
+    runtime = entries.get("CMAKE_MSVC_RUNTIME_LIBRARY", "")
+    if runtime != "MultiThreaded":
+        raise ValueError(
+            f"Expected CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded (/MT), got {runtime!r}"
+        )
+    if entries.get("OPENSSL_USE_STATIC_LIBS", "").lower() not in CMAKE_TRUTHY_VALUES:
+        raise ValueError(
+            f"Expected OPENSSL_USE_STATIC_LIBS=ON, got {entries.get('OPENSSL_USE_STATIC_LIBS')!r}"
+        )
+    if entries.get("OPENSSL_MSVC_STATIC_RT", "").lower() not in CMAKE_TRUTHY_VALUES:
+        raise ValueError(
+            f"Expected OPENSSL_MSVC_STATIC_RT=ON, got {entries.get('OPENSSL_MSVC_STATIC_RT')!r}"
+        )
+    crypto_raw = entries.get("LIB_EAY_RELEASE") or entries.get("OPENSSL_CRYPTO_LIBRARY") or ""
+    ssl_raw = entries.get("SSL_EAY_RELEASE") or entries.get("OPENSSL_SSL_LIBRARY") or ""
+    crypto_lib = _validate_static_mt_openssl_lib(crypto_raw, "OpenSSL Crypto")
+    ssl_lib = _validate_static_mt_openssl_lib(ssl_raw, "OpenSSL SSL")
+    return {"runtime": runtime, "crypto_lib": crypto_lib, "ssl_lib": ssl_lib}
+
+
+def find_msvc_tool_dir(build_dir: Path) -> Path:
+    cmake_files = build_dir / "CMakeFiles"
+    if not cmake_files.is_dir():
+        raise ValueError(f"CMakeFiles directory not found in build directory: {build_dir}")
+    compiler_files = sorted(cmake_files.glob("*/CMakeCXXCompiler.cmake"))
+    if not compiler_files:
+        raise ValueError(f"CMakeCXXCompiler.cmake not found under {cmake_files}")
+    for compiler_file in compiler_files:
+        _validate_regular_file(compiler_file, "CMake C++ compiler metadata")
+        for line in compiler_file.read_text(encoding="utf-8").splitlines():
+            match = CMAKE_CXX_COMPILER_PATTERN.match(line.strip())
+            if not match:
+                continue
+            tool_dir = Path(match.group(1)).parent
+            for candidate_name in ("dumpbin.exe", "dumpbin"):
+                candidate = tool_dir / candidate_name
+                if candidate.exists():
+                    _validate_regular_file(candidate, "MSVC dumpbin tool")
+                    return tool_dir
+            raise ValueError(f"MSVC dumpbin.exe not found in compiler directory: {tool_dir}")
+    raise ValueError(f"CMAKE_CXX_COMPILER entry not found in {compiler_files[0]}")
+
+
+def verify_windows_dll(
+    repo_root: Path,
+    build_dir: Path,
+    dll_path: Path,
+    expected_version: str | None = None,
+) -> tuple[list[str], Path]:
+    resolve_release_version(repo_root, expected_version)
+    _validate_regular_file(repo_root / "include" / "pyloros" / "pyloros.h", "C ABI header")
+    verify_windows_static_mt_cmake_cache(build_dir)
+    imports = check_windows_dll_pe(dll_path)
+    tool_dir = find_msvc_tool_dir(build_dir)
+    return imports, tool_dir
 
 
 def check_linux_ldd_output(output: str) -> list[str]:
@@ -676,6 +844,15 @@ def main(argv: list[str] | None = None) -> int:
     bin_p.add_argument("--os", dest="target_os", choices=VALID_OS, required=True)
     bin_p.add_argument("--expected-version", default=None)
 
+    dll_p = subparsers.add_parser(
+        "verify-windows-dll",
+        help="Verify Windows pyloros.dll /MT, static OpenSSL, PE policy, and MSVC dumpbin tool path",
+    )
+    dll_p.add_argument("--repo", type=Path, default=Path.cwd())
+    dll_p.add_argument("--build-dir", type=Path, required=True)
+    dll_p.add_argument("--dll", type=Path, required=True)
+    dll_p.add_argument("--expected-version", default=None)
+
     bundle_p = subparsers.add_parser("bundle", help="Package all release targets and unified checksums.txt")
     bundle_p.add_argument("--repo", type=Path, default=Path.cwd())
     bundle_p.add_argument("--version", required=True)
@@ -721,6 +898,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"linked: {lib}")
         run_extracted_binary(args.binary, args.target_os, expected_version=args.expected_version)
         print(f"sha256={sha256_file(args.binary)}")
+        return 0
+
+    if args.command == "verify-windows-dll":
+        imports, tool_dir = verify_windows_dll(
+            args.repo,
+            args.build_dir,
+            args.dll,
+            expected_version=args.expected_version,
+        )
+        for lib in imports:
+            print(f"linked: {lib}")
+        print(f"compiler_dir={tool_dir.as_posix()}")
         return 0
 
     if args.command == "bundle":
