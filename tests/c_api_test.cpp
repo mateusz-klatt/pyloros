@@ -10,6 +10,9 @@
 #include "remote_socket_internal.hpp"
 #include "remote_tls_internal.hpp"
 
+#ifdef _WIN32
+#include "windows_acl_test_helper.hpp"
+#else
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <netinet/in.h>
@@ -17,6 +20,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <openssl/bn.h>
 #include <openssl/ec.h>
@@ -41,6 +45,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -67,17 +72,128 @@ void check(bool cond, const std::string& msg)
     }
 }
 
+void close_sock(rt::detail::NativeSocket fd) noexcept
+{
+    if (fd != rt::detail::invalid_socket) {
+#ifdef _WIN32
+        static_cast<void>(::closesocket(fd));
+#else
+        ::close(fd);
+#endif
+    }
+}
+
+void shutdown_sock_both(rt::detail::NativeSocket fd) noexcept
+{
+    if (fd != rt::detail::invalid_socket) {
+#ifdef _WIN32
+        static_cast<void>(::shutdown(fd, SD_BOTH));
+#else
+        static_cast<void>(::shutdown(fd, SHUT_RDWR));
+#endif
+    }
+}
+
+#ifdef _WIN32
+std::wstring utf8_to_wide(std::string_view text)
+{
+    const int len = ::MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    check(len > 0, "MultiByteToWideChar size failed");
+    std::wstring wide(static_cast<std::size_t>(len), L'\0');
+    check(::MultiByteToWideChar(
+              CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), wide.data(), len)
+              == len,
+          "MultiByteToWideChar convert failed");
+    return wide;
+}
+
+std::string path_to_utf8(const std::filesystem::path& p)
+{
+    const std::wstring wide = p.wstring();
+    const int len = ::WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    check(len > 0, "WideCharToMultiByte size failed");
+    std::string out(static_cast<std::size_t>(len), '\0');
+    check(::WideCharToMultiByte(
+              CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), static_cast<int>(wide.size()),
+              out.data(), len, nullptr, nullptr)
+              == len,
+          "WideCharToMultiByte convert failed");
+    return out;
+}
+
+template<typename Fn>
+Fn load_dll_symbol(HMODULE module, const char* name)
+{
+    const FARPROC raw = ::GetProcAddress(module, name);
+    check(raw != nullptr, std::string("GetProcAddress failed for ") + name);
+    Fn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(raw));
+    std::memcpy(&fn, &raw, sizeof(fn));
+    return fn;
+}
+
+void create_test_cancel_pair(rt::detail::NativeSocket fds[2])
+{
+    rt::detail::ensure_socket_runtime();
+    const auto listener = ::WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+    const auto writer = ::WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+    check(listener != rt::detail::invalid_socket && writer != rt::detail::invalid_socket, "test pair socket failed");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    rt::detail::SockLen len = static_cast<rt::detail::SockLen>(sizeof(addr));
+    check(::bind(listener, static_cast<sockaddr*>(static_cast<void*>(&addr)), len) == 0, "test pair bind failed");
+    check(::getsockname(listener, static_cast<sockaddr*>(static_cast<void*>(&addr)), &len) == 0,
+          "test pair getsockname failed");
+    check(::listen(listener, 1) == 0, "test pair listen failed");
+    check(::connect(writer, static_cast<sockaddr*>(static_cast<void*>(&addr)), len) == 0, "test pair connect failed");
+    const auto reader = ::accept(listener, nullptr, nullptr);
+    close_sock(listener);
+    check(reader != rt::detail::invalid_socket, "test pair accept failed");
+    fds[0] = reader;
+    fds[1] = writer;
+}
+#else
+std::string path_to_utf8(const std::filesystem::path& p)
+{
+    return p.string();
+}
+
+void create_test_cancel_pair(rt::detail::NativeSocket fds[2])
+{
+    check(::pipe(fds) == 0, "scripted sink pipe failed");
+}
+#endif
+
 struct TempDir {
     std::filesystem::path path;
 
     TempDir()
     {
+#ifdef _WIN32
+        std::random_device rd;
+        const auto base = std::filesystem::temp_directory_path();
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            const auto candidate = base / ("pyloros-capi-" + std::to_string(rd()) + "-" + std::to_string(attempt));
+            std::error_code ec;
+            if (std::filesystem::create_directory(candidate, ec) && !ec) {
+                pyloros::test_support::restrict_windows_test_dir(candidate);
+                path = candidate;
+                return;
+            }
+        }
+        throw std::runtime_error("Failed to create unique temp directory");
+#else
         std::string tmpl = (std::filesystem::temp_directory_path() / "pyloros-capi-XXXXXX").string();
         std::vector<char> buf(tmpl.begin(), tmpl.end());
         buf.push_back('\0');
         char* created = ::mkdtemp(buf.data());
         check(created != nullptr, "mkdtemp failed");
         path = created;
+#endif
     }
 
     ~TempDir()
@@ -90,6 +206,18 @@ struct TempDir {
     TempDir& operator=(const TempDir&) = delete;
 };
 
+#ifdef _WIN32
+void write_file_mode(const std::filesystem::path& path, std::string_view content, unsigned int mode)
+{
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    check(out.is_open(), "Failed to write " + path_to_utf8(path));
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.close();
+    if (mode == 0600U) {
+        pyloros::test_support::restrict_windows_key_file(path);
+    }
+}
+#else
 void write_file_mode(const std::filesystem::path& path, std::string_view content, mode_t mode)
 {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -98,6 +226,7 @@ void write_file_mode(const std::filesystem::path& path, std::string_view content
     out.close();
     check(::chmod(path.c_str(), mode) == 0, "chmod failed on " + path.string());
 }
+#endif
 
 struct EvpPkeyDeleter {
     void operator()(EVP_PKEY* p) const noexcept { EVP_PKEY_free(p); }
@@ -379,22 +508,26 @@ void test_helpers_and_validation(const KeyBundle& keys, const PkiFixtures& pki)
 
     // Pinning helper branches (nullptr, nonexistent path, loader error vs success, unified pin_library_once).
     static const int pin_test_anchor = 0;
-    void* const ssl_probe = ::dlsym(RTLD_DEFAULT, "SSL_CTX_new");
-    check(ssl_probe != nullptr, "dlsym(RTLD_DEFAULT, SSL_CTX_new) failed");
+#ifdef _WIN32
+    const void* const pin_probe_first = &pin_test_anchor;
+#else
+    void* const pin_probe_first = ::dlsym(RTLD_DEFAULT, "SSL_CTX_new");
+    check(pin_probe_first != nullptr, "dlsym(RTLD_DEFAULT, SSL_CTX_new) failed");
     check(!c_api::pin_dlopen_path(nullptr), "pin_dlopen_path(nullptr) should return false");
     check(!c_api::pin_dlopen_path("/nonexistent/libpyloros-missing.so"),
           "pin_dlopen_path(nonexistent) should return false");
+#endif
     check(!c_api::pin_library_image(nullptr), "pin_library_image(nullptr) should return false");
     c_api::configure_pin_for_tests(true, nullptr, true);
     check(!c_api::pin_library_once(), "pin_library_once() should return false on injected loader error");
     c_api::configure_pin_for_tests(false, nullptr, true);
     static_cast<void>(c_api::pin_library_once());
-    c_api::configure_pin_for_tests(false, ssl_probe, true);
-    check(c_api::pin_library_once(), "pin_library_once() failed on loaded DSO");
+    c_api::configure_pin_for_tests(false, pin_probe_first, true);
+    check(c_api::pin_library_once(), "pin_library_once() failed on loaded module");
     // Once pinned succeeds, the fast-path stays latched even if loader injection is toggled on.
-    c_api::configure_pin_for_tests(true, ssl_probe, false);
+    c_api::configure_pin_for_tests(true, pin_probe_first, false);
     check(c_api::pin_library_once(), "pin_library_once() fast-path did not remain latched");
-    c_api::configure_pin_for_tests(false, ssl_probe, false);
+    c_api::configure_pin_for_tests(false, pin_probe_first, false);
     static_cast<void>(c_api::pin_library_image(&pin_test_anchor));
     static_cast<void>(c_api::pin_library_image(&pin_test_anchor));
 
@@ -411,6 +544,14 @@ void test_helpers_and_validation(const KeyBundle& keys, const PkiFixtures& pki)
                   == PYLOROS_E_ARGUMENT
                   && c == 0,
               "empty path");
+        const std::string short_rel = "a";
+        c = 7;
+        check(pyloros_client_open_remote(
+                  static_cast<const std::uint8_t*>(static_cast<const void*>(short_rel.data())),
+                  static_cast<std::uint32_t>(short_rel.size()), &c)
+                  == PYLOROS_E_ARGUMENT
+                  && c == 0,
+              "short relative path");
         const std::string rel = "relative/remote.conf";
         c = 7;
         check(pyloros_client_open_remote(
@@ -435,6 +576,33 @@ void test_helpers_and_validation(const KeyBundle& keys, const PkiFixtures& pki)
                   == PYLOROS_E_ARGUMENT
                   && c == 0,
               "malformed utf8 path");
+#ifdef _WIN32
+        for (const std::string& bad_win : {
+                 std::string("/etc/remote.conf"),
+                 std::string("\\remote.conf"),
+                 std::string("C:remote.conf"),
+                 std::string("\\\\server\\share\\remote.conf"),
+                 std::string("1:\\remote.conf"),
+                 std::string("C:\\tmp\\\xFF\\remote.conf"),
+                 std::string("C:\\tmp\\\xC0\xAF\\remote.conf"),
+             }) {
+            c = 7;
+            check(pyloros_client_open_remote(
+                      static_cast<const std::uint8_t*>(static_cast<const void*>(bad_win.data())),
+                      static_cast<std::uint32_t>(bad_win.size()), &c)
+                      == PYLOROS_E_ARGUMENT
+                      && c == 0,
+                  "invalid Windows config path accepted: " + bad_win);
+        }
+        const std::string lower_fwd = "c:/pyloros-nonexistent-capi-test.conf";
+        c = 7;
+        check(pyloros_client_open_remote(
+                  static_cast<const std::uint8_t*>(static_cast<const void*>(lower_fwd.data())),
+                  static_cast<std::uint32_t>(lower_fwd.size()), &c)
+                  == PYLOROS_E_CONFIG
+                  && c == 0,
+              "lowercase drive-letter forward-slash Windows path rejected as E_ARGUMENT");
+#endif
     }
 
     check(pyloros_attempt_start(0, nullptr, nullptr) == PYLOROS_E_ARGUMENT, "null out_attempt");
@@ -596,24 +764,44 @@ void test_helpers_and_validation(const KeyBundle& keys, const PkiFixtures& pki)
     st.key_count = 1;
     st.allowed_profiles = PYLOROS_PROFILE_PIV_P256;
 
-    for (const auto pf : {c_api::PipeFault::fail_pipe, c_api::PipeFault::fail_fcntl}) {
+#ifdef _WIN32
+    const auto pipe_faults = {
+        c_api::PipeFault::fail_pipe,
+        c_api::PipeFault::fail_writer,
+        c_api::PipeFault::fail_connect,
+        c_api::PipeFault::fail_connect_timeout,
+        c_api::PipeFault::fail_accept_timeout,
+        c_api::PipeFault::fail_fcntl,
+    };
+#else
+    const auto pipe_faults = {c_api::PipeFault::fail_pipe, c_api::PipeFault::fail_fcntl};
+#endif
+    for (const auto pf : pipe_faults) {
         ov.pipe_fault = pf;
         c_api::set_runtime_overrides_for_tests(ov);
         check(c_api::open_test_client_for_tests(
                   cfg, rr::detail::create_mtls_context(pki.client_creds(), false), &c1)
                   == PYLOROS_OK,
               "open c1 for pipe fail");
+        const auto t0 = std::chrono::steady_clock::now();
         a1 = 0x1234;
         check(pyloros_attempt_start(c1, &st, &a1) == PYLOROS_E_INTERNAL && a1 == 0,
               "pipe failure not E_INTERNAL");
+        check(std::chrono::steady_clock::now() - t0 < 1500ms,
+              "pipe failure hung instead of returning in bounded time");
         check(c_api::active_worker_count_for_tests() == 0U, "worker slot leaked on pipe failure");
+        check(pyloros_client_release(c1) == PYLOROS_OK, "release c1 after pipe fail");
     }
 
     // Loader pinning failure -> E_INTERNAL, handle + worker slot rolled back, failure NOT latched.
     ov.pipe_fault = c_api::PipeFault::none;
     c_api::set_runtime_overrides_for_tests(ov);
+#ifdef _WIN32
+    const void* const pin_probe = &pin_test_anchor;
+#else
     void* const pin_probe = ::dlsym(RTLD_DEFAULT, "SSL_CTX_new");
     check(pin_probe != nullptr, "dlsym(RTLD_DEFAULT, SSL_CTX_new) failed in pin fault test");
+#endif
     c_api::configure_pin_for_tests(true, pin_probe, true);
     check(c_api::open_test_client_for_tests(
               cfg, rr::detail::create_mtls_context(pki.client_creds(), false), &c1)
@@ -692,7 +880,7 @@ void test_config_and_file_security(const PkiFixtures& pki)
     write_file_mode(conf_path, make_conf(ca_path.string(), cert_path.string(), key_path.string()), 0644);
 
     auto open_path = [](const std::filesystem::path& p, pyloros_client_t* out) {
-        const std::string s = p.string();
+        const std::string s = path_to_utf8(p);
         return pyloros_client_open_remote(
             static_cast<const std::uint8_t*>(static_cast<const void*>(s.data())),
             static_cast<std::uint32_t>(s.size()), out);
@@ -703,6 +891,14 @@ void test_config_and_file_security(const PkiFixtures& pki)
     check(open_path(conf_path, &client) == PYLOROS_OK && client != 0, "valid remote.conf failed");
     check(pyloros_client_release(client) == PYLOROS_OK, "release valid client");
 
+#ifdef _WIN32
+    // Non-ASCII UTF-8 config path on Windows -> OK (exercises MultiByteToWideChar UTF-8 decoding).
+    const auto utf8_conf = dir.path / std::wstring(L"konfig-\u0105\u0119.conf");
+    write_file_mode(utf8_conf, make_conf(ca_path.string(), cert_path.string(), key_path.string()), 0644);
+    check(open_path(utf8_conf, &client) == PYLOROS_OK && client != 0, "UTF-8 Windows remote.conf failed");
+    check(pyloros_client_release(client) == PYLOROS_OK, "release UTF-8 Windows client");
+#endif
+
     // Missing config -> E_CONFIG
     check(open_path(dir.path / "missing.conf", &client) == PYLOROS_E_CONFIG && client == 0, "missing config");
 
@@ -711,6 +907,7 @@ void test_config_and_file_security(const PkiFixtures& pki)
     write_file_mode(rel_conf, make_conf("ca.pem", cert_path.string(), key_path.string()), 0644);
     check(open_path(rel_conf, &client) == PYLOROS_E_CONFIG && client == 0, "relative ca_cert accepted");
 
+#ifndef _WIN32
     // Symlink to config -> E_CONFIG
     const auto conf_link = dir.path / "conf.link";
     std::filesystem::create_symlink(conf_path, conf_link);
@@ -731,6 +928,7 @@ void test_config_and_file_security(const PkiFixtures& pki)
     // Group-writable config (0664) -> E_CONFIG
     check(::chmod(conf_path.c_str(), 0664) == 0, "chmod 0664 failed");
     check(open_path(conf_path, &client) == PYLOROS_E_CONFIG && client == 0, "group-writable config accepted");
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1351,6 +1549,15 @@ void test_integration_and_races(const KeyBundle& keys, const PkiFixtures& pki)
         check(pyloros_attempt_start(client, &start, &attempt) == PYLOROS_OK, "mixed-registry start failed");
         worker->wait_attached();
         worker->exec([&](c_api::AttemptSink& sink, const Challenge& ch) {
+#ifdef _WIN32
+            DWORD handle_flags = 0;
+            check(::GetHandleInformation(
+                      reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(sink.cancel_read_fd())),
+                      &handle_flags)
+                      != 0
+                      && (handle_flags & HANDLE_FLAG_INHERIT) == 0,
+                  "cancel reader socket must not be inheritable by child processes");
+#endif
             check(sink.on_reservation(cfg.server_dns_name, "2345-ABCD", 10000ms), "102 failed");
             // Verify ack(0) returns E_PROMPT_ID after get, then valid ack + Visa proof returns original index 2!
             auto p = make_prompt();
@@ -1849,7 +2056,7 @@ void test_integration_and_races(const KeyBundle& keys, const PkiFixtures& pki)
 // 5. Real Loopback mTLS 1.3 Network Transport E2E + 1.0.x Proxy 426 + Shared Library dlopen
 // ---------------------------------------------------------------------------
 struct LoopbackTlsServer {
-    int listen_fd{-1};
+    rt::detail::NativeSocket listen_fd{rt::detail::invalid_socket};
     std::uint16_t port{0};
     rr::detail::SslCtxPtr ctx{nullptr, SSL_CTX_free};
     std::thread worker;
@@ -1862,38 +2069,42 @@ struct LoopbackTlsServer {
                       int expected_connections = 1)
         : ctx(rr::detail::create_mtls_context(creds, true))
     {
+        rt::detail::ensure_socket_runtime();
         listen_fd = rt::detail::create_stream_socket(AF_INET, SOCK_STREAM, 0);
-        check(listen_fd >= 0, "server socket failed");
+        check(listen_fd != rt::detail::invalid_socket, "server socket failed");
         rt::detail::configure_socket_cloexec(listen_fd);
         int one = 1;
-        ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR,
+                     static_cast<const char*>(static_cast<const void*>(&one)),
+                     static_cast<rt::detail::SockLen>(sizeof(one)));
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         addr.sin_port = 0;
-        check(::bind(listen_fd, static_cast<sockaddr*>(static_cast<void*>(&addr)), sizeof(addr)) == 0,
+        check(::bind(listen_fd, static_cast<sockaddr*>(static_cast<void*>(&addr)),
+                     static_cast<rt::detail::SockLen>(sizeof(addr))) == 0,
               "server bind failed");
         check(::listen(listen_fd, 8) == 0, "server listen failed");
-        socklen_t len = sizeof(addr);
+        rt::detail::SockLen len = static_cast<rt::detail::SockLen>(sizeof(addr));
         check(::getsockname(listen_fd, static_cast<sockaddr*>(static_cast<void*>(&addr)), &len) == 0,
               "getsockname failed");
         port = ntohs(addr.sin_port);
 
         worker = std::thread([this, h = std::move(handler), raw_tcp_only, expected_connections] {
             for (int conn = 0; conn < expected_connections; ++conn) {
-                const int client_fd = ::accept(listen_fd, nullptr, nullptr);
-                if (client_fd < 0) {
+                const rt::detail::NativeSocket client_fd = ::accept(listen_fd, nullptr, nullptr);
+                if (client_fd == rt::detail::invalid_socket) {
                     return;
                 }
                 if (raw_tcp_only) {
                     // Close immediately without TLS handshake -> TLS_ERROR on client.
-                    ::close(client_fd);
+                    close_sock(client_fd);
                     continue;
                 }
                 rt::detail::OpenSslPtr<SSL, SSL_free> ssl(SSL_new(ctx.get()), SSL_free);
-                SSL_set_fd(ssl.get(), client_fd);
+                SSL_set_fd(ssl.get(), static_cast<int>(client_fd));
                 if (SSL_accept(ssl.get()) != 1) {
-                    ::close(client_fd);
+                    close_sock(client_fd);
                     continue;
                 }
                 std::vector<std::uint8_t> req;
@@ -1917,16 +2128,16 @@ struct LoopbackTlsServer {
                     h(ssl.get(), parsed.challenge, *parsed.requested_token_kinds);
                 }
                 static_cast<void>(SSL_shutdown(ssl.get()));
-                ::close(client_fd);
+                close_sock(client_fd);
             }
         });
     }
 
     ~LoopbackTlsServer()
     {
-        if (listen_fd >= 0) {
-            ::shutdown(listen_fd, SHUT_RDWR);
-            ::close(listen_fd);
+        if (listen_fd != rt::detail::invalid_socket) {
+            shutdown_sock_both(listen_fd);
+            close_sock(listen_fd);
         }
         if (worker.joinable()) {
             worker.join();
@@ -1949,7 +2160,7 @@ void ssl_write_all(SSL* ssl, const Bytes& data)
 pyloros_result_v1 poll_until_state(pyloros_attempt_t attempt,
                                    std::function<bool(pyloros_state_t)> pred,
                                    std::chrono::milliseconds limit = 5000ms,
-                                   pyloros_rc_t (*poll_fn)(pyloros_attempt_t, pyloros_result_v1*) = pyloros_attempt_poll)
+                                   pyloros_rc_t (PYLOROS_CALL* poll_fn)(pyloros_attempt_t, pyloros_result_v1*) = pyloros_attempt_poll)
 {
     const auto end = std::chrono::steady_clock::now() + limit;
     while (std::chrono::steady_clock::now() < end) {
@@ -2011,8 +2222,8 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         check(pyloros_attempt_release(attempt) == PYLOROS_OK, "legacy proxy release failed");
         check(pyloros_client_close(client, 2000) == PYLOROS_OK, "legacy proxy close failed");
         check(pyloros_client_release(client) == PYLOROS_OK, "legacy proxy client release failed");
-        pollfd listener{legacy_proxy.listen_fd, POLLIN, 0};
-        check(::poll(&listener, 1, 0) == 0, "client retried after a legacy 426");
+        rt::detail::PollFd listener{legacy_proxy.listen_fd, POLLRDNORM, 0};
+        check(rt::detail::poll_native_socket(&listener, 1, 0) == 0, "client retried after a legacy 426");
     }
 
     // 2. Full real mTLS 1.3 v3 E2E (102 -> prompt comparison code matches EKM -> ACK -> 200 -> VERIFIED:1)
@@ -2274,25 +2485,29 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         check(SSL_CTX_set_min_proto_version(tls12_ctx.get(), TLS1_2_VERSION) == 1
                   && SSL_CTX_set_max_proto_version(tls12_ctx.get(), TLS1_2_VERSION) == 1,
               "TLS 1.2 server ctx setup failed");
-        int lfd = rt::detail::create_stream_socket(AF_INET, SOCK_STREAM, 0);
+        rt::detail::NativeSocket lfd = rt::detail::create_stream_socket(AF_INET, SOCK_STREAM, 0);
         rt::detail::configure_socket_cloexec(lfd);
         int one = 1;
-        ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR,
+                     static_cast<const char*>(static_cast<const void*>(&one)),
+                     static_cast<rt::detail::SockLen>(sizeof(one)));
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        check(::bind(lfd, static_cast<sockaddr*>(static_cast<void*>(&addr)), sizeof(addr)) == 0, "bind tls12");
+        check(::bind(lfd, static_cast<sockaddr*>(static_cast<void*>(&addr)),
+                     static_cast<rt::detail::SockLen>(sizeof(addr))) == 0,
+              "bind tls12");
         check(::listen(lfd, 4) == 0, "listen tls12");
-        socklen_t len = sizeof(addr);
+        rt::detail::SockLen len = static_cast<rt::detail::SockLen>(sizeof(addr));
         check(::getsockname(lfd, static_cast<sockaddr*>(static_cast<void*>(&addr)), &len) == 0, "getsockname tls12");
         const std::uint16_t port = ntohs(addr.sin_port);
         std::thread srv_t([lfd, ctx = tls12_ctx.get()] {
-            const int cfd = ::accept(lfd, nullptr, nullptr);
-            if (cfd >= 0) {
+            const rt::detail::NativeSocket cfd = ::accept(lfd, nullptr, nullptr);
+            if (cfd != rt::detail::invalid_socket) {
                 rt::detail::OpenSslPtr<SSL, SSL_free> ssl(SSL_new(ctx), SSL_free);
-                SSL_set_fd(ssl.get(), cfd);
+                SSL_set_fd(ssl.get(), static_cast<int>(cfd));
                 static_cast<void>(SSL_accept(ssl.get()));
-                ::close(cfd);
+                close_sock(cfd);
             }
         });
         const auto client = open_loopback_client("127.0.0.1", port, 2000ms);
@@ -2303,28 +2518,30 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         check(pyloros_attempt_release(attempt) == PYLOROS_OK, "tls12 release");
         check(pyloros_client_close(client, 2000) == PYLOROS_OK, "tls12 close");
         check(pyloros_client_release(client) == PYLOROS_OK, "tls12 client release");
-        ::shutdown(lfd, SHUT_RDWR);
-        ::close(lfd);
+        shutdown_sock_both(lfd);
+        close_sock(lfd);
         srv_t.join();
     }
 
     // 8. Real UNREACHABLE (closed port on 127.0.0.1 + unresolvable hostname + cancel during TLS handshake).
     {
         // Closed ephemeral port
-        int tmp = rt::detail::create_stream_socket(AF_INET, SOCK_STREAM, 0);
+        rt::detail::NativeSocket tmp = rt::detail::create_stream_socket(AF_INET, SOCK_STREAM, 0);
         rt::detail::configure_socket_cloexec(tmp);
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         addr.sin_port = 0;
-        check(::bind(tmp, static_cast<sockaddr*>(static_cast<void*>(&addr)), sizeof(addr)) == 0, "bind tmp");
-        socklen_t len = sizeof(addr);
+        check(::bind(tmp, static_cast<sockaddr*>(static_cast<void*>(&addr)),
+                     static_cast<rt::detail::SockLen>(sizeof(addr))) == 0,
+              "bind tmp");
+        rt::detail::SockLen len = static_cast<rt::detail::SockLen>(sizeof(addr));
         check(::getsockname(tmp, static_cast<sockaddr*>(static_cast<void*>(&addr)), &len) == 0, "getsockname tmp");
         const std::uint16_t closed_port = ntohs(addr.sin_port);
-        ::close(tmp);
+        close_sock(tmp);
 
         for (const std::string& host : {std::string("127.0.0.1"), std::string("nonexistent.pyloros.invalid")}) {
-            const auto client = open_loopback_client(host, closed_port, 1000ms);
+            const auto client = open_loopback_client(host, closed_port, 5000ms);
             pyloros_attempt_t attempt = 0;
             check(pyloros_attempt_start(client, &start, &attempt) == PYLOROS_OK, "unreachable start");
             const auto res = poll_until_state(attempt, [](pyloros_state_t s) { return s >= 100; });
@@ -2341,19 +2558,19 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         struct ScriptedSink final : c_api::AttemptSink {
             int cancel_at_call{0};
             mutable int cancel_calls{0};
-            int pipe_fds[2]{-1, -1};
+            rt::detail::NativeSocket pipe_fds[2]{rt::detail::invalid_socket, rt::detail::invalid_socket};
             c_api::TimePoint dl{std::chrono::steady_clock::now() + 5s};
             std::optional<pyloros_state_t> err;
 
             explicit ScriptedSink(int at_call)
                 : cancel_at_call(at_call)
             {
-                check(::pipe(pipe_fds) == 0, "scripted sink pipe failed");
+                create_test_cancel_pair(pipe_fds);
             }
             ~ScriptedSink()
             {
-                ::close(pipe_fds[0]);
-                ::close(pipe_fds[1]);
+                close_sock(pipe_fds[0]);
+                close_sock(pipe_fds[1]);
             }
             bool on_reservation(std::string, std::string, std::chrono::milliseconds) noexcept override { return true; }
             void on_reservation_and_response(std::string, std::string, std::chrono::milliseconds,
@@ -2367,7 +2584,7 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
             }
             c_api::TimePoint deadline() const noexcept override { return dl; }
             c_api::TimePoint now() const noexcept override { return std::chrono::steady_clock::now(); }
-            int cancel_read_fd() const noexcept override { return pipe_fds[0]; }
+            rt::detail::NativeSocket cancel_read_fd() const noexcept override { return pipe_fds[0]; }
         };
 
         auto client_ctx = rr::detail::create_mtls_context(pki.client_creds(), false);
@@ -2385,23 +2602,27 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         // Cancel right after DNS resolution (#1), at connect loop entry (#2), at wait_socket_or_cancel (#3),
         // right after connect (#4), and right at SSL_connect entry (#5 -> cancel_bio_io early exit).
         for (const int cancel_step : {2, 3, 4, 5}) {
-            int lfd = rt::detail::create_stream_socket(AF_INET, SOCK_STREAM, 0);
+            rt::detail::NativeSocket lfd = rt::detail::create_stream_socket(AF_INET, SOCK_STREAM, 0);
             rt::detail::configure_socket_cloexec(lfd);
             int one = 1;
-            ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR,
+                         static_cast<const char*>(static_cast<const void*>(&one)),
+                         static_cast<rt::detail::SockLen>(sizeof(one)));
             sockaddr_in addr{};
             addr.sin_family = AF_INET;
             addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            check(::bind(lfd, static_cast<sockaddr*>(static_cast<void*>(&addr)), sizeof(addr)) == 0, "bind");
+            check(::bind(lfd, static_cast<sockaddr*>(static_cast<void*>(&addr)),
+                         static_cast<rt::detail::SockLen>(sizeof(addr))) == 0,
+                  "bind");
             check(::listen(lfd, 4) == 0, "listen");
-            socklen_t len = sizeof(addr);
+            rt::detail::SockLen len = static_cast<rt::detail::SockLen>(sizeof(addr));
             check(::getsockname(lfd, static_cast<sockaddr*>(static_cast<void*>(&addr)), &len) == 0, "getsockname");
             const std::uint16_t port = ntohs(addr.sin_port);
             std::thread acc_t([lfd] {
-                const int cfd = ::accept(lfd, nullptr, nullptr);
-                if (cfd >= 0) {
+                const rt::detail::NativeSocket cfd = ::accept(lfd, nullptr, nullptr);
+                if (cfd != rt::detail::invalid_socket) {
                     std::this_thread::sleep_for(30ms);
-                    ::close(cfd);
+                    close_sock(cfd);
                 }
             });
             ScriptedSink sink(cancel_step);
@@ -2410,8 +2631,8 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
                 client_ctx.get(), pyloros::piv::generate_challenge(), rr::token_kind_mask_piv_p256};
             c_api::run_mtls_v3_transport(req, sink);
             check(!sink.err.has_value(), "cancelled transport reported spurious error");
-            ::shutdown(lfd, SHUT_RDWR);
-            ::close(lfd);
+            shutdown_sock_both(lfd);
+            close_sock(lfd);
             acc_t.join();
         }
 
@@ -2473,30 +2694,37 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         // TCP RST (SO_LINGER {1, 0}) right after TLS handshake -> ECONNRESET (non-retryable BIO error -> PROTOCOL_ERROR).
         {
             auto srv_ctx = rr::detail::create_mtls_context(pki.server_creds(), true);
-            int lfd = rt::detail::create_stream_socket(AF_INET, SOCK_STREAM, 0);
+            rt::detail::NativeSocket lfd = rt::detail::create_stream_socket(AF_INET, SOCK_STREAM, 0);
             rt::detail::configure_socket_cloexec(lfd);
             int one = 1;
-            ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR,
+                         static_cast<const char*>(static_cast<const void*>(&one)),
+                         static_cast<rt::detail::SockLen>(sizeof(one)));
             sockaddr_in addr{};
             addr.sin_family = AF_INET;
             addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            check(::bind(lfd, static_cast<sockaddr*>(static_cast<void*>(&addr)), sizeof(addr)) == 0, "bind rst");
+            check(::bind(lfd, static_cast<sockaddr*>(static_cast<void*>(&addr)),
+                         static_cast<rt::detail::SockLen>(sizeof(addr))) == 0,
+                  "bind rst");
             check(::listen(lfd, 4) == 0, "listen rst");
-            socklen_t len = sizeof(addr);
+            rt::detail::SockLen len = static_cast<rt::detail::SockLen>(sizeof(addr));
             check(::getsockname(lfd, static_cast<sockaddr*>(static_cast<void*>(&addr)), &len) == 0, "getsockname rst");
             const std::uint16_t port = ntohs(addr.sin_port);
             std::thread srv_t([lfd, ctx = srv_ctx.get()] {
-                const int cfd = ::accept(lfd, nullptr, nullptr);
-                if (cfd >= 0) {
+                const rt::detail::NativeSocket cfd = ::accept(lfd, nullptr, nullptr);
+                if (cfd != rt::detail::invalid_socket) {
                     rt::detail::OpenSslPtr<SSL, SSL_free> ssl(SSL_new(ctx), SSL_free);
-                    SSL_set_fd(ssl.get(), cfd);
+                    SSL_set_fd(ssl.get(), static_cast<int>(cfd));
                     if (SSL_accept(ssl.get()) == 1) {
                         std::array<std::uint8_t, 512> buf{};
                         static_cast<void>(SSL_read(ssl.get(), buf.data(), static_cast<int>(buf.size())));
                     }
                     struct linger lg{1, 0};
-                    static_cast<void>(::setsockopt(cfd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)));
-                    ::close(cfd);
+                    static_cast<void>(::setsockopt(
+                        cfd, SOL_SOCKET, SO_LINGER,
+                        static_cast<const char*>(static_cast<const void*>(&lg)),
+                        static_cast<rt::detail::SockLen>(sizeof(lg))));
+                    close_sock(cfd);
                 }
             });
             const auto client = open_loopback_client("127.0.0.1", port, 2000ms);
@@ -2507,26 +2735,42 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
             check(pyloros_attempt_release(attempt) == PYLOROS_OK, "rst release");
             check(pyloros_client_close(client, 2000) == PYLOROS_OK, "rst close");
             check(pyloros_client_release(client) == PYLOROS_OK, "rst client release");
-            ::shutdown(lfd, SHUT_RDWR);
-            ::close(lfd);
+            shutdown_sock_both(lfd);
+            close_sock(lfd);
             srv_t.join();
         }
     }
 
-    // 9. Real dlopen(libpyloros.so) + live end-to-end mTLS 1.3 handshake + pinning + dlclose (runtime-deps!).
+    // 9. Real dynamic load (dlopen / LoadLibraryW) + live mTLS 1.3 handshake + Q8 self-pinning + unload.
     {
+        using AbiFn = uint32_t (PYLOROS_CALL*)();
+        using OpenFn = pyloros_rc_t (PYLOROS_CALL*)(const uint8_t*, uint32_t, pyloros_client_t*);
+        using StartFn = pyloros_rc_t (PYLOROS_CALL*)(pyloros_client_t, const pyloros_start_v1*, pyloros_attempt_t*);
+        using PollFn = pyloros_rc_t (PYLOROS_CALL*)(pyloros_attempt_t, pyloros_result_v1*);
+        using GetPromptFn = pyloros_rc_t (PYLOROS_CALL*)(pyloros_attempt_t, pyloros_prompt_v1*);
+        using AckFn = pyloros_rc_t (PYLOROS_CALL*)(pyloros_attempt_t, uint64_t);
+        using RelAttemptFn = pyloros_rc_t (PYLOROS_CALL*)(pyloros_attempt_t);
+        using CloseClientFn = pyloros_rc_t (PYLOROS_CALL*)(pyloros_client_t, uint32_t);
+        using RelClientFn = pyloros_rc_t (PYLOROS_CALL*)(pyloros_client_t);
+
+#ifdef _WIN32
+        const std::wstring dll_path_w = utf8_to_wide(PYLOROS_SHARED_LIB_PATH);
+        HMODULE dll = ::LoadLibraryW(dll_path_w.c_str());
+        check(dll != nullptr, "LoadLibraryW(pyloros.dll) failed");
+        const auto fn_abi = load_dll_symbol<AbiFn>(dll, "pyloros_abi_version");
+        const auto fn_open = load_dll_symbol<OpenFn>(dll, "pyloros_client_open_remote");
+        const auto fn_start = load_dll_symbol<StartFn>(dll, "pyloros_attempt_start");
+        const auto fn_poll = load_dll_symbol<PollFn>(dll, "pyloros_attempt_poll");
+        const auto fn_get = load_dll_symbol<GetPromptFn>(dll, "pyloros_attempt_get_prompt");
+        const auto fn_ack = load_dll_symbol<AckFn>(dll, "pyloros_attempt_ack_prompt");
+        const auto fn_rel_a = load_dll_symbol<RelAttemptFn>(dll, "pyloros_attempt_release");
+        const auto fn_close_c = load_dll_symbol<CloseClientFn>(dll, "pyloros_client_close");
+        const auto fn_rel_c = load_dll_symbol<RelClientFn>(dll, "pyloros_client_release");
+        check(fn_abi() == PYLOROS_ABI_V1_0, "LoadLibraryW abi_version mismatch");
+        check(::GetProcAddress(dll, "SSL_CTX_new") == nullptr, "pyloros.dll exported OpenSSL symbol directly");
+#else
         void* so = ::dlopen(PYLOROS_SHARED_LIB_PATH, RTLD_NOW | RTLD_LOCAL);
         check(so != nullptr, "dlopen(libpyloros.so) failed");
-        using AbiFn = uint32_t (*)();
-        using OpenFn = pyloros_rc_t (*)(const uint8_t*, uint32_t, pyloros_client_t*);
-        using StartFn = pyloros_rc_t (*)(pyloros_client_t, const pyloros_start_v1*, pyloros_attempt_t*);
-        using PollFn = pyloros_rc_t (*)(pyloros_attempt_t, pyloros_result_v1*);
-        using GetPromptFn = pyloros_rc_t (*)(pyloros_attempt_t, pyloros_prompt_v1*);
-        using AckFn = pyloros_rc_t (*)(pyloros_attempt_t, uint64_t);
-        using RelAttemptFn = pyloros_rc_t (*)(pyloros_attempt_t);
-        using CloseClientFn = pyloros_rc_t (*)(pyloros_client_t, uint32_t);
-        using RelClientFn = pyloros_rc_t (*)(pyloros_client_t);
-
         auto sym = [&](const char* name) {
             void* p = ::dlsym(so, name);
             check(p != nullptr, std::string("dlsym failed for ") + name);
@@ -2549,8 +2793,9 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
                   || (::dladdr(ssl_sym, &ssl_info) != 0
                       && std::string_view(ssl_info.dli_fname).find("libpyloros") == std::string_view::npos),
               "libpyloros defined OpenSSL symbol directly");
+#endif
 
-        // Hold server after 102 so we can call dlclose(so) WHILE a live worker is running inside libpyloros!
+        // Hold server after 102 so we can unload the handle WHILE a live worker is running inside the shared library!
         std::mutex dl_mu;
         std::condition_variable dl_cv;
         bool release_dl_server = false;
@@ -2599,63 +2844,73 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
                 + "timeout_ms = 5000\n",
             0644);
 
-        const std::string conf_s = conf.string();
+        const std::string conf_s = path_to_utf8(conf);
         pyloros_client_t so_client = 0;
         check(fn_open(static_cast<const std::uint8_t*>(static_cast<const void*>(conf_s.data())),
                       static_cast<std::uint32_t>(conf_s.size()), &so_client)
                   == PYLOROS_OK
                   && so_client > 0U && so_client <= static_cast<std::uintptr_t>(INT64_MAX),
-              "dlopen client open failed");
+              "dynamic library client open failed");
         pyloros_attempt_t so_attempt = 0;
         check(fn_start(so_client, &start, &so_attempt) == PYLOROS_OK
                   && so_attempt > 0U && so_attempt <= static_cast<std::uintptr_t>(INT64_MAX),
-              "dlopen attempt start failed");
+              "dynamic library attempt start failed");
 
         const auto poll_shared = [&](pyloros_attempt_t handle) {
             return poll_until_state(handle, [](pyloros_state_t state) { return state != PYLOROS_PENDING; },
                                     5s, fn_poll);
         };
-        check(poll_shared(so_attempt).state == PYLOROS_PROMPT, "dlopen did not reach PROMPT");
+        check(poll_shared(so_attempt).state == PYLOROS_PROMPT, "dynamic library did not reach PROMPT");
 
-        // Close the caller's dlopen handle WHILE the worker thread is still active inside libpyloros!
-        // Rely EXCLUSIVELY on libpyloros's internal pin_library_once() — never call test-side pin_dlopen_path before dlclose.
+        // Close the caller's module handle WHILE the worker thread is still active inside the shared library!
+        // Rely EXCLUSIVELY on internal pin_library_once() — never pin from the test before unloading.
+#ifdef _WIN32
+        check(::FreeLibrary(dll) != 0, "FreeLibrary failed");
+        HMODULE still_loaded = nullptr;
+        check(::GetModuleHandleExW(
+                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, dll_path_w.c_str(), &still_loaded)
+                      != 0
+                  && still_loaded == dll,
+              "pyloros.dll was not self-pinned across FreeLibrary while worker active");
+#else
         check(::dlclose(so) == 0, "dlclose failed");
         void* pinned = ::dlopen(PYLOROS_SHARED_LIB_PATH, RTLD_NOW | RTLD_NOLOAD);
         check(pinned != nullptr, "libpyloros was not self-pinned across dlclose while worker active");
         check(::dlclose(pinned) == 0, "dlclose pinned check failed");
+#endif
 
-        // Complete the live attempt after dlclose -> proves library code stayed mapped and functional!
+        // Complete the live attempt after unload -> proves library code stayed mapped and functional!
         auto p = make_prompt();
-        check(fn_get(so_attempt, &p) == PYLOROS_OK, "dlopen get_prompt failed");
-        check(fn_ack(so_attempt, p.prompt_id) == PYLOROS_OK, "dlopen ack failed");
+        check(fn_get(so_attempt, &p) == PYLOROS_OK, "dynamic library get_prompt failed");
+        check(fn_ack(so_attempt, p.prompt_id) == PYLOROS_OK, "dynamic library ack failed");
         {
             std::lock_guard<std::mutex> lock(dl_mu);
             check(std::string_view(reinterpret_cast<const char*>(p.comparison_code), p.code_size)
-                      == comparison_code, "proxy and dlopen client comparison codes differ");
+                      == comparison_code, "proxy and dynamic library client comparison codes differ");
             release_dl_server = true;
         }
         dl_cv.notify_all();
         auto res = poll_shared(so_attempt);
         check(res.state == PYLOROS_VERIFIED && res.key_index == 0U && res.flags == 0U,
-              "dlopen real E2E after dlclose did not verify cleanly");
-        check(fn_rel_a(so_attempt) == PYLOROS_OK, "dlopen rel_a");
+              "dynamic library real E2E after unload did not verify cleanly");
+        check(fn_rel_a(so_attempt) == PYLOROS_OK, "dynamic library rel_a");
 
         // Run a second attempt through the already-pinned shared library (exercises pin_library_once fast-path).
         pyloros_attempt_t so_attempt2 = 0;
-        check(fn_start(so_client, &start, &so_attempt2) == PYLOROS_OK, "dlopen 2nd attempt start failed");
-        check(poll_shared(so_attempt2).state == PYLOROS_PROMPT, "dlopen 2nd attempt did not reach PROMPT");
+        check(fn_start(so_client, &start, &so_attempt2) == PYLOROS_OK, "dynamic library 2nd attempt start failed");
+        check(poll_shared(so_attempt2).state == PYLOROS_PROMPT, "dynamic library 2nd attempt did not reach PROMPT");
         auto p2 = make_prompt();
-        check(fn_get(so_attempt2, &p2) == PYLOROS_OK, "dlopen 2nd get_prompt failed");
-        check(fn_ack(so_attempt2, p2.prompt_id) == PYLOROS_OK, "dlopen 2nd ack failed");
+        check(fn_get(so_attempt2, &p2) == PYLOROS_OK, "dynamic library 2nd get_prompt failed");
+        check(fn_ack(so_attempt2, p2.prompt_id) == PYLOROS_OK, "dynamic library 2nd ack failed");
         {
-            std::lock_guard lock(dl_mu);
+            std::lock_guard<std::mutex> lock(dl_mu);
             release_dl_server = true;
         }
         dl_cv.notify_all();
         res = poll_shared(so_attempt2);
         check(res.state == PYLOROS_VERIFIED && res.key_index == 0U && res.flags == 0U,
-              "dlopen 2nd attempt did not verify cleanly");
-        check(fn_rel_a(so_attempt2) == PYLOROS_OK, "dlopen rel_a 2");
+              "dynamic library 2nd attempt did not verify cleanly");
+        check(fn_rel_a(so_attempt2) == PYLOROS_OK, "dynamic library rel_a 2");
 
         // A disjoint request must be denied before a third prompt, reservation or signature.
         pyloros_key_v1 visa{};
@@ -2666,19 +2921,21 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         denied_start.key_count = 1;
         denied_start.allowed_profiles = visa.profile;
         pyloros_attempt_t denied = 0;
-        check(fn_start(so_client, &denied_start, &denied) == PYLOROS_OK, "dlopen profile denial start");
+        check(fn_start(so_client, &denied_start, &denied) == PYLOROS_OK, "dynamic library profile denial start");
         res = poll_shared(denied);
         check(res.state == PYLOROS_PROFILE_DENIED && res.key_index == PYLOROS_NO_KEY
                   && res.profile == 0U && res.flags == 0U && handler_calls.load() == 2U,
               "v3 proxy did not reject disjoint profiles before reservation");
-        check(fn_rel_a(denied) == PYLOROS_OK, "dlopen denied attempt release");
+        check(fn_rel_a(denied) == PYLOROS_OK, "dynamic library denied attempt release");
 
-        check(fn_close_c(so_client, 2000) == PYLOROS_OK, "dlopen close_c");
-        check(fn_rel_c(so_client) == PYLOROS_OK, "dlopen rel_c");
+        check(fn_close_c(so_client, 2000) == PYLOROS_OK, "dynamic library close_c");
+        check(fn_rel_c(so_client) == PYLOROS_OK, "dynamic library rel_c");
 
+#ifndef _WIN32
         // AFTER proving self-pinning above, exercise c_api_test's own pin_dlopen_path twice (both CAS branches).
         check(c_api::pin_dlopen_path(PYLOROS_SHARED_LIB_PATH), "pin_dlopen_path 1st call returned false");
         check(c_api::pin_dlopen_path(PYLOROS_SHARED_LIB_PATH), "pin_dlopen_path 2nd call returned false");
+#endif
     }
 }
 
@@ -2687,6 +2944,7 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
 int main()
 {
     try {
+        rt::detail::ensure_socket_runtime();
         const KeyBundle keys;
         const PkiFixtures pki;
         test_helpers_and_validation(keys, pki);
