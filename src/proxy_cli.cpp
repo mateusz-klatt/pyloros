@@ -754,8 +754,8 @@ int run_proxy_cli(std::span<const std::string_view> args,
     console.jsonl = options.jsonl.value_or(false);
     RejectionLog rejections{runtime.rejection_log_clock};
     const remote_transport::ApprovalControllerOptions approval_options{.refresh_baseline_after_prompt = console.jsonl};
-    remote_transport::ApprovalController approval(pilot, ConsoleApprovalObserver{console, rejections, approval},
-                                                  approval_options);
+    using remote_transport::ApprovalController;
+    ApprovalController approval(pilot, ConsoleApprovalObserver{console, rejections, approval}, approval_options);
 
     remote_transport::ServerConfig server_config;
     populate_server_config(config, runtime.override_listen_port, server_config);
