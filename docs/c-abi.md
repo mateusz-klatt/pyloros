@@ -287,9 +287,12 @@ a private, statically linked copy of OpenSSL with hidden symbols.
   FIPS need a separately validated build and provider configuration.
 * Check the shipped symbol table and run TLS in the host before, during and
   after an SDK attempt. Exercise both initialization orders and check
-  that the host retains its own configuration. Test process exit with an active worker and no
-  client close in a subprocess with a timeout. Test that changing
-  `OPENSSL_CONF` and `OPENSSL_MODULES` cannot configure the private copy.
+  that the host retains its own configuration. Test process exit with an
+  active worker and no client close in a subprocess with a timeout.
+* Require the packaging check to verify that the build enabled the private
+  OpenSSL policy. Use a test configuration with an observable effect in a
+  development build as a positive control. Verify that the same
+  `OPENSSL_CONF` and `OPENSSL_MODULES` cannot configure the packaged copy.
 
 Keep the host's initialization policy for development builds that use shared
 OpenSSL libraries. Leave the CLI and PAM configuration unchanged. See the
