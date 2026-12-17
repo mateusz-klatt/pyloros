@@ -2,6 +2,8 @@
 #include "emv_vectors.hpp"
 #include "proxy_cli.hpp"
 #include "pyloros/remote_config.hpp"
+#include "remote_socket_internal.hpp"
+#include "remote_tls_internal.hpp"
 #include "windows_acl_test_helper.hpp"
 
 #include <openssl/bio.h>
@@ -831,6 +833,15 @@ int main()
                     rt::ClientEndpoint ep2 = ep1;
                     ep2.credentials = {ca.cert_pem, client2_cert.cert_pem, client2_cert.key_pem};
 
+                    // A v3 failure before reservation still reports the effective profiles.
+                    rt::ApprovalRequest unavailable_v3;
+                    unavailable_v3.authorized_client_host = "workstation-1";
+                    unavailable_v3.comparison_code = "ABCD-5678";
+                    unavailable_v3.deadline = std::chrono::steady_clock::now() + 5s;
+                    unavailable_v3.protocol_v3 = true;
+                    check(approval.handle_request(unavailable_v3).http_status == 503,
+                          "Unavailable reader must return 503 for v3");
+
                     // Exercise reader failure before the console rejection starts the cooldown.
                     rr::PendingAttempt unavailable("reader.home.internal", "mateusz", account_keys,
                                                    pyloros::piv::generate_challenge(), 5s);
@@ -879,15 +890,19 @@ int main()
                         const auto busy = rt::request_remote_proof(endpoint, contender);
                         check(!busy.verified && busy.http_status == 409, "Contending workstation must get 409");
                     }
-                    // Report the effective v3 profiles without exposing the comparison code of a busy request.
+                    // Report the effective profiles without exposing a busy request's comparison code.
                     rejection_time_ms.store(10000);
-                    rt::ApprovalRequest busy_v3;
-                    busy_v3.authorized_client_host = "workstation-2";
-                    busy_v3.comparison_code = "ABCD-1234";
-                    busy_v3.deadline = std::chrono::steady_clock::now() + 5s;
-                    busy_v3.protocol_v3 = true;
-                    busy_v3.allowed_token_kinds = rr::token_kind_mask_piv_p256;
-                    check(approval.handle_request(busy_v3).http_status == 409, "Expected busy v3 request");
+                    rt::ApprovalRequest restricted_busy;
+                    restricted_busy.authorized_client_host = "workstation-2";
+                    restricted_busy.comparison_code = "ABCD-1234";
+                    restricted_busy.deadline = std::chrono::steady_clock::now() + 5s;
+                    restricted_busy.protocol_v3 = true;
+                    restricted_busy.allowed_token_kinds = rr::token_kind_mask_piv_p256;
+                    check(approval.handle_request(restricted_busy).http_status == 409, "Expected busy v3 request");
+
+                    rejection_time_ms.store(15000);
+                    restricted_busy.protocol_v3 = false;
+                    check(approval.handle_request(restricted_busy).http_status == 409, "Expected restricted busy v2 request");
 
                     const auto active = approval.active_request();
                     check(active && active->request_id > 1, "Expected the second request to be active");
@@ -937,6 +952,11 @@ int main()
                              != std::string::npos
                       && res.out.find("Busy: refused request from [workstation-2] (reader reserved or in the 2 s pause)"
                                       " [protocol v3, profiles piv-p256].\n") != std::string::npos
+                      && res.out.find("Busy: refused request from [workstation-2] (reader reserved or in the 2 s pause)"
+                                      " [protocol v2, profiles piv-p256].\n") != std::string::npos
+                      && res.out.find("Failed: [workstation-1] code ABCD-5678 (reader unavailable)"
+                                      " [protocol v3, profiles piv-p256,emv-mastercard-cda,emv-visa-fdda].\n")
+                             != std::string::npos
                       && res.out.find("ABCD-1234") == std::string::npos
                       && res.out.find("Rejected: [workstation-1] code ") != std::string::npos
                       && res.out.find("Failed: [workstation-1] code ") != std::string::npos
@@ -1207,6 +1227,7 @@ int main()
             for (const auto& entry : five_oh_two_cases) {
                 std::string seen_code;
                 std::atomic<unsigned int> card_commands{0};
+                const bool denied = entry.mode == FailMode::profile_denied;
                 pyloros::ProxyRuntime rt_fail;
                 rt_fail.override_listen_port = static_cast<std::uint16_t>(0);
                 rt_fail.list_readers = [] { return std::vector<std::string>{kReaderA}; };
@@ -1268,6 +1289,23 @@ int main()
                     ep.server_dns_name = "reader.home.internal";
                     ep.host_header = "reader.home.internal:8443";
                     ep.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                    if (denied) {
+                        const auto tls = rr::detail::create_mtls_context(ep.credentials, false);
+                        const std::string address = ep.connect_host + ":" + std::to_string(ep.port);
+                        OpenSslPtr<SSL, SSL_free> ssl(SSL_new(tls.get()), SSL_free);
+                        OpenSslPtr<BIO, BIO_free> connection(BIO_new_connect(address.c_str()), BIO_free);
+                        check(ssl && connection, "Could not create test TLS client");
+                        BIO* socket = connection.release();
+                        SSL_set_bio(ssl.get(), socket, socket);
+                        rr::detail::configure_client_hostname_check(ssl.get(), ep.server_dns_name);
+                        check(SSL_connect(ssl.get()) == 1, "Could not connect to restricted proxy");
+                        const auto request = rr::format_challenge_request_v3(
+                            ep.host_header, pyloros::piv::generate_challenge(), rr::token_kind_mask_piv_p256);
+                        rt::detail::write_tls_message(ssl.get(), request);
+                        check(rt::detail::TlsHttpStream(ssl.get()).read_message() == rr::format_profile_denied_response(),
+                              "Disjoint v3 policy must return 422 before reservation");
+                        check(card_commands.load() == 0, "Proxy contacted reader for a disjoint v3 policy");
+                    }
                     ep.on_approval_prompt = [&](const rt::ApprovalPrompt& prompt) {
                         seen_code = prompt.comparison_code;
                     };
@@ -1277,12 +1315,14 @@ int main()
                     check(!r.verified && r.reserved && r.http_status == 502,
                           "Signing failure category must still return HTTP 502 after 102");
                 };
-                const bool denied = entry.mode == FailMode::profile_denied;
                 const auto res = run_with_runtime({"--config", denied ? emv_only : conf_path}, std::move(rt_fail));
                 if (denied) {
                     check(card_commands.load() == 1, "Proxy contacted excluded PIV token after SELECT");
                     check(res.out.find("[protocol v2, profiles emv-mastercard-cda] - tap token") != std::string::npos,
                           "Proxy prompt omitted the restricted profile list");
+                    check(res.out.find("Rejected before reservation: [workstation-1] HTTP 422 (No permitted token profile)"
+                                       " [protocol v3, profiles none].\n") != std::string::npos,
+                          "Proxy log omitted the empty profile intersection");
                 }
                 const std::string expected_line =
                     "Failed: [workstation-1] code " + seen_code + std::string(entry.expected_suffix);
