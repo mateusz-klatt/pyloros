@@ -15,6 +15,7 @@ on:
       - tests/c_api_exports.cmake
       - tests/c_api_exports_macos.cmake
       - tests/c_api_exports_windows.cmake
+      - tests/c_api_test.cpp
       - tests/verify_windows_resources.ps1
       - tests/windows_resources.cmake
       - .github/scripts/stage_prerelease.py
@@ -86,9 +87,9 @@ jobs:
           set -euo pipefail
           build_dir="$RUNNER_TEMP/pyloros-release"
           cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_SKIP_RPATH=ON -DPYLOROS_BUILD_PAM=OFF -DBUILD_TESTING=OFF \
+            -DCMAKE_SKIP_RPATH=ON -DPYLOROS_BUILD_PAM=OFF -DBUILD_TESTING=ON \
             -DOPENSSL_USE_STATIC_LIBS=ON
-          cmake --build "$build_dir" --target pylorosctl pyloros --parallel
+          cmake --build "$build_dir" --target pylorosctl pyloros c_api_test --parallel
           bin="$build_dir/pylorosctl"
           lib="$build_dir/libpyloros.so"
           test -f "$bin"
@@ -109,6 +110,7 @@ jobs:
             "-DMODULE=$lib" \
             "-DHEADER=include/pyloros/pyloros.h" \
             -P tests/c_api_exports.cmake
+          "$build_dir/c_api_test" --only-subprocess-openssl
           echo "BINARY_PATH=$bin" >> "$GITHUB_ENV"
           echo "SDK_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
 
@@ -119,8 +121,8 @@ jobs:
           set -euo pipefail
           build_dir="$RUNNER_TEMP/pyloros-release"
           cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_TESTING=OFF -DOPENSSL_USE_STATIC_LIBS=ON
-          cmake --build "$build_dir" --target pylorosctl pyloros --parallel
+            -DBUILD_TESTING=ON -DOPENSSL_USE_STATIC_LIBS=ON
+          cmake --build "$build_dir" --target pylorosctl pyloros c_api_test --parallel
           bin="$build_dir/pylorosctl"
           lib="$build_dir/libpyloros.dylib"
           test -f "$bin"
@@ -130,6 +132,7 @@ jobs:
             "-DMODULE=$lib" \
             "-DHEADER=include/pyloros/pyloros.h" \
             -P tests/c_api_exports_macos.cmake
+          "$build_dir/c_api_test" --only-subprocess-openssl
           echo "BINARY_PATH=$bin" >> "$GITHUB_ENV"
           echo "SDK_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
 
@@ -142,13 +145,14 @@ jobs:
           set -euo pipefail
           build_dir="$RUNNER_TEMP/pyloros-release"
           cmake -S . -B "$build_dir" -G "Visual Studio 17 2022" -A x64 \
-            -DBUILD_TESTING=OFF -DOPENSSL_USE_STATIC_LIBS=ON \
+            -DBUILD_TESTING=ON -DOPENSSL_USE_STATIC_LIBS=ON \
             -DOPENSSL_MSVC_STATIC_RT=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
-          cmake --build "$build_dir" --config Release --target pylorosctl pyloros --parallel
+          cmake --build "$build_dir" --config Release --target pylorosctl pyloros c_api_test --parallel
           bin="$build_dir/Release/pylorosctl.exe"
           dll="$build_dir/Release/pyloros.dll"
           test -f "$bin"
           test -f "$dll"
+          "$build_dir/Release/c_api_test.exe" --only-subprocess-openssl
           base_version="$(python -B -c 'from pathlib import Path; import sys; sys.path.insert(0, ".github/scripts"); import stage_prerelease; print(stage_prerelease.read_cmake_version(Path(".")))' | tr -d '\r')"
           powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
             -File tests/verify_windows_resources.ps1 \

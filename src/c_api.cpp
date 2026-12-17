@@ -1336,15 +1336,34 @@ std::shared_ptr<AttemptState> lookup_attempt(pyloros_attempt_t handle) noexcept
     return std::static_pointer_cast<AttemptState>(runtime().attempts.lookup(handle));
 }
 
-void run_attempt_worker(const std::shared_ptr<AttemptState>& attempt,
+class PrivateOpenSslThreadGuard {
+public:
+    PrivateOpenSslThreadGuard() noexcept = default;
+
+    ~PrivateOpenSslThreadGuard() noexcept
+    {
+        stop_private_openssl_thread();
+    }
+
+    PrivateOpenSslThreadGuard(const PrivateOpenSslThreadGuard&) = delete;
+    PrivateOpenSslThreadGuard& operator=(const PrivateOpenSslThreadGuard&) = delete;
+    PrivateOpenSslThreadGuard(PrivateOpenSslThreadGuard&&) = delete;
+    PrivateOpenSslThreadGuard& operator=(PrivateOpenSslThreadGuard&&) = delete;
+};
+
+void run_attempt_worker(std::shared_ptr<AttemptState> attempt,
                         AttemptTransportRequest request,
-                        const TransportRunner& runner) noexcept
+                        TransportRunner runner) noexcept
 {
-    WorkerSlotGuard slot_guard(attempt->client());
-    try {
-        runner(request, *attempt);
-    } catch (...) {
-        attempt->on_transport_error(PYLOROS_INTERNAL_ERROR);
+    const PrivateOpenSslThreadGuard openssl_thread_guard;
+    {
+        WorkerSlotGuard slot_guard(attempt->client());
+        try {
+            runner(request, *attempt);
+        } catch (...) {
+            attempt->on_transport_error(PYLOROS_INTERNAL_ERROR);
+        }
+        attempt.reset();
     }
 }
 
@@ -1412,6 +1431,10 @@ PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_client_open_remote(
     if (!is_absolute_config_path(path_view)) {
         return PYLOROS_E_ARGUMENT;
     }
+    if (!pin_library_once() || !init_private_openssl_once()) {
+        return PYLOROS_E_INTERNAL;
+    }
+    const PrivateOpenSslThreadGuard openssl_thread_guard;
 
     pyloros::remote_reader::TlsCredentials creds;
     try {
@@ -1438,6 +1461,7 @@ PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_attempt_start(
     pyloros_attempt_t* out_attempt) PYLOROS_NOTHROW
 {
     using namespace pyloros::c_api::detail;
+    const PrivateOpenSslThreadGuard openssl_thread_guard;
     if (out_attempt == nullptr) {
         return PYLOROS_E_ARGUMENT;
     }
@@ -1516,6 +1540,7 @@ PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_attempt_poll(
     pyloros_attempt_t attempt_handle, pyloros_result_v1* out_result) PYLOROS_NOTHROW
 {
     using namespace pyloros::c_api::detail;
+    const PrivateOpenSslThreadGuard openssl_thread_guard;
     if (out_result == nullptr) {
         return PYLOROS_E_ARGUMENT;
     }
@@ -1537,6 +1562,7 @@ PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_attempt_get_prompt(
     pyloros_attempt_t attempt_handle, pyloros_prompt_v1* out_prompt) PYLOROS_NOTHROW
 {
     using namespace pyloros::c_api::detail;
+    const PrivateOpenSslThreadGuard openssl_thread_guard;
     if (out_prompt == nullptr) {
         return PYLOROS_E_ARGUMENT;
     }
@@ -1557,6 +1583,7 @@ PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_attempt_ack_prompt(
     pyloros_attempt_t attempt_handle, uint64_t prompt_id) PYLOROS_NOTHROW
 {
     using namespace pyloros::c_api::detail;
+    const PrivateOpenSslThreadGuard openssl_thread_guard;
     const auto attempt = lookup_attempt(attempt_handle);
     if (!attempt) {
         return PYLOROS_E_HANDLE;
@@ -1567,6 +1594,7 @@ PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_attempt_ack_prompt(
 PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_attempt_cancel(pyloros_attempt_t attempt_handle) PYLOROS_NOTHROW
 {
     using namespace pyloros::c_api::detail;
+    const PrivateOpenSslThreadGuard openssl_thread_guard;
     const auto attempt = lookup_attempt(attempt_handle);
     if (!attempt) {
         return PYLOROS_E_HANDLE;
@@ -1577,6 +1605,7 @@ PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_attempt_cancel(pyloros_attempt_t a
 PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_attempt_release(pyloros_attempt_t attempt_handle) PYLOROS_NOTHROW
 {
     using namespace pyloros::c_api::detail;
+    const PrivateOpenSslThreadGuard openssl_thread_guard;
     const auto removed = std::static_pointer_cast<AttemptState>(runtime().attempts.take(attempt_handle));
     if (!removed) {
         return PYLOROS_E_HANDLE;
@@ -1589,6 +1618,7 @@ PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_client_close(
     pyloros_client_t client_handle, uint32_t max_wait_ms) PYLOROS_NOTHROW
 {
     using namespace pyloros::c_api::detail;
+    const PrivateOpenSslThreadGuard openssl_thread_guard;
     const auto client = lookup_client(client_handle);
     if (!client) {
         return PYLOROS_E_HANDLE;
@@ -1599,6 +1629,7 @@ PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_client_close(
 PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_client_release(pyloros_client_t client_handle) PYLOROS_NOTHROW
 {
     using namespace pyloros::c_api::detail;
+    const PrivateOpenSslThreadGuard openssl_thread_guard;
     const auto removed = std::static_pointer_cast<ClientState>(runtime().clients.take(client_handle));
     if (!removed) {
         return PYLOROS_E_HANDLE;

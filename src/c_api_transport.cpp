@@ -14,6 +14,7 @@
 #endif
 
 #include <openssl/bio.h>
+#include <openssl/crypto.h>
 #include <openssl/ssl.h>
 
 #include <algorithm>
@@ -22,8 +23,10 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -68,12 +71,22 @@ constexpr int kSendFlags = 0;
 #endif
 
 std::atomic<bool> g_library_pinned{false};
+std::atomic<bool> g_private_openssl_initialized{false};
+
+std::mutex& private_openssl_mutex() noexcept
+{
+    alignas(std::mutex) static std::array<std::byte, sizeof(std::mutex)> storage{};
+    static std::mutex* const mu =
+        std::construct_at(static_cast<std::mutex*>(static_cast<void*>(storage.data())));
+    return *mu;
+}
 
 #ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
 std::atomic<bool> g_fail_socket_creation{false};
 std::atomic<PollFault> g_poll_fault{PollFault::none};
 std::atomic<bool> g_fail_pin_library{false};
 std::atomic<const void*> g_pin_probe_address{nullptr};
+std::atomic<bool> g_fail_private_openssl_init{false};
 #endif
 
 int invoke_poll_with_cancel(PollFd* pfds, std::size_t count, int timeout_ms) noexcept
@@ -531,6 +544,15 @@ void configure_pin_for_tests(bool fail_pin, const void* probe_address, bool rese
         g_library_pinned.store(false);
     }
 }
+
+void configure_openssl_init_for_tests(bool fail_init, bool reset_initialized) noexcept
+{
+    std::lock_guard<std::mutex> lock(private_openssl_mutex());
+    g_fail_private_openssl_init.store(fail_init);
+    if (reset_initialized) {
+        g_private_openssl_initialized.store(false);
+    }
+}
 #endif
 
 bool is_valid_utf8_no_nul(const std::uint8_t* data, std::uint32_t size) noexcept
@@ -659,6 +681,44 @@ bool pin_library_once() noexcept
     bool expected = false;
     static_cast<void>(g_library_pinned.compare_exchange_strong(expected, ok));
     return ok;
+}
+
+bool init_private_openssl_once() noexcept
+{
+    std::lock_guard<std::mutex> lock(private_openssl_mutex());
+    if (g_private_openssl_initialized.load()) {
+        return true;
+    }
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+    if (g_fail_private_openssl_init.load()) {
+        return false;
+    }
+#endif
+#ifdef PYLOROS_PRIVATE_OPENSSL
+    // Packaged SDK builds embed a private static copy of OpenSSL: isolate it from host
+    // OPENSSL_CONF / OPENSSL_MODULES and keep it alive through process exit (never OPENSSL_cleanup).
+    const bool ok =
+        OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG | OPENSSL_INIT_NO_ATEXIT, nullptr) == 1;
+#else
+    // Development builds link shared OpenSSL and preserve the host's initialization policy.
+    const bool ok = true;
+#endif
+    g_private_openssl_initialized.store(ok);
+    return ok;
+}
+
+bool is_private_openssl_initialized() noexcept
+{
+    return g_private_openssl_initialized.load();
+}
+
+void stop_private_openssl_thread() noexcept
+{
+#if defined(_WIN32) && defined(PYLOROS_PRIVATE_OPENSSL)
+    if (is_private_openssl_initialized()) {
+        OPENSSL_thread_stop();
+    }
+#endif
 }
 
 void run_mtls_v3_transport(const AttemptTransportRequest& request, AttemptSink& sink) noexcept

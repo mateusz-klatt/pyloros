@@ -73,6 +73,9 @@ enum class PipeFault {
 void run_mtls_v3_transport(const AttemptTransportRequest& request, AttemptSink& sink) noexcept;
 [[nodiscard]] bool pin_library_once() noexcept;
 [[nodiscard]] bool pin_library_image(const void* address) noexcept;
+[[nodiscard]] bool init_private_openssl_once() noexcept;
+[[nodiscard]] bool is_private_openssl_initialized() noexcept;
+void stop_private_openssl_thread() noexcept;
 #ifndef _WIN32
 [[nodiscard]] bool pin_dlopen_path(const char* path) noexcept;
 #endif
@@ -115,6 +118,7 @@ void reset_runtime_overrides_for_tests();
                                                       pyloros_client_t* out_client) noexcept;
 void set_transport_faults_for_tests(bool fail_socket, PollFault poll_fault) noexcept;
 void configure_pin_for_tests(bool fail_pin, const void* probe_address, bool reset_pinned) noexcept;
+void configure_openssl_init_for_tests(bool fail_init, bool reset_initialized) noexcept;
 #endif
 
 } // namespace pyloros::c_api::detail

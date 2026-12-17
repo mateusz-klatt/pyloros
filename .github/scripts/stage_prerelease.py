@@ -24,6 +24,7 @@ SDK_TEST_HOOK_MARKERS = (
     b"open_test_client_for_tests",
     b"set_transport_faults_for_tests",
     b"configure_pin_for_tests",
+    b"configure_openssl_init_for_tests",
     b"configure_for_tests",
     b"apply_overrides_for_tests",
 )
