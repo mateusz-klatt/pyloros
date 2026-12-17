@@ -263,6 +263,85 @@ void test_client_config(const TempDir& dir)
     }
 }
 
+void test_windows_path_shapes()
+{
+    for (const char* path : {"C:\\ProgramData\\Pyloros\\ca.pem", "c:/ProgramData/ca.pem", "Z:\\x"}) {
+        check(rc::detail::is_windows_drive_absolute_path(path), "Drive-absolute path not recognised");
+        check(!rc::detail::is_windows_unc_or_device_path(path), "Drive-absolute path seen as UNC");
+    }
+    for (const char* path : {"\\\\server\\share\\ca.pem", "//server/share/ca.pem", "\\/server/ca.pem",
+                             "/\\server\\ca.pem", "\\\\?\\C:\\ca.pem", "\\\\.\\C:\\ca.pem", "//?/C:/ca.pem",
+                             "\\\\?\\UNC\\server\\share\\ca.pem", "\\??\\C:\\x", "\\??\\UNC\\server\\share\\x",
+                             "/?" "?/C:/x"}) { // split: ??/ is a trigraph spelling
+        check(rc::detail::is_windows_unc_or_device_path(path), "UNC or device path not recognised");
+        check(!rc::detail::is_windows_drive_absolute_path(path), "UNC or device path seen as drive-absolute");
+    }
+    for (const char* path : {"", "C", "C:", "C:ca.pem", "\\ca.pem", "/ca.pem", "ca.pem", "1:\\ca.pem", "_:\\ca.pem", "~:\\ca.pem",
+                             "relative\\ca.pem"}) {
+        check(!rc::detail::is_windows_drive_absolute_path(path), "Non drive-absolute path accepted");
+    }
+    for (const char* path : {"", "\\", "/", "\\ca.pem", "/ca.pem", "C:\\ca.pem", "ca.pem", "\\?", "\\??",
+                             "\\??x", "\\?x\\", "\\x?\\", "?\\x"}) {
+        check(!rc::detail::is_windows_unc_or_device_path(path), "Single-separator path seen as UNC");
+    }
+}
+
+#ifdef _WIN32
+void test_windows_credential_path_rules(const TempDir& dir)
+{
+    rc::ClientConfig base;
+    base.ca_cert_path = (dir.path / "ca.pem").string();
+    base.client_cert_path = (dir.path / "client.pem").string();
+    base.client_key_path = (dir.path / "client.key").string();
+    rc::require_absolute_client_paths(base);
+    rc::ClientConfig forward = base;
+    forward.ca_cert_path = "C:/ProgramData/Pyloros/ca.pem";
+    rc::require_absolute_client_paths(forward);
+
+    struct Case {
+        std::string rc::ClientConfig::*field;
+        const char* name;
+    };
+    for (const auto& item : {Case{&rc::ClientConfig::ca_cert_path, "ca_cert"},
+                             Case{&rc::ClientConfig::client_cert_path, "client_cert"},
+                             Case{&rc::ClientConfig::client_key_path, "client_key"}}) {
+        const std::string unc_message = std::string(item.name) + " path must not be a UNC or device path";
+        for (const char* path : {"\\\\server\\share\\file.pem", "//server/share/file.pem",
+                                 "\\\\?\\C:\\file.pem", "\\\\.\\C:\\file.pem",
+                                 "\\\\?\\UNC\\server\\share\\file.pem"}) {
+            rc::ClientConfig cfg = base;
+            cfg.*item.field = path;
+            // std::filesystem accepts all of these as absolute on Windows; the rule must not.
+            expect_rejection([&] { rc::require_absolute_client_paths(cfg); return 0; },
+                             unc_message.c_str(), "UNC or device credential path accepted");
+        }
+        const std::string drive_message = std::string(item.name) + " path must be absolute and start with a drive letter";
+        for (const char* path : {"\\ProgramData\\file.pem", "/ProgramData/file.pem", "C:file.pem", "file.pem"}) {
+            rc::ClientConfig cfg = base;
+            cfg.*item.field = path;
+            expect_rejection([&] { rc::require_absolute_client_paths(cfg); return 0; },
+                             drive_message.c_str(), "Non drive-absolute credential path accepted");
+        }
+    }
+
+    const std::string fp(64, 'a');
+    const auto proxy_text = [&](const std::string& ca, const std::string& cert, const std::string& key) {
+        return "listen_port = 8443\nexpected_host_header = reader.example:8443\nca_cert = " + ca
+            + "\nserver_cert = " + cert + "\nserver_key = " + key + "\nallow_client = " + fp + " workstation-a\n";
+    };
+    // Relative and drive-absolute proxy paths still load as in 1.0.x.
+    static_cast<void>(rc::parse_proxy_config(proxy_text("ca.pem", "certs\\server.pem", "C:\\ProgramData\\server.key")));
+    expect_rejection([&] { return rc::parse_proxy_config(proxy_text("\\\\server\\share\\ca.pem", "s.pem", "s.key")); },
+                     "Proxy ca_cert path must not be a UNC or device path", "UNC proxy ca_cert accepted");
+    expect_rejection([&] { return rc::parse_proxy_config(proxy_text("ca.pem", "//server/share/s.pem", "s.key")); },
+                     "Proxy server_cert path must not be a UNC or device path", "UNC proxy server_cert accepted");
+    expect_rejection([&] { return rc::parse_proxy_config(proxy_text("ca.pem", "s.pem", "\\\\?\\C:\\s.key")); },
+                     "Proxy server_key path must not be a UNC or device path", "Device proxy server_key accepted");
+    expect_rejection([&] { return rc::parse_proxy_config(proxy_text("\\??\\UNC\\server\\share\\ca.pem", "s.pem", "s.key")); },
+                     "Proxy ca_cert path must not be a UNC or device path", "NT-prefix proxy ca_cert accepted");
+}
+#endif
+
 void test_proxy_config_and_allowlist(const TempDir& dir)
 {
     const std::string fp1(64, 'a');
@@ -957,7 +1036,9 @@ int main()
         test_proxy_config_and_allowlist(dir);
         test_load_tls_credentials(dir);
         test_config_paths_are_ascii();
+        test_windows_path_shapes();
 #ifdef _WIN32
+        test_windows_credential_path_rules(dir);
         test_windows_public_file_integrity(dir);
         test_windows_share_mode_and_rotation(dir);
 #endif

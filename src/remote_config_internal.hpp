@@ -2,6 +2,19 @@
 
 #include "pyloros/remote_config.hpp"
 
+#include <string_view>
+
+namespace pyloros::remote_config::detail {
+
+// Windows path shapes, as plain text checks usable on every platform.
+// is_windows_drive_absolute_path: "X:\..." or "X:/..." with an ASCII drive letter.
+// is_windows_unc_or_device_path: starts with two separators (any mix of \ and /), which
+// covers UNC paths and the \\?\ and \\.\ device namespaces, or with the NT prefix \??\.
+[[nodiscard]] bool is_windows_drive_absolute_path(std::string_view path) noexcept;
+[[nodiscard]] bool is_windows_unc_or_device_path(std::string_view path) noexcept;
+
+} // namespace pyloros::remote_config::detail
+
 #ifdef _WIN32
 #include <filesystem>
 #include <memory>
