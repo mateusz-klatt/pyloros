@@ -57,6 +57,9 @@ struct ProxyConfig {
     std::chrono::milliseconds poll_slice{default_poll_slice};
 };
 
+// On POSIX, owner_or_group_read allows 0640 (proxy server keys) and owner_only requires 0600
+// (client keys). On Windows there is no POSIX group-read bit, so both policies enforce the same
+// NTFS ACL restriction (current user, SYSTEM, and Administrators only).
 enum class KeyFilePolicy {
     standard,
     owner_or_group_read,
@@ -75,8 +78,10 @@ void require_absolute_client_paths(const ClientConfig& config);
 [[nodiscard]] ProxyConfig load_proxy_config(const std::filesystem::path& path);
 
 // Read bounded PEM files for CA anchor, leaf certificate and private key, rejecting
-// symlinks, non-regular or group/world-writable files on POSIX, missing, empty,
-// oversized (> max_pem_size), malformed, or mismatched certificate/key PEMs.
+// symlinks, non-regular or group/world-writable files on POSIX, reparse points (final
+// path component), non-regular files, untrusted owners, null DACLs, unsupported ACE
+// types, or foreign read/write/delete/ACL-modify private-key ACLs on Windows, and
+// missing, empty, oversized (> max_pem_size), malformed, or mismatched certificate/key PEMs.
 [[nodiscard]] remote_reader::TlsCredentials load_tls_credentials(
     const std::filesystem::path& ca_cert_path,
     const std::filesystem::path& cert_path,

@@ -1,4 +1,5 @@
 #include "../src/remote_config_internal.hpp"
+#include "windows_acl_test_helper.hpp"
 
 #include <openssl/bio.h>
 #include <openssl/evp.h>
@@ -17,16 +18,6 @@
 
 #ifndef _WIN32
 #include <sys/stat.h>
-#else
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <aclapi.h>
-#include <sddl.h>
 #endif
 
 namespace {
@@ -83,6 +74,10 @@ struct TempDir {
         out.close();
 #ifndef _WIN32
         check(::chmod(file.c_str(), 0600) == 0, "Failed to restrict temporary config or credential permissions");
+#else
+        if (name.ends_with(".key")) {
+            pyloros::test_support::restrict_windows_key_file(file);
+        }
 #endif
         return file;
     }
@@ -510,87 +505,107 @@ void test_load_tls_credentials(const TempDir& dir)
     const auto own_ok = rc::load_tls_credentials(ca_path, leaf_path, key_0600, rc::KeyFilePolicy::owner_only);
     check(own_ok.key_pem == key_pem, "0600 key rejected under owner_only");
 #else
-    const auto own_ok = rc::load_tls_credentials(ca_path, leaf_path, key_path, rc::KeyFilePolicy::owner_only);
-    check(own_ok.key_pem == key_pem, "Windows key rejected under owner_only");
-
-    auto current_user_sid_string = []() {
-        HANDLE raw_token = nullptr;
-        check(::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &raw_token) != 0,
-              "OpenProcessToken failed");
-        std::unique_ptr<void, decltype(&::CloseHandle)> token(raw_token, &::CloseHandle);
-        DWORD needed = 0;
-        static_cast<void>(::GetTokenInformation(token.get(), TokenUser, nullptr, 0, &needed));
-        std::vector<std::uint8_t> buf(needed);
-        check(::GetTokenInformation(token.get(), TokenUser, buf.data(), needed, &needed) != 0,
-              "GetTokenInformation failed");
-        const auto* user = static_cast<const TOKEN_USER*>(static_cast<const void*>(buf.data()));
-        LPWSTR raw_sid = nullptr;
-        check(::ConvertSidToStringSidW(user->User.Sid, &raw_sid) != 0, "ConvertSidToStringSidW failed");
-        std::unique_ptr<void, decltype(&::LocalFree)> guard(raw_sid, &::LocalFree);
-        return std::wstring(raw_sid);
-    };
-    auto apply_protected_sddl = [](const std::filesystem::path& target, const std::wstring& sddl) {
-        PSECURITY_DESCRIPTOR raw_sd = nullptr;
-        check(::ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                  sddl.c_str(), SDDL_REVISION_1, &raw_sd, nullptr) != 0,
-              "ConvertStringSecurityDescriptorToSecurityDescriptorW failed");
-        std::unique_ptr<void, decltype(&::LocalFree)> guard(raw_sd, &::LocalFree);
-        BOOL present = FALSE;
-        BOOL defaulted = FALSE;
-        PACL dacl = nullptr;
-        check(::GetSecurityDescriptorDacl(raw_sd, &present, &dacl, &defaulted) != 0 && present != FALSE,
-              "GetSecurityDescriptorDacl failed");
-        std::wstring mutable_path = target.wstring();
-        check(::SetNamedSecurityInfoW(mutable_path.data(), SE_FILE_OBJECT,
-                                      DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                                      nullptr, nullptr, dacl, nullptr) == ERROR_SUCCESS,
-              "SetNamedSecurityInfoW failed");
-    };
+    using pyloros::test_support::apply_null_dacl;
+    using pyloros::test_support::apply_protected_sddl;
+    using pyloros::test_support::current_user_sid_string;
+    using pyloros::test_support::restrict_windows_key_file;
 
     const std::wstring me = current_user_sid_string();
     const std::wstring base_aces = L"(A;;GA;;;" + me + L")(A;;GA;;;SY)";
     using Kind = rc::detail::WindowsKeyAclFindingKind;
 
-    // 1. Protected user+SY and user+SY+BA -> 0 findings.
+    // 1. Protected user+SY and user+SY+BA -> 0 findings and accepted under both key policies.
     const auto acl_key = dir.write("acl.key", key_pem);
     apply_protected_sddl(acl_key, L"D:P" + base_aces);
     check(rc::detail::inspect_windows_key_acl(acl_key).empty(), "user+SY DACL should produce 0 findings");
+    check(rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only).key_pem == key_pem,
+          "user+SY key rejected under owner_only");
+    check(rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_or_group_read).key_pem
+              == key_pem,
+          "user+SY key rejected under owner_or_group_read");
     apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;GA;;;BA)");
     check(rc::detail::inspect_windows_key_acl(acl_key).empty(), "user+SY+BA DACL should produce 0 findings");
+    check(rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only).key_pem == key_pem,
+          "user+SY+BA key rejected under owner_only");
 
     // 2. Non-read ACE on file and genuine INHERIT_ONLY_ACE on a directory -> 0 findings.
     apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;0x00100100;;;WD)");
     check(rc::detail::inspect_windows_key_acl(acl_key).empty(),
           "Non-read ACE should produce 0 findings");
+    check(rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only).key_pem == key_pem,
+          "Key with non-read ACE rejected under owner_only");
     const auto io_dir = dir.path / "inherit-only-dir";
     check(std::filesystem::create_directory(io_dir), "Failed to create inherit-only dir");
     apply_protected_sddl(
         io_dir, L"D:P(A;OICI;GA;;;" + me + L")(A;OICI;GA;;;SY)(A;OICIIO;GR;;;WD)");
     check(rc::detail::inspect_windows_key_acl(io_dir).empty(),
           "Inherit-only ACE on directory should produce 0 findings");
+    expect_rejection(
+        [&] { return rc::load_tls_credentials(ca_path, leaf_path, io_dir, rc::KeyFilePolicy::owner_only); },
+        "must be a regular file", "Directory accepted as private key under owner_only");
 
-    // 3. BUILTIN\Users read, Everyone read, and Deny+Allow (conservative: deny does not cancel).
+    // 3. BUILTIN\Users read, Everyone read, Deny+Allow (conservative: deny does not cancel),
+    //    and foreign non-read forbidden rights (FILE_WRITE_DATA, FILE_APPEND_DATA, DELETE, WRITE_DAC, WRITE_OWNER).
     apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;GR;;;BU)");
     {
         const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
-        check(findings.size() == 1 && findings[0].kind == Kind::readable_by_other
+        check(findings.size() == 1 && findings[0].kind == Kind::accessible_by_other
                   && findings[0].detail == "S-1-5-32-545",
               "BUILTIN\\Users read ACE must be reported");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_or_group_read); },
+            "accessible by other accounts (S-1-5-32-545)",
+            "BUILTIN\\Users readable key accepted under owner_or_group_read");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+            "accessible by other accounts (S-1-5-32-545)",
+            "BUILTIN\\Users readable key accepted under owner_only");
     }
     apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;GR;;;WD)");
     {
         const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
-        check(findings.size() == 1 && findings[0].kind == Kind::readable_by_other
+        check(findings.size() == 1 && findings[0].kind == Kind::accessible_by_other
                   && findings[0].detail == "S-1-1-0",
               "Everyone read ACE must be reported");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+            "accessible by other accounts (S-1-1-0)",
+            "Everyone readable key accepted under owner_only");
     }
     apply_protected_sddl(acl_key, L"D:P(D;;GR;;;AN)" + base_aces + L"(A;;GR;;;AN)");
     {
         const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
-        check(findings.size() == 1 && findings[0].kind == Kind::readable_by_other
+        check(findings.size() == 1 && findings[0].kind == Kind::accessible_by_other
                   && findings[0].detail == "S-1-5-7",
-              "Deny ACE must not cancel outside read finding");
+              "Deny ACE must not cancel outside access finding");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+            "accessible by other accounts (S-1-5-7)",
+            "Deny+Allow outside access key accepted under owner_only");
     }
+    for (const auto* forbidden_mask : {L"0x00000002", L"0x00000004", L"0x00010000", L"0x00040000", L"0x00080000"}) {
+        apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;" + forbidden_mask + L";;;BU)");
+        const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
+        check(findings.size() == 1 && findings[0].kind == Kind::accessible_by_other
+                  && findings[0].detail == "S-1-5-32-545",
+              "Foreign write/append/delete/WRITE_DAC/WRITE_OWNER ACE without read must be reported");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+            "accessible by other accounts (S-1-5-32-545)",
+            "Foreign write/append/delete/WRITE_DAC/WRITE_OWNER key accepted under owner_only");
+    }
+    // 3b. Conditional ACE (ACCESS_ALLOWED_CALLBACK_ACE_TYPE) -> closed-set fail closed (inspect_failed).
+    apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(XA;;GR;;;WD;(Member_of {SID(WD)}))");
+    {
+        const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
+        check(findings.size() == 1 && findings[0].kind == Kind::inspect_failed,
+              "Conditional ACE must fail closed as inspect_failed");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+            "Could not verify private key file ACL",
+            "Key with conditional ACE accepted under owner_only");
+    }
+    apply_protected_sddl(acl_key, L"D:P" + base_aces);
 
     // 4. Inherited ACE for BUILTIN\Users from parent directory.
     const auto inherited_dir = dir.path / "inherited-users";
@@ -604,21 +619,25 @@ void test_load_tls_credentials(const TempDir& dir)
     }
     {
         const auto findings = rc::detail::inspect_windows_key_acl(inherited_key);
-        check(findings.size() == 1 && findings[0].kind == Kind::readable_by_other
+        check(findings.size() == 1 && findings[0].kind == Kind::accessible_by_other
                   && findings[0].detail == "S-1-5-32-545",
               "Inherited BUILTIN\\Users ACE must be reported");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, inherited_key, rc::KeyFilePolicy::owner_or_group_read); },
+            "accessible by other accounts (S-1-5-32-545)",
+            "Inherited BUILTIN\\Users key accepted under owner_or_group_read");
     }
 
     // 5. NULL DACL.
     {
-        std::wstring mutable_path = acl_key.wstring();
-        check(::SetNamedSecurityInfoW(mutable_path.data(), SE_FILE_OBJECT,
-                                      DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                                      nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS,
-              "Failed to apply NULL DACL");
+        apply_null_dacl(acl_key);
         const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
         check(findings.size() == 1 && findings[0].kind == Kind::null_dacl,
               "NULL DACL must be reported");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+            "unrestricted (null) DACL",
+            "NULL DACL key accepted under owner_only");
         apply_protected_sddl(acl_key, L"D:P" + base_aces);
     }
 
@@ -632,25 +651,53 @@ void test_load_tls_credentials(const TempDir& dir)
         const auto findings = rc::detail::inspect_windows_key_acl(symlink_key);
         check(findings.size() == 1 && findings[0].kind == Kind::reparse_point,
               "Reparse point must be reported");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, symlink_key, rc::KeyFilePolicy::owner_only); },
+            "reparse point",
+            "Reparse point key accepted under owner_only");
     }
 
-    // 7. Untrusted owner & failing GetSecurityInfo via test seams + missing file.
+    // 7. Untrusted owner & failing GetSecurityInfo via test seams + missing & oversized key files.
     rc::detail::arm_next_windows_acl_fault_for_tests(rc::detail::WindowsAclFault::untrusted_owner_sid);
     {
         const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
         check(findings.size() == 1 && findings[0].kind == Kind::untrusted_owner,
               "Untrusted owner must be reported");
     }
+    rc::detail::arm_next_windows_acl_fault_for_tests(rc::detail::WindowsAclFault::untrusted_owner_sid);
+    expect_rejection(
+        [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+        "owner must be the current user, SYSTEM, or Administrators",
+        "Untrusted owner key accepted under owner_only");
+
     rc::detail::arm_next_windows_acl_fault_for_tests(rc::detail::WindowsAclFault::get_security_info_failed);
     {
         const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
         check(findings.size() == 1 && findings[0].kind == Kind::inspect_failed,
               "Failing GetSecurityInfo must report inspect_failed");
     }
+    rc::detail::arm_next_windows_acl_fault_for_tests(rc::detail::WindowsAclFault::get_security_info_failed);
+    expect_rejection(
+        [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+        "Could not verify private key file ACL",
+        "Key with failing ACL check accepted under owner_only");
+
     {
         const auto findings = rc::detail::inspect_windows_key_acl(missing);
         check(findings.size() == 1 && findings[0].kind == Kind::inspect_failed,
               "Missing key path must report inspect_failed");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, missing, rc::KeyFilePolicy::owner_only); },
+            "Could not open host private key",
+            "Missing key path accepted under owner_only");
+    }
+    {
+        const auto huge_key = dir.write("huge.key", std::string(rr::max_pem_size + 1, 'A'));
+        restrict_windows_key_file(huge_key);
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, huge_key, rc::KeyFilePolicy::owner_only); },
+            "Host private key PEM file exceeds",
+            "Oversized key accepted under owner_only");
     }
 #endif
 }
