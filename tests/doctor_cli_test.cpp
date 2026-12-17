@@ -49,7 +49,13 @@ void check(bool condition, const char* message)
 struct TempDir {
     fs::path path = fs::temp_directory_path() / ("pyloros-doctor-test-" + std::to_string(std::random_device{}()));
 
-    TempDir() { check(fs::create_directories(path), "Could not create temp doctor directory"); }
+    TempDir()
+    {
+        check(fs::create_directories(path), "Could not create temp doctor directory");
+#ifdef _WIN32
+        pyloros::test_support::restrict_windows_test_dir(path);
+#endif
+    }
     ~TempDir()
     {
         std::error_code ec;

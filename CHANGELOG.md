@@ -18,6 +18,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   append, delete, `WRITE_DAC`, or `WRITE_OWNER` access by accounts other than
   the current user, `SYSTEM`, and `Administrators` (upgrading the `1.0.1`
   `doctor` warning to fail-closed enforcement).
+- Apply the same Windows checks to `proxy.conf`, `remote.conf`, the CA anchor
+  and the certificate, matching the POSIX loaders: reparse points, non-regular
+  files, untrusted owners, null DACLs and unsupported ACE types are rejected,
+  and so are write, append, delete, `WRITE_DAC` and `WRITE_OWNER` rights for
+  other accounts. Other accounts may still read these files. Only ACEs that
+  apply to the file count, so inherit-only entries and the right to create
+  files in the parent directory are not treated as write access.
+- Treat an `OWNER RIGHTS` (`S-1-3-4`) entry as the file's owner on Windows:
+  it is accepted only when the owner passes the owner check, on every file
+  including private keys. Python 3.13 and later put this entry on
+  `tempfile.mkdtemp()` directories. A file with an untrusted owner is still
+  rejected, and the entry never hides another account's rights.
+- Open every configuration and credential file on Windows without write
+  sharing, so its content cannot change while it is read. A read fails with
+  "is open for writing or locked by another process" while another program has the file
+  open for writing, and a rename over a file that is being read must be retried.
+
+### Changed
+
+- **Windows:** a configuration, CA or certificate file that another account
+  can write, or that another account owns, no longer loads. Files under
+  `%ProgramData%` that keep the default inherited ACL still load when the
+  account that created them also runs Pyloros; see `examples/windows/README.md`
+  for `icacls` repair steps.
+- A non-ASCII character in a configuration file is now reported as such
+  ("values, including paths, must be ASCII") instead of as an invalid control
+  character. Configuration files were already ASCII-only.
 
 ## [1.0.1] - 2026-12-15
 

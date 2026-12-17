@@ -86,6 +86,9 @@ struct TempDir {
     TempDir()
     {
         check(std::filesystem::create_directory(path), "Failed to create temporary directory");
+#ifdef _WIN32
+        pyloros::test_support::restrict_windows_test_dir(path);
+#endif
     }
     TempDir(const TempDir&) = delete;
     TempDir& operator=(const TempDir&) = delete;

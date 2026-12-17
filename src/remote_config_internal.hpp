@@ -4,6 +4,7 @@
 
 #ifdef _WIN32
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -29,7 +30,24 @@ enum class WindowsAclFault {
 };
 
 [[nodiscard]] std::vector<WindowsKeyAclFinding> inspect_windows_key_acl(const std::filesystem::path& path);
+// private_key = false applies the public-file rules (configuration, CA anchor, certificate):
+// other accounts may read, but must not write, append, delete, or change the DACL or owner.
+[[nodiscard]] std::vector<WindowsKeyAclFinding> inspect_windows_file_acl(const std::filesystem::path& path,
+                                                                         bool private_key);
+// Arms a fault for the next private key read or inspect_windows_* call.
 void arm_next_windows_acl_fault_for_tests(WindowsAclFault fault) noexcept;
+// Arms a fault for the next configuration, CA anchor or certificate read.
+void arm_next_windows_public_acl_fault_for_tests(WindowsAclFault fault) noexcept;
+
+using WindowsFileHandle = std::unique_ptr<void, void (*)(void*) noexcept>;
+
+// The single open used by every configuration and credential read: FILE_FLAG_OPEN_REPARSE_POINT
+// and FILE_SHARE_READ | FILE_SHARE_DELETE (no FILE_SHARE_WRITE). A sharing violation is
+// reported as "<subject> is open for writing or locked by another process"; any other failure throws
+// open_error.
+[[nodiscard]] WindowsFileHandle open_windows_file_for_read(const std::filesystem::path& path,
+                                                           const std::string& subject,
+                                                           const char* open_error);
 
 } // namespace pyloros::remote_config::detail
 #else
