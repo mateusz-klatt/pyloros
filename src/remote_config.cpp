@@ -389,6 +389,15 @@ void apply_proxy_entry(std::string_view key,
         return;
     }
     mark_unique_key(seen_keys, key);
+    if (key == "allowed_token_kinds") {
+        try {
+            config.allowed_token_kinds = remote_reader::parse_token_kinds_header(value);
+        } catch (const std::runtime_error&) {
+            throw std::runtime_error("Invalid allowed_token_kinds, expected a nonempty ordered subset of "
+                                     "piv-p256,emv-mastercard-cda,emv-visa-fdda");
+        }
+        return;
+    }
     if (apply_proxy_network_entry(key, value, config) || apply_proxy_tls_and_timing_entry(key, value, config)) {
         return;
     }

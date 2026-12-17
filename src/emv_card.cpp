@@ -360,9 +360,12 @@ Bytes read_records(const Exchange& exchange, View afl, Fields& fields)
     return static_data;
 }
 
-Session start(const Exchange& exchange, const Challenge& challenge)
+Session start(const Exchange& exchange, const Challenge& challenge, const ProfileCheck& check_profile = {})
 {
     const auto [aid, profile] = find_application(exchange);
+    if (check_profile) {
+        check_profile(profile);
+    }
     const auto application = select_application(exchange, aid);
     Fields fci;
     read_fields(View(application), fci);
@@ -543,9 +546,9 @@ Proof request_proof(const Exchange& exchange, const Challenge& challenge,
     return proof;
 }
 
-Proof collect_proof(const Exchange& exchange, const Challenge& challenge)
+Proof collect_proof(const Exchange& exchange, const Challenge& challenge, const ProfileCheck& check_profile)
 {
-    const auto session = start(exchange, challenge);
+    const auto session = start(exchange, challenge, check_profile);
     if (session.profile == Profile::mastercard_cda) {
         return collect_mastercard(exchange, session).proof;
     }

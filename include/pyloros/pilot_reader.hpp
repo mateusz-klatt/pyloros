@@ -44,6 +44,8 @@ struct SignRequest {
     // Optional predicate polled between wait slices; returning true cancels the
     // active reservation as disconnected (e.g. when a remote peer closes TCP).
     std::function<bool()> check_disconnected{};
+    // Effective policy for this attempt, applied before signing or EMV processing.
+    std::uint32_t allowed_token_kinds{token::mask_all};
 };
 
 enum class FailureCategory {
@@ -55,6 +57,7 @@ enum class FailureCategory {
     card_exchange_error,
     token_error,
     unsupported_token,
+    profile_denied,
 };
 
 struct SignResult {

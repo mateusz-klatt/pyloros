@@ -33,10 +33,10 @@ deadline measured by the client's monotonic clock. The client keeps the
 expected reader server, target local account, enrolled public key(s) and
 challenge in the pending attempt.
 
-A local account may enroll one or more cryptographic public keys across all
-supported NFC token profiles so the user can tap any enrolled token
-interchangeably (for example, a Mastercard payment implant such as Walletmor,
-a YubiKey PIV token, or a Visa card used as a hardware signer):
+A local account may enroll one or more cryptographic public keys across the
+supported NFC token profiles. For example, the same account can use a
+YubiKey PIV token, a Mastercard payment implant or a Visa card. Both the
+client and the proxy must allow the profile of the token the user presents.
 
 - **`piv-p256`** (dedicated PIV token, slot `9E`, ECDSA P-256): signs the
   SHA-256 digest of the 62-byte versioned message
@@ -54,10 +54,10 @@ a YubiKey PIV token, or a Visa card used as a hardware signer):
   tag `9F69` Card Authentication Related Data (`5..16` bytes).
 
 On `/v1/pyloros/challenge`, the client posts the 32-byte challenge as
-`application/octet-stream`. The proxy auto-detects the tapped token in one
-card session (`SELECT PIV` first, failing closed on PIV slot errors without
-falling back to EMV; otherwise EMV PPSE -> Mastercard CDA or Visa fDDA) and
-responds with:
+`application/octet-stream`. The proxy tries `SELECT PIV` first. Once PIV is
+selected, a slot error or a denied profile ends the attempt. If PIV is absent
+and EMV is allowed, the proxy uses PPSE to identify the EMV profile in the
+same card session. A successful response contains the following fields.
 
 - `X-Pyloros-Token-Kind`: `piv-p256`, `emv-mastercard-cda`, or `emv-visa-fdda`.
 - `X-Pyloros-Card-Auth-Data`: lowercase hex bytes of tag `9F69` (present only
@@ -80,6 +80,28 @@ transaction counter (`9F36`). Treat EMV tokens as a possession factor paired
 with single-use short-lived challenges and the account password (`pam_unix.so`),
 and prefer `piv-p256` (256-bit challenge, SHA-256, ECDSA P-256 on unaffected
 firmware `>= 5.7.0`) where dedicated hardware tokens are deployed.
+
+## Restrict token profiles on the proxy
+
+Starting with 1.1, set `allowed_token_kinds` once in `proxy.conf` to restrict
+every authorized client of that proxy. Omit it to keep all three profiles
+enabled. To accept only PIV tokens, set `allowed_token_kinds = piv-p256`.
+For multiple profiles, keep the order `piv-p256,emv-mastercard-cda,emv-visa-fdda`
+and omit the names you want to exclude. Empty lists, duplicate or unknown
+names, out-of-order entries and spaces inside the list fail configuration
+validation. This setting is invalid in the client's `remote.conf`.
+
+The existing PAM and CLI clients use protocol 2. They send no profile list,
+so the proxy enforces its own list. A tap with an excluded profile ends
+with the existing HTTP 502 signing failure.
+
+The SDKs use [protocol 3](c-abi.md#protocol-3-and-migration) and send a
+canonical `X-Pyloros-Token-Kinds` list. The proxy accepts only profiles on
+both lists. If the intersection is empty, the proxy returns HTTP 422 before
+reserving the reader. If the reader detects an excluded profile after
+reservation, the proxy returns HTTP 422 before requesting a PIV signature
+or starting EMV transaction processing. Both denials include
+`X-Pyloros-Protocol: 3`. SDK clients must not retry with protocol 2.
 
 ## Reader behavior
 
@@ -129,22 +151,26 @@ Before presenting a contactless token or hand implant, the operator must be able
   exporter context (`use_context = 1`), formatting the 40 bits as Crockford Base32
   `XXXX-XXXX`. The code is derived from the negotiated TLS 1.3 session and the
   challenge; it is never sent over the wire.
-- **Reservation confirmation (protocol 2):** The client sends `X-Pyloros-Protocol: 2`.
+- **Reservation confirmation:** The client sends `X-Pyloros-Protocol: 2` or
+  `X-Pyloros-Protocol: 3`. Protocol 3 also requires the token profile list.
   Once the request has reserved the reader, the proxy sends an interim
   `HTTP/1.1 102 Processing` response with `X-Pyloros-Reserved: 1` and
-  `X-Pyloros-Remaining-Ms`, then the final response. A proxy answers a request without
-  that header with `426 Upgrade Required`, and the client rejects a `200 OK` that did
-  not follow a `102`. Upgrade the proxy, `pam_pyloros.so`, and `pylorosctl` on the
-  client hosts together.
+  `X-Pyloros-Remaining-Ms`, then the final response. The proxy returns
+  `426 Upgrade Required` for a missing or unsupported protocol version and
+  `400 Bad Request` for a missing or invalid protocol 3 profile list. The client
+  rejects a `200 OK` that did not follow a `102`. Upgrade the proxy,
+  `pam_pyloros.so`, and `pylorosctl` on the client hosts together.
 - **Client terminal (`remote verify` and `pam_pyloros.so`):** Displays the reader's DNS
   name, the comparison code, and the remaining TTL only after the `102` response, so a
   busy reader (`409`), a rejection (`403`), or a timeout shows no tap prompt. PAM shows
   the prompt with `PAM_TEXT_INFO` even when the application sets `PAM_SILENT` (`sudo`
   does by default), and fails closed if there is no conversation function or it reports an error (it cannot detect an application that queues or drops the message). `pam_syslog`
   remains static and secret-free.
-- **Proxy console (`serve-proxy` + `ApprovalController`):** Announces
-  `Approval requested: [<authorized_host>] code XXXX-XXXX (<N>s)` only after the
-  request actually reserves the reader via `PilotReader::SignRequest::on_reserved`.
+- **Proxy console (`serve-proxy` + `ApprovalController`):** After
+  `PilotReader::SignRequest::on_reserved` confirms the reservation, the prompt shows
+  the authorized host, comparison code, remaining time, protocol version and
+  effective profile list. A PIV-only SDK prompt begins with
+  `Approval requested: [<authorized_host>] code XXXX-XXXX (<N>s) [protocol v3, profiles piv-p256]`.
   A parallel request from another host receives HTTP `409 Conflict` (`busy`) without
   disturbing the active prompt. Typing `r` or `reject` (+ Enter) cancels the reservation
   of the request on the console and always ends it with fail-closed HTTP `403 Forbidden`.
@@ -194,6 +220,8 @@ listen_port = 8443
 expected_host_header = reader.home.internal:8443
 # Optional: pin one exact PC/SC reader name (omit to require a single contactless reader)
 # reader = ACS ACR1252 1S CL Reader PICC 0
+# Optional in 1.1 and later. Uncomment to allow only PIV.
+# allowed_token_kinds = piv-p256
 ca_cert = /etc/pyloros/ca.pem
 server_cert = /etc/pyloros/server.pem
 server_key = /etc/pyloros/server.key

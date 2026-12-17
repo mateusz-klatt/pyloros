@@ -190,13 +190,36 @@ SocketHandle bind_tcp_listener(const std::string& host, std::uint16_t port)
     throw std::runtime_error("Could not bind remote reader listening socket");
 }
 
-piv::Bytes build_proxy_response(const ProxyResponse& response)
+piv::Bytes proxy_error(bool protocol_v3, int status, std::string_view reason)
 {
-    if (response.http_status == 200) {
-        require_condition(response.proof.has_value(), "Proxy handler returned 200 without proof");
-        return remote_reader::format_proof_response(*response.proof);
+    return protocol_v3 ? remote_reader::format_error_response_v3(status, reason)
+                       : remote_reader::format_error_response(status, reason);
+}
+
+piv::Bytes build_proxy_response(const ApprovalRequest& request, const ProxyResponse& response, bool reserved)
+{
+    if (response.http_status != 200) {
+        return proxy_error(request.protocol_v3, response.http_status, response.reason);
     }
-    return remote_reader::format_error_response(response.http_status, response.reason);
+    require_condition(response.proof.has_value(), "Proxy handler returned 200 without proof");
+    require_condition(!request.protocol_v3 || reserved, "Missing v3 reservation");
+    const auto& proof = *response.proof;
+    // Custom handlers also have to enforce policy before signing. Never transmit
+    // a proof outside the negotiated set, even if a handler violates that rule.
+    if ((request.allowed_token_kinds & remote_reader::token_kind_bit(proof.kind)) == 0) {
+        return request.protocol_v3 ? remote_reader::format_profile_denied_response()
+                                   : remote_reader::format_error_response(502, "Bad Gateway");
+    }
+    return request.protocol_v3 ? remote_reader::format_proof_response_v3(proof)
+                               : remote_reader::format_proof_response(proof);
+}
+
+ProxyResponse pilot_response(const pilot_reader::SignResult& result, bool protocol_v3)
+{
+    if (protocol_v3 && result.failure_category == pilot_reader::FailureCategory::profile_denied) {
+        return {remote_reader::http_status_profile_denied, "Unprocessable Content", std::nullopt};
+    }
+    return response_from_pilot_result(result);
 }
 
 ApprovalEventKind event_kind_for_outcome(presentation::Outcome outcome) noexcept
@@ -216,6 +239,12 @@ ApprovalChallengeHandler wrap_legacy_handler(ChallengeHandler handler)
         return {};
     }
     return [cb = std::move(handler)](const ApprovalRequest& request) -> ProxyResponse {
+        if (request.protocol_v3) {
+            return {426, "Upgrade Required", std::nullopt};
+        }
+        if (request.allowed_token_kinds != remote_reader::token_kind_mask_all) {
+            return {502, "Bad Gateway", std::nullopt};
+        }
         return cb(request.challenge, request.authorized_client_host, request.deadline);
     };
 }
@@ -250,6 +279,7 @@ ApprovalChallengeHandler make_pilot_handler(pilot_reader::PilotReader& reader)
         pilot_reader::SignRequest req;
         req.request_id = "proxy-" + std::to_string(id);
         req.challenge = request.challenge;
+        req.allowed_token_kinds = request.allowed_token_kinds;
         req.deadline = request.deadline;
         req.connected = true;
         req.check_disconnected = request.check_disconnected;
@@ -258,7 +288,7 @@ ApprovalChallengeHandler make_pilot_handler(pilot_reader::PilotReader& reader)
                 static_cast<void>(reader.disconnect(request_id));
             }
         };
-        return response_from_pilot_result(reader.sign_fresh_presentation(req));
+        return pilot_response(reader.sign_fresh_presentation(req), request.protocol_v3);
     };
 }
 
@@ -338,9 +368,11 @@ void ApprovalController::clear_active_slot(bool arm_cooldown)
     in_flight_ = false;
 }
 
-void ApprovalController::notify(const ApprovalEvent& event) const
+void ApprovalController::notify(const ApprovalRequest& request, ApprovalEvent event) const
 {
     if (observer_) {
+        event.allowed_token_kinds = request.allowed_token_kinds;
+        event.protocol_v3 = request.protocol_v3;
         observer_(event);
     }
 }
@@ -359,7 +391,7 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         }
     }
     if (numeric_id == 0) {
-        notify(ApprovalEvent{
+        notify(request, ApprovalEvent{
             ApprovalEventKind::busy,
             request.authorized_client_host,
             {},
@@ -397,6 +429,7 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         pilot_reader::SignRequest sign_req;
         sign_req.request_id = request_id;
         sign_req.challenge = request.challenge;
+        sign_req.allowed_token_kinds = request.allowed_token_kinds;
         sign_req.deadline = request.deadline;
         sign_req.connected = true;
         sign_req.check_disconnected = request.check_disconnected;
@@ -417,7 +450,7 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
                     rejected_flag,
                 };
             }
-            notify(ApprovalEvent{
+            notify(request, ApprovalEvent{
                 ApprovalEventKind::requested,
                 request.authorized_client_host,
                 request.comparison_code,
@@ -430,7 +463,7 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
     }
 
     if (rejected_flag->load()) {
-        notify(ApprovalEvent{
+        notify(request, ApprovalEvent{
             ApprovalEventKind::rejected,
             request.authorized_client_host,
             request.comparison_code,
@@ -440,7 +473,7 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         return {403, "Forbidden", std::nullopt};
     }
 
-    notify(ApprovalEvent{
+    notify(request, ApprovalEvent{
         event_kind_for_outcome(result.outcome),
         request.authorized_client_host,
         request.comparison_code,
@@ -449,7 +482,7 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         result.failure_category,
         result.pcsc_status,
     });
-    return response_from_pilot_result(result);
+    return pilot_response(result, request.protocol_v3);
 }
 
 ApprovalChallengeHandler make_approval_handler(ApprovalController& controller)
@@ -500,6 +533,8 @@ struct RemoteReaderServer::Impl {
           server_ctx(nullptr, &SSL_CTX_free),
           bio_method(nullptr, BIO_meth_free)
     {
+        const CredentialCleanser wipe_server_key{config.credentials};
+        require_condition(token::valid_kind_mask(config.allowed_token_kinds), "Invalid proxy token policy");
         require_condition(remote_reader::detail::is_clean_header_token(config.listen_host), "Invalid listen host");
         require_condition(static_cast<bool>(handler), "Challenge handler must be provided");
         require_condition(config.max_connections > 0, "Max connections must be positive");
@@ -517,7 +552,6 @@ struct RemoteReaderServer::Impl {
         require_condition(config.accept_poll_interval <= max_accept_poll_interval,
                           "Accept poll interval exceeds limit");
 
-        const CredentialCleanser wipe_server_key{config.credentials};
         server_ctx = remote_reader::detail::create_mtls_context(config.credentials, true);
         init_socket_bio_method(bio_method);
         SocketHandle bound = bind_tcp_listener(config.listen_host, config.listen_port);
@@ -557,11 +591,12 @@ struct RemoteReaderServer::Impl {
 
     void notify_pre_reservation_rejection(int status,
                                           const char* reason,
-                                          std::string_view authorized_host) const
+                                          std::string_view authorized_host,
+                                          bool protocol_v3 = false) const
     {
         if (config.on_pre_reservation_rejection) {
             config.on_pre_reservation_rejection(
-                PreReservationRejection{status, reason, std::string(authorized_host)});
+                PreReservationRejection{status, reason, std::string(authorized_host), 0, protocol_v3});
         }
     }
 
@@ -639,22 +674,30 @@ struct RemoteReaderServer::Impl {
                                            std::string_view authorized_host,
                                            TimePoint deadline) const
     {
-        token::Challenge challenge{};
-        try {
-            challenge = remote_reader::parse_challenge_request(raw_request, expected_host);
-        } catch (const std::exception&) {
+        const auto parsed = remote_reader::parse_versioned_challenge_request(raw_request, expected_host);
+        if (parsed.status == remote_reader::RequestParseStatus::bad_request) {
             notify_pre_reservation_rejection(400, "Malformed challenge request", authorized_host);
             return remote_reader::format_error_response(400, "Bad Request");
         }
-        if (!remote_reader::detail::has_protocol_v2_header(raw_request)) {
+        if (parsed.status != remote_reader::RequestParseStatus::ok) {
             notify_pre_reservation_rejection(426, "Unsupported protocol version", authorized_host);
             return remote_reader::format_error_response(426, "Upgrade Required");
         }
+        const bool v3 = parsed.version == remote_reader::ProtocolVersion::v3;
+        const auto allowed = remote_reader::intersect_token_kinds(
+            config.allowed_token_kinds, parsed.requested_token_kinds);
+        if (allowed == 0) {
+            notify_pre_reservation_rejection(remote_reader::http_status_profile_denied,
+                                              "No permitted token profile", authorized_host, v3);
+            return remote_reader::format_profile_denied_response();
+        }
         try {
             ApprovalRequest req;
-            req.challenge = challenge;
+            req.challenge = parsed.challenge;
+            req.allowed_token_kinds = allowed;
+            req.protocol_v3 = v3;
             req.authorized_client_host = std::string(authorized_host);
-            req.comparison_code = derive_comparison_code(ssl, challenge);
+            req.comparison_code = derive_comparison_code(ssl, req.challenge);
             req.deadline = deadline;
             req.check_disconnected = [client_fd, running_ptr = &running]() -> bool {
                 if (!running_ptr->load()) {
@@ -665,20 +708,26 @@ struct RemoteReaderServer::Impl {
                 pfd.events = POLLIN;
                 return poll_native_socket(&pfd, 1, 0) > 0;
             };
-            const auto confirm_reservation =
-                [ssl, &bio_ctx, deadline](std::chrono::milliseconds remaining_ms) -> bool {
+            bool reserved = false;
+            req.on_reserved =
+                [ssl, &bio_ctx, deadline, v3, &reserved](std::chrono::milliseconds remaining_ms) -> bool {
+                    if (reserved) {
+                        return false;
+                    }
                     try {
                         bio_ctx.deadline = deadline;
-                        write_tls_message(ssl, remote_reader::format_processing_response(remaining_ms));
+                        write_tls_message(ssl, v3 ? remote_reader::format_processing_response_v3(remaining_ms)
+                                                  : remote_reader::format_processing_response(remaining_ms));
+                        reserved = true;
                         return true;
                     } catch (const std::exception&) {
                         return false;
                     }
                 };
-            req.on_reserved = confirm_reservation;
-            return build_proxy_response(handler(req));
+            const auto response = handler(req);
+            return build_proxy_response(req, response, reserved);
         } catch (...) {
-            return remote_reader::format_error_response(500, "Internal Server Error");
+            return proxy_error(v3, 500, "Internal Server Error");
         }
     }
 

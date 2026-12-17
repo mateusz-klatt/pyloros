@@ -29,6 +29,11 @@ server_key = /etc/pyloros/server.key
 # ACR1252 contactless slot.
 # reader = ACS ACR1252 Dual Reader [ACR1252 Dual Reader PICC] 00 00
 
+# Optional in 1.1 and later. Omit to allow all three profiles on the proxy.
+# List a nonempty subset of piv-p256,emv-mastercard-cda,emv-visa-fdda in that
+# order, with commas and no spaces. Uncomment to allow only PIV for every client.
+# allowed_token_kinds = piv-p256
+
 # Allowlist of authorized remote PAM/CLI hosts: `<64-hex-sha256-leaf-fingerprint> <host_name>`.
 # Replace this synthetic placeholder with the real SHA-256 fingerprint of each client certificate
 # (repeat `allow_client` up to 64 times for multiple hosts).

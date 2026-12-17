@@ -106,17 +106,31 @@ EnrolledKey extract_emv_key(const Exchange& exchange,
     return {kind, std::move(extracted.public_key)};
 }
 
-Proof sign_challenge(const Exchange& exchange, const Challenge& challenge)
+Proof sign_challenge(const Exchange& exchange, const Challenge& challenge, std::uint32_t allowed_token_kinds)
 {
     require(static_cast<bool>(exchange), "Missing token APDU exchange callback");
+    if (!valid_kind_mask(allowed_token_kinds)) {
+        throw ProfileDenied{};
+    }
     const auto select_reply = exchange(piv::build_select_command());
     if (is_piv_selected(select_reply)) {
+        if ((allowed_token_kinds & mask_piv_p256) == 0) {
+            throw ProfileDenied{};
+        }
         const auto auth_reply = exchange(piv::build_authenticate_command(challenge));
         return {Kind::piv_p256, piv::parse_authenticate_response(auth_reply), {}};
     }
 
+    if ((allowed_token_kinds & (mask_emv_mastercard_cda | mask_emv_visa_fdda)) == 0) {
+        throw ProfileDenied{};
+    }
     const auto emv_challenge = derive_emv_challenge(challenge);
-    auto emv_proof = emv::collect_proof(exchange, emv_challenge);
+    auto emv_proof = emv::collect_proof(exchange, emv_challenge, [allowed_token_kinds](emv::Profile profile) {
+        const auto bit = profile == emv::Profile::visa_fdda ? mask_emv_visa_fdda : mask_emv_mastercard_cda;
+        if ((allowed_token_kinds & bit) == 0) {
+            throw ProfileDenied{};
+        }
+    });
     const auto kind = emv_proof.profile == emv::Profile::visa_fdda ? Kind::emv_visa_fdda
                                                                    : Kind::emv_mastercard_cda;
     return {kind, std::move(emv_proof.signature), std::move(emv_proof.card_authentication_data)};

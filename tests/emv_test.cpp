@@ -300,6 +300,16 @@ void test_get_response_and_collect_proof()
                   && evidence.card_authentication_data == proof(profile).card_authentication_data,
               "CA-free EMV proof collection returned unexpected data");
         verify_challenge(icc_key(), nonce, evidence);
+
+        Chip gated{replies(profile), {}};
+        unsigned int checks = 0;
+        const auto permitted = collect_proof(std::ref(gated), nonce, [&](Profile detected) {
+            ++checks;
+            check(detected == profile && gated.commands.size() == 1,
+                  "EMV policy must run after PPSE and before application selection");
+        });
+        check(checks == 1 && gated.commands == chip.commands && permitted.signature == evidence.signature,
+              "An allowed profile must preserve the original EMV command sequence and proof");
     }
 
     // Multi-chunk 61 xx GET RESPONSE reassembly succeeds and issues 00 C0 00 00 sw2.

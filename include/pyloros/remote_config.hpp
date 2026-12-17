@@ -55,6 +55,7 @@ struct ProxyConfig {
     std::chrono::milliseconds handshake_timeout{default_handshake_timeout};
     std::chrono::milliseconds request_timeout{default_request_timeout};
     std::chrono::milliseconds poll_slice{default_poll_slice};
+    remote_reader::TokenKindMask allowed_token_kinds{remote_reader::token_kind_mask_all};
 };
 
 // On POSIX, owner_or_group_read allows 0640 (proxy server keys) and owner_only requires 0600

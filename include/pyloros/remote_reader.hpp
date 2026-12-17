@@ -32,11 +32,10 @@ inline constexpr std::string_view remaining_ms_header{"X-Pyloros-Remaining-Ms"};
 inline constexpr std::string_view token_kind_header{"X-Pyloros-Token-Kind"};
 inline constexpr std::string_view card_auth_data_header{"X-Pyloros-Card-Auth-Data"};
 inline constexpr int http_status_profile_denied = 422;
-inline constexpr TokenKindMask token_kind_mask_piv_p256 = 1U;
-inline constexpr TokenKindMask token_kind_mask_emv_mastercard_cda = 2U;
-inline constexpr TokenKindMask token_kind_mask_emv_visa_fdda = 4U;
-inline constexpr TokenKindMask token_kind_mask_all =
-    token_kind_mask_piv_p256 | token_kind_mask_emv_mastercard_cda | token_kind_mask_emv_visa_fdda;
+inline constexpr TokenKindMask token_kind_mask_piv_p256 = token::mask_piv_p256;
+inline constexpr TokenKindMask token_kind_mask_emv_mastercard_cda = token::mask_emv_mastercard_cda;
+inline constexpr TokenKindMask token_kind_mask_emv_visa_fdda = token::mask_emv_visa_fdda;
+inline constexpr TokenKindMask token_kind_mask_all = token::mask_all;
 inline constexpr std::size_t max_http_message_size = 4096;
 inline constexpr std::size_t max_pem_size = 16384;
 inline constexpr std::size_t max_enrolled_keys = 16;
