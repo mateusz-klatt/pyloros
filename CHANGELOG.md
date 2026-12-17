@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The reader proxy accepts protocol v3 alongside v2. A v3 client names its
+  allowed token profiles, and the proxy intersects them with its optional
+  `allowed_token_kinds` policy before reserving the reader. An empty
+  intersection returns HTTP 422. The proxy also enforces its configured
+  policy for v2 clients.
+
 ### Security
 
 - Enforce Windows NTFS private key ACL checks at read time across TLS
@@ -37,6 +45,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The proxy's approval prompt shows the protocol version and effective token
+  profiles. A v2 request carrying the v3-only `X-Pyloros-Token-Kinds` header
+  receives HTTP 400 before reader reservation.
 - **Windows:** a configuration, CA or certificate file that another account
   can write, or that another account owns, no longer loads. Files under
   `%ProgramData%` that keep the default inherited ACL still load when the
