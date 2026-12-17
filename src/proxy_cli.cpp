@@ -580,8 +580,8 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event, Pr
         out << ",\"id\":" << std::to_string(event.request_id);
     }
     if (event.kind == requested) {
-        out << ",\"code\":" << std::quoted(event.comparison_code)
-            << ",\"remaining_ms\":" << std::to_string(event.remaining.count());
+        out << ",\"code\":" << std::quoted(event.comparison_code);
+        out << ",\"remaining_ms\":" << std::to_string(event.remaining.count());
     } else if (event.kind == failed && event.failure_category != pilot_reader::FailureCategory::none) {
         out << ",\"reason\":" << std::quoted(failure_category_label(event.failure_category));
     }
@@ -699,11 +699,13 @@ void wait_for_proxy_shutdown(const remote_transport::RemoteReaderServer&,
     if (command_in != nullptr) {
         command_reader.emplace(std::move(command_in), console.jsonl);
     }
-    wait_for_console_commands(approval, console, [&command_reader](std::string& line) {
+    const auto pop = [&command_reader](std::string& line) {
         return command_reader.has_value() && command_reader->pop_line(line);
-    }, [&command_reader] {
+    };
+    const auto closed = [&command_reader] {
         return !command_reader.has_value() || command_reader->closed();
-    });
+    };
+    wait_for_console_commands(approval, console, pop, closed);
 }
 
 #ifndef _WIN32
@@ -751,19 +753,19 @@ int run_proxy_cli(std::span<const std::string_view> args,
     ProxyConsole console{out};
     console.jsonl = options.jsonl.value_or(false);
     RejectionLog rejections{runtime.rejection_log_clock};
-    remote_transport::ApprovalController approval(
-        pilot, ConsoleApprovalObserver{console, rejections, approval},
-        {.refresh_baseline_after_prompt = console.jsonl});
+    const remote_transport::ApprovalControllerOptions approval_options{.refresh_baseline_after_prompt = console.jsonl};
+    remote_transport::ApprovalController approval(pilot, ConsoleApprovalObserver{console, rejections, approval},
+                                                  approval_options);
 
     remote_transport::ServerConfig server_config;
     populate_server_config(config, runtime.override_listen_port, server_config);
-    server_config.on_pre_reservation_rejection =
-        [&console, &rejections, &err](const remote_transport::PreReservationRejection& rejection) {
-            std::scoped_lock lock(console.mutex);
-            rejections.write(console.jsonl ? err : console.out, rejection.authorized_client_host,
-                             rejection.http_status, rejection.reason, rejection.protocol_v3,
-                             rejection.allowed_token_kinds);
-        };
+    const auto log_rejection = [&console, &rejections, &err](const remote_transport::PreReservationRejection& rejection) {
+        std::scoped_lock lock(console.mutex);
+        rejections.write(console.jsonl ? err : console.out, rejection.authorized_client_host,
+                         rejection.http_status, rejection.reason, rejection.protocol_v3,
+                         rejection.allowed_token_kinds);
+    };
+    server_config.on_pre_reservation_rejection = log_rejection;
     auto handler = remote_transport::make_approval_handler(approval);
     server_config.credentials = std::move(credentials);
     remote_transport::RemoteReaderServer server(
