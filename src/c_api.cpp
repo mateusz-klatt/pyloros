@@ -2,9 +2,14 @@
 
 #include "pyloros/piv.hpp"
 #include "pyloros/token.hpp"
+#include "remote_config_internal.hpp"
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -31,6 +36,9 @@ namespace pyloros::c_api::detail {
 namespace {
 
 using remote_reader::TokenKindMask;
+using remote_transport::detail::NativeSocket;
+using remote_transport::detail::SockLen;
+using remote_transport::detail::invalid_socket;
 
 static_assert(sizeof(std::uintptr_t) == 8, "Handle encoding requires 64-bit uintptr_t");
 
@@ -44,6 +52,166 @@ struct BufferedResponse {
     bool has_trailing_data{false};
 };
 
+#ifdef _WIN32
+struct ScopedSocket {
+    NativeSocket fd{invalid_socket};
+
+    explicit ScopedSocket(NativeSocket socket_fd) noexcept
+        : fd(socket_fd)
+    {
+    }
+
+    ~ScopedSocket() noexcept
+    {
+        if (fd != invalid_socket) {
+            static_cast<void>(::closesocket(fd));
+        }
+    }
+
+    ScopedSocket(const ScopedSocket&) = delete;
+    ScopedSocket& operator=(const ScopedSocket&) = delete;
+    ScopedSocket(ScopedSocket&&) = delete;
+    ScopedSocket& operator=(ScopedSocket&&) = delete;
+};
+
+int configure_cancel_socket(NativeSocket fd) noexcept
+{
+    u_long mode = 1;
+    return ::ioctlsocket(fd, FIONBIO, &mode);
+}
+
+int create_nonblocking_cloexec_pipe(NativeSocket fds[2], PipeFault fault) noexcept
+{
+    using remote_transport::detail::PollFd;
+    using remote_transport::detail::poll_native_socket;
+
+    ScopedSocket listener(
+        fault == PipeFault::fail_pipe
+            ? invalid_socket
+            : ::WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT));
+    if (listener.fd == invalid_socket) {
+        return -1;
+    }
+
+    DWORD exclusive = 1;
+    sockaddr_in bind_addr{};
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind_addr.sin_port = 0;
+    SockLen addr_len = static_cast<SockLen>(sizeof(bind_addr));
+
+    // Keep every Winsock call in its own sequenced statement (never combine side effects via '|')
+    // and return before connect/accept on any listener or writer setup failure.
+    int setup_err = static_cast<int>(
+        ::setsockopt(listener.fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                     static_cast<const char*>(static_cast<const void*>(&exclusive)),
+                     static_cast<SockLen>(sizeof(exclusive))) != 0);
+    setup_err |= static_cast<int>(
+        ::bind(listener.fd, static_cast<sockaddr*>(static_cast<void*>(&bind_addr)), addr_len) != 0);
+    setup_err |= static_cast<int>(
+        ::getsockname(listener.fd, static_cast<sockaddr*>(static_cast<void*>(&bind_addr)), &addr_len) != 0);
+    setup_err |= static_cast<int>(::listen(listener.fd, 4) != 0);
+    setup_err |= static_cast<int>(configure_cancel_socket(listener.fd) != 0);
+
+    ScopedSocket writer(
+        fault == PipeFault::fail_writer
+            ? invalid_socket
+            : ::WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT));
+    setup_err |= static_cast<int>(writer.fd == invalid_socket);
+    setup_err |= static_cast<int>(configure_cancel_socket(writer.fd) != 0);
+    if (setup_err != 0) {
+        return -1;
+    }
+
+    // Both writer and listener are non-blocking so connect and accept waits stay bounded by WSAPoll.
+    if (fault != PipeFault::fail_accept_timeout) {
+        sockaddr_in connect_addr = bind_addr;
+        if (fault == PipeFault::fail_connect) {
+            connect_addr.sin_port = 0;
+        }
+        const int connect_rc =
+            ::connect(writer.fd, static_cast<sockaddr*>(static_cast<void*>(&connect_addr)), addr_len);
+        const int connect_wsa = ::WSAGetLastError();
+        const int immediate_fail =
+            static_cast<int>(connect_rc != 0) & static_cast<int>(connect_wsa != WSAEWOULDBLOCK);
+        if (immediate_fail != 0) {
+            return -1;
+        }
+
+        PollFd connect_pfd{writer.fd, POLLOUT, 0};
+        const int connect_poll_rc = (fault == PipeFault::fail_connect_timeout)
+            ? 0
+            : poll_native_socket(&connect_pfd, 1, 1000);
+        int so_error = 0;
+        SockLen so_len = static_cast<SockLen>(sizeof(so_error));
+        const int opt_rc = ::getsockopt(
+            writer.fd, SOL_SOCKET, SO_ERROR,
+            static_cast<char*>(static_cast<void*>(&so_error)), &so_len);
+        const int connect_wait_err =
+            static_cast<int>(connect_poll_rc <= 0)
+            | static_cast<int>((connect_pfd.revents & POLLOUT) == 0)
+            | static_cast<int>(opt_rc != 0)
+            | static_cast<int>(so_error != 0);
+        if (connect_wait_err != 0) {
+            return -1;
+        }
+    }
+
+    PollFd accept_pfd{listener.fd, POLLRDNORM, 0};
+    const int accept_timeout_ms = (fault == PipeFault::fail_accept_timeout) ? 50 : 1000;
+    const int poll_rc = poll_native_socket(&accept_pfd, 1, accept_timeout_ms);
+    if ((static_cast<int>(poll_rc <= 0) | static_cast<int>((accept_pfd.revents & POLLRDNORM) == 0)) != 0) {
+        return -1;
+    }
+
+    sockaddr_in peer_addr{};
+    SockLen peer_len = static_cast<SockLen>(sizeof(peer_addr));
+    ScopedSocket reader(
+        ::accept(listener.fd, static_cast<sockaddr*>(static_cast<void*>(&peer_addr)), &peer_len));
+    sockaddr_in writer_addr{};
+    SockLen writer_len = static_cast<SockLen>(sizeof(writer_addr));
+
+    // Read writer's bound endpoint before comparing against the accepted peer, and explicitly
+    // clear HANDLE_FLAG_INHERIT on the accepted reader socket so child processes cannot inherit it.
+    int peer_err = static_cast<int>(reader.fd == invalid_socket);
+    peer_err |= static_cast<int>(
+        ::getsockname(writer.fd, static_cast<sockaddr*>(static_cast<void*>(&writer_addr)), &writer_len) != 0);
+    peer_err |= static_cast<int>(peer_addr.sin_addr.s_addr != htonl(INADDR_LOOPBACK));
+    peer_err |= static_cast<int>(peer_addr.sin_port != writer_addr.sin_port);
+
+    const NativeSocket cfg_reader = (fault == PipeFault::fail_fcntl) ? invalid_socket : reader.fd;
+    peer_err |= static_cast<int>(
+        ::SetHandleInformation(reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(cfg_reader)),
+                               HANDLE_FLAG_INHERIT, 0) == 0);
+    peer_err |= static_cast<int>(configure_cancel_socket(cfg_reader) != 0);
+    if (peer_err != 0) {
+        return -1;
+    }
+
+    fds[0] = std::exchange(reader.fd, invalid_socket);
+    fds[1] = std::exchange(writer.fd, invalid_socket);
+    return 0;
+}
+
+bool is_absolute_config_path(std::string_view path_view) noexcept
+{
+    return remote_config::detail::is_windows_drive_absolute_path(path_view);
+}
+
+std::filesystem::path utf8_to_config_path(std::string_view path_view)
+{
+    const int wide_len = ::MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, path_view.data(), static_cast<int>(path_view.size()), nullptr, 0);
+    remote_transport::detail::require_condition(wide_len > 0, "Invalid UTF-8 configuration path");
+    std::wstring wide(static_cast<std::size_t>(wide_len), L'\0');
+    remote_transport::detail::require_condition(
+        ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path_view.data(),
+                              static_cast<int>(path_view.size()), wide.data(), wide_len)
+            == wide_len,
+        "Invalid UTF-8 configuration path");
+    return std::filesystem::path(std::move(wide));
+}
+#else
 #if !defined(__linux__)
 int configure_pipe_fd(int fd) noexcept
 {
@@ -56,7 +224,7 @@ int configure_pipe_fd(int fd) noexcept
 }
 #endif
 
-int create_nonblocking_cloexec_pipe(int fds[2], PipeFault fault) noexcept
+int create_nonblocking_cloexec_pipe(NativeSocket fds[2], PipeFault fault) noexcept
 {
 #if defined(__linux__)
     return fault != PipeFault::none ? -1 : ::pipe2(fds, O_NONBLOCK | O_CLOEXEC);
@@ -75,6 +243,17 @@ int create_nonblocking_cloexec_pipe(int fds[2], PipeFault fault) noexcept
 #endif
 }
 
+bool is_absolute_config_path(std::string_view path_view) noexcept
+{
+    return path_view.front() == '/';
+}
+
+std::filesystem::path utf8_to_config_path(std::string_view path_view)
+{
+    return std::filesystem::path(path_view);
+}
+#endif
+
 class CancelPipe {
 public:
     CancelPipe() noexcept = default;
@@ -90,7 +269,7 @@ public:
 
     [[nodiscard]] bool open(PipeFault fault) noexcept
     {
-        int fds[2]{-1, -1};
+        NativeSocket fds[2]{invalid_socket, invalid_socket};
         const int rc = create_nonblocking_cloexec_pipe(fds, fault);
         if (rc != 0) {
             return false;
@@ -103,11 +282,15 @@ public:
     void signal() noexcept
     {
         constexpr char wake = 'x';
+#ifdef _WIN32
+        static_cast<void>(::send(write_fd_, &wake, 1, 0));
+#else
         const ssize_t written = ::write(write_fd_, &wake, 1);
         static_cast<void>(written);
+#endif
     }
 
-    [[nodiscard]] int read_fd() const noexcept
+    [[nodiscard]] NativeSocket read_fd() const noexcept
     {
         return read_fd_;
     }
@@ -115,18 +298,26 @@ public:
 private:
     void close_all() noexcept
     {
-        if (read_fd_ >= 0) {
+        if (read_fd_ != invalid_socket) {
+#ifdef _WIN32
+            static_cast<void>(::closesocket(read_fd_));
+#else
             ::close(read_fd_);
-            read_fd_ = -1;
+#endif
+            read_fd_ = invalid_socket;
         }
-        if (write_fd_ >= 0) {
+        if (write_fd_ != invalid_socket) {
+#ifdef _WIN32
+            static_cast<void>(::closesocket(write_fd_));
+#else
             ::close(write_fd_);
-            write_fd_ = -1;
+#endif
+            write_fd_ = invalid_socket;
         }
     }
 
-    int read_fd_{-1};
-    int write_fd_{-1};
+    NativeSocket read_fd_{invalid_socket};
+    NativeSocket write_fd_{invalid_socket};
 };
 
 class OpaqueHandleTable {
@@ -767,7 +958,7 @@ public:
         return current_time();
     }
 
-    int cancel_read_fd() const noexcept override
+    NativeSocket cancel_read_fd() const noexcept override
     {
         return cancel_pipe_.read_fd();
     }
@@ -1218,13 +1409,13 @@ PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_client_open_remote(
     }
     const std::string_view path_view(
         static_cast<const char*>(static_cast<const void*>(config_path_utf8)), path_size);
-    if (path_view.front() != '/') {
+    if (!is_absolute_config_path(path_view)) {
         return PYLOROS_E_ARGUMENT;
     }
 
     pyloros::remote_reader::TlsCredentials creds;
     try {
-        const std::filesystem::path config_path(path_view);
+        const auto config_path = utf8_to_config_path(path_view);
         auto config = pyloros::remote_config::load_client_config(config_path);
         pyloros::remote_config::require_absolute_client_paths(config);
         creds = pyloros::remote_config::load_tls_credentials(
@@ -1290,6 +1481,7 @@ PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_attempt_start(
         auto attempt = std::make_shared<AttemptState>(
             client, std::move(target_account), std::move(eligible_keys), std::move(enrolled_keys),
             effective_profiles, challenge, budget, runtime().clock_snapshot());
+        pyloros::remote_transport::detail::ensure_socket_runtime();
         if (!attempt->init_cancel_pipe(runtime().pipe_fault())) {
             return PYLOROS_E_INTERNAL;
         }

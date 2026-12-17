@@ -3,11 +3,15 @@
 #include "remote_socket_internal.hpp"
 #include "remote_tls_internal.hpp"
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <netdb.h>
 #include <poll.h>
 #include <sys/socket.h>
+#endif
 
 #include <openssl/bio.h>
 #include <openssl/ssl.h>
@@ -30,14 +34,18 @@ namespace pyloros::c_api::detail {
 namespace {
 
 using remote_transport::detail::AddrInfoPtr;
+using remote_transport::detail::NativeSocket;
 using remote_transport::detail::OpenSslPtr;
+using remote_transport::detail::PollFd;
 using remote_transport::detail::SockLen;
 using remote_transport::detail::SocketHandle;
 using remote_transport::detail::configure_socket_cloexec;
 using remote_transport::detail::create_stream_socket;
 using remote_transport::detail::derive_comparison_code;
 using remote_transport::detail::disable_socket_sigpipe;
+using remote_transport::detail::ensure_socket_runtime;
 using remote_transport::detail::invalid_socket;
+using remote_transport::detail::poll_native_socket;
 using remote_transport::detail::require_condition;
 using remote_transport::detail::set_socket_nonblocking;
 using remote_transport::detail::write_tls_message;
@@ -47,10 +55,16 @@ constexpr std::string_view dns_label_chars =
 constexpr std::string_view crockford_base32_upper = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 constexpr std::int64_t max_poll_wait_ms = 60000;
 
+#ifdef _WIN32
+using IoLen = int;
+constexpr int kSendFlags = 0;
+#else
+using IoLen = std::size_t;
 #ifdef MSG_NOSIGNAL
 constexpr int kSendFlags = MSG_NOSIGNAL;
 #else
 constexpr int kSendFlags = 0;
+#endif
 #endif
 
 std::atomic<bool> g_library_pinned{false};
@@ -62,21 +76,38 @@ std::atomic<bool> g_fail_pin_library{false};
 std::atomic<const void*> g_pin_probe_address{nullptr};
 #endif
 
-int invoke_poll_with_cancel(struct pollfd* pfds, nfds_t count, int timeout_ms) noexcept
+int invoke_poll_with_cancel(PollFd* pfds, std::size_t count, int timeout_ms) noexcept
 {
 #ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
     const auto fault = g_poll_fault.load();
     if (fault == PollFault::eintr_once) {
         g_poll_fault.store(PollFault::none);
+#ifdef _WIN32
+        ::WSASetLastError(WSAEINTR);
+#else
         errno = EINTR;
+#endif
         return -1;
     }
     if (fault == PollFault::permanent_error) {
+#ifdef _WIN32
+        ::WSASetLastError(WSAENOBUFS);
+#else
         errno = ENOMEM;
+#endif
         return -1;
     }
 #endif
-    return ::poll(pfds, count, timeout_ms);
+    return poll_native_socket(pfds, count, timeout_ms);
+}
+
+bool is_poll_interrupted() noexcept
+{
+#ifdef _WIN32
+    return ::WSAGetLastError() == WSAEINTR;
+#else
+    return errno == EINTR;
+#endif
 }
 
 void maybe_throw_socket_fault()
@@ -89,7 +120,7 @@ void maybe_throw_socket_fault()
 }
 
 struct CancelBioContext {
-    int fd{invalid_socket};
+    NativeSocket fd{invalid_socket};
     AttemptSink* sink{nullptr};
 };
 
@@ -143,13 +174,13 @@ bool is_utf8_continuation(std::uint8_t byte) noexcept
     return (byte & 0xC0U) == 0x80U;
 }
 
-bool wait_socket_or_cancel(int fd, short events, const AttemptSink& sink, TimePoint limit) noexcept
+bool wait_socket_or_cancel(NativeSocket fd, short events, const AttemptSink& sink, TimePoint limit) noexcept
 {
     while (sink.now() < limit && !sink.is_cancelled_or_resolved()) {
         const auto remaining = (std::max<std::int64_t>)(
             1, std::chrono::ceil<std::chrono::milliseconds>(limit - sink.now()).count());
         const int timeout_ms = static_cast<int>((std::min<std::int64_t>)(remaining, max_poll_wait_ms));
-        struct pollfd pfds[2]{
+        PollFd pfds[2]{
             {fd, events, 0},
             {sink.cancel_read_fd(), POLLIN, 0},
         };
@@ -157,7 +188,7 @@ bool wait_socket_or_cancel(int fd, short events, const AttemptSink& sink, TimePo
         if (rc > 0) {
             return pfds[1].revents == 0;
         }
-        if (rc < 0 && errno != EINTR) {
+        if (rc < 0 && !is_poll_interrupted()) {
             return false;
         }
     }
@@ -166,23 +197,28 @@ bool wait_socket_or_cancel(int fd, short events, const AttemptSink& sink, TimePo
 
 bool is_retryable_io_error() noexcept
 {
+#ifdef _WIN32
+    const int err = ::WSAGetLastError();
+    return static_cast<bool>((err == WSAEWOULDBLOCK) | (err == WSAEINTR));
+#else
     const int err = errno;
     return static_cast<bool>((err == EAGAIN) | (err == EINTR));
+#endif
 }
 
-int invoke_send(int fd, const void* raw_args) noexcept
+int invoke_send(NativeSocket fd, const void* raw_args) noexcept
 {
     const auto* args = static_cast<const SendArgs*>(raw_args);
-    return static_cast<int>(::send(fd, args->data, static_cast<std::size_t>(args->len), kSendFlags));
+    return static_cast<int>(::send(fd, args->data, static_cast<IoLen>(args->len), kSendFlags));
 }
 
-int invoke_recv(int fd, const void* raw_args) noexcept
+int invoke_recv(NativeSocket fd, const void* raw_args) noexcept
 {
     const auto* args = static_cast<const RecvArgs*>(raw_args);
-    return static_cast<int>(::recv(fd, args->data, static_cast<std::size_t>(args->len), 0));
+    return static_cast<int>(::recv(fd, args->data, static_cast<IoLen>(args->len), 0));
 }
 
-int cancel_bio_io(BIO* bio, short events, int (*op)(int, const void*) noexcept, const void* args) noexcept
+int cancel_bio_io(BIO* bio, short events, int (*op)(NativeSocket, const void*) noexcept, const void* args) noexcept
 {
     const auto* ctx = static_cast<const CancelBioContext*>(BIO_get_data(bio));
     for (;;) {
@@ -279,7 +315,8 @@ SocketHandle connect_with_cancel(const addrinfo* addresses, AttemptSink& sink)
         SockLen so_len = static_cast<SockLen>(sizeof(so_error));
         sockaddr_storage peer{};
         SockLen peer_len = static_cast<SockLen>(sizeof(peer));
-        const int opt = ::getsockopt(sock.get(), SOL_SOCKET, SO_ERROR, &so_error, &so_len);
+        const int opt = ::getsockopt(
+            sock.get(), SOL_SOCKET, SO_ERROR, static_cast<char*>(static_cast<void*>(&so_error)), &so_len);
         const int got_peer = ::getpeername(
             sock.get(), static_cast<sockaddr*>(static_cast<void*>(&peer)), &peer_len);
         if ((static_cast<int>(!ready) | opt | so_error | got_peer) == 0) {
@@ -429,6 +466,7 @@ void exchange_http_v3(SSL* ssl, const AttemptTransportRequest& request, AttemptS
 
 void run_mtls_v3_transport_impl(const AttemptTransportRequest& request, AttemptSink& sink)
 {
+    ensure_socket_runtime();
     const auto addresses = resolve_target_addresses(request.connect_host, request.port);
     if (sink.is_cancelled_or_resolved()) {
         return;
@@ -561,6 +599,17 @@ bool is_numeric_ip_literal(const std::string& host) noexcept
     return ::inet_pton(AF_INET6, host.c_str(), &v6) == 1;
 }
 
+#ifdef _WIN32
+bool pin_library_image(const void* address) noexcept
+{
+    HMODULE pinned = nullptr;
+    return ::GetModuleHandleExW(
+               GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+               static_cast<LPCWSTR>(address),
+               &pinned)
+        != 0;
+}
+#else
 bool pin_dlopen_path(const char* path) noexcept
 {
     if (path == nullptr) {
@@ -587,6 +636,7 @@ bool pin_library_image(const void* address) noexcept
     }
     return pin_dlopen_path(info.dli_fname);
 }
+#endif
 
 bool pin_library_once() noexcept
 {

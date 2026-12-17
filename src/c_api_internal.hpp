@@ -3,6 +3,7 @@
 #include "pyloros/pyloros.h"
 #include "pyloros/remote_config.hpp"
 #include "pyloros/remote_reader.hpp"
+#include "remote_socket_internal.hpp"
 #include "remote_tls_internal.hpp"
 
 #include <chrono>
@@ -50,7 +51,7 @@ public:
     [[nodiscard]] virtual bool is_cancelled_or_resolved() const noexcept = 0;
     [[nodiscard]] virtual TimePoint deadline() const noexcept = 0;
     [[nodiscard]] virtual TimePoint now() const noexcept = 0;
-    [[nodiscard]] virtual int cancel_read_fd() const noexcept = 0;
+    [[nodiscard]] virtual remote_transport::detail::NativeSocket cancel_read_fd() const noexcept = 0;
 
 protected:
     ~AttemptSink() = default;
@@ -61,6 +62,10 @@ using TransportRunner = std::function<void(const AttemptTransportRequest&, Attem
 enum class PipeFault {
     none,
     fail_pipe,
+    fail_writer,
+    fail_connect,
+    fail_connect_timeout,
+    fail_accept_timeout,
     fail_fcntl,
 };
 
@@ -68,7 +73,9 @@ enum class PipeFault {
 void run_mtls_v3_transport(const AttemptTransportRequest& request, AttemptSink& sink) noexcept;
 [[nodiscard]] bool pin_library_once() noexcept;
 [[nodiscard]] bool pin_library_image(const void* address) noexcept;
+#ifndef _WIN32
 [[nodiscard]] bool pin_dlopen_path(const char* path) noexcept;
+#endif
 [[nodiscard]] bool is_numeric_ip_literal(const std::string& host) noexcept;
 [[nodiscard]] bool is_valid_prompt_dns(std::string_view dns) noexcept;
 [[nodiscard]] bool is_valid_comparison_code(std::string_view code) noexcept;
