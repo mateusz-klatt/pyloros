@@ -296,6 +296,16 @@ void wait_for_console_commands(remote_transport::ApprovalController& approval,
     }
 }
 
+void write_profile_context(std::ostream& out,
+                           bool protocol_v3,
+                           remote_reader::TokenKindMask allowed_token_kinds)
+{
+    // Render only the validated effective mask, never the incoming header text.
+    out << " [protocol " << (protocol_v3 ? "v3" : "v2") << ", profiles "
+        << (allowed_token_kinds == 0 ? "none" : remote_reader::format_token_kinds_header(allowed_token_kinds))
+        << ']';
+}
+
 struct RejectionLog {
     struct Entry {
         presentation::TimePoint next_log_at{presentation::TimePoint::min()};
@@ -307,7 +317,8 @@ struct RejectionLog {
     std::map<std::pair<std::string, int>, Entry> entries{};
 
     // Called with the console locked. Each host and status has its own reporting window.
-    void write(std::ostream& out, const std::string& authorized_host, int status, std::string_view reason)
+    void write(std::ostream& out, const std::string& authorized_host, int status, std::string_view reason,
+               bool protocol_v3, remote_reader::TokenKindMask allowed_token_kinds)
     {
         auto& entry = entries[{authorized_host, status}];
         const auto now = clock();
@@ -320,6 +331,10 @@ struct RejectionLog {
             out << "Busy: refused request from [" << host << "] (reader reserved or in the 2 s pause)";
         } else {
             out << "Rejected before reservation: [" << host << "] HTTP " << status << " (" << reason << ')';
+        }
+        // A rejection before parsing the request has no protocol or profile information.
+        if (protocol_v3 || (allowed_token_kinds != 0 && allowed_token_kinds != remote_reader::token_kind_mask_all)) {
+            write_profile_context(out, protocol_v3, allowed_token_kinds);
         }
         if (entry.suppressed > 0) {
             out << " (" << entry.suppressed << " suppressed)";
@@ -347,6 +362,8 @@ std::string_view failure_category_label(pilot_reader::FailureCategory category) 
         return "token returned an error";
     case pilot_reader::FailureCategory::unsupported_token:
         return "unsupported token";
+    case pilot_reader::FailureCategory::profile_denied:
+        return "token profile denied";
     default:
         return {};
     }
@@ -381,8 +398,9 @@ bool write_approval_event(const remote_transport::ApprovalEvent& event,
     if (event.kind == ApprovalEventKind::requested) {
         const auto seconds = std::max<long long>(1, (event.remaining.count() + 999) / 1000);
         out << "Approval requested: [" << event.authorized_client_host << "] code "
-            << event.comparison_code << " (" << seconds
-            << "s) - tap token to approve, or type 'r' + Enter to reject.\n";
+            << event.comparison_code << " (" << seconds << "s)";
+        write_profile_context(out, event.protocol_v3, event.allowed_token_kinds);
+        out << " - tap token to approve, or type 'r' + Enter to reject.\n";
         out.flush();
         if (out) {
             console.displayed_request_id = event.request_id;
@@ -390,27 +408,27 @@ bool write_approval_event(const remote_transport::ApprovalEvent& event,
         return static_cast<bool>(out);
     }
     if (event.kind == ApprovalEventKind::busy) {
-        rejections.write(out, event.authorized_client_host, 409, {});
+        rejections.write(out, event.authorized_client_host, 409, {}, event.protocol_v3, event.allowed_token_kinds);
         return static_cast<bool>(out);
     }
     if (console.displayed_request_id == event.request_id) {
         console.displayed_request_id.reset();
     }
     if (event.kind == ApprovalEventKind::approved) {
-        out << "Approved: [" << event.authorized_client_host << "] code "
-            << event.comparison_code << ".\n";
+        out << "Approved: [" << event.authorized_client_host << "] code " << event.comparison_code;
     } else if (event.kind == ApprovalEventKind::rejected) {
-        out << "Rejected: [" << event.authorized_client_host << "] code "
-            << event.comparison_code << ".\n";
+        out << "Rejected: [" << event.authorized_client_host << "] code " << event.comparison_code;
     } else if (event.kind == ApprovalEventKind::expired) {
-        out << "Expired: [" << event.authorized_client_host << "] code "
-            << event.comparison_code << ".\n";
+        out << "Expired: [" << event.authorized_client_host << "] code " << event.comparison_code;
     } else {
         out << "Failed: [" << event.authorized_client_host << "] code "
             << event.comparison_code;
         write_failure_reason(out, event.failure_category, event.pcsc_status);
-        out << ".\n";
     }
+    if (event.protocol_v3 || event.allowed_token_kinds != remote_reader::token_kind_mask_all) {
+        write_profile_context(out, event.protocol_v3, event.allowed_token_kinds);
+    }
+    out << ".\n";
     out.flush();
     return static_cast<bool>(out);
 }
@@ -483,6 +501,7 @@ void populate_server_config(const remote_config::ProxyConfig& config,
     out.listen_host = config.listen_host;
     out.listen_port = override_listen_port.value_or(config.listen_port);
     out.expected_host_header = config.expected_host_header;
+    out.allowed_token_kinds = config.allowed_token_kinds;
     out.max_connections = config.max_connections;
     out.handshake_timeout = config.handshake_timeout;
     out.request_timeout = config.request_timeout;
@@ -554,7 +573,8 @@ int run_proxy_cli(std::span<const std::string_view> args,
     server_config.on_pre_reservation_rejection =
         [&console, &rejections](const remote_transport::PreReservationRejection& rejection) {
             std::scoped_lock lock(console.mutex);
-            rejections.write(console.out, rejection.authorized_client_host, rejection.http_status, rejection.reason);
+            rejections.write(console.out, rejection.authorized_client_host, rejection.http_status, rejection.reason,
+                             rejection.protocol_v3, rejection.allowed_token_kinds);
         };
     auto handler = remote_transport::make_approval_handler(approval);
     server_config.credentials = std::move(credentials);

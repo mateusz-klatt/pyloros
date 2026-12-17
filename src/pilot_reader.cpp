@@ -114,7 +114,7 @@ struct ClassifiedProof {
 
 ClassifiedProof collect_proof_classified(const CardSession& with_card_session,
                                          const std::string& reader_name,
-                                         const token::Challenge& challenge)
+                                         const SignRequest& request)
 {
     detail::ExchangeStageTracker tracker;
     try {
@@ -122,9 +122,11 @@ ClassifiedProof collect_proof_classified(const CardSession& with_card_session,
         with_card_session(reader_name, [&](const ApduExchange& exchange) {
             proof = token::sign_challenge(
                 [&](std::span<const std::uint8_t> command) { return tracker.invoke(exchange, command); },
-                challenge);
+                request.challenge, request.allowed_token_kinds);
         });
         return {std::move(proof), FailureCategory::none, std::nullopt};
+    } catch (const token::ProfileDenied&) {
+        return {std::nullopt, FailureCategory::profile_denied, std::nullopt};
     } catch (const PcscError& error) {
         return {std::nullopt, failure_category_for_pcsc(error.category()), error.status_code()};
     } catch (const std::exception&) {
@@ -256,6 +258,10 @@ std::optional<SignResult> PilotReader::begin_reservation(const SignRequest& requ
     }
     if (clock_() >= request.deadline) {
         return make_failure(request.request_id, presentation::Outcome::deadline);
+    }
+    if (!token::valid_kind_mask(request.allowed_token_kinds)) {
+        return make_failure(request.request_id, presentation::Outcome::signing_failed, 0,
+                            FailureCategory::profile_denied);
     }
 
     static_cast<void>(coordinator_.check_deadline());
@@ -475,7 +481,7 @@ SignResult PilotReader::execute_signing(const SignRequest& request)
         }
     }
 
-    auto collected = collect_proof_classified(with_card_session_, coordinator_.reader_name(), request.challenge);
+    auto collected = collect_proof_classified(with_card_session_, coordinator_.reader_name(), request);
 
     std::unique_lock lock(mutex_);
     std::optional<presentation::Bytes> signature_bytes;

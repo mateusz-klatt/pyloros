@@ -189,6 +189,8 @@ void test_client_config(const TempDir& dir)
                      "Duplicate configuration key", "Duplicate client key accepted");
     expect_rejection([] { return rc::parse_client_config("unknown_key = 1\n"); },
                      "Unknown client configuration key", "Unknown client key accepted");
+    expect_rejection([&] { return rc::parse_client_config(minimal + "\nallowed_token_kinds = piv-p256\n"); },
+                     "Unknown client configuration key", "Proxy profile policy accepted in client config");
     expect_rejection([] { return rc::parse_client_config("connect_host = a b\n"); },
                      "Invalid connect_host", "Space in connect_host accepted");
     expect_rejection([] { return rc::parse_client_config("server_dns_name = a\tb\n"); },
@@ -364,6 +366,7 @@ void test_proxy_config_and_allowlist(const TempDir& dir)
     check(parsed.handshake_timeout == rc::default_handshake_timeout, "Wrong default handshake_timeout");
     check(parsed.request_timeout == rc::default_request_timeout, "Wrong default request_timeout");
     check(parsed.poll_slice == rc::default_poll_slice, "Wrong default poll_slice");
+    check(parsed.allowed_token_kinds == rr::token_kind_mask_all, "Default proxy policy must allow all profiles");
     check(parsed.allowed_clients.size() == 1 && parsed.allowed_clients[0].host_name == "workstation-a",
           "Wrong allowed_clients entry");
 
@@ -381,6 +384,7 @@ void test_proxy_config_and_allowlist(const TempDir& dir)
         "handshake_timeout_ms = 3000\n"
         "request_timeout_ms = 10000\n"
         "poll_slice_ms = 100\n"
+        "allowed_token_kinds = piv-p256,emv-visa-fdda\n"
         "allow_client = " + fp1 + "\tworkstation-a\n"
         "allow_client = " + fp2 + "  workstation-b\n");
     const auto loaded = rc::load_proxy_config(full_path);
@@ -391,6 +395,24 @@ void test_proxy_config_and_allowlist(const TempDir& dir)
               && loaded.request_timeout == 10000ms && loaded.poll_slice == 100ms,
           "Wrong proxy limits/timeouts");
     check(loaded.allowed_clients.size() == 2, "Expected 2 allowed clients");
+    check(loaded.allowed_token_kinds == (rr::token_kind_mask_piv_p256 | rr::token_kind_mask_emv_visa_fdda),
+          "Wrong effective profile list in loaded proxy config");
+
+    const auto policy = minimal + "allowed_token_kinds = ";
+    for (rr::TokenKindMask mask = 1; mask <= rr::token_kind_mask_all; ++mask) {
+        const auto text = policy + rr::format_token_kinds_header(mask) + "\r\n";
+        check(rc::parse_proxy_config(text).allowed_token_kinds == mask, "Canonical token profile list rejected");
+    }
+    expect_rejection([&] { return rc::parse_proxy_config(policy + "  \n"); },
+                     "must not be empty", "Empty token profile list accepted");
+    expect_rejection([&] { return rc::parse_proxy_config(policy + "piv-p256\nallowed_token_kinds = piv-p256\n"); },
+                     "Duplicate configuration key", "Repeated token profile list accepted");
+    for (const auto* invalid : {"all", "PIV-P256", "piv-p256,unknown", "piv-p256,", ",piv-p256",
+                                "piv-p256,,emv-visa-fdda", "piv-p256, emv-visa-fdda", "piv-p256,piv-p256",
+                                "emv-mastercard-cda,piv-p256"}) {
+        expect_rejection([&] { return rc::parse_proxy_config(policy + invalid + "\n"); },
+                         "Invalid allowed_token_kinds", "Malformed token profile policy accepted");
+    }
 
     rr::ClientAllowlist allowlist;
     rc::populate_client_allowlist(loaded, allowlist);

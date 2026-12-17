@@ -13,6 +13,7 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1947,12 +1948,13 @@ void ssl_write_all(SSL* ssl, const Bytes& data)
 
 pyloros_result_v1 poll_until_state(pyloros_attempt_t attempt,
                                    std::function<bool(pyloros_state_t)> pred,
-                                   std::chrono::milliseconds limit = 5000ms)
+                                   std::chrono::milliseconds limit = 5000ms,
+                                   pyloros_rc_t (*poll_fn)(pyloros_attempt_t, pyloros_result_v1*) = pyloros_attempt_poll)
 {
     const auto end = std::chrono::steady_clock::now() + limit;
     while (std::chrono::steady_clock::now() < end) {
         auto res = make_result();
-        check(pyloros_attempt_poll(attempt, &res) == PYLOROS_OK, "poll_until_state failed");
+        check(poll_fn(attempt, &res) == PYLOROS_OK, "poll_until_state failed");
         if (pred(res.state)) {
             return res;
         }
@@ -1995,48 +1997,22 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
     start.key_count = 2;
     start.allowed_profiles = PYLOROS_PROFILE_PIV_P256;
 
-    // 1. Real 1.0.x proxy (RemoteReaderServer) -> HTTP 426 -> PROTOCOL_MISMATCH with ZERO token I/O!
+    // A 1.0.x peer returns an unversioned 426 for a well-formed v3 request.
+    // The stub accepts exactly one connection. Any retry stays in the listen backlog.
     {
-        std::atomic<bool> signer_invoked{false};
-        rr::ClientAllowlist allowlist;
-        allowlist.enroll(rr::certificate_sha256_pem(pki.client.cert_pem), "sdk-client");
-        rt::ServerConfig srv_cfg;
-        srv_cfg.listen_host = "127.0.0.1";
-        srv_cfg.listen_port = 0;
-        srv_cfg.expected_host_header = ""; // filled after bind? No, RemoteReaderServer needs expected_host_header.
-        // Pick an ephemeral port via a quick check or use RemoteReaderServer with port 0 + actual port?
-        // RemoteReaderServer binds port 0, let's check expected_host_header: we set client host_header to match!
-        srv_cfg.expected_host_header = "reader.capi.internal:8443";
-        srv_cfg.credentials = pki.server_creds();
-        rt::RemoteReaderServer legacy_proxy(
-            srv_cfg, allowlist,
-            [&](const Challenge& ch, std::string_view, pyloros::presentation::TimePoint) {
-                signer_invoked.store(true);
-                return rt::ProxyResponse{200, "OK", keys.piv0.sign(ch)};
-            });
-        legacy_proxy.start();
-
-        pyloros::remote_config::ClientConfig cfg;
-        cfg.connect_host = "127.0.0.1";
-        cfg.port = legacy_proxy.bound_port();
-        cfg.server_dns_name = "reader.capi.internal";
-        cfg.host_header = "reader.capi.internal:8443";
-        cfg.timeout = 5000ms;
-        pyloros_client_t client = 0;
-        check(c_api::open_test_client_for_tests(
-                  cfg, rr::detail::create_mtls_context(pki.client_creds(), false), &client)
-                  == PYLOROS_OK,
-              "legacy proxy client failed");
-
+        LoopbackTlsServer legacy_proxy(pki.server_creds(), [](SSL* ssl, const Challenge&, rr::TokenKindMask) {
+            ssl_write_all(ssl, rr::format_error_response(426, "Upgrade Required"));
+        });
+        const auto client = open_loopback_client("127.0.0.1", legacy_proxy.port);
         pyloros_attempt_t attempt = 0;
         check(pyloros_attempt_start(client, &start, &attempt) == PYLOROS_OK, "legacy proxy start failed");
-        const auto res = poll_until_state(attempt, [](pyloros_state_t s) { return s >= 100; });
+        const auto res = poll_until_state(attempt, [](pyloros_state_t s) { return s != PYLOROS_PENDING; });
         check(res.state == PYLOROS_PROTOCOL_MISMATCH, "1.0.x proxy did not yield PROTOCOL_MISMATCH");
-        check(!signer_invoked.load(), "1.0.x proxy invoked token signer on v3 request!");
         check(pyloros_attempt_release(attempt) == PYLOROS_OK, "legacy proxy release failed");
         check(pyloros_client_close(client, 2000) == PYLOROS_OK, "legacy proxy close failed");
         check(pyloros_client_release(client) == PYLOROS_OK, "legacy proxy client release failed");
-        legacy_proxy.stop();
+        pollfd listener{legacy_proxy.listen_fd, POLLIN, 0};
+        check(::poll(&listener, 1, 0) == 0, "client retried after a legacy 426");
     }
 
     // 2. Full real mTLS 1.3 v3 E2E (102 -> prompt comparison code matches EKM -> ACK -> 200 -> VERIFIED:1)
@@ -2073,9 +2049,9 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         {
             std::lock_guard<std::mutex> lock(code_mu);
             check(client_code == server_code, "client/server EKM comparison codes diverged");
+            check(pyloros_attempt_ack_prompt(attempt, prompt.prompt_id) == PYLOROS_OK, "v3 e2e ack failed");
             client_acked = true;
         }
-        check(pyloros_attempt_ack_prompt(attempt, prompt.prompt_id) == PYLOROS_OK, "v3 e2e ack failed");
         acked_cv.notify_all();
 
         const auto res = poll_until_state(attempt, [](pyloros_state_t s) { return s >= 100; });
@@ -2578,18 +2554,34 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         std::mutex dl_mu;
         std::condition_variable dl_cv;
         bool release_dl_server = false;
-        LoopbackTlsServer server(
-            pki.server_creds(),
-            [&](SSL* ssl, const Challenge& ch, rr::TokenKindMask) {
-                ssl_write_all(ssl, rr::format_processing_response_v3(10000ms));
+        std::atomic<unsigned> handler_calls{0};
+        std::string comparison_code;
+        rr::ClientAllowlist allowlist;
+        allowlist.enroll(rr::certificate_sha256_pem(pki.client.cert_pem), "sdk-client");
+        rt::ServerConfig srv_cfg;
+        srv_cfg.listen_host = "127.0.0.1";
+        srv_cfg.credentials = pki.server_creds();
+        srv_cfg.allowed_token_kinds = rr::token_kind_mask_piv_p256;
+        rt::RemoteReaderServer server(srv_cfg, allowlist, rt::with_approval,
+            [&](const rt::ApprovalRequest& request) -> rt::ProxyResponse {
+                ++handler_calls;
+                check(request.protocol_v3 && request.authorized_client_host == "sdk-client"
+                          && request.allowed_token_kinds == rr::token_kind_mask_piv_p256,
+                      "unexpected SDK request at proxy");
                 {
-                    std::unique_lock<std::mutex> lock(dl_mu);
-                    dl_cv.wait_for(lock, 5s, [&] { return release_dl_server; });
+                    std::lock_guard lock(dl_mu);
+                    comparison_code = request.comparison_code;
+                    release_dl_server = false;
                 }
-                ssl_write_all(ssl, rr::format_proof_response_v3(keys.piv0.sign(ch)));
-            },
-            false,
-            2);
+                check(request.on_reserved(5000ms), "proxy failed to send v3 reservation");
+                {
+                    std::unique_lock lock(dl_mu);
+                    check(dl_cv.wait_for(lock, 5s, [&] { return release_dl_server; }),
+                          "timeout waiting for client acknowledgement");
+                }
+                return {200, "OK", keys.piv0.sign(request.challenge)};
+            });
+        server.start();
 
         TempDir dir;
         write_file_mode(dir.path / "ca.pem", pki.ca.cert_pem, 0644);
@@ -2598,8 +2590,9 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         const auto conf = dir.path / "remote.conf";
         write_file_mode(
             conf,
-            "connect_host = 127.0.0.1\nport = " + std::to_string(server.port)
+            "connect_host = 127.0.0.1\nport = " + std::to_string(server.bound_port())
                 + "\nserver_dns_name = reader.capi.internal\n"
+                + "host_header = " + server.expected_host_header() + "\n"
                 + "ca_cert = " + (dir.path / "ca.pem").string() + "\n"
                 + "client_cert = " + (dir.path / "client.pem").string() + "\n"
                 + "client_key = " + (dir.path / "client.key").string() + "\n"
@@ -2618,17 +2611,11 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
                   && so_attempt > 0U && so_attempt <= static_cast<std::uintptr_t>(INT64_MAX),
               "dlopen attempt start failed");
 
-        // Wait until live worker publishes PROMPT (worker is now blocked inside libpyloros waiting for 200!).
-        const auto end = std::chrono::steady_clock::now() + 5s;
-        auto res = make_result();
-        while (std::chrono::steady_clock::now() < end) {
-            check(fn_poll(so_attempt, &res) == PYLOROS_OK, "dlopen poll failed");
-            if (res.state == PYLOROS_PROMPT) {
-                break;
-            }
-            std::this_thread::sleep_for(2ms);
-        }
-        check(res.state == PYLOROS_PROMPT, "dlopen did not reach PROMPT");
+        const auto poll_shared = [&](pyloros_attempt_t handle) {
+            return poll_until_state(handle, [](pyloros_state_t state) { return state != PYLOROS_PENDING; },
+                                    5s, fn_poll);
+        };
+        check(poll_shared(so_attempt).state == PYLOROS_PROMPT, "dlopen did not reach PROMPT");
 
         // Close the caller's dlopen handle WHILE the worker thread is still active inside libpyloros!
         // Rely EXCLUSIVELY on libpyloros's internal pin_library_once() — never call test-side pin_dlopen_path before dlclose.
@@ -2643,16 +2630,12 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         check(fn_ack(so_attempt, p.prompt_id) == PYLOROS_OK, "dlopen ack failed");
         {
             std::lock_guard<std::mutex> lock(dl_mu);
+            check(std::string_view(reinterpret_cast<const char*>(p.comparison_code), p.code_size)
+                      == comparison_code, "proxy and dlopen client comparison codes differ");
             release_dl_server = true;
         }
         dl_cv.notify_all();
-        while (std::chrono::steady_clock::now() < end) {
-            check(fn_poll(so_attempt, &res) == PYLOROS_OK, "dlopen final poll failed");
-            if (res.state >= 100) {
-                break;
-            }
-            std::this_thread::sleep_for(2ms);
-        }
+        auto res = poll_shared(so_attempt);
         check(res.state == PYLOROS_VERIFIED && res.key_index == 0U && res.flags == 0U,
               "dlopen real E2E after dlclose did not verify cleanly");
         check(fn_rel_a(so_attempt) == PYLOROS_OK, "dlopen rel_a");
@@ -2660,27 +2643,35 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         // Run a second attempt through the already-pinned shared library (exercises pin_library_once fast-path).
         pyloros_attempt_t so_attempt2 = 0;
         check(fn_start(so_client, &start, &so_attempt2) == PYLOROS_OK, "dlopen 2nd attempt start failed");
-        while (std::chrono::steady_clock::now() < end) {
-            check(fn_poll(so_attempt2, &res) == PYLOROS_OK, "dlopen 2nd poll failed");
-            if (res.state == PYLOROS_PROMPT) {
-                break;
-            }
-            std::this_thread::sleep_for(2ms);
-        }
-        check(res.state == PYLOROS_PROMPT, "dlopen 2nd attempt did not reach PROMPT");
+        check(poll_shared(so_attempt2).state == PYLOROS_PROMPT, "dlopen 2nd attempt did not reach PROMPT");
         auto p2 = make_prompt();
         check(fn_get(so_attempt2, &p2) == PYLOROS_OK, "dlopen 2nd get_prompt failed");
         check(fn_ack(so_attempt2, p2.prompt_id) == PYLOROS_OK, "dlopen 2nd ack failed");
-        while (std::chrono::steady_clock::now() < end) {
-            check(fn_poll(so_attempt2, &res) == PYLOROS_OK, "dlopen 2nd final poll failed");
-            if (res.state >= 100) {
-                break;
-            }
-            std::this_thread::sleep_for(2ms);
+        {
+            std::lock_guard lock(dl_mu);
+            release_dl_server = true;
         }
-        check(res.state == PYLOROS_VERIFIED && res.key_index == 0U,
+        dl_cv.notify_all();
+        res = poll_shared(so_attempt2);
+        check(res.state == PYLOROS_VERIFIED && res.key_index == 0U && res.flags == 0U,
               "dlopen 2nd attempt did not verify cleanly");
         check(fn_rel_a(so_attempt2) == PYLOROS_OK, "dlopen rel_a 2");
+
+        // A disjoint request must be denied before a third prompt, reservation or signature.
+        pyloros_key_v1 visa{};
+        visa.profile = PYLOROS_PROFILE_VISA_FDDA;
+        visa.public_key_pem = make_bytes(keys.emv0.pem);
+        auto denied_start = start;
+        denied_start.keys = &visa;
+        denied_start.key_count = 1;
+        denied_start.allowed_profiles = visa.profile;
+        pyloros_attempt_t denied = 0;
+        check(fn_start(so_client, &denied_start, &denied) == PYLOROS_OK, "dlopen profile denial start");
+        res = poll_shared(denied);
+        check(res.state == PYLOROS_PROFILE_DENIED && res.key_index == PYLOROS_NO_KEY
+                  && res.profile == 0U && res.flags == 0U && handler_calls.load() == 2U,
+              "v3 proxy did not reject disjoint profiles before reservation");
+        check(fn_rel_a(denied) == PYLOROS_OK, "dlopen denied attempt release");
 
         check(fn_close_c(so_client, 2000) == PYLOROS_OK, "dlopen close_c");
         check(fn_rel_c(so_client) == PYLOROS_OK, "dlopen rel_c");

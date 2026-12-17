@@ -25,6 +25,7 @@ struct RsaPublicKey {
 int rsa_key_bits(const RsaPublicKey& key);
 
 using AuthorityLookup = std::function<RsaPublicKey(Profile, std::span<const std::uint8_t>)>;
+using ProfileCheck = std::function<void(Profile)>;
 
 struct RsaCertificate {
     Bytes signature;
@@ -77,6 +78,9 @@ Proof request_proof(const Exchange& exchange, const Challenge& challenge,
 // Collect a Mastercard CDA or Visa fDDA proof without performing CA chain
 // verification on the reader. The caller must verify the returned proof
 // against a locally enrolled ICC public key with verify_challenge().
-Proof collect_proof(const Exchange& exchange, const Challenge& challenge);
+// If supplied, check_profile may throw after directory lookup and before
+// application selection. A rejection terminates the entire exchange.
+Proof collect_proof(const Exchange& exchange, const Challenge& challenge,
+                    const ProfileCheck& check_profile = {});
 
 } // namespace pyloros::emv

@@ -565,13 +565,6 @@ int parse_http_status_code(std::string_view status_line)
     return (rest[0] - '0') * 100 + (rest[1] - '0') * 10 + (rest[2] - '0');
 }
 
-bool has_protocol_v2_header(std::span<const std::uint8_t> raw)
-{
-    const auto http = split_http_message(raw);
-    const auto it = http.headers.find("x-pyloros-protocol");
-    return it != http.headers.end() && it->second == protocol_version_v2;
-}
-
 SslCtxPtr create_mtls_context(const TlsCredentials& creds, bool is_server)
 {
     const SSL_METHOD* method = is_server ? TLS_server_method() : TLS_client_method();

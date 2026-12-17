@@ -46,6 +46,7 @@
 namespace {
 
 using namespace std::chrono_literals;
+namespace rr = pyloros::remote_reader;
 using pyloros::ApduExchange;
 using pyloros::ReaderCardState;
 using pyloros::ReaderObservation;
@@ -438,6 +439,21 @@ std::string raw_mtls_exchange(std::uint16_t port,
     return response;
 }
 
+std::string wire_text(const Bytes& bytes)
+{
+    return {bytes.begin(), bytes.end()};
+}
+
+// Compare the entire final response so that an error cannot leak a proof in a header or body.
+void check_reserved_v3_error(const std::string& response, const Bytes& error)
+{
+    const auto end = response.find("\r\n\r\n");
+    check(end != std::string::npos, "Missing v3 reservation");
+    const Bytes processing(response.begin(), response.begin() + static_cast<std::ptrdiff_t>(end + 4));
+    check(rr::parse_processing_response_v3(processing) > 0ms, "Invalid v3 reservation lifetime");
+    check(response.substr(end + 4) == wire_text(error), "Unexpected v3 error after reservation");
+}
+
 void test_pilot_result_mapping()
 {
     const Proof sample{Kind::piv_p256, Bytes(64, 0x30), {}};
@@ -571,6 +587,26 @@ void test_end_to_end_multi_token_pilot_over_mtls_tcp()
         const auto res = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
         check(res.verified && res.reserved && res.http_status == 200 && res.token_kind == Kind::piv_p256,
               "Remote YubiKey PIV fresh tap failed");
+    }
+
+    // A PIV card presented for an EMV-only request may be identified, never authenticated.
+    {
+        auto apdus = std::make_shared<std::atomic<unsigned>>(0);
+        {
+            std::scoped_lock lock(sim_mutex);
+            events = {{ReaderCardState::empty, false}, {ReaderCardState::present_usable, false}};
+            active_card = [apdus](std::span<const std::uint8_t> cmd) -> Bytes {
+                ++*apdus;
+                check(std::ranges::equal(cmd, pyloros::piv::build_select_command()),
+                      "Excluded card received a non-SELECT command");
+                return {0x90, 0x00};
+            };
+        }
+        const auto request = rr::format_challenge_request_v3(
+            server.expected_host_header(), pyloros::piv::generate_challenge(), rr::token_kind_mask_emv_visa_fdda);
+        const auto response = raw_mtls_exchange(server.bound_port(), client_creds, {wire_text(request)});
+        check_reserved_v3_error(response, rr::format_profile_denied_response());
+        check(apdus->load() == 1U && !pilot.owner().has_value(), "Excluded card was used or remained reserved");
     }
 
     // 2. Walletmor / Mastercard CDA fresh tap (seated -> empty -> present_usable) over real TCP mTLS 1.3.
@@ -746,6 +782,128 @@ void test_end_to_end_multi_token_pilot_over_mtls_tcp()
     }
 }
 
+void test_proxy_profile_negotiation(ServerConfig cfg, const ClientAllowlist& allowlist,
+                                    const TlsCredentials& client_creds, EVP_PKEY* key)
+{
+    const auto challenge = pyloros::piv::generate_challenge();
+    cfg.expected_host_header = "reader.home.internal:8443";
+    const auto v2 = wire_text(rr::format_challenge_request(cfg.expected_host_header, challenge));
+    const auto v3 = [&](rr::TokenKindMask kinds) {
+        return wire_text(rr::format_challenge_request_v3(cfg.expected_host_header, challenge, kinds));
+    };
+    const auto exchange = [&](const RemoteReaderServer& server, const std::string& request) {
+        return raw_mtls_exchange(server.bound_port(), client_creds, {request});
+    };
+    const auto piv = rr::token_kind_mask_piv_p256;
+    const auto visa = rr::token_kind_mask_emv_visa_fdda;
+    std::atomic<unsigned> calls{0};
+    const ChallengeHandler legacy = [&](const Challenge&, std::string_view, pyloros::presentation::TimePoint) {
+        ++calls;
+        return ProxyResponse{503, "Unavailable", std::nullopt};
+    };
+    for (const auto invalid : {0U, rr::token_kind_mask_all | 8U}) {
+        cfg.allowed_token_kinds = invalid;
+        expect_throws([&] { RemoteReaderServer s(cfg, allowlist, legacy); }, "token policy",
+                      "Invalid token policy accepted");
+    }
+    cfg.allowed_token_kinds = rr::token_kind_mask_all;
+    {
+        RemoteReaderServer server(cfg, allowlist, legacy);
+        server.start();
+        check(exchange(server, v3(piv)) == wire_text(rr::format_error_response_v3(426, "Upgrade Required"))
+                  && calls.load() == 0U, "Legacy callback received a v3 request");
+        check(exchange(server, v2) == wire_text(rr::format_error_response(503, "Unavailable"))
+                  && calls.load() == 1U, "Unrestricted legacy v2 callback changed");
+    }
+    cfg.allowed_token_kinds = piv | rr::token_kind_mask_emv_mastercard_cda;
+    {
+        RemoteReaderServer server(cfg, allowlist, legacy);
+        server.start();
+        check(exchange(server, v2) == wire_text(rr::format_error_response(502, "Bad Gateway"))
+                  && calls.load() == 1U, "Restricted v2 request reached a legacy callback");
+    }
+
+    calls = 0;
+    enum class Reply { proof, no_reservation, excluded, busy, fail };
+    std::atomic<Reply> reply{Reply::proof};
+    std::atomic<bool> observed_denial{false};
+    cfg.on_pre_reservation_rejection = [&](const PreReservationRejection& rejection) {
+        if (rejection.http_status == 422 && rejection.protocol_v3 && rejection.allowed_token_kinds == 0U
+            && rejection.authorized_client_host == "workstation-sec") {
+            observed_denial = true;
+        }
+    };
+    RemoteReaderServer server(cfg, allowlist, pyloros::remote_transport::with_approval,
+        [&](const ApprovalRequest& req) -> ProxyResponse {
+            ++calls;
+            check(req.challenge == challenge, "Proxy changed the challenge");
+            check(req.allowed_token_kinds == (req.protocol_v3 ? piv : cfg.allowed_token_kinds),
+                  "Proxy did not apply the intersection");
+            const auto mode = reply.load();
+            if (mode == Reply::busy) {
+                return {409, "Conflict", std::nullopt};
+            }
+            if (mode != Reply::no_reservation) {
+                check(req.on_reserved(2000ms), "Reservation failed");
+                check(!req.on_reserved(2000ms), "Duplicate reservation accepted");
+            }
+            if (mode == Reply::fail) {
+                throw std::runtime_error("Internal details must not reach the peer");
+            }
+            if (mode == Reply::excluded) {
+                return {200, "OK", Proof{Kind::emv_visa_fdda, Bytes(128, 0x55), {1, 2, 3, 4, 5}}};
+            }
+            return {200, "OK", pyloros::token::sign_challenge(make_piv_exchange(key), req.challenge)};
+        });
+    server.start();
+
+    const auto malformed = [&](std::string_view headers) {
+        const auto request = "POST /v1/pyloros/challenge HTTP/1.1\r\nHost: " + cfg.expected_host_header
+            + "\r\n" + std::string(headers)
+            + "Content-Type: application/octet-stream\r\nContent-Length: 32\r\nConnection: close\r\n\r\n"
+            + std::string(challenge.begin(), challenge.end());
+        check(exchange(server, request) == wire_text(rr::format_error_response(400, "Bad Request")),
+              "Malformed negotiation was not refused before reservation");
+    };
+    for (const auto* header : {
+             "",
+             "X-Pyloros-Token-Kinds: \r\n",
+             "X-Pyloros-Token-Kinds: piv-p256\r\nx-pyloros-token-kinds: piv-p256\r\n",
+             "X-Pyloros-Token-Kinds: piv-p256,piv-p256\r\n",
+             "X-Pyloros-Token-Kinds: piv-p256,,emv-visa-fdda\r\n",
+             "X-Pyloros-Token-Kinds: piv-p256,unknown\r\n",
+             "X-Pyloros-Token-Kinds: emv-mastercard-cda,piv-p256\r\n",
+         }) {
+        malformed(std::string("X-Pyloros-Protocol: 3\r\n") + header);
+    }
+    malformed("X-Pyloros-Protocol: 2\r\nX-Pyloros-Token-Kinds: piv-p256\r\n");
+    check(exchange(server, v3(visa)) == wire_text(rr::format_profile_denied_response())
+              && observed_denial.load() && calls.load() == 0U,
+          "Malformed or disjoint request reached the handler");
+
+    const auto overlap = v3(piv | visa);
+    const auto response = exchange(server, overlap);
+    const auto processing = wire_text(rr::format_processing_response_v3(2000ms));
+    check(response.starts_with(processing), "Missing v3 reservation for partial intersection");
+    const auto proof = rr::parse_proof_response_v3(
+        Bytes(response.begin() + static_cast<std::ptrdiff_t>(processing.size()), response.end()));
+    pyloros::token::verify_proof(pyloros::token::parse_public_key_pem(Kind::piv_p256, write_pubkey_pem(key)),
+                                 challenge, proof);
+    reply = Reply::busy;
+    check(exchange(server, overlap) == wire_text(rr::format_error_response_v3(409, "Conflict")),
+          "Missing protocol version on v3 busy response");
+    reply = Reply::no_reservation;
+    const auto internal_error = rr::format_error_response_v3(500, "Internal Server Error");
+    check(exchange(server, overlap) == wire_text(internal_error), "v3 proof returned without reservation");
+    reply = Reply::fail;
+    check_reserved_v3_error(exchange(server, overlap), internal_error);
+    reply = Reply::excluded;
+    check_reserved_v3_error(exchange(server, overlap), rr::format_profile_denied_response());
+    check(exchange(server, v2) == wire_text(rr::format_processing_response(2000ms))
+              + wire_text(rr::format_error_response(502, "Bad Gateway")),
+          "v2 request widened restricted policy or leaked a proof");
+}
+
 void test_security_framing_validation_and_connection_cap()
 {
     auto ca = make_test_ca("Pyloros Sec CA");
@@ -828,6 +986,8 @@ void test_security_framing_validation_and_connection_cap()
         std::scoped_lock lock(rejection_mutex);
         rejections.push_back(rej);
     };
+
+    test_proxy_profile_negotiation(cfg, allowlist, client_creds, token_key.get());
 
     std::atomic<unsigned int> handler_calls{0};
     std::uint16_t closed_port = 0;
@@ -1909,7 +2069,7 @@ void test_dos_hardening_and_client_disconnect()
         server.start();
 
         // Helper: connect raw mTLS 1.3 client and send one valid challenge, returning open fd + SSL.
-        auto connect_and_send = [&](const TlsCredentials& creds) {
+        auto connect_and_send = [&](const TlsCredentials& creds, bool v3) {
             OpenSslPtr<SSL_CTX, SSL_CTX_free> ctx(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
             check(ctx != nullptr && SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION) == 1,
                   "Failed to init raw client ctx");
@@ -1938,24 +2098,34 @@ void test_dos_hardening_and_client_disconnect()
             check(ssl != nullptr && SSL_set_fd(ssl.get(), static_cast<int>(fd)) == 1
                       && SSL_connect(ssl.get()) == 1,
                   "Raw client TLS 1.3 handshake failed");
-            const auto req = pyloros::remote_reader::format_challenge_request(
-                "reader.home.internal:8443", pyloros::piv::generate_challenge());
+            const auto challenge = pyloros::piv::generate_challenge();
+            const auto req = v3
+                ? rr::format_challenge_request_v3(cfg.expected_host_header, challenge, rr::token_kind_mask_piv_p256)
+                : rr::format_challenge_request(cfg.expected_host_header, challenge);
             check(SSL_write(ssl.get(), req.data(), static_cast<int>(req.size()))
                       == static_cast<int>(req.size()),
                   "Raw client write failed");
             return std::tuple{std::move(ctx), std::move(ssl), fd};
         };
 
-        // 3a. host-a sends challenge, holds reservation, then abruptly disconnects TCP (Ctrl+C).
-        {
-            auto [ctx, ssl, fd] = connect_and_send(host_a_creds);
+        // 3a. Both protocols must cancel promptly when host-a disconnects during approval.
+        for (const bool v3 : {false, true}) {
+            {
+                std::scoped_lock lock(sim_mutex);
+                allow_tap = false;
+            }
+            const auto matches = [v3](const ApprovalEvent& ev, ApprovalEventKind kind) {
+                return ev.kind == kind && ev.authorized_client_host == "host-a" && ev.protocol_v3 == v3
+                    && ev.allowed_token_kinds == (v3 ? rr::token_kind_mask_piv_p256 : rr::token_kind_mask_all);
+            };
+            auto [ctx, ssl, fd] = connect_and_send(host_a_creds, v3);
             {
                 std::unique_lock lock(ev_mutex);
-                ev_cv.wait(lock, [&] {
-                    return std::ranges::any_of(events, [](const ApprovalEvent& ev) {
-                        return ev.kind == ApprovalEventKind::requested && ev.authorized_client_host == "host-a";
-                    });
-                });
+                check(ev_cv.wait_for(lock, 3s, [&] {
+                          return std::ranges::any_of(events, [&](const ApprovalEvent& ev) {
+                              return matches(ev, ApprovalEventKind::requested);
+                          });
+                      }), "Approval did not expose the negotiated profile set");
             }
             // Drop TCP connection without waiting for reply.
             ssl.reset();
@@ -1967,8 +2137,8 @@ void test_dos_hardening_and_client_disconnect()
             {
                 std::unique_lock lock(ev_mutex);
                 check(ev_cv.wait_for(lock, 1500ms, [&] {
-                          return std::ranges::any_of(events, [](const ApprovalEvent& ev) {
-                              return ev.kind == ApprovalEventKind::failed && ev.authorized_client_host == "host-a";
+                          return std::ranges::any_of(events, [&](const ApprovalEvent& ev) {
+                              return matches(ev, ApprovalEventKind::failed);
                           });
                       }),
                       "Client TCP disconnect did not cancel active PilotReader reservation");
@@ -2008,20 +2178,42 @@ void test_dos_hardening_and_client_disconnect()
             }
         }
 
+        // A fresh tap can still be denied after 102. The controller must forward the
+        // negotiated mask to the reader and report a policy failure, never an approval.
+        {
+            const auto request = rr::format_challenge_request_v3(
+                cfg.expected_host_header, pyloros::piv::generate_challenge(), rr::token_kind_mask_emv_visa_fdda);
+            const auto response = raw_mtls_exchange(server.bound_port(), host_a_creds, {wire_text(request)});
+            check_reserved_v3_error(response, rr::format_profile_denied_response());
+            check(!controller.active_request(), "Excluded card left the approval slot occupied");
+            {
+                std::scoped_lock lock(ev_mutex);
+                check(events.size() == 2U && events.front().kind == ApprovalEventKind::requested
+                          && events.back().kind == ApprovalEventKind::failed
+                          && events.back().failure_category == pyloros::pilot_reader::FailureCategory::profile_denied
+                          && events.back().protocol_v3
+                          && events.back().allowed_token_kinds == rr::token_kind_mask_emv_visa_fdda,
+                      "Controller lost the profile denial or negotiated policy");
+                events.clear();
+            }
+            std::scoped_lock lock(clock_mutex);
+            fake_now += 2000ms;
+        }
+
         // 3b. server.stop() while host-a is actively waiting on PilotReader cancels promptly!
         {
             {
                 std::scoped_lock lock(sim_mutex);
                 allow_tap = false;
             }
-            auto [ctx, ssl, fd] = connect_and_send(host_a_creds);
+            auto [ctx, ssl, fd] = connect_and_send(host_a_creds, false);
             {
                 std::unique_lock lock(ev_mutex);
-                ev_cv.wait(lock, [&] {
-                    return std::ranges::any_of(events, [](const ApprovalEvent& ev) {
-                        return ev.kind == ApprovalEventKind::requested && ev.authorized_client_host == "host-a";
-                    });
-                });
+                check(ev_cv.wait_for(lock, 3s, [&] {
+                          return std::ranges::any_of(events, [](const ApprovalEvent& ev) {
+                              return ev.kind == ApprovalEventKind::requested && ev.authorized_client_host == "host-a";
+                          });
+                      }), "Missing active approval before server stop");
             }
             const auto t0 = std::chrono::steady_clock::now();
             server.stop();

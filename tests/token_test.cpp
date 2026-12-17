@@ -262,6 +262,37 @@ void test_derive_emv_challenge()
             "EMV challenge derivation did not match versioned SHA-256 prefix");
 }
 
+void test_denied_profiles_stop_discovery()
+{
+    const Challenge challenge{};
+    const auto select_piv = pyloros::piv::build_select_command();
+    const auto denied = [&](std::uint32_t mask, const Bytes& directory, unsigned int expected_calls) {
+        unsigned int calls = 0;
+        const auto exchange = [&](std::span<const std::uint8_t> cmd) -> Bytes {
+            if (++calls == 1) {
+                require(std::ranges::equal(cmd, select_piv), "Expected PIV selection first");
+                return {0x6a, 0x82};
+            }
+            return directory;
+        };
+        try {
+            static_cast<void>(sign_challenge(exchange, challenge, mask));
+            throw std::runtime_error("Excluded token was allowed");
+        } catch (const pyloros::token::ProfileDenied&) {
+            require(calls == expected_calls, "Profile denial was too late");
+        }
+    };
+
+    denied(0U, {}, 0);
+    denied(pyloros::token::mask_all | 8U, {}, 0);
+    denied(pyloros::token::mask_piv_p256, {}, 1);
+
+    // Both applications are present. Do not retry with the second one if
+    // the first supported application is outside this attempt's policy.
+    const auto both = emv_fixture::ok(emv_fixture::hex("4F07A00000000410104F07A0000000031010"));
+    denied(pyloros::token::mask_emv_visa_fdda, both, 2);
+}
+
 void test_unified_auto_detect_and_multi_key_account()
 {
     const auto challenge = pyloros::piv::generate_challenge();
@@ -425,6 +456,7 @@ int main()
     try {
         test_kinds_and_pem_roundtrips();
         test_derive_emv_challenge();
+        test_denied_profiles_stop_discovery();
         test_unified_auto_detect_and_multi_key_account();
         return 0;
     } catch (const std::exception& error) {

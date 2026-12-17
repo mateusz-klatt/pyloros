@@ -550,6 +550,11 @@ int main()
             const auto res_override =
                 run_with_runtime({"--config", conf_with_reader, "--reader", kReaderB, "--check-config"}, rt_check);
             check(res_override.status == 0 && list_calls == 0, "--check-config with --reader failed");
+            const auto bad_profiles = make_proxy_conf(
+                "proxy_bad_profiles.conf", 8443, "allowed_token_kinds = emv-visa-fdda,piv-p256\n");
+            expect_throws([&] { return run_with_runtime({"--config", bad_profiles, "--check-config"}, rt_check); },
+                          "Invalid allowed_token_kinds", "Invalid profile policy passed --check-config");
+            check(list_calls == 0, "Invalid profile policy triggered reader access");
 #ifndef _WIN32
             check(::chmod(srv_key_path.c_str(), 0644) == 0, "Failed to make test key world-readable");
             expect_throws(
@@ -736,6 +741,8 @@ int main()
                       && res.out.find("for reader '" + kReaderB + "'") != std::string::npos
                       && res.out.find("Approval requested: [workstation-1] code " + observed_codes[0])
                              != std::string::npos
+                      && res.out.find("[protocol v2, profiles piv-p256,emv-mastercard-cda,emv-visa-fdda] - tap token")
+                             != std::string::npos
                       && res.out.find("Approved: [workstation-1] code " + observed_codes[2] + ".\n")
                              != std::string::npos
                       && forbidden_line != std::string::npos && forbidden_line == res.out.rfind(forbidden_log)
@@ -872,6 +879,15 @@ int main()
                         const auto busy = rt::request_remote_proof(endpoint, contender);
                         check(!busy.verified && busy.http_status == 409, "Contending workstation must get 409");
                     }
+                    // Report the effective v3 profiles without exposing the comparison code of a busy request.
+                    rejection_time_ms.store(10000);
+                    rt::ApprovalRequest busy_v3;
+                    busy_v3.authorized_client_host = "workstation-2";
+                    busy_v3.comparison_code = "ABCD-1234";
+                    busy_v3.deadline = std::chrono::steady_clock::now() + 5s;
+                    busy_v3.protocol_v3 = true;
+                    busy_v3.allowed_token_kinds = rr::token_kind_mask_piv_p256;
+                    check(approval.handle_request(busy_v3).http_status == 409, "Expected busy v3 request");
 
                     const auto active = approval.active_request();
                     check(active && active->request_id > 1, "Expected the second request to be active");
@@ -919,6 +935,9 @@ int main()
                              != std::string::npos
                       && res.out.find("Busy: refused request from [workstation-1] (reader reserved or in the 2 s pause).\n")
                              != std::string::npos
+                      && res.out.find("Busy: refused request from [workstation-2] (reader reserved or in the 2 s pause)"
+                                      " [protocol v3, profiles piv-p256].\n") != std::string::npos
+                      && res.out.find("ABCD-1234") == std::string::npos
                       && res.out.find("Rejected: [workstation-1] code ") != std::string::npos
                       && res.out.find("Failed: [workstation-1] code ") != std::string::npos
                       && res.out.find("Proxy stopped.\n") != std::string::npos,
@@ -1165,12 +1184,15 @@ int main()
                 reader_unavail_with_code,
                 token_err,
                 unsupported,
+                profile_denied,
             };
             struct FailExpectation {
                 FailMode mode;
                 std::string_view expected_suffix;
             };
-            const std::array<FailExpectation, 8> five_oh_two_cases{{
+            const auto emv_only = make_proxy_conf(
+                "proxy_emv.conf", 8443, "allowed_token_kinds = emv-mastercard-cda\n");
+            const std::array<FailExpectation, 9> five_oh_two_cases{{
                 {FailMode::busy, " (card busy in another program, PC/SC 0x8010000b).\n"},
                 {FailMode::removed, " (card removed during exchange, PC/SC 0x80100069).\n"},
                 {FailMode::reset, " (card reset by another program, PC/SC 0x80100068).\n"},
@@ -1179,10 +1201,12 @@ int main()
                 {FailMode::reader_unavail_with_code, " (reader unavailable, PC/SC 0x80100017).\n"},
                 {FailMode::token_err, " (token returned an error).\n"},
                 {FailMode::unsupported, " (unsupported token).\n"},
+                {FailMode::profile_denied, " (token profile denied) [protocol v2, profiles emv-mastercard-cda].\n"},
             }};
 
             for (const auto& entry : five_oh_two_cases) {
                 std::string seen_code;
+                std::atomic<unsigned int> card_commands{0};
                 pyloros::ProxyRuntime rt_fail;
                 rt_fail.override_listen_port = static_cast<std::uint16_t>(0);
                 rt_fail.list_readers = [] { return std::vector<std::string>{kReaderA}; };
@@ -1197,8 +1221,8 @@ int main()
                         });
                     };
                 rt_fail.pilot_deps.with_card_session =
-                    [mode = entry.mode, &select_piv](const std::string&,
-                                                     const std::function<void(const pyloros::ApduExchange&)>& use) {
+                    [mode = entry.mode, &select_piv, &card_commands](
+                        const std::string&, const std::function<void(const pyloros::ApduExchange&)>& use) {
                         if (mode == FailMode::busy) {
                             throw pyloros::PcscError(0x8010000bU, pyloros::PcscErrorCategory::card_busy,
                                                      "SENSITIVE_CARD_DATA_MUST_NOT_LEAK");
@@ -1222,8 +1246,9 @@ int main()
                             throw pyloros::PcscError(0x80100017U, pyloros::PcscErrorCategory::reader_unavailable,
                                                      "SENSITIVE_CARD_DATA_MUST_NOT_LEAK");
                         }
-                        if (mode == FailMode::token_err) {
+                        if (mode == FailMode::token_err || mode == FailMode::profile_denied) {
                             use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                                ++card_commands;
                                 if (cmd.size() == select_piv.size()
                                     && std::equal(cmd.begin(), cmd.end(), select_piv.begin())) {
                                     return {0x90, 0x00};
@@ -1252,7 +1277,13 @@ int main()
                     check(!r.verified && r.reserved && r.http_status == 502,
                           "Signing failure category must still return HTTP 502 after 102");
                 };
-                const auto res = run_with_runtime({"--config", conf_path}, std::move(rt_fail));
+                const bool denied = entry.mode == FailMode::profile_denied;
+                const auto res = run_with_runtime({"--config", denied ? emv_only : conf_path}, std::move(rt_fail));
+                if (denied) {
+                    check(card_commands.load() == 1, "Proxy contacted excluded PIV token after SELECT");
+                    check(res.out.find("[protocol v2, profiles emv-mastercard-cda] - tap token") != std::string::npos,
+                          "Proxy prompt omitted the restricted profile list");
+                }
                 const std::string expected_line =
                     "Failed: [workstation-1] code " + seen_code + std::string(entry.expected_suffix);
                 check(res.status == 0 && res.err.empty() && !seen_code.empty()
