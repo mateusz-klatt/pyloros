@@ -54,8 +54,9 @@ Pyloros C ABI 1.0 shared library (`pyloros.dll`, header `include/pyloros/pyloros
 
 ## Module Lifetime, Cancel Wakeup, and OpenSSL Shutdown
 
-- **Self-pinning (Q8):** Before spawning the first worker thread, `pyloros.dll`
-  pins its own image for process lifetime via
+- **Self-pinning (Q8):** In `pyloros_client_open_remote` (before reading or
+  cleansing TLS credentials) and before spawning the first worker thread,
+  `pyloros.dll` pins its own image for process lifetime via
   `GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, ...)`.
   A caller calling `FreeLibrary` while an attempt worker is still active will not
   unmap code executing on that worker thread.
@@ -66,9 +67,12 @@ Pyloros C ABI 1.0 shared library (`pyloros.dll`, header `include/pyloros/pyloros
   loopback IP + writer port verification, and explicit
   `SetHandleInformation(reader, HANDLE_FLAG_INHERIT, 0)` so child processes
   cannot inherit the socket handle).
-- **OpenSSL shutdown (`OPENSSL_INIT_NO_ATEXIT`):** Because `pyloros.dll` pins
-  itself via `GET_MODULE_HANDLE_EX_FLAG_PIN`, OpenSSL is never torn down during
-  `FreeLibrary`; callers must still drain active attempts via
-  `pyloros_client_close` before process exit. Private OpenSSL initialization
-  (`OPENSSL_INIT_NO_LOAD_CONFIG | OPENSSL_INIT_NO_ATEXIT`) is tracked separately
-  for the `1.1.0` hardening pass.
+- **Private OpenSSL lifetime (`OPENSSL_INIT_NO_LOAD_CONFIG | OPENSSL_INIT_NO_ATEXIT`):**
+  Static-OpenSSL builds (`-DOPENSSL_USE_STATIC_LIBS=ON`, defining
+  `PYLOROS_PRIVATE_OPENSSL`) initialize the private embedded OpenSSL copy once in
+  `pyloros_client_open_remote` with `OPENSSL_INIT_NO_LOAD_CONFIG |
+  OPENSSL_INIT_NO_ATEXIT` before reading or cleansing TLS credentials, never call
+  `OPENSSL_cleanup()`, and release private OpenSSL thread-local state via
+  `OPENSSL_thread_stop()` after the last operation on each worker and on return
+  from outermost C ABI calls that used the private runtime. Shared-OpenSSL
+  development builds preserve the host's OpenSSL initialization policy.

@@ -2,6 +2,9 @@
 add_library(pyloros SHARED src/c_api.cpp src/c_api_transport.cpp)
 target_include_directories(pyloros PUBLIC include PRIVATE src)
 target_compile_definitions(pyloros PRIVATE PYLOROS_BUILDING_LIBRARY)
+if(OPENSSL_USE_STATIC_LIBS)
+    target_compile_definitions(pyloros PRIVATE PYLOROS_PRIVATE_OPENSSL)
+endif()
 set_target_properties(pyloros PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
@@ -55,6 +58,9 @@ if(BUILD_TESTING)
         PYLOROS_ENABLE_C_API_TEST_HOOKS
         PYLOROS_ABI_CASES_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/cases.json"
         PYLOROS_SHARED_LIB_PATH="$<TARGET_FILE:pyloros>")
+    if(OPENSSL_USE_STATIC_LIBS)
+        target_compile_definitions(c_api_test PRIVATE PYLOROS_PRIVATE_OPENSSL)
+    endif()
     target_link_libraries(c_api_test PRIVATE
         pyloros_remote_transport pyloros_remote_config pyloros_pki
         OpenSSL::SSL OpenSSL::Crypto Threads::Threads "${CMAKE_DL_LIBS}")

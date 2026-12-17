@@ -14,12 +14,19 @@
 #include "windows_acl_test_helper.hpp"
 #else
 #include <arpa/inet.h>
+#include <csignal>
 #include <dlfcn.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#else
+extern char** environ;
+#endif
 #endif
 
 #include <openssl/bn.h>
@@ -886,10 +893,40 @@ void test_config_and_file_security(const PkiFixtures& pki)
             static_cast<std::uint32_t>(s.size()), out);
     };
 
-    // Valid config -> OK
-    pyloros_client_t client = 0;
+    // pyloros_abi_version must stay side-effect free (must not initialize private OpenSSL).
+    c_api::configure_openssl_init_for_tests(false, true);
+    check(pyloros_abi_version() == PYLOROS_ABI_V1_0, "abi version mismatch");
+    check(!c_api::is_private_openssl_initialized(), "pyloros_abi_version initialized private OpenSSL");
+
+    // Pinning failure in pyloros_client_open_remote -> E_INTERNAL before reading config, non-latching.
+#ifdef _WIN32
+    static const int open_pin_anchor = 0;
+    const void* const open_pin_probe = &open_pin_anchor;
+#else
+    void* const open_pin_probe = ::dlsym(RTLD_DEFAULT, "SSL_CTX_new");
+    check(open_pin_probe != nullptr, "dlsym(RTLD_DEFAULT, SSL_CTX_new) failed in open pin test");
+#endif
+    c_api::configure_pin_for_tests(true, open_pin_probe, true);
+    pyloros_client_t client = 0x9999;
+    check(open_path(conf_path, &client) == PYLOROS_E_INTERNAL && client == 0,
+          "open_remote pin failure did not return E_INTERNAL");
+    c_api::configure_pin_for_tests(false, open_pin_probe, false);
+
+    // Private OpenSSL initialization failure -> E_INTERNAL before reading config, non-latching.
+    c_api::configure_openssl_init_for_tests(true, true);
+    client = 0x9999;
+    check(open_path(conf_path, &client) == PYLOROS_E_INTERNAL && client == 0,
+          "open_remote OpenSSL init failure did not return E_INTERNAL");
+    check(!c_api::is_private_openssl_initialized(), "failed OpenSSL init was latched");
+    c_api::configure_openssl_init_for_tests(false, false);
+
+    // Valid config -> OK (pins module and initializes private OpenSSL even without any attempt).
     check(open_path(conf_path, &client) == PYLOROS_OK && client != 0, "valid remote.conf failed");
+    check(c_api::is_private_openssl_initialized(), "open_remote did not initialize private OpenSSL");
     check(pyloros_client_release(client) == PYLOROS_OK, "release valid client");
+    // Second open exercises the already-initialized fast path.
+    check(open_path(conf_path, &client) == PYLOROS_OK && client != 0, "2nd valid remote.conf failed");
+    check(pyloros_client_release(client) == PYLOROS_OK, "release 2nd valid client");
 
 #ifdef _WIN32
     // Non-ASCII UTF-8 config path on Windows -> OK (exercises MultiByteToWideChar UTF-8 decoding).
@@ -2939,11 +2976,533 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
     }
 }
 
+// ---------------------------------------------------------------------------
+// 10. Subprocess tests: process exit with active worker & OpenSSL config isolation
+// ---------------------------------------------------------------------------
+std::string g_self_exe_path;
+
+std::string read_text_file(const std::filesystem::path& p)
+{
+    std::ifstream in(p, std::ios::binary);
+    check(in.is_open(), "Failed to open " + path_to_utf8(p));
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+struct SharedAbiFunctions {
+    using AbiFn = uint32_t (PYLOROS_CALL*)();
+    using OpenFn = pyloros_rc_t (PYLOROS_CALL*)(const uint8_t*, uint32_t, pyloros_client_t*);
+    using StartFn = pyloros_rc_t (PYLOROS_CALL*)(pyloros_client_t, const pyloros_start_v1*, pyloros_attempt_t*);
+    using PollFn = pyloros_rc_t (PYLOROS_CALL*)(pyloros_attempt_t, pyloros_result_v1*);
+    using GetPromptFn = pyloros_rc_t (PYLOROS_CALL*)(pyloros_attempt_t, pyloros_prompt_v1*);
+    using AckFn = pyloros_rc_t (PYLOROS_CALL*)(pyloros_attempt_t, uint64_t);
+    using RelAttemptFn = pyloros_rc_t (PYLOROS_CALL*)(pyloros_attempt_t);
+    using CloseClientFn = pyloros_rc_t (PYLOROS_CALL*)(pyloros_client_t, uint32_t);
+    using RelClientFn = pyloros_rc_t (PYLOROS_CALL*)(pyloros_client_t);
+
+#ifdef _WIN32
+    HMODULE handle{nullptr};
+    std::wstring path_w;
+#else
+    void* handle{nullptr};
+    std::string path_s;
+#endif
+    AbiFn abi{nullptr};
+    OpenFn open{nullptr};
+    StartFn start{nullptr};
+    PollFn poll{nullptr};
+    GetPromptFn get_prompt{nullptr};
+    AckFn ack{nullptr};
+    RelAttemptFn rel_attempt{nullptr};
+    CloseClientFn close_client{nullptr};
+    RelClientFn rel_client{nullptr};
+
+    explicit SharedAbiFunctions(const std::string& lib_path)
+    {
+#ifdef _WIN32
+        path_w = utf8_to_wide(lib_path);
+        handle = ::LoadLibraryW(path_w.c_str());
+        check(handle != nullptr, "Child LoadLibraryW failed for " + lib_path);
+        abi = load_dll_symbol<AbiFn>(handle, "pyloros_abi_version");
+        open = load_dll_symbol<OpenFn>(handle, "pyloros_client_open_remote");
+        start = load_dll_symbol<StartFn>(handle, "pyloros_attempt_start");
+        poll = load_dll_symbol<PollFn>(handle, "pyloros_attempt_poll");
+        get_prompt = load_dll_symbol<GetPromptFn>(handle, "pyloros_attempt_get_prompt");
+        ack = load_dll_symbol<AckFn>(handle, "pyloros_attempt_ack_prompt");
+        rel_attempt = load_dll_symbol<RelAttemptFn>(handle, "pyloros_attempt_release");
+        close_client = load_dll_symbol<CloseClientFn>(handle, "pyloros_client_close");
+        rel_client = load_dll_symbol<RelClientFn>(handle, "pyloros_client_release");
+#else
+        path_s = lib_path;
+        handle = ::dlopen(lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        check(handle != nullptr, "Child dlopen failed for " + lib_path);
+        auto sym = [&](const char* name) {
+            void* p = ::dlsym(handle, name);
+            check(p != nullptr, std::string("Child dlsym failed for ") + name);
+            return p;
+        };
+        abi = reinterpret_cast<AbiFn>(sym("pyloros_abi_version"));
+        open = reinterpret_cast<OpenFn>(sym("pyloros_client_open_remote"));
+        start = reinterpret_cast<StartFn>(sym("pyloros_attempt_start"));
+        poll = reinterpret_cast<PollFn>(sym("pyloros_attempt_poll"));
+        get_prompt = reinterpret_cast<GetPromptFn>(sym("pyloros_attempt_get_prompt"));
+        ack = reinterpret_cast<AckFn>(sym("pyloros_attempt_ack_prompt"));
+        rel_attempt = reinterpret_cast<RelAttemptFn>(sym("pyloros_attempt_release"));
+        close_client = reinterpret_cast<CloseClientFn>(sym("pyloros_client_close"));
+        rel_client = reinterpret_cast<RelClientFn>(sym("pyloros_client_release"));
+#endif
+    }
+
+    void unload_and_verify_pinned()
+    {
+#ifdef _WIN32
+        check(::FreeLibrary(handle) != 0, "Child FreeLibrary failed");
+        HMODULE still_loaded = nullptr;
+        check(::GetModuleHandleExW(
+                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, path_w.c_str(), &still_loaded)
+                      != 0
+                  && still_loaded == handle,
+              "Child pyloros.dll was not self-pinned");
+#else
+        check(::dlclose(handle) == 0, "Child dlclose failed");
+        void* pinned = ::dlopen(path_s.c_str(), RTLD_NOW | RTLD_NOLOAD);
+        check(pinned != nullptr, "Child libpyloros was not self-pinned");
+        check(::dlclose(pinned) == 0, "Child dlclose pinned check failed");
+#endif
+        handle = nullptr;
+    }
+};
+
+int run_child_exit_active_worker(const std::string& lib_path,
+                                 const std::string& conf_path,
+                                 const std::string& pem_path)
+{
+    SharedAbiFunctions lib(lib_path);
+    check(lib.abi() == PYLOROS_ABI_V1_0, "Child ABI mismatch");
+    pyloros_client_t client = 0;
+    check(lib.open(static_cast<const std::uint8_t*>(static_cast<const void*>(conf_path.data())),
+                   static_cast<std::uint32_t>(conf_path.size()), &client)
+              == PYLOROS_OK
+              && client != 0,
+          "Child client_open_remote failed");
+
+    const std::string pem = read_text_file(std::filesystem::path(pem_path));
+    const std::string account = "exit-worker-user";
+    pyloros_key_v1 key{};
+    key.profile = PYLOROS_PROFILE_PIV_P256;
+    key.public_key_pem = make_bytes(pem);
+    pyloros_start_v1 start{};
+    start.struct_size = sizeof(start);
+    start.account_utf8 = make_bytes(account);
+    start.keys = &key;
+    start.key_count = 1;
+    start.allowed_profiles = PYLOROS_PROFILE_PIV_P256;
+
+    pyloros_attempt_t attempt = 0;
+    check(lib.start(client, &start, &attempt) == PYLOROS_OK && attempt != 0,
+          "Child attempt_start failed");
+    const auto res = poll_until_state(
+        attempt, [](pyloros_state_t s) { return s != PYLOROS_PENDING; }, 5s, lib.poll);
+    check(res.state == PYLOROS_PROMPT, "Child attempt did not reach PROMPT");
+
+    // Unload caller handle while worker is active, then exit(0) WITHOUT pyloros_client_close!
+    lib.unload_and_verify_pinned();
+    return 0;
+}
+
+int run_child_openssl_conf_probe(const std::string& lib_path,
+                                 const std::string& conf_path,
+                                 const std::string& pem_path,
+                                 bool expect_isolated,
+                                 bool host_first)
+{
+    if (expect_isolated && host_first) {
+        // Host-first order: host OpenSSL initializes with poisoned OPENSSL_CONF and fails,
+        // yet pyloros.dll's private copy must still initialize and verify cleanly afterward.
+        EvpPkeyPtr host_key(EVP_EC_gen("prime256v1"));
+        check(host_key == nullptr,
+              "Host OpenSSL did not observe poisoned OPENSSL_CONF before SDK open");
+    }
+
+    SharedAbiFunctions lib(lib_path);
+    check(lib.abi() == PYLOROS_ABI_V1_0, "Child probe ABI mismatch");
+
+    pyloros_client_t client = 0;
+    const auto open_rc = lib.open(
+        static_cast<const std::uint8_t*>(static_cast<const void*>(conf_path.data())),
+        static_cast<std::uint32_t>(conf_path.size()), &client);
+    if (!expect_isolated) {
+        // Positive control for shared-OpenSSL development builds: poisoned OPENSSL_CONF / OPENSSL_MODULES
+        // must affect OpenSSL initialization so the negative control in packaged builds is meaningful.
+        check(open_rc == PYLOROS_E_CONFIG && client == 0,
+              "Positive control failed: shared OpenSSL ignored poisoned OPENSSL_CONF");
+        return 0;
+    }
+
+    check(open_rc == PYLOROS_OK && client != 0,
+          "Private static OpenSSL failed under poisoned OPENSSL_CONF / OPENSSL_MODULES");
+    const std::string pem = read_text_file(std::filesystem::path(pem_path));
+    const std::string account = "openssl-isolation-user";
+    pyloros_key_v1 key{};
+    key.profile = PYLOROS_PROFILE_PIV_P256;
+    key.public_key_pem = make_bytes(pem);
+    pyloros_start_v1 start{};
+    start.struct_size = sizeof(start);
+    start.account_utf8 = make_bytes(account);
+    start.keys = &key;
+    start.key_count = 1;
+    start.allowed_profiles = PYLOROS_PROFILE_PIV_P256;
+
+    pyloros_attempt_t attempt = 0;
+    check(lib.start(client, &start, &attempt) == PYLOROS_OK && attempt != 0,
+          "Isolated probe attempt_start failed");
+    const auto prompt_res = poll_until_state(
+        attempt, [](pyloros_state_t s) { return s != PYLOROS_PENDING; }, 5s, lib.poll);
+    check(prompt_res.state == PYLOROS_PROMPT, "Isolated probe did not reach PROMPT");
+    auto prompt = make_prompt();
+    check(lib.get_prompt(attempt, &prompt) == PYLOROS_OK, "Isolated probe get_prompt failed");
+    check(lib.ack(attempt, prompt.prompt_id) == PYLOROS_OK, "Isolated probe ack failed");
+    const auto final_res = poll_until_state(
+        attempt, [](pyloros_state_t s) { return s >= 100; }, 5s, lib.poll);
+    check(final_res.state == PYLOROS_VERIFIED && final_res.key_index == 0U
+              && (final_res.flags & ~PYLOROS_RESULT_RESPONSE_BEFORE_ACK) == 0U,
+          "Isolated probe did not verify cleanly");
+    check(lib.rel_attempt(attempt) == PYLOROS_OK, "Isolated probe release attempt");
+    check(lib.close_client(client, 2000) == PYLOROS_OK, "Isolated probe close client");
+    check(lib.rel_client(client) == PYLOROS_OK, "Isolated probe release client");
+
+    if (!host_first) {
+        // SDK-first order: host OpenSSL copy (linked into the child executable separately from
+        // the library's hidden private copy) must still observe OPENSSL_CONF after SDK work.
+        EvpPkeyPtr host_key(EVP_EC_gen("prime256v1"));
+        check(host_key == nullptr,
+              "Host OpenSSL did not retain its own OPENSSL_CONF after isolated SDK attempt");
+    }
+    return 0;
+}
+
+#ifdef _WIN32
+std::wstring quote_win_arg(const std::wstring& arg)
+{
+    std::wstring out = L"\"";
+    std::size_t backslashes = 0;
+    for (const wchar_t ch : arg) {
+        if (ch == L'\\') {
+            ++backslashes;
+        } else if (ch == L'"') {
+            out.append(backslashes * 2U + 1U, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else {
+            out.append(backslashes, L'\\');
+            backslashes = 0;
+            out.push_back(ch);
+        }
+    }
+    out.append(backslashes * 2U, L'\\');
+    out.push_back(L'"');
+    return out;
+}
+
+struct ScopedWinEnvVar {
+    std::wstring name;
+    bool had_value{false};
+    std::wstring old_value;
+
+    ScopedWinEnvVar(std::wstring var_name, const std::wstring& new_value)
+        : name(std::move(var_name))
+    {
+        const DWORD needed = ::GetEnvironmentVariableW(name.c_str(), nullptr, 0);
+        if (needed > 0) {
+            had_value = true;
+            old_value.resize(needed);
+            const DWORD written = ::GetEnvironmentVariableW(name.c_str(), old_value.data(), needed);
+            old_value.resize(written);
+        }
+        check(::SetEnvironmentVariableW(name.c_str(), new_value.c_str()) != 0, "SetEnvironmentVariableW failed");
+    }
+
+    ~ScopedWinEnvVar()
+    {
+        static_cast<void>(::SetEnvironmentVariableW(name.c_str(), had_value ? old_value.c_str() : nullptr));
+    }
+
+    ScopedWinEnvVar(const ScopedWinEnvVar&) = delete;
+    ScopedWinEnvVar& operator=(const ScopedWinEnvVar&) = delete;
+};
+
+int run_subprocess_with_timeout(const std::vector<std::string>& args,
+                                const std::map<std::string, std::string>& env_overrides,
+                                std::chrono::milliseconds timeout)
+{
+    std::wstring exe_w(32768, L'\0');
+    const DWORD exe_len = ::GetModuleFileNameW(nullptr, exe_w.data(), static_cast<DWORD>(exe_w.size()));
+    check(exe_len > 0 && exe_len < exe_w.size(), "GetModuleFileNameW failed");
+    exe_w.resize(exe_len);
+
+    std::wstring cmdline = quote_win_arg(exe_w);
+    for (const auto& arg : args) {
+        cmdline.push_back(L' ');
+        cmdline.append(quote_win_arg(utf8_to_wide(arg)));
+    }
+
+    std::vector<std::unique_ptr<ScopedWinEnvVar>> env_guards;
+    env_guards.reserve(env_overrides.size());
+    for (const auto& [k, v] : env_overrides) {
+        env_guards.push_back(std::make_unique<ScopedWinEnvVar>(utf8_to_wide(k), utf8_to_wide(v)));
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    const BOOL started = ::CreateProcessW(
+        exe_w.c_str(), cmdline.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
+    env_guards.clear();
+    check(started != 0, "CreateProcessW failed");
+
+    const DWORD wait_rc = ::WaitForSingleObject(pi.hProcess, static_cast<DWORD>(timeout.count()));
+    if (wait_rc != WAIT_OBJECT_0) {
+        static_cast<void>(::TerminateProcess(pi.hProcess, 1));
+        static_cast<void>(::WaitForSingleObject(pi.hProcess, 2000));
+        ::CloseHandle(pi.hThread);
+        ::CloseHandle(pi.hProcess);
+        throw std::runtime_error("Subprocess timed out");
+    }
+    DWORD exit_code = 1;
+    check(::GetExitCodeProcess(pi.hProcess, &exit_code) != 0, "GetExitCodeProcess failed");
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+    return static_cast<int>(exit_code);
+}
+#else
+int run_subprocess_with_timeout(const std::vector<std::string>& args,
+                                const std::map<std::string, std::string>& env_overrides,
+                                std::chrono::milliseconds timeout)
+{
+    std::vector<std::string> argv_storage;
+    argv_storage.reserve(args.size() + 1U);
+    argv_storage.push_back(g_self_exe_path);
+    for (const auto& arg : args) {
+        argv_storage.push_back(arg);
+    }
+    std::vector<char*> argv_ptrs;
+    argv_ptrs.reserve(argv_storage.size() + 1U);
+    for (auto& item : argv_storage) {
+        argv_ptrs.push_back(item.data());
+    }
+    argv_ptrs.push_back(nullptr);
+
+    std::map<std::string, std::string> env_map;
+#ifdef __APPLE__
+    char** raw_env = *_NSGetEnviron();
+#else
+    char** raw_env = environ;
+#endif
+    if (raw_env != nullptr) {
+        for (char** p = raw_env; *p != nullptr; ++p) {
+            const std::string_view entry(*p);
+            const auto eq = entry.find('=');
+            if (eq != std::string_view::npos) {
+                env_map[std::string(entry.substr(0, eq))] = std::string(entry.substr(eq + 1U));
+            }
+        }
+    }
+    for (const auto& [k, v] : env_overrides) {
+        if (k == "ASAN_OPTIONS" && env_map.contains(k) && !env_map[k].empty()) {
+            env_map[k] += ":" + v;
+        } else {
+            env_map[k] = v;
+        }
+    }
+    std::vector<std::string> env_storage;
+    env_storage.reserve(env_map.size());
+    for (const auto& [k, v] : env_map) {
+        env_storage.push_back(k + "=" + v);
+    }
+    std::vector<char*> env_ptrs;
+    env_ptrs.reserve(env_storage.size() + 1U);
+    for (auto& item : env_storage) {
+        env_ptrs.push_back(item.data());
+    }
+    env_ptrs.push_back(nullptr);
+
+    const pid_t pid = ::fork();
+    check(pid >= 0, "fork failed");
+    if (pid == 0) {
+        ::execve(g_self_exe_path.c_str(), argv_ptrs.data(), env_ptrs.data());
+        ::_exit(127);
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    int status = 0;
+    for (;;) {
+        const pid_t got = ::waitpid(pid, &status, WNOHANG);
+        if (got == pid) {
+            return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+        }
+        check(got == 0, "waitpid failed");
+        if (std::chrono::steady_clock::now() >= deadline) {
+            static_cast<void>(::kill(pid, SIGKILL));
+            static_cast<void>(::waitpid(pid, &status, 0));
+            throw std::runtime_error("Subprocess timed out");
+        }
+        std::this_thread::sleep_for(10ms);
+    }
+}
+#endif
+
+void test_subprocess_exit_and_openssl_isolation(const KeyBundle& keys, const PkiFixtures& pki)
+{
+    TempDir dir;
+    write_file_mode(dir.path / "ca.pem", pki.ca.cert_pem, 0644);
+    write_file_mode(dir.path / "client.pem", pki.client.cert_pem, 0644);
+    write_file_mode(dir.path / "client.key", pki.client.key_pem, 0600);
+    const auto pem_path = dir.path / "piv0.pub.pem";
+    write_file_mode(pem_path, keys.piv0.pem, 0644);
+
+    // 10a. Subprocess exits (exit 0) while a worker is actively blocked in libpyloros (no client_close).
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool stop_handler = false;
+
+        rr::ClientAllowlist allowlist;
+        allowlist.enroll(rr::certificate_sha256_pem(pki.client.cert_pem), "exit-client");
+        rt::ServerConfig srv_cfg;
+        srv_cfg.listen_host = "127.0.0.1";
+        srv_cfg.credentials = pki.server_creds();
+        srv_cfg.allowed_token_kinds = rr::token_kind_mask_piv_p256;
+        rt::RemoteReaderServer server(srv_cfg, allowlist, rt::with_approval,
+            [&](const rt::ApprovalRequest& request) -> rt::ProxyResponse {
+                static_cast<void>(request.on_reserved(5000ms));
+                std::unique_lock<std::mutex> lock(mu);
+                cv.wait_for(lock, 5s, [&] { return stop_handler; });
+                return {503, "Service Unavailable", std::nullopt};
+            });
+        server.start();
+
+        const auto conf = dir.path / "exit_worker.conf";
+        write_file_mode(
+            conf,
+            "connect_host = 127.0.0.1\nport = " + std::to_string(server.bound_port())
+                + "\nserver_dns_name = reader.capi.internal\n"
+                + "host_header = " + server.expected_host_header() + "\n"
+                + "ca_cert = " + (dir.path / "ca.pem").string() + "\n"
+                + "client_cert = " + (dir.path / "client.pem").string() + "\n"
+                + "client_key = " + (dir.path / "client.key").string() + "\n"
+                + "timeout_ms = 5000\n",
+            0644);
+
+        std::map<std::string, std::string> child_env;
+        // Live abandoned worker intentionally retains heap allocations at exit(0); keep ASan memory checks on.
+        child_env["ASAN_OPTIONS"] = "detect_leaks=0";
+        const int rc = run_subprocess_with_timeout(
+            {"--child-exit-active-worker", PYLOROS_SHARED_LIB_PATH, path_to_utf8(conf), path_to_utf8(pem_path)},
+            child_env, 10000ms);
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            stop_handler = true;
+        }
+        cv.notify_all();
+        server.stop();
+        check(rc == 0, "Subprocess with active worker failed to exit(0) cleanly (rc=" + std::to_string(rc) + ")");
+    }
+
+    // 10b. Positive/negative control for OPENSSL_CONF & OPENSSL_MODULES isolation.
+    {
+        const auto poison_conf = dir.path / "poison_openssl.cnf";
+        const auto empty_modules = dir.path / "no_modules";
+        std::filesystem::create_directory(empty_modules);
+        write_file_mode(
+            poison_conf,
+            "config_diagnostics = 1\n"
+            "openssl_conf = openssl_init\n\n"
+            "[openssl_init]\n"
+            "providers = provider_sect\n\n"
+            "[provider_sect]\n"
+            "pyloros_nonexistent_provider = nonexistent_sect\n\n"
+            "[nonexistent_sect]\n"
+            "activate = 1\n",
+            0644);
+
+        rr::ClientAllowlist allowlist;
+        allowlist.enroll(rr::certificate_sha256_pem(pki.client.cert_pem), "iso-client");
+        rt::ServerConfig srv_cfg;
+        srv_cfg.listen_host = "127.0.0.1";
+        srv_cfg.credentials = pki.server_creds();
+        srv_cfg.allowed_token_kinds = rr::token_kind_mask_piv_p256;
+        rt::RemoteReaderServer server(srv_cfg, allowlist, rt::with_approval,
+            [&](const rt::ApprovalRequest& request) -> rt::ProxyResponse {
+                check(request.on_reserved(5000ms), "iso proxy reservation failed");
+                return {200, "OK", keys.piv0.sign(request.challenge)};
+            });
+        server.start();
+
+        const auto conf = dir.path / "iso.conf";
+        write_file_mode(
+            conf,
+            "connect_host = 127.0.0.1\nport = " + std::to_string(server.bound_port())
+                + "\nserver_dns_name = reader.capi.internal\n"
+                + "host_header = " + server.expected_host_header() + "\n"
+                + "ca_cert = " + (dir.path / "ca.pem").string() + "\n"
+                + "client_cert = " + (dir.path / "client.pem").string() + "\n"
+                + "client_key = " + (dir.path / "client.key").string() + "\n"
+                + "timeout_ms = 5000\n",
+            0644);
+
+        std::map<std::string, std::string> child_env;
+        child_env["OPENSSL_CONF"] = path_to_utf8(poison_conf);
+        child_env["OPENSSL_MODULES"] = path_to_utf8(empty_modules);
+#ifdef PYLOROS_PRIVATE_OPENSSL
+        const int rc_sdk_first = run_subprocess_with_timeout(
+            {"--child-openssl-conf", PYLOROS_SHARED_LIB_PATH, path_to_utf8(conf),
+             path_to_utf8(pem_path), "1", "0"},
+            child_env, 10000ms);
+        check(rc_sdk_first == 0,
+              "OpenSSL config isolation probe (SDK-first) failed (rc=" + std::to_string(rc_sdk_first) + ")");
+        const int rc_host_first = run_subprocess_with_timeout(
+            {"--child-openssl-conf", PYLOROS_SHARED_LIB_PATH, path_to_utf8(conf),
+             path_to_utf8(pem_path), "1", "1"},
+            child_env, 10000ms);
+        server.stop();
+        check(rc_host_first == 0,
+              "OpenSSL config isolation probe (host-first) failed (rc=" + std::to_string(rc_host_first) + ")");
+#else
+        const int rc = run_subprocess_with_timeout(
+            {"--child-openssl-conf", PYLOROS_SHARED_LIB_PATH, path_to_utf8(conf),
+             path_to_utf8(pem_path), "0", "0"},
+            child_env, 10000ms);
+        server.stop();
+        check(rc == 0, "OpenSSL config positive-control probe failed (rc=" + std::to_string(rc) + ")");
+#endif
+    }
+}
+
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     try {
+        if (argc > 0 && argv[0] != nullptr) {
+            g_self_exe_path = argv[0];
+        }
+        if (argc == 5 && std::string_view(argv[1]) == "--child-exit-active-worker") {
+            return run_child_exit_active_worker(argv[2], argv[3], argv[4]);
+        }
+        if (argc == 7 && std::string_view(argv[1]) == "--child-openssl-conf") {
+            return run_child_openssl_conf_probe(
+                argv[2], argv[3], argv[4], std::string_view(argv[5]) == "1", std::string_view(argv[6]) == "1");
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--only-subprocess-openssl") {
+            rt::detail::ensure_socket_runtime();
+            const KeyBundle keys;
+            const PkiFixtures pki;
+            test_subprocess_exit_and_openssl_isolation(keys, pki);
+            wait_workers_zero();
+            return 0;
+        }
+
         rt::detail::ensure_socket_runtime();
         const KeyBundle keys;
         const PkiFixtures pki;
@@ -2952,6 +3511,7 @@ int main()
         test_all_cases_json(keys, pki);
         test_integration_and_races(keys, pki);
         test_real_mtls_v3_transport(keys, pki);
+        test_subprocess_exit_and_openssl_isolation(keys, pki);
         wait_workers_zero();
         return 0;
     } catch (const std::exception& error) {
