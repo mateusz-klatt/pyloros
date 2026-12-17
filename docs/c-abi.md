@@ -269,19 +269,25 @@ previous compatible release against the new library.
 The following requirements apply to release builds of the SDK that embed
 a private, statically linked copy of OpenSSL with hidden symbols.
 
-* Pin the module and check initialization before the first OpenSSL call,
-  including credential parsing during client open. Request
+* Keep `pyloros_abi_version` free of side effects. In
+  `pyloros_client_open_remote`, pin the module and initialize the private
+  runtime before reading or cleansing TLS credentials, even when no
+  authentication attempt follows. Request
   `OPENSSL_INIT_NO_LOAD_CONFIG | OPENSSL_INIT_NO_ATEXIT` once for that
   private copy. If initialization fails, refuse to open the client.
 * Keep the private runtime alive until process exit. Never call
   `OPENSSL_cleanup()` from the SDK. A worker can still be active when
   process exit begins, even if a caller has unloaded its own library handle.
+  On Windows, release private OpenSSL thread-local state with
+  `OPENSSL_thread_stop()` after the last operation on each worker and on
+  return from an outermost C ABI call that used this private runtime.
 * Do not read the host's OpenSSL configuration or load providers from
   build-machine paths. The packaged SDK does not inherit the host's FIPS
   configuration and makes no FIPS compliance claim. Deployments requiring
   FIPS need a separately validated build and provider configuration.
 * Check the shipped symbol table and run TLS in the host before, during and
-  after an SDK attempt. Test process exit with an active worker and no
+  after an SDK attempt. Exercise both initialization orders and check
+  that the host retains its own configuration. Test process exit with an active worker and no
   client close in a subprocess with a timeout. Test that changing
   `OPENSSL_CONF` and `OPENSSL_MODULES` cannot configure the private copy.
 
