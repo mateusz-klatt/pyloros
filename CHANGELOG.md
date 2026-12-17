@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (`libpyloros_<version>_<os>_<arch>.{tar.gz,zip}`) verified for exact symbol
     exports, hidden C++/OpenSSL symbols, absence of test hooks, and system-only
     dynamic imports.
+- Add `pylorosctl serve-proxy --approval-mode jsonl` for the Windows tray.
+  The proxy waits for the matching display acknowledgment before accepting
+  a fresh tap. The tray can reject the matching request or shut down the
+  proxy over the command pipe.
 - The reader proxy accepts protocol v3 alongside v2. A v3 client names its
   allowed token profiles, and the proxy intersects them with its optional
   `allowed_token_kinds` policy before reserving the reader. An empty
