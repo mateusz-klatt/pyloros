@@ -315,12 +315,12 @@ std::optional<presentation::Outcome> PilotReader::check_cancelled_before_poll() 
     return std::nullopt;
 }
 
-PilotReader::WatchStep PilotReader::apply_observation(const ReaderObservation& observation)
+PilotReader::WatchStep PilotReader::apply_observation(const ReaderObservation& observation, bool baseline_only)
 {
     std::scoped_lock lock(mutex_);
     const auto mapped = observation.timed_out ? std::nullopt : to_presentation_state(observation.state);
     if (mapped.has_value()) {
-        static_cast<void>(coordinator_.observe({*mapped, true}));
+        static_cast<void>(coordinator_.observe({*mapped, true}, baseline_only));
     } else {
         static_cast<void>(coordinator_.check_deadline());
     }
@@ -417,6 +417,7 @@ std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignReq
                 request.on_reserved();
             }
 
+            bool refresh_baseline = request.refresh_baseline_after_prompt;
             for (;;) {
                 if (request.check_disconnected && request.check_disconnected()) {
                     static_cast<void>(disconnect(request.request_id));
@@ -427,6 +428,17 @@ std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignReq
                     return;
                 }
                 const auto timeout = next_poll_timeout(request.deadline);
+                if (refresh_baseline && timeout != std::chrono::milliseconds::zero()) {
+                    refresh_baseline = false;
+                    // If the watcher reports unchanged, its first observation
+                    // remains valid. A present card needs removal and a new tap.
+                    const auto baseline = apply_observation(poll(std::chrono::milliseconds::zero()), true);
+                    if (baseline.action == WatchAction::unavailable) {
+                        early_result = make_failure(request.request_id, baseline.outcome);
+                        return;
+                    }
+                    continue;
+                }
                 const auto step = (timeout == std::chrono::milliseconds::zero())
                     ? expire_if_needed()
                     : apply_observation(poll(timeout));

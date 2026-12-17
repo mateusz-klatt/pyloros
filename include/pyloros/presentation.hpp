@@ -100,7 +100,8 @@ public:
 
     // Feed a reader observation for the active attempt. A PC/SC state_changed
     // flag without an explicit empty -> present_usable transition never signs.
-    std::optional<Outcome> observe(const ReaderObservation& observation);
+    // A baseline-only observation re-arms freshness without signing.
+    std::optional<Outcome> observe(const ReaderObservation& observation, bool baseline_only = false);
 
     // Complete or fail an active signing operation. Late results arriving after
     // deadline expiry, disconnect or ownership change are discarded.

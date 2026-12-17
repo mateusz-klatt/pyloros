@@ -185,6 +185,31 @@ Before presenting a contactless token or hand implant, the operator must be able
   segment, share the limit. It limits resources and is not access control: restrict
   the port with a firewall.
 
+## Supervise the proxy with a desktop application
+
+Pyloros.Tray starts the proxy through redirected pipes using
+`pylorosctl serve-proxy --config <proxy.conf> --approval-mode jsonl`.
+In this mode, stdout carries UTF-8 JSON Lines and startup and connection
+diagnostics go to stderr. The default `--approval-mode console` keeps the
+interactive operator prompt.
+
+The proxy emits `ready` with `listen`, then `requested` with `id`, `client`,
+`code` and `remaining_ms` for each reservation. Send
+`{"type":"displayed","id":1}` only after displaying that request's
+comparison code, substituting the current request ID. The proxy checks the
+reader again after this acknowledgement. A token already present at that
+point must be lifted and tapped again.
+
+Send `{"type":"reject","id":1}` to cancel the matching request, or
+`{"type":"shutdown"}` to stop the proxy. Use one object per line, up to 4096
+bytes. A closed command pipe cancels the outstanding reservation and stops
+the proxy. Without a display acknowledgement, the existing request
+deadline still applies.
+
+The proxy also emits `approved`, `rejected`, `expired`, and `failed` with
+`id` and `client`, and `busy` with only `client`. Comparison codes are sent
+only in `requested` events.
+
 ## Run the C++20 stateless HTTPS mTLS proxy
 
 The C++20 stack provides:
