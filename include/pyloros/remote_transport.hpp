@@ -73,6 +73,7 @@ struct ApprovalEvent {
     std::optional<std::uint32_t> pcsc_status{};
     remote_reader::TokenKindMask allowed_token_kinds{remote_reader::token_kind_mask_all};
     bool protocol_v3{false};
+    presentation::TimePoint deadline{};
 };
 
 using ApprovalEventObserver = std::function<void(const ApprovalEvent&)>;
@@ -90,6 +91,7 @@ using PreReservationRejectionObserver = std::function<void(const PreReservationR
 struct ApprovalControllerOptions {
     presentation::Clock clock{};
     std::chrono::milliseconds post_cancel_cooldown{default_post_cancel_cooldown};
+    bool refresh_baseline_after_prompt{false};
 };
 
 // Tag selecting the conscious-approval RemoteReaderServer constructor.
@@ -144,6 +146,7 @@ private:
     ApprovalEventObserver observer_;
     presentation::Clock clock_;
     std::chrono::milliseconds post_cancel_cooldown_;
+    bool refresh_baseline_after_prompt_;
     mutable std::mutex mutex_;
     std::uint64_t next_id_{0};
     bool in_flight_{false};

@@ -299,7 +299,8 @@ ApprovalController::ApprovalController(pilot_reader::PilotReader& reader,
       observer_(std::move(observer)),
       clock_(options.clock ? std::move(options.clock)
                            : presentation::Clock{[] { return std::chrono::steady_clock::now(); }}),
-      post_cancel_cooldown_(options.post_cancel_cooldown)
+      post_cancel_cooldown_(options.post_cancel_cooldown),
+      refresh_baseline_after_prompt_(options.refresh_baseline_after_prompt)
 {
     require_condition(post_cancel_cooldown_ >= std::chrono::milliseconds::zero(),
                       "Post-cancel cooldown must be non-negative");
@@ -373,6 +374,7 @@ void ApprovalController::notify(const ApprovalRequest& request, ApprovalEvent ev
     if (observer_) {
         event.allowed_token_kinds = request.allowed_token_kinds;
         event.protocol_v3 = request.protocol_v3;
+        event.deadline = request.deadline;
         observer_(event);
     }
 }
@@ -433,6 +435,7 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         sign_req.deadline = request.deadline;
         sign_req.connected = true;
         sign_req.check_disconnected = request.check_disconnected;
+        sign_req.refresh_baseline_after_prompt = refresh_baseline_after_prompt_;
         sign_req.on_reserved = [this, &request, numeric_id, &request_id, &reserved_entered, rejected_flag] {
             reserved_entered = true;
             const auto remaining = remaining_until(request.deadline);
