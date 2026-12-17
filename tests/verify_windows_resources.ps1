@@ -5,7 +5,10 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ExpectedVersion,
 
-    [string]$ExpectedConfig = ""
+    [string]$ExpectedConfig = "",
+
+    [ValidateSet("App", "Dll")]
+    [string]$TargetKind = "App"
 )
 
 Set-StrictMode -Version Latest
@@ -28,35 +31,66 @@ if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
 
 $resolvedPath = (Resolve-Path -LiteralPath $Executable).Path
 
+if ($ExpectedVersion -notmatch '^([0-9]+)\.([0-9]+)\.([0-9]+)(?:\.([0-9]+))?$') {
+    throw "Invalid ExpectedVersion format (expected X.Y.Z or X.Y.Z.W): '$ExpectedVersion'"
+}
+$expMajor = [int]$Matches[1]
+$expMinor = [int]$Matches[2]
+$expPatch = [int]$Matches[3]
+$expTweak = if ($Matches.ContainsKey(4)) { [int]$Matches[4] } else { 0 }
+
+if ($TargetKind -eq "Dll") {
+    $expectedInternalName = "pyloros"
+    $expectedOriginalFilename = "pyloros.dll"
+    $expectedDescription = "Pyloros remote NFC authentication C ABI library"
+    $expectedFileType = [uint32]2  # VFT_DLL
+} else {
+    $expectedInternalName = "pylorosctl"
+    $expectedOriginalFilename = "pylorosctl.exe"
+    $expectedDescription = "Pyloros contactless NFC authentication CLI"
+    $expectedFileType = [uint32]1  # VFT_APP
+}
+
 # 1. Verify Windows VS_VERSION_INFO via Win32 GetFileVersionInfoW (.NET wrapper)
 $ver = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($resolvedPath)
-Assert-Equal "ProductName"      $ver.ProductName      "Pyloros"
-Assert-Equal "InternalName"     $ver.InternalName     "pylorosctl"
-Assert-Equal "OriginalFilename" $ver.OriginalFilename "pylorosctl.exe"
-Assert-Equal "CompanyName"      $ver.CompanyName      "Mateusz Klatt"
-Assert-Equal "FileDescription"  $ver.FileDescription  "Pyloros contactless NFC authentication CLI"
-Assert-Equal "LegalCopyright"   $ver.LegalCopyright   "Copyright 2026 Mateusz Klatt"
-Assert-Equal "FileVersion"      $ver.FileVersion      $ExpectedVersion
-Assert-Equal "ProductVersion"   $ver.ProductVersion   $ExpectedVersion
+Assert-Equal "ProductName"       $ver.ProductName       "Pyloros"
+Assert-Equal "InternalName"      $ver.InternalName      $expectedInternalName
+Assert-Equal "OriginalFilename"  $ver.OriginalFilename  $expectedOriginalFilename
+Assert-Equal "CompanyName"       $ver.CompanyName       "Mateusz Klatt"
+Assert-Equal "FileDescription"   $ver.FileDescription   $expectedDescription
+Assert-Equal "LegalCopyright"    $ver.LegalCopyright    "Copyright 2026 Mateusz Klatt"
+Assert-Equal "FileVersion"       $ver.FileVersion       $ExpectedVersion
+Assert-Equal "ProductVersion"    $ver.ProductVersion    $ExpectedVersion
+Assert-Equal "FileMajorPart"     $ver.FileMajorPart     $expMajor
+Assert-Equal "FileMinorPart"     $ver.FileMinorPart     $expMinor
+Assert-Equal "FileBuildPart"     $ver.FileBuildPart     $expPatch
+Assert-Equal "FilePrivatePart"   $ver.FilePrivatePart   $expTweak
+Assert-Equal "ProductMajorPart"  $ver.ProductMajorPart  $expMajor
+Assert-Equal "ProductMinorPart"  $ver.ProductMinorPart  $expMinor
+Assert-Equal "ProductBuildPart"  $ver.ProductBuildPart  $expPatch
+Assert-Equal "ProductPrivatePart" $ver.ProductPrivatePart $expTweak
 
 $expectedDebug = ($ExpectedConfig -eq "Debug")
 Assert-Equal "IsDebug" $ver.IsDebug $expectedDebug
 
-# 2. Verify Windows Shell can extract an application icon from the PE binary
-Add-Type -AssemblyName System.Drawing
-$extractedIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($resolvedPath)
-if ($null -eq $extractedIcon) {
-    throw "ExtractAssociatedIcon returned null for $resolvedPath"
-}
-try {
-    if ($extractedIcon.Width -le 0 -or $extractedIcon.Height -le 0) {
-        throw "Extracted icon has invalid size $($extractedIcon.Width)x$($extractedIcon.Height)"
+if ($TargetKind -eq "App") {
+    # 2. Verify Windows Shell can extract an application icon from the PE binary
+    Add-Type -AssemblyName System.Drawing
+    $extractedIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($resolvedPath)
+    if ($null -eq $extractedIcon) {
+        throw "ExtractAssociatedIcon returned null for $resolvedPath"
     }
-} finally {
-    $extractedIcon.Dispose()
+    try {
+        if ($extractedIcon.Width -le 0 -or $extractedIcon.Height -le 0) {
+            throw "Extracted icon has invalid size $($extractedIcon.Width)x$($extractedIcon.Height)"
+        }
+    } finally {
+        $extractedIcon.Dispose()
+    }
 }
 
-# 3. Parse the PE .rsrc directory directly to verify RT_GROUP_ICON (#1), all 6 RT_ICON sizes, and RT_VERSION
+# 3. Parse the PE .rsrc directory directly to verify COFF image kind, RT_VERSION (VS_FIXEDFILEINFO),
+#    and for CLI executables RT_GROUP_ICON (#1) + all 6 RT_ICON sizes
 [byte[]]$bytes = [System.IO.File]::ReadAllBytes($resolvedPath)
 
 function Read-UInt16([int]$off) { [System.BitConverter]::ToUInt16($bytes, $off) }
@@ -75,6 +109,9 @@ if ($peOff + 24 -gt $bytes.Length -or
 $coffOff = $peOff + 4
 $numSections = [int](Read-UInt16 ($coffOff + 2))
 $optSize = [int](Read-UInt16 ($coffOff + 16))
+$characteristics = Read-UInt16 ($coffOff + 18)
+$isDllImage = (($characteristics -band 0x2000) -ne 0)
+Assert-Equal "COFF IMAGE_FILE_DLL" $isDllImage ($TargetKind -eq "Dll")
 $optOff = $coffOff + 20
 $magic = Read-UInt16 $optOff
 if ($magic -eq 0x20B) {
@@ -171,6 +208,34 @@ $rtVersionType   = $typeEntries | Where-Object { -not $_.IsNamed -and $_.Id -eq 
 if ($null -eq $rtVersionType -or -not $rtVersionType.IsDir) {
     throw "Missing RT_VERSION resource in $resolvedPath"
 }
+
+$versionIds = @(Get-ResourceDirectoryEntries ($rsrcBase + $rtVersionType.Offset))
+$versionEntry = $versionIds | Where-Object { -not $_.IsNamed -and $_.Id -eq 1 } | Select-Object -First 1
+if ($null -eq $versionEntry -or -not $versionEntry.IsDir) {
+    throw "Expected RT_VERSION ordinal ID 1 (VS_VERSION_INFO) in $resolvedPath"
+}
+$verBytes = Get-ResourceLeafData ($rsrcBase + $versionEntry.Offset)
+if ($verBytes.Length -lt 92) {
+    throw "Truncated VS_VERSION_INFO resource ($($verBytes.Length) bytes) in $resolvedPath"
+}
+Assert-Equal "VS_VERSIONINFO.wValueLength" ([System.BitConverter]::ToUInt16($verBytes, 2)) ([uint16]52)
+$expectedFixedSig = (([uint32]0xFEEF -shl 16) -bor [uint32]0x04BD)
+Assert-Equal "VS_FIXEDFILEINFO.dwSignature" ([System.BitConverter]::ToUInt32($verBytes, 40)) $expectedFixedSig
+$expectedVersionMs = (([uint32]$expMajor -shl 16) -bor [uint32]$expMinor)
+$expectedVersionLs = (([uint32]$expPatch -shl 16) -bor [uint32]$expTweak)
+Assert-Equal "VS_FIXEDFILEINFO.dwFileVersionMS" ([System.BitConverter]::ToUInt32($verBytes, 48)) $expectedVersionMs
+Assert-Equal "VS_FIXEDFILEINFO.dwFileVersionLS" ([System.BitConverter]::ToUInt32($verBytes, 52)) $expectedVersionLs
+Assert-Equal "VS_FIXEDFILEINFO.dwProductVersionMS" ([System.BitConverter]::ToUInt32($verBytes, 56)) $expectedVersionMs
+Assert-Equal "VS_FIXEDFILEINFO.dwProductVersionLS" ([System.BitConverter]::ToUInt32($verBytes, 60)) $expectedVersionLs
+Assert-Equal "VS_FIXEDFILEINFO.dwFileOS" ([System.BitConverter]::ToUInt32($verBytes, 72)) ([uint32]0x00040004)
+Assert-Equal "VS_FIXEDFILEINFO.dwFileType" ([System.BitConverter]::ToUInt32($verBytes, 76)) $expectedFileType
+Assert-Equal "VS_FIXEDFILEINFO.dwFileSubtype" ([System.BitConverter]::ToUInt32($verBytes, 80)) ([uint32]0)
+
+if ($TargetKind -eq "Dll") {
+    Write-Output "Verified Windows DLL version ($ExpectedVersion, VFT_DLL, IsDebug=$expectedDebug) in $resolvedPath"
+    return
+}
+
 if ($null -eq $rtGroupIconType -or -not $rtGroupIconType.IsDir) {
     throw "Missing RT_GROUP_ICON resource in $resolvedPath"
 }

@@ -7,6 +7,9 @@ endif()
 if(NOT DEFINED EXPECTED_CONFIG)
     set(EXPECTED_CONFIG "")
 endif()
+if(NOT DEFINED TARGET_KIND OR TARGET_KIND STREQUAL "")
+    set(TARGET_KIND "App")
+endif()
 
 find_program(POWERSHELL_EXECUTABLE NAMES powershell.exe powershell REQUIRED)
 
@@ -19,6 +22,7 @@ execute_process(
         -Executable "${EXECUTABLE}"
         -ExpectedVersion "${EXPECTED_VERSION}"
         -ExpectedConfig "${EXPECTED_CONFIG}"
+        -TargetKind "${TARGET_KIND}"
     RESULT_VARIABLE status
     OUTPUT_VARIABLE stdout
     ERROR_VARIABLE stderr
