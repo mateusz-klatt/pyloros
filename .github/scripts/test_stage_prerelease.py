@@ -16,7 +16,10 @@ from stage_prerelease import (
     IMAGE_FILE_DLL,
     bundle_release,
     check_linux_ldd_output,
+    check_linux_sdk_ldd_output,
+    check_macos_sdk_otool_output,
     check_pe_import_policy,
+    check_sdk_no_test_hooks,
     check_windows_dll_pe,
     find_msvc_tool_dir,
     main,
@@ -26,8 +29,10 @@ from stage_prerelease import (
     run_extracted_binary,
     sha256_file,
     stage_archive,
+    stage_sdk_archive,
     verify_archive,
     verify_bundle,
+    verify_sdk_archive,
     verify_windows_dll,
     verify_windows_static_mt_cmake_cache,
 )
@@ -537,6 +542,151 @@ class StagePrereleaseTest(unittest.TestCase):
             empty_build.mkdir()
             with self.assertRaisesRegex(ValueError, "CMakeFiles directory not found"):
                 find_msvc_tool_dir(empty_build)
+
+    def test_stage_and_verify_sdk_archives_across_unix_and_windows(self):
+        sdk_version = "1.1.0"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            make_fake_repo(repo, sdk_version)
+            header = repo / "include" / "pyloros" / "pyloros.h"
+            header.parent.mkdir(parents=True)
+            header.write_text("#ifndef PYLOROS_H\n#define PYLOROS_H\n#endif\n", encoding="utf-8")
+
+            # Deterministic macOS tar.gz SDK archive + CLI subcommands.
+            dylib = base / "libpyloros.dylib"
+            dylib.write_bytes(b"\xcf\xfa\xed\xfefake-dylib")
+            a1, c1 = stage_sdk_archive(repo, dylib, "darwin", "arm64", base / "mac1", sdk_version)
+            a2, c2 = stage_sdk_archive(repo, dylib, "darwin", "arm64", base / "mac2", sdk_version)
+            self.assertEqual(a1.name, f"libpyloros_{sdk_version}_darwin_arm64.tar.gz")
+            self.assertEqual(a1.read_bytes(), a2.read_bytes())
+            self.assertEqual(c1.read_text(encoding="utf-8"), c2.read_text(encoding="utf-8"))
+            lib_sha = verify_sdk_archive(
+                a1,
+                c1,
+                sdk_version,
+                "darwin",
+                "arm64",
+                expected_library_sha256=sha256_file(dylib),
+                expected_header_path=header,
+            )
+            self.assertEqual(lib_sha, sha256_file(dylib))
+
+            # Windows zip SDK archive with synthetic System32-only PE64 DLL + CLI flow.
+            dll = base / "pyloros.dll"
+            dll.write_bytes(
+                make_synthetic_pe64(
+                    [KERNEL32_DLL, "CRYPT32.dll", "WS2_32.dll"],
+                    characteristics=0x22 | IMAGE_FILE_DLL,
+                )
+            )
+            win_out = base / "win-sdk"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(
+                    main(
+                        [
+                            "stage-sdk",
+                            "--repo",
+                            str(repo),
+                            "--library",
+                            str(dll),
+                            "--os",
+                            "windows",
+                            "--arch",
+                            "amd64",
+                            "--out-dir",
+                            str(win_out),
+                        ]
+                    ),
+                    0,
+                )
+                win_archive = win_out / f"libpyloros_{sdk_version}_windows_amd64.zip"
+                self.assertEqual(
+                    main(
+                        [
+                            "verify-sdk",
+                            "--repo",
+                            str(repo),
+                            "--archive",
+                            str(win_archive),
+                            "--checksums",
+                            str(win_out / "checksums.txt"),
+                            "--os",
+                            "windows",
+                            "--arch",
+                            "amd64",
+                            "--check-links",
+                        ]
+                    ),
+                    0,
+                )
+            self.assertIn("sdk-linked: WS2_32.dll", buf.getvalue())
+
+            # Reject test-hook symbols and unexpected CLI members inside SDK archive.
+            tainted = base / "libpyloros.so"
+            tainted.write_bytes(b"\x7fELFset_runtime_overrides_for_tests")
+            with self.assertRaisesRegex(ValueError, "test-hook marker"):
+                check_sdk_no_test_hooks(tainted)
+            bad_tar = base / f"libpyloros_{sdk_version}_linux_amd64.tar.gz"
+            with tarfile.open(bad_tar, "w:gz") as tf:
+                for rel in (
+                    "libpyloros.so",
+                    "pylorosctl",
+                    "include/pyloros/pyloros.h",
+                    "LICENSE",
+                    "NOTICE",
+                    "THIRD_PARTY_NOTICES.md",
+                ):
+                    src = base / Path(rel).name
+                    src.write_bytes(b"ok")
+                    tf.add(src, arcname=f"libpyloros_{sdk_version}_linux_amd64/{rel}")
+            bad_sum = base / "bad-sdk-sum.txt"
+            bad_sum.write_text(f"{sha256_file(bad_tar)}  {bad_tar.name}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "members mismatch"):
+                verify_sdk_archive(bad_tar, bad_sum, sdk_version, "linux", "amd64")
+
+    def test_sdk_linux_and_macos_link_policies_enforce_static_openssl_and_no_pcsc(self):
+        good_linux = (
+            "\tlinux-vdso.so.1 (0x00007fff)\n"
+            "\tlibstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x00007f00)\n"
+            "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f01)\n"
+        )
+        self.assertEqual(len(check_linux_sdk_ldd_output(good_linux)), 3)
+        for bad_dep in (
+            "\tlibpcsclite.so.1 => /lib/x86_64-linux-gnu/libpcsclite.so.1 (0x00007f02)\n",
+            "\tlibpam.so.0 => /lib/x86_64-linux-gnu/libpam.so.0 (0x00007f03)\n",
+            "\tlibcrypto.so.3 => /lib/x86_64-linux-gnu/libcrypto.so.3 (0x00007f04)\n",
+        ):
+            with self.subTest(dep=bad_dep.strip()), self.assertRaises(ValueError):
+                check_linux_sdk_ldd_output(good_linux + bad_dep)
+
+        good_macos = (
+            "libpyloros.dylib:\n"
+            "\t@rpath/libpyloros.dylib (compatibility version 0.0.0, current version 0.0.0)\n"
+            "\t/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 1700.0.0)\n"
+            "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1345.0.0)\n"
+        )
+        self.assertEqual(
+            check_macos_sdk_otool_output(good_macos),
+            ["/usr/lib/libc++.1.dylib", "/usr/lib/libSystem.B.dylib"],
+        )
+        for bad_macos_dep in (
+            "\t/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib (compatibility version 3.0.0)\n",
+            "\t/System/Library/Frameworks/PCSC.framework/Versions/A/PCSC (compatibility version 1.0.0)\n",
+            "\t/usr/local/lib/libcustom.dylib (compatibility version 1.0.0)\n",
+        ):
+            with self.subTest(dep=bad_macos_dep.strip()), self.assertRaises(ValueError):
+                check_macos_sdk_otool_output(good_macos + bad_macos_dep)
+
+        missing_id = (
+            "libpyloros.dylib:\n"
+            "\t/usr/lib/libc++.1.dylib (compatibility version 1.0.0)\n"
+            "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n"
+        )
+        with self.assertRaisesRegex(ValueError, "install_name"):
+            check_macos_sdk_otool_output(missing_id)
 
 
 if __name__ == "__main__":

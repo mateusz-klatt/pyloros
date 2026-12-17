@@ -16,6 +16,17 @@ import zipfile
 
 
 NOTICE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md")
+SDK_HEADER_RELPATH = "include/pyloros/pyloros.h"
+SDK_TEST_HOOK_MARKERS = (
+    b"set_runtime_overrides_for_tests",
+    b"reset_runtime_overrides_for_tests",
+    b"active_worker_count_for_tests",
+    b"open_test_client_for_tests",
+    b"set_transport_faults_for_tests",
+    b"configure_pin_for_tests",
+    b"configure_for_tests",
+    b"apply_overrides_for_tests",
+)
 VALID_OS = ("linux", "darwin", "windows")
 VALID_ARCH = ("amd64", "arm64")
 RELEASE_TARGETS: tuple[tuple[str, str], ...] = (
@@ -49,6 +60,16 @@ DISALLOWED_WINDOWS_IMPORT_PREFIXES = (
     "vcomp",
 )
 DISALLOWED_LINUX_LIBRARY_PREFIXES = ("libcrypto", "libssl")
+DISALLOWED_SDK_LIBRARY_SUBSTRINGS = (
+    "pcsc.framework",
+    "pcsclite",
+    "pcsc",
+    "winscard",
+    "libpam",
+    "libssl",
+    "libcrypto",
+)
+MACOS_SDK_INSTALL_NAME = "@rpath/libpyloros.dylib"
 WINDOWS_DLL_NAME = "pyloros.dll"
 IMAGE_FILE_MACHINE_AMD64 = 0x8664
 IMAGE_FILE_DLL = 0x2000
@@ -106,6 +127,14 @@ def binary_name(target_os: str) -> str:
     return "pylorosctl.exe" if target_os == "windows" else "pylorosctl"
 
 
+def library_name(target_os: str) -> str:
+    if target_os == "windows":
+        return WINDOWS_DLL_NAME
+    if target_os == "darwin":
+        return "libpyloros.dylib"
+    return "libpyloros.so"
+
+
 def archive_stem(version: str, target_os: str, target_arch: str) -> str:
     return f"pyloros_{version}_{target_os}_{target_arch}"
 
@@ -118,6 +147,21 @@ def archive_name(version: str, target_os: str, target_arch: str) -> str:
 def expected_members(version: str, target_os: str, target_arch: str) -> list[str]:
     stem = archive_stem(version, target_os, target_arch)
     names = [binary_name(target_os), *NOTICE_FILES]
+    return sorted(f"{stem}/{name}" for name in names)
+
+
+def sdk_archive_stem(version: str, target_os: str, target_arch: str) -> str:
+    return f"libpyloros_{version}_{target_os}_{target_arch}"
+
+
+def sdk_archive_name(version: str, target_os: str, target_arch: str) -> str:
+    ext = "zip" if target_os == "windows" else "tar.gz"
+    return f"{sdk_archive_stem(version, target_os, target_arch)}.{ext}"
+
+
+def expected_sdk_members(version: str, target_os: str, target_arch: str) -> list[str]:
+    stem = sdk_archive_stem(version, target_os, target_arch)
+    names = [library_name(target_os), SDK_HEADER_RELPATH, *NOTICE_FILES]
     return sorted(f"{stem}/{name}" for name in names)
 
 
@@ -167,35 +211,9 @@ def parse_checksums(path: Path) -> dict[str, str]:
     return entries
 
 
-def stage_archive(
-    repo_root: Path,
-    binary_path: Path,
-    target_os: str,
-    target_arch: str,
-    out_dir: Path,
-    expected_version: str | None = None,
-    *,
-    write_checksums: bool = True,
-) -> tuple[Path, Path]:
-    version = resolve_release_version(repo_root, expected_version)
-    _validate_regular_file(binary_path, "Binary")
-    expected_bin = binary_name(target_os)
-    if binary_path.name != expected_bin:
-        raise ValueError(f"Expected binary named {expected_bin}, got {binary_path.name}")
-
-    files: list[tuple[str, Path, int]] = []
-    stem = archive_stem(version, target_os, target_arch)
-    files.append((f"{stem}/{expected_bin}", binary_path, 0o755))
-    for notice in NOTICE_FILES:
-        notice_path = repo_root / notice
-        if not notice_path.is_file() or notice_path.stat().st_size == 0:
-            raise ValueError(f"Required notice file missing or empty: {notice_path}")
-        files.append((f"{stem}/{notice}", notice_path, 0o644))
-    files.sort(key=lambda item: item[0])
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    archive_path = out_dir / archive_name(version, target_os, target_arch)
-
+def _write_deterministic_archive(
+    archive_path: Path, files: list[tuple[str, Path, int]], target_os: str
+) -> None:
     if target_os == "windows":
         with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for member, src, mode in files:
@@ -221,11 +239,96 @@ def stage_archive(
                         with src.open("rb") as src_handle:
                             tf.addfile(info, src_handle)
 
+
+def _finalize_staged_archive(
+    repo_root: Path,
+    stem: str,
+    payload_entries: list[tuple[str, Path, int]],
+    archive_path: Path,
+    target_os: str,
+    out_dir: Path,
+    *,
+    write_checksums: bool,
+) -> tuple[Path, Path]:
+    files = list(payload_entries)
+    for notice in NOTICE_FILES:
+        notice_path = repo_root / notice
+        if not notice_path.is_file() or notice_path.stat().st_size == 0:
+            raise ValueError(f"Required notice file missing or empty: {notice_path}")
+        files.append((f"{stem}/{notice}", notice_path, 0o644))
+    files.sort(key=lambda item: item[0])
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _write_deterministic_archive(archive_path, files, target_os)
+
     checksums_path = out_dir / "checksums.txt"
     if write_checksums:
         digest = sha256_file(archive_path)
         checksums_path.write_text(f"{digest}  {archive_path.name}\n", encoding="utf-8")
     return archive_path, checksums_path
+
+
+def stage_archive(
+    repo_root: Path,
+    binary_path: Path,
+    target_os: str,
+    target_arch: str,
+    out_dir: Path,
+    expected_version: str | None = None,
+    *,
+    write_checksums: bool = True,
+) -> tuple[Path, Path]:
+    version = resolve_release_version(repo_root, expected_version)
+    _validate_regular_file(binary_path, "Binary")
+    expected_bin = binary_name(target_os)
+    if binary_path.name != expected_bin:
+        raise ValueError(f"Expected binary named {expected_bin}, got {binary_path.name}")
+
+    stem = archive_stem(version, target_os, target_arch)
+    return _finalize_staged_archive(
+        repo_root,
+        stem,
+        [(f"{stem}/{expected_bin}", binary_path, 0o755)],
+        out_dir / archive_name(version, target_os, target_arch),
+        target_os,
+        out_dir,
+        write_checksums=write_checksums,
+    )
+
+
+def stage_sdk_archive(
+    repo_root: Path,
+    library_path: Path,
+    target_os: str,
+    target_arch: str,
+    out_dir: Path,
+    expected_version: str | None = None,
+    *,
+    write_checksums: bool = True,
+) -> tuple[Path, Path]:
+    version = resolve_release_version(repo_root, expected_version)
+    _validate_regular_file(library_path, "SDK shared library")
+    expected_lib = library_name(target_os)
+    if library_path.name != expected_lib:
+        raise ValueError(f"Expected SDK library named {expected_lib}, got {library_path.name}")
+    header_path = repo_root / SDK_HEADER_RELPATH
+    _validate_regular_file(header_path, "C ABI header")
+    if header_path.stat().st_size == 0:
+        raise ValueError(f"C ABI header is empty: {header_path}")
+
+    stem = sdk_archive_stem(version, target_os, target_arch)
+    return _finalize_staged_archive(
+        repo_root,
+        stem,
+        [
+            (f"{stem}/{expected_lib}", library_path, 0o755),
+            (f"{stem}/{SDK_HEADER_RELPATH}", header_path, 0o644),
+        ],
+        out_dir / sdk_archive_name(version, target_os, target_arch),
+        target_os,
+        out_dir,
+        write_checksums=write_checksums,
+    )
 
 
 def _validate_member_names(actual: list[str], expected: list[str], archive: Path) -> None:
@@ -507,7 +610,7 @@ def verify_windows_dll(
     expected_version: str | None = None,
 ) -> tuple[list[str], Path]:
     resolve_release_version(repo_root, expected_version)
-    _validate_regular_file(repo_root / "include" / "pyloros" / "pyloros.h", "C ABI header")
+    _validate_regular_file(repo_root / SDK_HEADER_RELPATH, "C ABI header")
     verify_windows_static_mt_cmake_cache(build_dir)
     imports = check_windows_dll_pe(dll_path)
     tool_dir = find_msvc_tool_dir(build_dir)
@@ -529,6 +632,79 @@ def check_linux_ldd_output(output: str) -> list[str]:
             ):
                 raise ValueError(f"Unexpected Linux library path: {line}")
     return libs
+
+
+def check_linux_sdk_ldd_output(output: str) -> list[str]:
+    libs = check_linux_ldd_output(output)
+    for line in libs:
+        lower = line.lower()
+        if any(token in lower for token in DISALLOWED_SDK_LIBRARY_SUBSTRINGS):
+            raise ValueError(f"Disallowed Linux SDK shared library dependency: {line}")
+    return libs
+
+
+def check_macos_sdk_otool_output(
+    output: str, expected_install_name: str = MACOS_SDK_INSTALL_NAME
+) -> list[str]:
+    lines = output.splitlines()
+    if len(lines) < 3:
+        raise ValueError(f"Unexpected otool -L output for macOS SDK library: {output!r}")
+    saw_self = False
+    libs: list[str] = []
+    for line in lines[1:]:
+        dep = line.strip().split(" (", maxsplit=1)[0]
+        if not dep:
+            continue
+        if not saw_self and dep == expected_install_name:
+            saw_self = True
+            continue
+        lower = dep.lower()
+        if any(token in lower for token in DISALLOWED_SDK_LIBRARY_SUBSTRINGS):
+            raise ValueError(f"Disallowed macOS SDK library dependency: {dep}")
+        if not (dep.startswith("/System/Library/") or dep.startswith("/usr/lib/")):
+            raise ValueError(f"Disallowed non-system macOS SDK library dependency: {dep}")
+        libs.append(dep)
+    if not saw_self:
+        raise ValueError(
+            f"macOS SDK library did not report expected install_name {expected_install_name!r}"
+        )
+    if not libs:
+        raise ValueError("macOS SDK library listed zero system dependencies")
+    return libs
+
+
+def check_sdk_no_test_hooks(library_path: Path) -> None:
+    data = library_path.read_bytes()
+    for marker in SDK_TEST_HOOK_MARKERS:
+        if marker in data:
+            raise ValueError(
+                f"Shipped SDK library contains C API test-hook marker: {marker.decode('ascii')}"
+            )
+
+
+def check_sdk_dynamic_links(library: Path, target_os: str) -> list[str]:
+    if target_os == "darwin":
+        result = subprocess.run(
+            ["otool", "-L", str(library)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return check_macos_sdk_otool_output(result.stdout)
+
+    if target_os == "linux":
+        result = subprocess.run(
+            ["ldd", str(library)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return check_linux_sdk_ldd_output(result.stdout)
+
+    if target_os == "windows":
+        return check_windows_dll_pe(library)
+
+    return []
 
 
 def check_dynamic_links(binary: Path, target_os: str) -> list[str]:
@@ -634,6 +810,49 @@ def run_extracted_binary(
             )
 
 
+def _verify_archive_manifest(archive: Path, checksums: Path, expected_name: str, label: str) -> None:
+    if archive.name != expected_name:
+        raise ValueError(f"Expected {label} named {expected_name}, got {archive.name}")
+    manifest = parse_checksums(checksums)
+    if archive.name not in manifest:
+        raise ValueError(f"{archive.name} missing from {checksums}")
+    actual_sha = sha256_file(archive)
+    if actual_sha != manifest[archive.name]:
+        raise ValueError(
+            f"Checksum mismatch for {archive.name}: expected {manifest[archive.name]}, got {actual_sha}"
+        )
+
+
+def _verify_extracted_common(
+    root_dir: Path,
+    payload_name: str,
+    target_os: str,
+    target_arch: str,
+    archive_label: str,
+    payload_label: str,
+    expected_sha256: str | None,
+) -> tuple[Path, str]:
+    for notice in NOTICE_FILES:
+        notice_file = root_dir / notice
+        if not notice_file.is_file() or notice_file.stat().st_size == 0:
+            raise ValueError(f"Extracted notice file missing or empty: {notice_file}")
+    extracted = root_dir / payload_name
+    if not extracted.is_file():
+        raise ValueError(f"Extracted {payload_label} missing: {extracted}")
+    if target_os != "windows" and not os.access(extracted, os.X_OK):
+        raise ValueError(f"Extracted {payload_label} is not executable: {extracted}")
+
+    actual_sha = sha256_file(extracted)
+    if expected_sha256 is not None:
+        want_sha = _validate_sha256(expected_sha256, f"{target_os}_{target_arch} {payload_label}")
+        if actual_sha != want_sha:
+            raise ValueError(
+                f"Embedded {payload_label} SHA-256 mismatch in {archive_label}: "
+                f"expected {want_sha}, got {actual_sha}"
+            )
+    return extracted, actual_sha
+
+
 def verify_archive(
     archive: Path,
     checksums: Path,
@@ -646,42 +865,24 @@ def verify_archive(
     check_links: bool = False,
     run_binary: bool = False,
 ) -> str:
-    expected_name = archive_name(version, target_os, target_arch)
-    if archive.name != expected_name:
-        raise ValueError(f"Expected archive named {expected_name}, got {archive.name}")
-
-    manifest = parse_checksums(checksums)
-    if archive.name not in manifest:
-        raise ValueError(f"{archive.name} missing from {checksums}")
-    actual_sha = sha256_file(archive)
-    if actual_sha != manifest[archive.name]:
-        raise ValueError(
-            f"Checksum mismatch for {archive.name}: expected {manifest[archive.name]}, got {actual_sha}"
-        )
+    _verify_archive_manifest(
+        archive, checksums, archive_name(version, target_os, target_arch), "archive"
+    )
 
     expected = expected_members(version, target_os, target_arch)
     with tempfile.TemporaryDirectory(prefix="pyloros-verify-") as tmp:
         dest = Path(tmp)
         _extract_verified(archive, expected, target_os, dest)
         stem = archive_stem(version, target_os, target_arch)
-        for notice in NOTICE_FILES:
-            notice_file = dest / stem / notice
-            if not notice_file.is_file() or notice_file.stat().st_size == 0:
-                raise ValueError(f"Extracted notice file missing or empty: {notice_file}")
-        extracted_bin = dest / stem / binary_name(target_os)
-        if not extracted_bin.is_file():
-            raise ValueError(f"Extracted binary missing: {extracted_bin}")
-        if target_os != "windows" and not os.access(extracted_bin, os.X_OK):
-            raise ValueError(f"Extracted binary is not executable: {extracted_bin}")
-
-        actual_bin_sha = sha256_file(extracted_bin)
-        if expected_binary_sha256 is not None:
-            want_sha = _validate_sha256(expected_binary_sha256, f"{target_os}_{target_arch} binary")
-            if actual_bin_sha != want_sha:
-                raise ValueError(
-                    f"Embedded binary SHA-256 mismatch in {archive.name}: "
-                    f"expected {want_sha}, got {actual_bin_sha}"
-                )
+        extracted_bin, actual_bin_sha = _verify_extracted_common(
+            dest / stem,
+            binary_name(target_os),
+            target_os,
+            target_arch,
+            archive.name,
+            "binary",
+            expected_binary_sha256,
+        )
 
         if check_links:
             libs = check_dynamic_links(extracted_bin, target_os)
@@ -696,6 +897,52 @@ def verify_archive(
             if target_os != "windows":
                 os.chmod(out_bin, 0o755)
         return actual_bin_sha
+
+
+def verify_sdk_archive(
+    archive: Path,
+    checksums: Path,
+    version: str,
+    target_os: str,
+    target_arch: str,
+    *,
+    expected_library_sha256: str | None = None,
+    expected_header_path: Path | None = None,
+    check_links: bool = False,
+) -> str:
+    _verify_archive_manifest(
+        archive, checksums, sdk_archive_name(version, target_os, target_arch), "SDK archive"
+    )
+
+    expected = expected_sdk_members(version, target_os, target_arch)
+    with tempfile.TemporaryDirectory(prefix="pyloros-sdk-verify-") as tmp:
+        dest = Path(tmp)
+        _extract_verified(archive, expected, target_os, dest)
+        stem = sdk_archive_stem(version, target_os, target_arch)
+        root_dir = dest / stem
+        extracted_header = root_dir / SDK_HEADER_RELPATH
+        if not extracted_header.is_file() or extracted_header.stat().st_size == 0:
+            raise ValueError(f"Extracted C ABI header missing or empty: {extracted_header}")
+        if expected_header_path is not None:
+            _validate_regular_file(expected_header_path, "Expected C ABI header")
+            if extracted_header.read_bytes() != expected_header_path.read_bytes():
+                raise ValueError(
+                    f"Extracted C ABI header mismatch against {expected_header_path}"
+                )
+        extracted_lib, actual_lib_sha = _verify_extracted_common(
+            root_dir,
+            library_name(target_os),
+            target_os,
+            target_arch,
+            archive.name,
+            "SDK library",
+            expected_library_sha256,
+        )
+        check_sdk_no_test_hooks(extracted_lib)
+        if check_links:
+            for lib in check_sdk_dynamic_links(extracted_lib, target_os):
+                print(f"sdk-linked: {lib}")
+        return actual_lib_sha
 
 
 def bundle_release(
@@ -828,6 +1075,28 @@ def main(argv: list[str] | None = None) -> int:
     stage_p.add_argument("--out-dir", type=Path, required=True)
     stage_p.add_argument("--expected-version", default=None)
 
+    stage_sdk_p = subparsers.add_parser(
+        "stage-sdk", help="Create a staged libpyloros SDK archive and checksums.txt"
+    )
+    stage_sdk_p.add_argument("--repo", type=Path, default=Path.cwd())
+    stage_sdk_p.add_argument("--library", type=Path, required=True)
+    stage_sdk_p.add_argument("--os", dest="target_os", choices=VALID_OS, required=True)
+    stage_sdk_p.add_argument("--arch", dest="target_arch", choices=VALID_ARCH, required=True)
+    stage_sdk_p.add_argument("--out-dir", type=Path, required=True)
+    stage_sdk_p.add_argument("--expected-version", default=None)
+
+    verify_sdk_p = subparsers.add_parser(
+        "verify-sdk", help="Verify staged libpyloros SDK archive hash, contents, and link policy"
+    )
+    verify_sdk_p.add_argument("--repo", type=Path, default=Path.cwd())
+    verify_sdk_p.add_argument("--archive", type=Path, required=True)
+    verify_sdk_p.add_argument("--checksums", type=Path, required=True)
+    verify_sdk_p.add_argument("--os", dest="target_os", choices=VALID_OS, required=True)
+    verify_sdk_p.add_argument("--arch", dest="target_arch", choices=VALID_ARCH, required=True)
+    verify_sdk_p.add_argument("--expected-version", default=None)
+    verify_sdk_p.add_argument("--expected-library-sha256", default=None)
+    verify_sdk_p.add_argument("--check-links", action="store_true")
+
     verify_p = subparsers.add_parser("verify", help="Verify archive hash, contents, links and execution")
     verify_p.add_argument("--repo", type=Path, default=Path.cwd())
     verify_p.add_argument("--archive", type=Path, required=True)
@@ -890,6 +1159,33 @@ def main(argv: list[str] | None = None) -> int:
             args.expected_version,
         )
         print(f"Staged {archive.name} ({checksums.name})")
+        return 0
+
+    if args.command == "stage-sdk":
+        archive, checksums = stage_sdk_archive(
+            args.repo,
+            args.library,
+            args.target_os,
+            args.target_arch,
+            args.out_dir,
+            args.expected_version,
+        )
+        print(f"Staged SDK {archive.name} ({checksums.name})")
+        return 0
+
+    if args.command == "verify-sdk":
+        version = resolve_release_version(args.repo, args.expected_version)
+        verify_sdk_archive(
+            args.archive,
+            args.checksums,
+            version,
+            args.target_os,
+            args.target_arch,
+            expected_library_sha256=args.expected_library_sha256,
+            expected_header_path=args.repo / SDK_HEADER_RELPATH,
+            check_links=args.check_links,
+        )
+        print(f"Verified SDK {args.archive.name}")
         return 0
 
     if args.command == "verify-binary":
