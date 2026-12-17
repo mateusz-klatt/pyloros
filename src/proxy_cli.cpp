@@ -5,6 +5,7 @@
 #include "pyloros/remote_config.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <deque>
@@ -30,11 +31,12 @@
 namespace pyloros {
 namespace {
 
-volatile std::sig_atomic_t g_shutdown_requested = 0;
+static_assert(std::atomic<std::sig_atomic_t>::is_always_lock_free);
+std::atomic<std::sig_atomic_t> g_shutdown_requested{0};
 
 void handle_shutdown_signal(int) noexcept
 {
-    g_shutdown_requested = 1;
+    g_shutdown_requested.store(1);
 }
 
 class SignalGuard {
@@ -282,7 +284,7 @@ void wait_for_console_commands(remote_transport::ApprovalController& approval,
                                ProxyConsole& console,
                                const std::function<bool(std::string&)>& pop_line)
 {
-    while (g_shutdown_requested == 0) {
+    while (g_shutdown_requested.load() == 0) {
         std::string line;
         if (pop_line(line)) {
             if (handle_console_command(trim_ascii(line), approval, console)) {
@@ -559,7 +561,7 @@ int run_proxy_cli(std::span<const std::string_view> args,
     remote_transport::RemoteReaderServer server(
         std::move(server_config), allowlist, remote_transport::with_approval, std::move(handler));
 
-    g_shutdown_requested = 0;
+    g_shutdown_requested.store(0);
     const SignalGuard signal_guard;
     server.start();
     {
