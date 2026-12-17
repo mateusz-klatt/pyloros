@@ -294,7 +294,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-All CTest suites run as an unprivileged user without physical readers or host PAM changes. CI builds in Debug mode and enforces **100% GCC line coverage** (Linux and Windows), **100% Clang/LLVM source line and branch coverage** across Linux, Windows, and macOS, and **0 SonarQube Cloud findings or unreviewed security hotspots**. CI does not add warning flags; with `-Wall -Wextra`, an optimized GCC 15 build reports a few libstdc++ warnings in test sources.
+All CTest suites run as an unprivileged user without physical readers or host PAM changes. Configuring with tests enabled (`-DBUILD_TESTING=ON`, the default) requires Python 3 for the cross-platform `remote_client_no_pcsc` test; pass `-DBUILD_TESTING=OFF` to build only the production targets without Python 3. CI builds in Debug mode and enforces **100% GCC line coverage** (Linux and Windows), **100% Clang/LLVM source line and branch coverage** across Linux, Windows, and macOS, and **0 SonarQube Cloud findings or unreviewed security hotspots**. CI does not add warning flags; with `-Wall -Wextra`, an optimized GCC 15 build reports a few libstdc++ warnings in test sources.
 
 ## Documentation & security
 

@@ -1,31 +1,10 @@
 #include "pyloros/remote_transport.hpp"
+#include "remote_socket_internal.hpp"
 #include "remote_tls_internal.hpp"
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <fcntl.h>
-#include <netdb.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <unistd.h>
-#endif
-
-#include <openssl/bio.h>
-#include <openssl/ssl.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cerrno>
 #include <charconv>
 #include <cstdint>
 #include <memory>
@@ -41,88 +20,45 @@
 namespace pyloros::remote_transport {
 namespace {
 
-using TimePoint = presentation::TimePoint;
-using View = std::span<const std::uint8_t>;
+using detail::BioContext;
+using detail::NativeSocket;
+using detail::OpenSslPtr;
+using detail::PollFd;
+using detail::SockLen;
+using detail::SocketHandle;
+using detail::TimePoint;
+using detail::TlsHttpStream;
+using detail::View;
+using detail::attach_socket_bio;
+using detail::configure_socket_cloexec;
+using detail::create_stream_socket;
+using detail::derive_comparison_code;
+using detail::disable_socket_sigpipe;
+using detail::ensure_socket_runtime;
+using detail::init_socket_bio_method;
+using detail::invalid_socket;
+using detail::io_poll_slice_ms;
+using detail::poll_native_socket;
+using detail::remaining_until;
+using detail::require_condition;
+using detail::resolve_tcp_addresses;
+using detail::set_socket_nonblocking;
+using detail::write_tls_message;
 
-constexpr std::int64_t io_poll_slice_ms = 50;
 constexpr int listen_backlog = 16;
-constexpr std::string_view approval_exporter_label{"EXPORTER-pyloros-approval-v1"};
-constexpr std::string_view crockford_base32{"0123456789ABCDEFGHJKMNPQRSTVWXYZ"};
-
-template<typename T, auto Free>
-using OpenSslPtr = std::unique_ptr<T, decltype(Free)>;
-
-void require(bool condition, const char* message)
-{
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
 
 #ifdef _WIN32
-using NativeSocket = SOCKET;
-constexpr NativeSocket invalid_socket = INVALID_SOCKET;
-using SockLen = int;
-using IoLen = int;
-using PollFd = WSAPOLLFD;
-constexpr int kSendFlags = 0;
-
-int close_native_socket(NativeSocket fd) noexcept
-{
-    return ::closesocket(fd);
-}
-
-int poll_native_socket(PollFd* fds, unsigned long count, int timeout_ms) noexcept
-{
-    return ::WSAPoll(fds, count, timeout_ms);
-}
-
-void ensure_socket_runtime()
-{
-    struct WinsockRuntime {
-        int status;
-        WinsockRuntime() noexcept
-        {
-            WSADATA data{};
-            status = ::WSAStartup(MAKEWORD(2, 2), &data);
-        }
-        ~WinsockRuntime() noexcept { static_cast<void>(::WSACleanup()); }
-    };
-    static const WinsockRuntime runtime;
-    require(runtime.status == 0, "Could not initialize Winsock");
-}
-
 void configure_listener_socket_options(NativeSocket fd)
 {
     const BOOL one = TRUE;
     const auto* raw = static_cast<const char*>(static_cast<const void*>(&one));
-    require(::setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, raw, static_cast<int>(sizeof(one))) == 0,
-            "Could not configure exclusive socket address option");
-}
-
-void set_socket_nonblocking(NativeSocket fd)
-{
-    u_long mode = 1;
-    require(::ioctlsocket(fd, FIONBIO, &mode) == 0, "Could not configure non-blocking socket");
-}
-
-bool is_retryable_socket_error() noexcept
-{
-    return ::WSAGetLastError() == WSAEWOULDBLOCK;
-}
-
-void configure_socket_cloexec(NativeSocket) noexcept
-{
+    require_condition(::setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, raw, static_cast<int>(sizeof(one))) == 0,
+                      "Could not configure exclusive socket address option");
 }
 
 void shutdown_socket_write(NativeSocket fd) noexcept
 {
     static_cast<void>(::shutdown(fd, SD_SEND));
-}
-
-NativeSocket create_stream_socket(int family, int socktype, int protocol) noexcept
-{
-    return ::socket(family, socktype, protocol);
 }
 
 NativeSocket accept_client_socket(NativeSocket listener, sockaddr_storage& peer, SockLen& peer_len) noexcept
@@ -131,75 +67,16 @@ NativeSocket accept_client_socket(NativeSocket listener, sockaddr_storage& peer,
     return ::accept(listener, static_cast<sockaddr*>(static_cast<void*>(&peer)), &peer_len);
 }
 #else
-using NativeSocket = int;
-constexpr NativeSocket invalid_socket = -1;
-using SockLen = socklen_t;
-using IoLen = std::size_t;
-using PollFd = struct pollfd;
-#ifdef MSG_NOSIGNAL
-constexpr int kSendFlags = MSG_NOSIGNAL;
-#else
-constexpr int kSendFlags = 0;
-#endif
-
-int close_native_socket(NativeSocket fd) noexcept
-{
-    return ::close(fd);
-}
-
-int poll_native_socket(PollFd* fds, nfds_t count, int timeout_ms) noexcept
-{
-    return ::poll(fds, count, timeout_ms);
-}
-
-void ensure_socket_runtime() noexcept
-{
-    // POSIX sockets do not require global runtime initialization.
-}
-
 void configure_listener_socket_options(NativeSocket fd)
 {
     const int one = 1;
-    require(::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0,
-            "Could not configure socket reuse option");
-}
-
-void set_socket_nonblocking(NativeSocket fd)
-{
-    const int flags = ::fcntl(fd, F_GETFL, 0);
-    require(flags >= 0, "Could not read socket status flags");
-    require(::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0, "Could not configure non-blocking socket");
-}
-
-bool is_retryable_socket_error() noexcept
-{
-    const int err = errno;
-    return static_cast<bool>((err == EAGAIN) | (err == EINTR));
-}
-
-void configure_socket_cloexec(NativeSocket fd)
-{
-#ifdef SOCK_CLOEXEC
-    static_cast<void>(fd);
-#else
-    const int flags = ::fcntl(fd, F_GETFD, 0);
-    require(flags >= 0, "Could not read socket descriptor flags");
-    require(::fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0, "Could not configure close-on-exec socket flag");
-#endif
+    require_condition(::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0,
+                      "Could not configure socket reuse option");
 }
 
 void shutdown_socket_write(NativeSocket fd) noexcept
 {
     static_cast<void>(::shutdown(fd, SHUT_WR));
-}
-
-NativeSocket create_stream_socket(int family, int socktype, int protocol) noexcept
-{
-#ifdef SOCK_CLOEXEC
-    return ::socket(family, socktype | SOCK_CLOEXEC, protocol);
-#else
-    return ::socket(family, socktype, protocol);
-#endif
 }
 
 NativeSocket accept_client_socket(NativeSocket listener, sockaddr_storage& peer, SockLen& peer_len) noexcept
@@ -213,40 +90,6 @@ NativeSocket accept_client_socket(NativeSocket listener, sockaddr_storage& peer,
 }
 #endif
 
-void disable_socket_sigpipe(NativeSocket fd)
-{
-#ifdef SO_NOSIGPIPE
-    const int one = 1;
-    require(::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) == 0,
-            "Could not disable SIGPIPE on socket");
-#else
-    static_cast<void>(fd);
-#endif
-}
-
-class SocketHandle {
-public:
-    explicit SocketHandle(NativeSocket fd = invalid_socket) noexcept : fd_(fd) {}
-    ~SocketHandle() { reset(); }
-    SocketHandle(const SocketHandle&) = delete;
-    SocketHandle& operator=(const SocketHandle&) = delete;
-    SocketHandle(SocketHandle&& other) noexcept : fd_(std::exchange(other.fd_, invalid_socket)) {}
-    SocketHandle& operator=(SocketHandle&&) = delete;
-
-    void reset() noexcept
-    {
-        if (fd_ != invalid_socket) {
-            static_cast<void>(close_native_socket(fd_));
-            fd_ = invalid_socket;
-        }
-    }
-
-    [[nodiscard]] NativeSocket get() const noexcept { return fd_; }
-
-private:
-    NativeSocket fd_{invalid_socket};
-};
-
 struct CredentialCleanser {
     remote_reader::TlsCredentials& creds;
     explicit CredentialCleanser(remote_reader::TlsCredentials& target) noexcept : creds(target) {}
@@ -256,298 +99,6 @@ struct CredentialCleanser {
     CredentialCleanser(CredentialCleanser&&) = delete;
     CredentialCleanser& operator=(CredentialCleanser&&) = delete;
 };
-
-using AddrInfoPtr = std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)>;
-
-AddrInfoPtr resolve_tcp_addresses(const std::string& host, std::uint16_t port, bool passive)
-{
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = passive ? AI_PASSIVE : 0;
-    addrinfo* raw = nullptr;
-    const auto service = std::to_string(port);
-    require(::getaddrinfo(host.c_str(), service.c_str(), &hints, &raw) == 0,
-            "Could not resolve remote reader network address");
-    require(raw != nullptr, "No network address available for remote reader");
-    return AddrInfoPtr(raw, &::freeaddrinfo);
-}
-
-class AttemptAbortGuard {
-public:
-    explicit AttemptAbortGuard(remote_reader::PendingAttempt& attempt) noexcept : attempt_(attempt) {}
-    ~AttemptAbortGuard()
-    {
-        if (!released_) {
-            attempt_.abort();
-        }
-    }
-    AttemptAbortGuard(const AttemptAbortGuard&) = delete;
-    AttemptAbortGuard& operator=(const AttemptAbortGuard&) = delete;
-
-    void release() noexcept { released_ = true; }
-
-private:
-    remote_reader::PendingAttempt& attempt_;
-    bool released_{false};
-};
-
-struct BioContext {
-    NativeSocket fd{invalid_socket};
-    TimePoint deadline{};
-    const std::atomic<bool>* running_flag{nullptr};
-};
-
-bool bio_still_active(const BioContext& ctx) noexcept
-{
-    if (ctx.running_flag != nullptr && !ctx.running_flag->load()) {
-        return false;
-    }
-    return std::chrono::steady_clock::now() < ctx.deadline;
-}
-
-bool wait_socket_ready(const BioContext& ctx, short events) noexcept
-{
-    for (;;) {
-        if (!bio_still_active(ctx)) {
-            return false;
-        }
-        const auto now = std::chrono::steady_clock::now();
-        const auto remaining = (std::max<std::int64_t>)(
-            1, std::chrono::ceil<std::chrono::milliseconds>(ctx.deadline - now).count());
-        const int slice_ms = static_cast<int>((std::min<std::int64_t>)(remaining, io_poll_slice_ms));
-        PollFd pfd{};
-        pfd.fd = ctx.fd;
-        pfd.events = events;
-        if (poll_native_socket(&pfd, 1, slice_ms) > 0) {
-            return true;
-        }
-    }
-}
-
-struct SendArgs {
-    const char* data;
-    int len;
-};
-
-struct RecvArgs {
-    char* data;
-    int len;
-};
-
-int invoke_socket_send(NativeSocket fd, const void* raw_args) noexcept
-{
-    const auto* args = static_cast<const SendArgs*>(raw_args);
-    return static_cast<int>(::send(fd, args->data, static_cast<IoLen>(args->len), kSendFlags));
-}
-
-int invoke_socket_recv(NativeSocket fd, const void* raw_args) noexcept
-{
-    const auto* args = static_cast<const RecvArgs*>(raw_args);
-    return static_cast<int>(::recv(fd, args->data, static_cast<IoLen>(args->len), 0));
-}
-
-int socket_bio_io(BIO* bio, short events, int (*op)(NativeSocket, const void*) noexcept,
-                  const void* args) noexcept
-{
-    const auto* ctx = static_cast<const BioContext*>(BIO_get_data(bio));
-    for (;;) {
-        if (!bio_still_active(*ctx)) {
-            return -1;
-        }
-        const int rc = op(ctx->fd, args);
-        if (rc >= 0) {
-            return rc;
-        }
-        if (!is_retryable_socket_error() || !wait_socket_ready(*ctx, events)) {
-            return -1;
-        }
-    }
-}
-
-int socket_bio_write(BIO* bio, const char* data, int len) noexcept
-{
-    const SendArgs args{data, len};
-    return socket_bio_io(bio, POLLOUT, &invoke_socket_send, &args);
-}
-
-int socket_bio_read(BIO* bio, char* data, int len) noexcept
-{
-    const RecvArgs args{data, len};
-    return socket_bio_io(bio, POLLIN, &invoke_socket_recv, &args);
-}
-
-long socket_bio_ctrl(BIO*, int cmd, long, void*) noexcept
-{
-    return cmd == BIO_CTRL_FLUSH ? 1 : 0;
-}
-
-void init_socket_bio_method(OpenSslPtr<BIO_METHOD, BIO_meth_free>& target)
-{
-    target.reset(BIO_meth_new(BIO_TYPE_SOURCE_SINK, "pyloros_socket_bio"));
-    require(target != nullptr, "Could not allocate socket BIO method");
-    require(BIO_meth_set_write(target.get(), &socket_bio_write) == 1, "Could not configure socket BIO write");
-    require(BIO_meth_set_read(target.get(), &socket_bio_read) == 1, "Could not configure socket BIO read");
-    require(BIO_meth_set_ctrl(target.get(), &socket_bio_ctrl) == 1, "Could not configure socket BIO ctrl");
-}
-
-void attach_socket_bio(SSL* ssl, const BIO_METHOD* method, BioContext& bio_ctx)
-{
-    BIO* bio = BIO_new(method);
-    require(bio != nullptr, "Could not allocate socket BIO");
-    BIO_set_data(bio, &bio_ctx);
-    BIO_set_init(bio, 1);
-    SSL_set_bio(ssl, bio, bio);
-}
-
-std::optional<std::size_t> expected_http_length(View raw)
-{
-    std::string text(raw.size(), '\0');
-    for (std::size_t i = 0; i < raw.size(); ++i) {
-        text[i] = static_cast<char>(raw[i]);
-    }
-    const std::string_view view(text);
-    const auto header_end = view.find("\r\n\r\n");
-    if (header_end == std::string_view::npos) {
-        return std::nullopt;
-    }
-
-    const std::size_t body_offset = header_end + 4;
-    const auto head = view.substr(0, header_end);
-    std::size_t pos = head.find("\r\n");
-    while (pos != std::string_view::npos) {
-        pos += 2;
-        const auto next = head.find("\r\n", pos);
-        const auto line = next == std::string_view::npos ? head.substr(pos) : head.substr(pos, next - pos);
-        const auto colon = line.find(':');
-        if (colon != std::string_view::npos
-            && remote_reader::detail::to_lower_ascii(line.substr(0, colon)) == "content-length") {
-            const auto value = remote_reader::detail::trim_ows(line.substr(colon + 1));
-            std::size_t len = 0;
-            const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), len);
-            if (ec == std::errc{} && ptr == value.data() + value.size()
-                && len <= remote_reader::max_http_message_size) {
-                return body_offset + len;
-            }
-            return body_offset;
-        }
-        pos = next;
-    }
-    return body_offset;
-}
-
-void write_tls_message(SSL* ssl, View outbound)
-{
-    require(outbound.size() <= remote_reader::max_http_message_size, "Oversized outbound HTTP payload over mTLS");
-    std::size_t written = 0;
-    while (written < outbound.size()) {
-        const int rc = SSL_write(ssl, outbound.data() + written,
-                                 static_cast<int>(outbound.size() - written));
-        require(rc > 0, "mTLS write failed");
-        written += static_cast<std::size_t>(rc);
-    }
-}
-
-class TlsHttpStream {
-public:
-    explicit TlsHttpStream(SSL* ssl) noexcept : ssl_(ssl) {}
-
-    [[nodiscard]] piv::Bytes read_message()
-    {
-        std::array<std::uint8_t, 1024> chunk{};
-        for (;;) {
-            if (const auto expected = expected_http_length(buffer_); expected.has_value()) {
-                require(*expected <= remote_reader::max_http_message_size,
-                        "Oversized HTTP payload over mTLS");
-                if (buffer_.size() >= *expected) {
-                    return take_prefix(*expected);
-                }
-            }
-            require(buffer_.size() < remote_reader::max_http_message_size,
-                    "Oversized HTTP payload over mTLS");
-            const std::size_t max_read = (std::min)(
-                chunk.size(), remote_reader::max_http_message_size - buffer_.size());
-            const int rd = SSL_read(ssl_, chunk.data(), static_cast<int>(max_read));
-            require(rd > 0, "mTLS read failed or timed out");
-            buffer_.insert(buffer_.end(), chunk.begin(), chunk.begin() + rd);
-        }
-    }
-
-    [[nodiscard]] bool empty() const noexcept { return buffer_.empty(); }
-
-private:
-    [[nodiscard]] piv::Bytes take_prefix(std::size_t count)
-    {
-        piv::Bytes message(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(count));
-        discard_prefix(count);
-        return message;
-    }
-
-    void discard_prefix(std::size_t count) noexcept
-    {
-        buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(count));
-    }
-
-    SSL* ssl_;
-    std::vector<std::uint8_t> buffer_;
-};
-
-int extract_http_status_code(View raw)
-{
-    std::string text(raw.size(), '\0');
-    for (std::size_t i = 0; i < raw.size(); ++i) {
-        text[i] = static_cast<char>(raw[i]);
-    }
-    const std::string_view view(text);
-    const auto line_end = view.find("\r\n");
-    require(line_end != std::string_view::npos, "Malformed HTTP response status line");
-    return remote_reader::detail::parse_http_status_code(view.substr(0, line_end));
-}
-
-std::size_t count_addresses(const addrinfo* head) noexcept
-{
-    std::size_t count = 0;
-    for (const addrinfo* p = head; p != nullptr; p = p->ai_next) {
-        ++count;
-    }
-    return count;
-}
-
-SocketHandle connect_tcp(const std::string& host, std::uint16_t port, TimePoint deadline)
-{
-    ensure_socket_runtime();
-    require(std::chrono::steady_clock::now() < deadline, "Remote reader operation timed out");
-    const auto addresses = resolve_tcp_addresses(host, port, false);
-    std::size_t remaining_addrs = count_addresses(addresses.get());
-    for (const addrinfo* p = addresses.get(); p != nullptr; p = p->ai_next, --remaining_addrs) {
-        const auto now = std::chrono::steady_clock::now();
-        const auto remaining = (std::max)(TimePoint::duration::zero(), deadline - now);
-        const auto addr_deadline =
-            now + (remaining / static_cast<TimePoint::duration::rep>(remaining_addrs));
-
-        SocketHandle sock(create_stream_socket(p->ai_family, p->ai_socktype, p->ai_protocol));
-        require(sock.get() != invalid_socket, "Could not create TCP client socket");
-        configure_socket_cloexec(sock.get());
-        disable_socket_sigpipe(sock.get());
-        set_socket_nonblocking(sock.get());
-
-        static_cast<void>(::connect(sock.get(), p->ai_addr, static_cast<SockLen>(p->ai_addrlen)));
-        const BioContext connect_ctx{sock.get(), addr_deadline, nullptr};
-        const bool ready = wait_socket_ready(connect_ctx, POLLOUT);
-        int so_error = 0;
-        SockLen so_len = static_cast<SockLen>(sizeof(so_error));
-        sockaddr_storage peer{};
-        SockLen peer_len = static_cast<SockLen>(sizeof(peer));
-        const int opt = ::getsockopt(sock.get(), SOL_SOCKET, SO_ERROR,
-                                     static_cast<char*>(static_cast<void*>(&so_error)), &so_len);
-        const int got_peer = ::getpeername(
-            sock.get(), static_cast<sockaddr*>(static_cast<void*>(&peer)), &peer_len);
-        if ((static_cast<int>(!ready) | opt | so_error | got_peer) == 0) {
-            return sock;
-        }
-    }
-    throw std::runtime_error("Could not connect to remote reader");
-}
 
 std::atomic<int> g_next_accept_fault{static_cast<int>(detail::AcceptFault::none)};
 
@@ -605,19 +156,19 @@ std::uint16_t query_bound_port(NativeSocket fd)
 {
     sockaddr_storage addr{};
     SockLen addr_len = static_cast<SockLen>(sizeof(addr));
-    require(::getsockname(fd, static_cast<sockaddr*>(static_cast<void*>(&addr)), &addr_len) == 0,
-            "Could not query bound socket port");
+    require_condition(::getsockname(fd, static_cast<sockaddr*>(static_cast<void*>(&addr)), &addr_len) == 0,
+                      "Could not query bound socket port");
     std::array<char, 16> service{};
-    require(::getnameinfo(static_cast<const sockaddr*>(static_cast<const void*>(&addr)),
-                          addr_len, nullptr, 0, service.data(),
-                          static_cast<unsigned int>(service.size()), NI_NUMERICSERV) == 0,
-            "Could not format bound socket port");
+    require_condition(::getnameinfo(static_cast<const sockaddr*>(static_cast<const void*>(&addr)),
+                                    addr_len, nullptr, 0, service.data(),
+                                    static_cast<unsigned int>(service.size()), NI_NUMERICSERV) == 0,
+                      "Could not format bound socket port");
     unsigned int port = 0;
     const std::string_view view(service.data());
     const auto [ptr, ec] = std::from_chars(view.data(), view.data() + view.size(), port);
-    require(ec == std::errc{}, "Invalid bound socket port");
-    require(ptr == view.data() + view.size(), "Invalid bound socket port");
-    require(port <= 65535U, "Bound socket port out of range");
+    require_condition(ec == std::errc{}, "Invalid bound socket port");
+    require_condition(ptr == view.data() + view.size(), "Invalid bound socket port");
+    require_condition(port <= 65535U, "Bound socket port out of range");
     return static_cast<std::uint16_t>(port);
 }
 
@@ -627,11 +178,12 @@ SocketHandle bind_tcp_listener(const std::string& host, std::uint16_t port)
     const auto addresses = resolve_tcp_addresses(host, port, true);
     for (const addrinfo* p = addresses.get(); p != nullptr; p = p->ai_next) {
         SocketHandle sock(create_stream_socket(p->ai_family, p->ai_socktype, p->ai_protocol));
-        require(sock.get() != invalid_socket, "Could not create TCP listener socket");
+        require_condition(sock.get() != invalid_socket, "Could not create TCP listener socket");
         configure_socket_cloexec(sock.get());
         configure_listener_socket_options(sock.get());
         if (::bind(sock.get(), p->ai_addr, static_cast<SockLen>(p->ai_addrlen)) == 0) {
-            require(::listen(sock.get(), listen_backlog) == 0, "Could not listen on remote reader socket");
+            require_condition(::listen(sock.get(), listen_backlog) == 0,
+                              "Could not listen on remote reader socket");
             return sock;
         }
     }
@@ -641,44 +193,10 @@ SocketHandle bind_tcp_listener(const std::string& host, std::uint16_t port)
 piv::Bytes build_proxy_response(const ProxyResponse& response)
 {
     if (response.http_status == 200) {
-        require(response.proof.has_value(), "Proxy handler returned 200 without proof");
+        require_condition(response.proof.has_value(), "Proxy handler returned 200 without proof");
         return remote_reader::format_proof_response(*response.proof);
     }
     return remote_reader::format_error_response(response.http_status, response.reason);
-}
-
-std::string format_comparison_code(std::span<const std::uint8_t, 5> raw)
-{
-    std::uint64_t bits = 0;
-    for (const std::uint8_t byte : raw) {
-        bits = (bits << 8U) | byte;
-    }
-    std::array<char, 9> chars{};
-    chars[4] = '-';
-    for (std::size_t i = 0; i < 8; ++i) {
-        const auto shift = static_cast<unsigned int>((7 - i) * 5);
-        const auto idx = static_cast<std::size_t>((bits >> shift) & 0x1fU);
-        chars[i < 4 ? i : i + 1] = crockford_base32[idx];
-    }
-    return std::string(chars.data(), chars.size());
-}
-
-std::string derive_comparison_code(SSL* ssl, const token::Challenge& challenge)
-{
-    std::array<std::uint8_t, 5> exported{};
-    const int ok = SSL_export_keying_material(ssl, exported.data(), exported.size(),
-                                              approval_exporter_label.data(),
-                                              approval_exporter_label.size(),
-                                              challenge.data(), challenge.size(), 1);
-    require(ok == 1, "Could not derive TLS approval comparison code");
-    return format_comparison_code(exported);
-}
-
-std::chrono::milliseconds remaining_until(TimePoint deadline) noexcept
-{
-    const auto now = std::chrono::steady_clock::now();
-    return (std::max)(std::chrono::milliseconds::zero(),
-                      std::chrono::ceil<std::chrono::milliseconds>(deadline - now));
 }
 
 ApprovalEventKind event_kind_for_outcome(presentation::Outcome outcome) noexcept
@@ -753,10 +271,10 @@ ApprovalController::ApprovalController(pilot_reader::PilotReader& reader,
                            : presentation::Clock{[] { return std::chrono::steady_clock::now(); }}),
       post_cancel_cooldown_(options.post_cancel_cooldown)
 {
-    require(post_cancel_cooldown_ >= std::chrono::milliseconds::zero(),
-            "Post-cancel cooldown must be non-negative");
-    require(post_cancel_cooldown_ <= max_post_cancel_cooldown,
-            "Post-cancel cooldown exceeds limit");
+    require_condition(post_cancel_cooldown_ >= std::chrono::milliseconds::zero(),
+                      "Post-cancel cooldown must be non-negative");
+    require_condition(post_cancel_cooldown_ <= max_post_cancel_cooldown,
+                      "Post-cancel cooldown exceeds limit");
 }
 
 std::optional<ApprovalPrompt> ApprovalController::active_request() const
@@ -941,83 +459,6 @@ ApprovalChallengeHandler make_approval_handler(ApprovalController& controller)
     };
 }
 
-remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoint,
-                                                   remote_reader::PendingAttempt& attempt)
-{
-    AttemptAbortGuard abort_guard(attempt);
-    require(remote_reader::detail::is_clean_header_token(endpoint.connect_host),
-            "Invalid remote reader connect host");
-    require(endpoint.port != 0, "Remote reader port must be non-zero");
-    require(remote_reader::detail::is_clean_header_token(endpoint.server_dns_name),
-            "Invalid remote reader DNS name");
-    const std::string host_header = endpoint.host_header.empty()
-        ? (endpoint.server_dns_name + ":" + std::to_string(endpoint.port))
-        : endpoint.host_header;
-    require(remote_reader::detail::is_clean_header_token(host_header),
-            "Invalid remote reader Host header");
-
-    const auto client_ctx = remote_reader::detail::create_mtls_context(endpoint.credentials, false);
-    OpenSslPtr<BIO_METHOD, BIO_meth_free> bio_method(nullptr, BIO_meth_free);
-    init_socket_bio_method(bio_method);
-    const auto deadline = attempt.deadline();
-    SocketHandle sock = connect_tcp(endpoint.connect_host, endpoint.port, deadline);
-
-    BioContext bio_ctx{sock.get(), deadline, nullptr};
-    OpenSslPtr<SSL, SSL_free> ssl(SSL_new(client_ctx.get()), SSL_free);
-    require(ssl != nullptr, "Could not allocate OpenSSL client SSL session");
-    attach_socket_bio(ssl.get(), bio_method.get(), bio_ctx);
-    remote_reader::detail::configure_client_hostname_check(ssl.get(), endpoint.server_dns_name);
-
-    require(SSL_connect(ssl.get()) == 1, "mTLS client handshake failed");
-    require(SSL_version(ssl.get()) == TLS1_3_VERSION, "Client did not negotiate TLS 1.3");
-
-    const auto request_bytes = remote_reader::format_challenge_request(host_header, attempt.challenge());
-    write_tls_message(ssl.get(), request_bytes);
-
-    TlsHttpStream stream(ssl.get());
-    bool saw_reserved_102 = false;
-    piv::Bytes response_bytes;
-    for (;;) {
-        auto message = stream.read_message();
-        const int status = extract_http_status_code(message);
-        if (status >= 100 && status <= 199) {
-            require(status == 102, "Unexpected HTTP 1xx informational response");
-            require(!saw_reserved_102, "Duplicate HTTP 102 Processing response");
-            const auto proxy_remaining = remote_reader::parse_processing_response(message);
-            saw_reserved_102 = true;
-            if (endpoint.on_approval_prompt) {
-                const auto prompt_remaining = (std::min)(remaining_until(deadline), proxy_remaining);
-                endpoint.on_approval_prompt(ApprovalPrompt{
-                    endpoint.server_dns_name,
-                    derive_comparison_code(ssl.get(), attempt.challenge()),
-                    prompt_remaining,
-                    0,
-                });
-            }
-            continue;
-        }
-        response_bytes = std::move(message);
-        break;
-    }
-    static_cast<void>(SSL_shutdown(ssl.get()));
-
-    const int status_code = extract_http_status_code(response_bytes);
-    if (status_code != 200) {
-        return remote_reader::ExchangeResult{false, status_code, {}, std::nullopt, saw_reserved_102};
-    }
-
-    require(saw_reserved_102, "Remote reader returned HTTP 200 without reservation confirmation");
-    const auto proof = remote_reader::parse_proof_response(response_bytes);
-    abort_guard.release();
-    return remote_reader::ExchangeResult{
-        attempt.verify(proof, endpoint.server_dns_name),
-        200,
-        {},
-        proof.kind,
-        true,
-    };
-}
-
 struct RemoteReaderServer::Impl {
     struct WorkerSlot {
         std::thread thread;
@@ -1059,22 +500,22 @@ struct RemoteReaderServer::Impl {
           server_ctx(nullptr, &SSL_CTX_free),
           bio_method(nullptr, BIO_meth_free)
     {
-        require(remote_reader::detail::is_clean_header_token(config.listen_host), "Invalid listen host");
-        require(static_cast<bool>(handler), "Challenge handler must be provided");
-        require(config.max_connections > 0, "Max connections must be positive");
-        require(config.max_connections <= max_allowed_connections, "Max connections exceeds limit");
-        require(config.max_preauth_connections_per_peer > 0,
-                "Max pre-auth connections per peer must be positive");
-        require(config.max_preauth_connections_per_peer <= max_allowed_connections,
-                "Max pre-auth connections per peer exceeds limit");
-        require(config.handshake_timeout > std::chrono::milliseconds::zero(),
-                "Handshake timeout must be positive");
-        require(config.request_timeout > std::chrono::milliseconds::zero(),
-                "Request timeout must be positive");
-        require(config.accept_poll_interval > std::chrono::milliseconds::zero(),
-                "Accept poll interval must be positive");
-        require(config.accept_poll_interval <= max_accept_poll_interval,
-                "Accept poll interval exceeds limit");
+        require_condition(remote_reader::detail::is_clean_header_token(config.listen_host), "Invalid listen host");
+        require_condition(static_cast<bool>(handler), "Challenge handler must be provided");
+        require_condition(config.max_connections > 0, "Max connections must be positive");
+        require_condition(config.max_connections <= max_allowed_connections, "Max connections exceeds limit");
+        require_condition(config.max_preauth_connections_per_peer > 0,
+                          "Max pre-auth connections per peer must be positive");
+        require_condition(config.max_preauth_connections_per_peer <= max_allowed_connections,
+                          "Max pre-auth connections per peer exceeds limit");
+        require_condition(config.handshake_timeout > std::chrono::milliseconds::zero(),
+                          "Handshake timeout must be positive");
+        require_condition(config.request_timeout > std::chrono::milliseconds::zero(),
+                          "Request timeout must be positive");
+        require_condition(config.accept_poll_interval > std::chrono::milliseconds::zero(),
+                          "Accept poll interval must be positive");
+        require_condition(config.accept_poll_interval <= max_accept_poll_interval,
+                          "Accept poll interval exceeds limit");
 
         const CredentialCleanser wipe_server_key{config.credentials};
         server_ctx = remote_reader::detail::create_mtls_context(config.credentials, true);
@@ -1084,7 +525,7 @@ struct RemoteReaderServer::Impl {
         expected_host = config.expected_host_header.empty()
             ? (config.listen_host + ":" + std::to_string(bound_port))
             : config.expected_host_header;
-        require(remote_reader::detail::is_clean_header_token(expected_host), "Invalid expected Host header");
+        require_condition(remote_reader::detail::is_clean_header_token(expected_host), "Invalid expected Host header");
         listener = std::make_unique<SocketHandle>(std::move(bound));
         // accept_one_connection pushes a worker only while size < max_connections, so after this
         // reservation push_back never reallocates and cannot destroy a joinable std::thread.
@@ -1146,7 +587,7 @@ struct RemoteReaderServer::Impl {
     void handle_connection(SocketHandle client_socket, PreauthSlotGuard preauth_guard) const
     {
         try {
-            require(client_socket.get() != invalid_socket, "Accepted invalid client socket");
+            require_condition(client_socket.get() != invalid_socket, "Accepted invalid client socket");
             configure_socket_cloexec(client_socket.get());
             disable_socket_sigpipe(client_socket.get());
             set_socket_nonblocking(client_socket.get());
@@ -1154,11 +595,11 @@ struct RemoteReaderServer::Impl {
 
             BioContext bio_ctx{client_socket.get(), handshake_deadline, &running};
             OpenSslPtr<SSL, SSL_free> ssl(SSL_new(server_ctx.get()), SSL_free);
-            require(ssl != nullptr, "Could not allocate OpenSSL server SSL session");
+            require_condition(ssl != nullptr, "Could not allocate OpenSSL server SSL session");
             attach_socket_bio(ssl.get(), bio_method.get(), bio_ctx);
 
-            require(SSL_accept(ssl.get()) == 1, "mTLS server handshake failed");
-            require(SSL_version(ssl.get()) == TLS1_3_VERSION, "Server did not negotiate TLS 1.3");
+            require_condition(SSL_accept(ssl.get()) == 1, "mTLS server handshake failed");
+            require_condition(SSL_version(ssl.get()) == TLS1_3_VERSION, "Server did not negotiate TLS 1.3");
             preauth_guard.release();
 
             const auto request_deadline = std::chrono::steady_clock::now() + config.request_timeout;
@@ -1175,14 +616,13 @@ struct RemoteReaderServer::Impl {
             bio_ctx.deadline = request_deadline;
             TlsHttpStream stream(ssl.get());
             const auto raw_request = stream.read_message();
-            require(stream.empty(), "Unexpected trailing HTTP data");
+            require_condition(stream.empty(), "Unexpected trailing HTTP data");
             const auto response_bytes = dispatch_authorized_request(
                 ssl.get(), bio_ctx, client_socket.get(), raw_request, *authorized_host, request_deadline);
 
-            bio_ctx.deadline = (std::max)(
-                request_deadline,
-                std::chrono::steady_clock::now()
-                    + (std::min)(config.handshake_timeout, std::chrono::milliseconds(1000)));
+            const auto write_grace = (std::min)(config.handshake_timeout, std::chrono::milliseconds(1000));
+            const auto min_write_deadline = std::chrono::steady_clock::now() + write_grace;
+            bio_ctx.deadline = (std::max)(request_deadline, min_write_deadline);
             write_tls_message(ssl.get(), response_bytes);
             static_cast<void>(SSL_shutdown(ssl.get()));
             shutdown_socket_write(client_socket.get());
