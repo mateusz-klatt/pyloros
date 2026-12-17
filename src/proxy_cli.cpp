@@ -568,7 +568,6 @@ std::string_view event_name(remote_transport::ApprovalEventKind kind)
 bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event, ProxyConsole& console)
 {
     using enum remote_transport::ApprovalEventKind;
-    const auto deadline = std::chrono::steady_clock::now() + event.remaining;
     std::unique_lock lock(console.mutex);
     if (console.commands_closed) {
         return false;
@@ -593,16 +592,18 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event, Pr
     }
 
     console.displayed_request_id = event.request_id;
-    console.approval_ready.wait_until(lock, deadline, [&] {
+    console.approval_ready.wait_until(lock, event.deadline, [&] {
         return console.commands_closed
             || console.displayed_request_id != event.request_id
             || console.acknowledged_request_id == event.request_id;
     });
+    const bool acknowledged = console.acknowledged_request_id == event.request_id;
     console.displayed_request_id.reset();
     console.acknowledged_request_id.reset();
-    // A timeout returns to the reader's existing deadline handling. Reject
-    // and shutdown have already cancelled the reserved request.
-    return !console.commands_closed;
+    // Only the real deadline can resume the reader without an acknowledgement.
+    // The reader's deadline handling expires the attempt before it can poll.
+    return !console.commands_closed
+        && (acknowledged || std::chrono::steady_clock::now() >= event.deadline);
 }
 
 struct ConsoleApprovalObserver {
@@ -759,8 +760,9 @@ int run_proxy_cli(std::span<const std::string_view> args,
     server_config.on_pre_reservation_rejection =
         [&console, &rejections, &err](const remote_transport::PreReservationRejection& rejection) {
             std::scoped_lock lock(console.mutex);
-            rejections.write(console.jsonl ? err : console.out, rejection.authorized_client_host, rejection.http_status, rejection.reason,
-                             rejection.protocol_v3, rejection.allowed_token_kinds);
+            rejections.write(console.jsonl ? err : console.out, rejection.authorized_client_host,
+                             rejection.http_status, rejection.reason, rejection.protocol_v3,
+                             rejection.allowed_token_kinds);
         };
     auto handler = remote_transport::make_approval_handler(approval);
     server_config.credentials = std::move(credentials);
@@ -783,6 +785,9 @@ int run_proxy_cli(std::span<const std::string_view> args,
                     << " allowed client(s)).\n";
             }
             out.flush();
+            if (console.jsonl && !out) {
+                return 1;
+            }
         }
         if (runtime.wait_until_stop) {
             runtime.wait_until_stop(server, approval, console);

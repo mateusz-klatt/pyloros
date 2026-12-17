@@ -73,6 +73,7 @@ struct ApprovalEvent {
     std::optional<std::uint32_t> pcsc_status{};
     remote_reader::TokenKindMask allowed_token_kinds{remote_reader::token_kind_mask_all};
     bool protocol_v3{false};
+    presentation::TimePoint deadline{};
 };
 
 using ApprovalEventObserver = std::function<void(const ApprovalEvent&)>;

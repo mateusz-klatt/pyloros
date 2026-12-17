@@ -428,20 +428,12 @@ std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignReq
                     return;
                 }
                 const auto timeout = next_poll_timeout(request.deadline);
-                if (refresh_baseline && timeout != std::chrono::milliseconds::zero()) {
-                    refresh_baseline = false;
-                    // If the watcher reports unchanged, its first observation
-                    // remains valid. A present card needs removal and a new tap.
-                    const auto baseline = apply_observation(poll(std::chrono::milliseconds::zero()), true);
-                    if (baseline.action == WatchAction::unavailable) {
-                        early_result = make_failure(request.request_id, baseline.outcome);
-                        return;
-                    }
-                    continue;
-                }
+                // An unchanged result retains the first observation. A
+                // present card after acknowledgement needs removal and a new tap.
+                const bool baseline = std::exchange(refresh_baseline, false);
                 const auto step = (timeout == std::chrono::milliseconds::zero())
                     ? expire_if_needed()
-                    : apply_observation(poll(timeout));
+                    : apply_observation(poll(baseline ? std::chrono::milliseconds::zero() : timeout), baseline);
                 if (step.action == WatchAction::keep_waiting) {
                     continue;
                 }

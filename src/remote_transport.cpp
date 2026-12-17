@@ -374,6 +374,7 @@ void ApprovalController::notify(const ApprovalRequest& request, ApprovalEvent ev
     if (observer_) {
         event.allowed_token_kinds = request.allowed_token_kinds;
         event.protocol_v3 = request.protocol_v3;
+        event.deadline = request.deadline;
         observer_(event);
     }
 }
