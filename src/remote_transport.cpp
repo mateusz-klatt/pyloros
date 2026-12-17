@@ -709,7 +709,7 @@ struct RemoteReaderServer::Impl {
                 return poll_native_socket(&pfd, 1, 0) > 0;
             };
             bool reserved = false;
-            req.on_reserved =
+            const auto confirm_reservation =
                 [ssl, &bio_ctx, deadline, v3, &reserved](std::chrono::milliseconds remaining_ms) -> bool {
                     if (reserved) {
                         return false;
@@ -724,6 +724,7 @@ struct RemoteReaderServer::Impl {
                         return false;
                     }
                 };
+            req.on_reserved = confirm_reservation;
             const auto response = handler(req);
             return build_proxy_response(req, response, reserved);
         } catch (...) {
