@@ -1,9 +1,9 @@
 # Remote client C ABI 1.0
 
-**Status** · Design for Pyloros 1.1.0. The [public header](../include/pyloros/pyloros.h)
-declares the proposed interface. The [fixtures](../tests/abi/README.md)
-exercise a reference model. No library, package, ABI stability guarantee or
-wire protocol change ships with this design.
+The [public header](../include/pyloros/pyloros.h) defines the client interface
+under development for Pyloros 1.1.0. The [fixtures](../tests/abi/README.md)
+exercise a reference model. Use the runtime tests to verify the compiled
+library and its exchange with the reader proxy.
 
 ## Scope and trust boundary
 
@@ -263,6 +263,40 @@ evidence. The core release builds and signs libpyloros and the JNI bridge.
 Pin the release, provenance and digests before packaging. Include license,
 notice and third-party notices. Run an unchanged binary consumer from each
 previous compatible release against the new library.
+
+### OpenSSL in packaged native libraries
+
+The following requirements apply to release builds of the SDK that embed
+a private, statically linked copy of OpenSSL with hidden symbols.
+
+* Keep `pyloros_abi_version` free of side effects. In
+  `pyloros_client_open_remote`, pin the module and initialize the private
+  runtime before reading or cleansing TLS credentials, even when no
+  authentication attempt follows. Request
+  `OPENSSL_INIT_NO_LOAD_CONFIG | OPENSSL_INIT_NO_ATEXIT` once for that
+  private copy. If initialization fails, refuse to open the client.
+* Keep the private runtime alive until process exit. Never call
+  `OPENSSL_cleanup()` from the SDK. A worker can still be active when
+  process exit begins, even if a caller has unloaded its own library handle.
+  On Windows, release private OpenSSL thread-local state with
+  `OPENSSL_thread_stop()` after the last operation on each worker and on
+  return from an outermost C ABI call that used this private runtime.
+* Do not read the host's OpenSSL configuration or load providers from
+  build-machine paths. The packaged SDK does not inherit the host's FIPS
+  configuration and makes no FIPS compliance claim. Deployments requiring
+  FIPS need a separately validated build and provider configuration.
+* Check the shipped symbol table and run TLS in the host before, during and
+  after an SDK attempt. Exercise both initialization orders and check
+  that the host retains its own configuration. Test process exit with an
+  active worker and no client close in a subprocess with a timeout.
+* Require the packaging check to verify that the build enabled the private
+  OpenSSL policy. Use a test configuration with an observable effect in a
+  development build as a positive control. Verify that the same
+  `OPENSSL_CONF` and `OPENSSL_MODULES` cannot configure the packaged copy.
+
+Keep the host's initialization policy for development builds that use shared
+OpenSSL libraries. Leave the CLI and PAM configuration unchanged. See the
+[OpenSSL initialization reference](https://docs.openssl.org/3.5/man3/OPENSSL_init_crypto/).
 
 ### Java
 
