@@ -139,7 +139,6 @@ private:
         std::shared_ptr<std::atomic<bool>> rejected;
     };
 
-    bool take_reject_target(std::optional<std::uint64_t> expected_id, std::string& target_id);
     bool reject_target(std::optional<std::uint64_t> expected_id);
     void clear_active_slot(bool arm_cooldown);
     void notify(const ApprovalRequest& request, ApprovalEvent event) const;

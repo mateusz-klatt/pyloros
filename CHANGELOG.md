@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`serve-proxy` shutdown:** a waiting request that two threads reject at the
+  same time no longer polls the reader again. Such a request was always
+  answered with HTTP 403.
+
 ## [1.1.0] - 2026-12-18
 
 ### Added

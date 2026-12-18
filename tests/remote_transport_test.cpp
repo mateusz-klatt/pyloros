@@ -2861,6 +2861,59 @@ void test_k1_protocol_framing_and_k6_preauth_cap()
     }
 }
 
+// Two threads reject the same request, as when the proxy stops. Whichever comes second must
+// also find the reader stopped, because the reader resumes when the observer returns.
+void test_concurrent_rejects_stop_reader()
+{
+    int polls = 0;
+    Dependencies deps;
+    deps.watch_status = [&polls](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+        observe([&polls](std::chrono::milliseconds) -> ReaderObservation {
+            ++polls;
+            return {ReaderCardState::empty, false};
+        });
+    };
+    PilotReader pilot(std::string(kReader), std::move(deps));
+
+    ApprovalControllerOptions options;
+    options.post_cancel_cooldown = 0ms;
+    std::thread other;
+    std::atomic<bool> started{false};
+    std::atomic<int> accepted{0};
+    ApprovalController controller(
+        pilot,
+        [&](const ApprovalEvent& event) {
+            if (event.kind != ApprovalEventKind::requested) {
+                return;
+            }
+            other = std::thread([&] {
+                started.store(true);
+                accepted += controller.reject_active() ? 1 : 0;
+            });
+            while (!started.load()) {
+                std::this_thread::yield();
+            }
+            accepted += controller.reject_request(event.request_id) ? 1 : 0;
+        },
+        std::move(options));
+
+    for (int round = 0; round < 2000; ++round) {
+        polls = 0;
+        started.store(false);
+        accepted.store(0);
+        ApprovalRequest request;
+        request.challenge = pyloros::piv::generate_challenge();
+        request.allowed_token_kinds = pyloros::remote_reader::token_kind_mask_all;
+        request.authorized_client_host = "host-a";
+        request.comparison_code = "0000";
+        request.deadline = std::chrono::steady_clock::now() + 5s;
+        const auto response = controller.handle_request(request);
+        other.join();
+        check(response.http_status == 403 && accepted.load() == 1, "Concurrent rejects must cancel exactly once");
+        check(polls == 1, "A rejected request still polled the reader");
+    }
+}
+
 } // namespace
 
 int main()
@@ -2875,6 +2928,7 @@ int main()
     test_end_to_end_multi_token_pilot_over_mtls_tcp();
     test_security_framing_validation_and_connection_cap();
     test_conscious_request_approval_two_hosts();
+    test_concurrent_rejects_stop_reader();
     test_dos_hardening_and_client_disconnect();
     test_k1_protocol_framing_and_k6_preauth_cap();
     std::cout << "Remote transport mTLS tests passed.\n";
