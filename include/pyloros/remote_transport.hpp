@@ -139,7 +139,6 @@ private:
         std::shared_ptr<std::atomic<bool>> rejected;
     };
 
-    bool take_reject_target(std::optional<std::uint64_t> expected_id, std::string& target_id);
     bool reject_target(std::optional<std::uint64_t> expected_id);
     void clear_active_slot(bool arm_cooldown);
     void notify(const ApprovalRequest& request, ApprovalEvent event) const;
@@ -217,7 +216,9 @@ enum class AcceptFault {
     throw_in_spawn,
 };
 
+#ifdef PYLOROS_ENABLE_TEST_HOOKS
 void arm_next_accept_fault_for_tests(AcceptFault fault) noexcept;
+#endif
 [[nodiscard]] std::optional<std::string> peer_preauth_bucket_from_sockaddr(const void* addr,
                                                                            std::size_t addr_len);
 

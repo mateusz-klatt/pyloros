@@ -19,7 +19,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         pyloros_remote_client pyloros_remote_config OpenSSL::SSL OpenSSL::Crypto Threads::Threads "${CMAKE_DL_LIBS}")
     target_link_options(pyloros PRIVATE
         "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/libpyloros.map"
-        "LINKER:--exclude-libs,ALL")
+        "LINKER:--exclude-libs,ALL"
+        "LINKER:-z,relro,-z,now")
     set_property(TARGET pyloros APPEND PROPERTY LINK_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/libpyloros.map")
     install(TARGETS pyloros LIBRARY DESTINATION lib)

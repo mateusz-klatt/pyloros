@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -49,6 +50,11 @@ def llvm_counts(build):
         path = Path(source["filename"]).resolve()
         if path.is_relative_to(Path.cwd() / "src") or path.is_relative_to(Path.cwd() / "include"):
             summary = source["summary"]
+            if summary["lines"]["covered"] != summary["lines"]["count"]:
+                shown = subprocess.run([*prefix, "llvm-cov", "show", *command[command.index("export") + 2:],
+                                        path], check=True, stdout=subprocess.PIPE).stdout
+                missed = re.findall(rb"^ *(\d+)\| *0\|", shown, re.MULTILINE)
+                print(f"{path}: uncovered lines {', '.join(dict.fromkeys(n.decode() for n in missed))}")
             yield path, {key: (summary[key]["covered"], summary[key]["count"])
                          for key in ("lines", "branches")}
 

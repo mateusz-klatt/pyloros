@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-18
+
+### Added
+
+- **macOS on Intel:** releases now include signed and notarized `darwin_amd64`
+  archives of the CLI and the C library, for macOS 15 or newer.
+
+### Changed
+
+- **Release builds:** `pylorosctl` no longer contains fault injection used by
+  the tests, and `libpyloros.so` binds its symbols at load time (`BIND_NOW`).
+
+### Fixed
+
+- **`serve-proxy` shutdown:** a waiting request that two threads reject at the
+  same time no longer polls the reader again. Such a request was always
+  answered with HTTP 403.
+- **Clients that are not on the allowlist:** the proxy keeps the connection open
+  for up to one second after its HTTP 403 answer. Before, the client could see a
+  connection error instead of the answer.
+
 ## [1.1.0] - 2026-12-18
 
 ### Added

@@ -47,10 +47,12 @@ enum class WindowsAclFault {
 // other accounts may read, but must not write, append, delete, or change the DACL or owner.
 [[nodiscard]] std::vector<WindowsKeyAclFinding> inspect_windows_file_acl(const std::filesystem::path& path,
                                                                          bool private_key);
+#ifdef PYLOROS_ENABLE_TEST_HOOKS
 // Arms a fault for the next private key read or inspect_windows_* call.
 void arm_next_windows_acl_fault_for_tests(WindowsAclFault fault) noexcept;
 // Arms a fault for the next configuration, CA anchor or certificate read.
 void arm_next_windows_public_acl_fault_for_tests(WindowsAclFault fault) noexcept;
+#endif
 
 using WindowsFileHandle = std::unique_ptr<void, void (*)(void*) noexcept>;
 

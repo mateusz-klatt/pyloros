@@ -50,7 +50,7 @@ sequenceDiagram
 - **Conscious Request Approval:** The proxy console shows the authenticated host alias, the TLS 1.3-bound comparison code (`XXXX-XXXX`), and the remaining TTL once it has reserved the reader. The PAM or CLI terminal shows the same code and the reader's DNS name only after that reservation. A second request while the reader is busy gets `409 Conflict` and no prompt. Press `r` + Enter on the proxy console to fail closed with HTTP `403 Forbidden`: a rejection typed while the request is on the console always ends it with `403`. If you reject before tapping, the card is never contacted; if the token was already tapped, the card may have been used, but its signature is discarded.
 - **Built-in cross-platform PKI & diagnostics:** Bootstrap EC P-256 private CAs and exact-SAN mTLS certificates natively with `pylorosctl pki` (zero WSL or external `openssl` CLI required), validate deployments offline with `pylorosctl doctor` and `pylorosctl remote check-config`, and verify live remote mTLS handshakes from user space with `pylorosctl remote verify`.
 - **Hardened local & supervised Linux-PAM:** Supports direct local readers (`PilotReader` fresh-presentation enforcement), an isolated `serve-deadline` Unix-socket supervisor run as root (`SO_PEERCRED` peer UID verification + forked `SIGKILL` recovery probes), atomic `list-keys` / `revoke-key`, hardened `examples/systemd/` units, and native `examples/windows/` PowerShell deployment kits.
-- **Strict verification & signed releases:** CI enforces 100% GCC line coverage on Linux and Windows, 100% Clang/LLVM line and branch coverage on Linux, Windows, and macOS, and zero SonarQube Cloud findings or hotspots. Release archives are signed with **Sigstore Cosign**, **Apple Developer ID** notarization (`darwin_arm64`), and **Certum Authenticode** (`windows_amd64`).
+- **Strict verification & signed releases:** CI enforces 100% GCC line coverage on Linux and Windows, 100% Clang/LLVM line and branch coverage on Linux, Windows, and macOS, and zero SonarQube Cloud findings or hotspots. Release archives are signed with **Sigstore Cosign**, **Apple Developer ID** notarization (`darwin_arm64`, `darwin_amd64`), and **Certum Authenticode** (`windows_amd64`).
 
 ## Supported contactless token profiles
 
@@ -250,7 +250,7 @@ Exit status `0` = success, `1` = operational/verification error, `2` = invalid a
 
 Starting with 1.1.0, each release has two archives per platform: `pyloros_<version>_<os>_<arch>` with the CLI, and `libpyloros_<version>_<os>_<arch>` with the C library and its header.
 
-Official release archives are published for `linux_amd64`, `linux_arm64`, `darwin_arm64` (Apple Developer ID signed & notarized), and `windows_amd64` (Certum Authenticode signed with embedded `Π`+NFC icon and `VS_VERSION_INFO`), accompanied by `checksums.txt` and a Sigstore Cosign bundle (`checksums.txt.sigstore.json`).
+Official release archives are published for `linux_amd64`, `linux_arm64`, `darwin_arm64` and `darwin_amd64` (Apple Developer ID signed & notarized), and `windows_amd64` (Certum Authenticode signed with embedded `Π`+NFC icon and `VS_VERSION_INFO`), accompanied by `checksums.txt` and a Sigstore Cosign bundle (`checksums.txt.sigstore.json`).
 
 Verify the manifest signature with Cosign v3.1.4 or newer before extracting any archive:
 

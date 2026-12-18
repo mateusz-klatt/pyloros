@@ -84,6 +84,7 @@ std::mutex& private_openssl_mutex() noexcept
 #ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
 std::atomic<bool> g_fail_socket_creation{false};
 std::atomic<PollFault> g_poll_fault{PollFault::none};
+std::atomic<ResolveFn> g_resolver{nullptr};
 std::atomic<bool> g_fail_pin_library{false};
 std::atomic<const void*> g_pin_probe_address{nullptr};
 std::atomic<bool> g_fail_private_openssl_init{false};
@@ -277,6 +278,16 @@ void init_cancel_bio_method(OpenSslPtr<BIO_METHOD, BIO_meth_free>& target)
                       "Could not configure cancel-aware BIO ctrl");
 }
 
+int lookup_addresses(const char* host, const char* service, const addrinfo* hints, addrinfo** result) noexcept
+{
+#ifdef PYLOROS_ENABLE_C_API_TEST_HOOKS
+    if (const ResolveFn resolver = g_resolver.load(); resolver != nullptr) {
+        return resolver(host, service, hints, result);
+    }
+#endif
+    return ::getaddrinfo(host, service, hints, result);
+}
+
 AddrInfoPtr resolve_target_addresses(const std::string& host, std::uint16_t port) noexcept
 {
     addrinfo hints{};
@@ -288,7 +299,7 @@ AddrInfoPtr resolve_target_addresses(const std::string& host, std::uint16_t port
     }
     const std::string service = std::to_string(port);
     addrinfo* raw = nullptr;
-    if (::getaddrinfo(host.c_str(), service.c_str(), &hints, &raw) != 0) {
+    if (lookup_addresses(host.c_str(), service.c_str(), &hints, &raw) != 0) {
         return AddrInfoPtr(nullptr, &::freeaddrinfo);
     }
     return AddrInfoPtr(raw, &::freeaddrinfo);
@@ -534,6 +545,11 @@ void set_transport_faults_for_tests(bool fail_socket, PollFault poll_fault) noex
 {
     g_fail_socket_creation.store(fail_socket);
     g_poll_fault.store(poll_fault);
+}
+
+void set_resolver_for_tests(ResolveFn resolver) noexcept
+{
+    g_resolver.store(resolver);
 }
 
 void configure_pin_for_tests(bool fail_pin, const void* probe_address, bool reset_pinned) noexcept

@@ -100,6 +100,7 @@ struct CredentialCleanser {
     CredentialCleanser& operator=(CredentialCleanser&&) = delete;
 };
 
+#ifdef PYLOROS_ENABLE_TEST_HOOKS
 std::atomic<int> g_next_accept_fault{static_cast<int>(detail::AcceptFault::none)};
 
 detail::AcceptFault take_accept_fault() noexcept
@@ -107,6 +108,12 @@ detail::AcceptFault take_accept_fault() noexcept
     return static_cast<detail::AcceptFault>(
         g_next_accept_fault.exchange(static_cast<int>(detail::AcceptFault::none)));
 }
+#else
+constexpr detail::AcceptFault take_accept_fault() noexcept
+{
+    return detail::AcceptFault::none;
+}
+#endif
 
 bool is_ipv4_mapped_ipv6(const std::array<std::uint8_t, 16>& bytes) noexcept
 {
@@ -322,31 +329,25 @@ std::optional<ApprovalPrompt> ApprovalController::active_request() const
     };
 }
 
-bool ApprovalController::take_reject_target(std::optional<std::uint64_t> expected_id,
-                                            std::string& target_id)
-{
-    std::scoped_lock lock(mutex_);
-    if (!active_.has_value()) {
-        return false;
-    }
-    if (expected_id.has_value() && active_->numeric_id != *expected_id) {
-        return false;
-    }
-    if (active_->rejected->exchange(true)) {
-        return false;
-    }
-    target_id = active_->request_id;
-    return true;
-}
-
 bool ApprovalController::reject_target(std::optional<std::uint64_t> expected_id)
 {
-    std::string target_id;
-    if (!take_reject_target(expected_id, target_id)) {
+    bool first = false;
+    const auto mark_rejected = [&]() -> std::optional<std::string> {
+        std::scoped_lock lock(mutex_);
+        if (!active_.has_value() || (expected_id.has_value() && active_->numeric_id != *expected_id)) {
+            return std::nullopt;
+        }
+        first = !active_->rejected->exchange(true);
+        return active_->request_id;
+    };
+    const auto target_id = mark_rejected();
+    if (!target_id.has_value()) {
         return false;
     }
-    static_cast<void>(reader_.disconnect(target_id));
-    return true;
+    // Not under the lock. Also when another thread rejected it first: that thread may not have
+    // stopped the reader yet, and the caller may resume the reader as soon as this returns.
+    static_cast<void>(reader_.disconnect(*target_id));
+    return first;
 }
 
 bool ApprovalController::reject_active()
@@ -634,6 +635,22 @@ struct RemoteReaderServer::Impl {
         workers.clear();
     }
 
+    // Closing a socket while request data is still arriving resets the connection, and the client
+    // can lose an answer it has not read yet. Read and drop that data for a short time first.
+    static void drain_rejected_client(SSL* ssl, BioContext& bio_ctx, std::chrono::milliseconds limit)
+    {
+        bio_ctx.deadline = std::chrono::steady_clock::now() + limit;
+        std::array<std::uint8_t, 1024> dropped{};
+        std::size_t total = 0;
+        while (total < remote_reader::max_http_message_size) {
+            const int rd = SSL_read(ssl, dropped.data(), static_cast<int>(dropped.size()));
+            if (rd <= 0) {
+                return;
+            }
+            total += static_cast<std::size_t>(rd);
+        }
+    }
+
     void handle_connection(SocketHandle client_socket, PreauthSlotGuard preauth_guard) const
     {
         try {
@@ -653,6 +670,7 @@ struct RemoteReaderServer::Impl {
             preauth_guard.release();
 
             const auto request_deadline = std::chrono::steady_clock::now() + config.request_timeout;
+            const auto short_grace = (std::min)(config.handshake_timeout, std::chrono::milliseconds(1000));
             const auto client_fp = remote_reader::detail::peer_certificate_sha256(ssl.get());
             const auto authorized_host = allowlist.lookup(client_fp);
             if (!authorized_host.has_value()) {
@@ -660,6 +678,7 @@ struct RemoteReaderServer::Impl {
                 write_tls_message(ssl.get(), remote_reader::format_error_response(403, "Forbidden"));
                 static_cast<void>(SSL_shutdown(ssl.get()));
                 shutdown_socket_write(client_socket.get());
+                drain_rejected_client(ssl.get(), bio_ctx, short_grace);
                 return;
             }
 
@@ -670,8 +689,7 @@ struct RemoteReaderServer::Impl {
             const auto response_bytes = dispatch_authorized_request(
                 ssl.get(), bio_ctx, client_socket.get(), raw_request, *authorized_host, request_deadline);
 
-            const auto write_grace = (std::min)(config.handshake_timeout, std::chrono::milliseconds(1000));
-            const auto min_write_deadline = std::chrono::steady_clock::now() + write_grace;
+            const auto min_write_deadline = std::chrono::steady_clock::now() + short_grace;
             bio_ctx.deadline = (std::max)(request_deadline, min_write_deadline);
             write_tls_message(ssl.get(), response_bytes);
             static_cast<void>(SSL_shutdown(ssl.get()));
@@ -903,10 +921,12 @@ void RemoteReaderServer::stop()
 
 namespace detail {
 
+#ifdef PYLOROS_ENABLE_TEST_HOOKS
 void arm_next_accept_fault_for_tests(AcceptFault fault) noexcept
 {
     g_next_accept_fault.store(static_cast<int>(fault));
 }
+#endif
 
 std::optional<std::string> peer_preauth_bucket_from_sockaddr(const void* addr, std::size_t addr_len)
 {
