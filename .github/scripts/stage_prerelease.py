@@ -17,9 +17,12 @@ import zipfile
 
 NOTICE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md")
 SDK_HEADER_RELPATH = "include/pyloros/pyloros.h"
-# Every test hook has this suffix, so a new one needs no entry here.
+# Every test hook has this suffix, so a new one needs no entry here. The search works only while
+# a file keeps its symbol names: not after strip, and not in an MSVC EXE or DLL. Release builds
+# are safe because PYLOROS_TEST_HOOKS is off; this is a second check.
 TEST_HOOK_MARKER = b"_for_tests"
-# MSVC keeps symbol names in object files and static libraries, but not in an EXE or DLL.
+# MSVC keeps symbol names in object files and static libraries, so Windows builds check these.
+# Add the file here when another source gets its first test hook.
 WINDOWS_HOOK_INPUTS = (
     "pyloros.dir/Release/c_api.obj",
     "pyloros.dir/Release/c_api_transport.obj",
