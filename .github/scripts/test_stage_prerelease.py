@@ -40,6 +40,7 @@ from stage_prerelease import (
     verify_bundle,
     verify_sdk_archive,
     verify_windows_dll,
+    WINDOWS_HOOK_INPUTS,
     verify_windows_static_mt_cmake_cache,
 )
 
@@ -472,7 +473,9 @@ class StagePrereleaseTest(unittest.TestCase):
             header.write_text("#pragma once\n", encoding="utf-8")
             build_dir, tool_dir = self._make_fake_windows_build(base)
             dll_path = build_dir / "Release" / "pyloros.dll"
-            dll_path.parent.mkdir(parents=True)
+            for name in WINDOWS_HOOK_INPUTS:
+                (build_dir / name).parent.mkdir(parents=True, exist_ok=True)
+                (build_dir / name).write_bytes(b"object code")
             dll_path.write_bytes(
                 make_synthetic_pe64(
                     [KERNEL32_DLL, "CRYPT32.dll", "WS2_32.dll", "ADVAPI32.dll"],
@@ -505,6 +508,16 @@ class StagePrereleaseTest(unittest.TestCase):
             lines = buf.getvalue().splitlines()
             self.assertIn("linked: WS2_32.dll", lines)
             self.assertEqual(lines[-1], f"compiler_dir={tool_dir.as_posix()}")
+
+            for name in WINDOWS_HOOK_INPUTS:
+                with self.subTest(name=name):
+                    (build_dir / name).write_bytes(b"?set_resolver_for_tests@@")
+                    with self.assertRaisesRegex(ValueError, "test-hook marker"):
+                        verify_windows_dll(repo, build_dir, dll_path, expected_version="1.0.1")
+                    (build_dir / name).unlink()
+                    with self.assertRaisesRegex(ValueError, "Windows linker input"):
+                        verify_windows_dll(repo, build_dir, dll_path, expected_version="1.0.1")
+                    (build_dir / name).write_bytes(b"object code")
 
     def test_check_windows_dll_pe_rejects_md_openssl_pcsc_nonsystem_and_non_dll(self):
         with tempfile.TemporaryDirectory() as tmp:

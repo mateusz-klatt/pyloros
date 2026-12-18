@@ -19,6 +19,13 @@ NOTICE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md")
 SDK_HEADER_RELPATH = "include/pyloros/pyloros.h"
 # Every test hook has this suffix, so a new one needs no entry here.
 TEST_HOOK_MARKER = b"_for_tests"
+# MSVC keeps symbol names in object files and static libraries, but not in an EXE or DLL.
+WINDOWS_HOOK_INPUTS = (
+    "pyloros.dir/Release/c_api.obj",
+    "pyloros.dir/Release/c_api_transport.obj",
+    "Release/pyloros_remote_config.lib",
+    "Release/pyloros_remote_transport.lib",
+)
 VALID_OS = ("linux", "darwin", "windows")
 VALID_ARCH = ("amd64", "arm64")
 RELEASE_TARGETS: tuple[tuple[str, str], ...] = (
@@ -623,6 +630,9 @@ def verify_windows_dll(
     resolve_release_version(repo_root, expected_version)
     _validate_regular_file(repo_root / SDK_HEADER_RELPATH, "C ABI header")
     verify_windows_static_mt_cmake_cache(build_dir)
+    for name in WINDOWS_HOOK_INPUTS:
+        _validate_regular_file(build_dir / name, "Windows linker input")
+        check_no_test_hooks(build_dir / name)
     imports = check_windows_dll_pe(dll_path)
     tool_dir = find_msvc_tool_dir(build_dir)
     return imports, tool_dir
