@@ -54,6 +54,10 @@ jobs:
             target_arch: arm64
             runner: macos-15
             python: python3
+          - target_os: darwin
+            target_arch: amd64
+            runner: macos-15-intel
+            python: python3
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -119,6 +123,8 @@ jobs:
       - name: Build unsigned Release CLI and SDK library (macOS)
         if: matrix.target_os == 'darwin'
         shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.target_arch == 'amd64' && 'x86_64' || 'arm64' }}
         run: |
           set -euo pipefail
           build_dir="$RUNNER_TEMP/pyloros-release"
@@ -130,8 +136,9 @@ jobs:
           lib="$build_dir/libpyloros.dylib"
           test -f "$bin"
           test -f "$lib"
-          lipo -archs "$lib" | grep -Fx 'arm64'
+          test "$(uname -m)" = "$EXPECTED_ARCH"
           for macho in "$bin" "$lib"; do
+            lipo -archs "$macho" | grep -Fx "$EXPECTED_ARCH"
             vtool -show-build "$macho" | grep -Eq '^ *minos 15\.0$'
           done
           cmake \

@@ -319,17 +319,26 @@ jobs:
           retention-days: 1
 
   build-macos:
-    name: Build unsigned macOS CLI and library (darwin_arm64)
+    name: Build unsigned macOS CLI and library (darwin_${{ matrix.arch }})
     needs: check-release
     if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
-    runs-on: macos-15
+    strategy:
+      matrix:
+        include:
+          - { arch: arm64, machine: arm64, runner: macos-15 }
+          - { arch: amd64, machine: x86_64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     permissions:
       contents: read
+    # Each matrix job sets only the outputs of its own architecture.
     outputs:
-      artifact-id: ${{ steps.upload.outputs.artifact-id }}
-      sha256: ${{ steps.build.outputs.sha256 }}
-      library-sha256: ${{ steps.build.outputs.library-sha256 }}
+      arm64-artifact-id: ${{ matrix.arch == 'arm64' && steps.upload.outputs.artifact-id || '' }}
+      arm64-sha256: ${{ steps.build.outputs.arm64-sha256 }}
+      arm64-library-sha256: ${{ steps.build.outputs.arm64-library-sha256 }}
+      amd64-artifact-id: ${{ matrix.arch == 'amd64' && steps.upload.outputs.artifact-id || '' }}
+      amd64-sha256: ${{ steps.build.outputs.amd64-sha256 }}
+      amd64-library-sha256: ${{ steps.build.outputs.amd64-library-sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -348,9 +357,11 @@ jobs:
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          MACHINE: ${{ matrix.machine }}
         run: |
           set -euo pipefail
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = "$MACHINE"
           build_dir="$RUNNER_TEMP/pyloros-macos-release"
           cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF -DOPENSSL_USE_STATIC_LIBS=ON \
@@ -358,7 +369,7 @@ jobs:
           cmake --build "$build_dir" --target pylorosctl pyloros --parallel
           library="$build_dir/libpyloros.dylib"
           for macho in "$build_dir/pylorosctl" "$library"; do
-            lipo -archs "$macho" | grep -Fx 'arm64'
+            lipo -archs "$macho" | grep -Fx "$MACHINE"
             vtool -show-build "$macho" | grep -Eq '^ *minos 15\.0$'
           done
           cmake "-DMODULE=$library" -DHEADER=include/pyloros/pyloros.h -P tests/c_api_exports_macos.cmake
@@ -366,8 +377,8 @@ jobs:
             --binary "$build_dir/pylorosctl" --os darwin --expected-version "$RELEASE_VERSION"
           python3 -B .github/scripts/stage_prerelease.py verify-library --library "$library" --os darwin
           {
-            echo "sha256=$(shasum -a 256 "$build_dir/pylorosctl" | awk '{print $1}')"
-            echo "library-sha256=$(shasum -a 256 "$library" | awk '{print $1}')"
+            echo "$ARCH-sha256=$(shasum -a 256 "$build_dir/pylorosctl" | awk '{print $1}')"
+            echo "$ARCH-library-sha256=$(shasum -a 256 "$library" | awk '{print $1}')"
             echo "binary_path=$build_dir/pylorosctl"
             echo "library_path=$library"
           } >> "$GITHUB_OUTPUT"
@@ -375,7 +386,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
-          name: unsigned-macos-${{ github.run_id }}-${{ github.run_attempt }}
+          name: unsigned-macos-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ steps.build.outputs.binary_path }}
             ${{ steps.build.outputs.library_path }}
@@ -479,8 +490,10 @@ jobs:
       contents: read
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
-      sha256: ${{ steps.sign.outputs.sha256 }}
-      library-sha256: ${{ steps.sign.outputs.library-sha256 }}
+      arm64-sha256: ${{ steps.sign.outputs.arm64-sha256 }}
+      arm64-library-sha256: ${{ steps.sign.outputs.arm64-library-sha256 }}
+      amd64-sha256: ${{ steps.sign.outputs.amd64-sha256 }}
+      amd64-library-sha256: ${{ steps.sign.outputs.amd64-library-sha256 }}
     steps:
       - name: Verify exact repository and master ref
         shell: bash
@@ -491,15 +504,22 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.build-macos.outputs.artifact-id }}
-          path: ${{ runner.temp }}/macos-unsigned
+          artifact-ids: ${{ needs.build-macos.outputs.arm64-artifact-id }}
+          path: ${{ runner.temp }}/macos-unsigned/arm64
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-macos.outputs.amd64-artifact-id }}
+          path: ${{ runner.temp }}/macos-unsigned/amd64
 
       - name: Verify unsigned digest, sign with Developer ID and notarize via Apple notarytool
         id: sign
         shell: bash
         env:
-          EXPECTED_SHA256: ${{ needs.build-macos.outputs.sha256 }}
-          EXPECTED_LIBRARY_SHA256: ${{ needs.build-macos.outputs.library-sha256 }}
+          EXPECTED_ARM64_SHA256: ${{ needs.build-macos.outputs.arm64-sha256 }}
+          EXPECTED_ARM64_LIBRARY_SHA256: ${{ needs.build-macos.outputs.arm64-library-sha256 }}
+          EXPECTED_AMD64_SHA256: ${{ needs.build-macos.outputs.amd64-sha256 }}
+          EXPECTED_AMD64_LIBRARY_SHA256: ${{ needs.build-macos.outputs.amd64-library-sha256 }}
           MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
           MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
           MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
@@ -514,10 +534,14 @@ jobs:
             fi
           done
 
-          binary="$RUNNER_TEMP/macos-unsigned/pylorosctl"
-          library="$RUNNER_TEMP/macos-unsigned/libpyloros.dylib"
-          test "$(find "$RUNNER_TEMP/macos-unsigned" ! -type d | LC_ALL=C sort)" = "$library"$'\n'"$binary"
-          printf '%s  %s\n' "$EXPECTED_SHA256" "$binary" "$EXPECTED_LIBRARY_SHA256" "$library" | shasum -a 256 -c -
+          cd "$RUNNER_TEMP/macos-unsigned"
+          files=(amd64/libpyloros.dylib amd64/pylorosctl arm64/libpyloros.dylib arm64/pylorosctl)
+          test "$(find . ! -type d | LC_ALL=C sort)" = "$(printf './%s\n' "${files[@]}")"
+          printf '%s  %s\n' \
+            "$EXPECTED_AMD64_LIBRARY_SHA256" amd64/libpyloros.dylib \
+            "$EXPECTED_AMD64_SHA256" amd64/pylorosctl \
+            "$EXPECTED_ARM64_LIBRARY_SHA256" arm64/libpyloros.dylib \
+            "$EXPECTED_ARM64_SHA256" arm64/pylorosctl | shasum -a 256 -c -
 
           KEYCHAIN="$RUNNER_TEMP/pyloros-signing.keychain-db"
           KEYCHAIN_PASS="$(openssl rand -hex 24)"
@@ -549,8 +573,8 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN"
           security find-identity -v -p codesigning "$KEYCHAIN" | grep -F "$EXPECTED_MACOS_IDENTITY"
 
-          chmod +x "$binary"
-          for macho in "$binary" "$library"; do
+          chmod +x amd64/pylorosctl arm64/pylorosctl
+          for macho in "${files[@]}"; do
             codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" --sign "$EXPECTED_MACOS_IDENTITY" "$macho"
             codesign --verify --strict --verbose=2 "$macho"
           done
@@ -573,31 +597,36 @@ jobs:
           status = data.get("status")
           sub_id = data.get("id", "<unknown>")
           if status != "Accepted":
-              raise SystemExit(f"Apple notarization did not accept darwin_arm64: status={status!r}, id={sub_id!r}")
+              raise SystemExit(f"Apple notarization did not accept the macOS files: status={status!r}, id={sub_id!r}")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-              summary.write(f"Apple accepted notarization for `darwin_arm64` (submission `{sub_id}`)\n\n")
+              summary.write(f"Apple accepted notarization for `darwin_arm64` and `darwin_amd64` (submission `{sub_id}`)\n\n")
           PY
 
           {
-            echo "sha256=$(shasum -a 256 "$binary" | awk '{print $1}')"
-            echo "library-sha256=$(shasum -a 256 "$library" | awk '{print $1}')"
+            for arch in arm64 amd64; do
+              echo "$arch-sha256=$(shasum -a 256 "$arch/pylorosctl" | awk '{print $1}')"
+              echo "$arch-library-sha256=$(shasum -a 256 "$arch/libpyloros.dylib" | awk '{print $1}')"
+            done
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
           name: signed-macos-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/macos-unsigned/pylorosctl
-            ${{ runner.temp }}/macos-unsigned/libpyloros.dylib
+          path: ${{ runner.temp }}/macos-unsigned
           if-no-files-found: error
           retention-days: 1
 
   verify-macos:
-    name: Verify signed macOS CLI and library before Windows signing
+    name: Verify signed macOS CLI and library (darwin_${{ matrix.arch }}) before Windows signing
     needs: [check-release, sign-macos]
     if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
-    runs-on: macos-15
+    strategy:
+      matrix:
+        include:
+          - { arch: arm64, machine: arm64, runner: macos-15 }
+          - { arch: amd64, machine: x86_64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     permissions: {}
     steps:
@@ -606,22 +635,25 @@ jobs:
           artifact-ids: ${{ needs.sign-macos.outputs.artifact-id }}
           path: ${{ runner.temp }}/macos-signed
 
-      - name: Verify signed digest, codesign, notarization and arm64 execution
+      - name: Verify signed digest, codesign, notarization and execution
         shell: bash
         env:
-          EXPECTED_SHA256: ${{ needs.sign-macos.outputs.sha256 }}
-          EXPECTED_LIBRARY_SHA256: ${{ needs.sign-macos.outputs.library-sha256 }}
+          EXPECTED_SHA256: ${{ needs.sign-macos.outputs[format('{0}-sha256', matrix.arch)] }}
+          EXPECTED_LIBRARY_SHA256: ${{ needs.sign-macos.outputs[format('{0}-library-sha256', matrix.arch)] }}
           RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          MACHINE: ${{ matrix.machine }}
         run: |
           set -euo pipefail
-          test "$(uname -m)" = arm64
-          binary="$RUNNER_TEMP/macos-signed/pylorosctl"
-          library="$RUNNER_TEMP/macos-signed/libpyloros.dylib"
-          test "$(find "$RUNNER_TEMP/macos-signed" ! -type d | LC_ALL=C sort)" = "$library"$'\n'"$binary"
+          test "$(uname -m)" = "$MACHINE"
+          signed="$RUNNER_TEMP/macos-signed/$ARCH"
+          binary="$signed/pylorosctl"
+          library="$signed/libpyloros.dylib"
+          test "$(find "$signed" ! -type d | LC_ALL=C sort)" = "$library"$'\n'"$binary"
           printf '%s  %s\n' "$EXPECTED_SHA256" "$binary" "$EXPECTED_LIBRARY_SHA256" "$library" | shasum -a 256 -c -
           chmod +x "$binary"
           for macho in "$binary" "$library"; do
-            lipo -archs "$macho" | grep -Fx 'arm64'
+            lipo -archs "$macho" | grep -Fx "$MACHINE"
             codesign --verify --strict --verbose=2 "$macho"
             codesign -dv --verbose=4 "$macho" 2>&1 | tee "$RUNNER_TEMP/macos-signature.txt"
             grep -Fx "Authority=${EXPECTED_MACOS_IDENTITY}" "$RUNNER_TEMP/macos-signature.txt"
@@ -787,8 +819,10 @@ jobs:
           LINUX_LIBRARY_SHA: ${{ needs.build-linux.outputs.library-sha256 }}
           LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
           LINUX_ARM64_LIBRARY_SHA: ${{ needs.build-linux-arm64.outputs.library-sha256 }}
-          MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
-          MACOS_LIBRARY_SHA: ${{ needs.sign-macos.outputs.library-sha256 }}
+          MACOS_ARM64_SHA: ${{ needs.sign-macos.outputs.arm64-sha256 }}
+          MACOS_ARM64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.arm64-library-sha256 }}
+          MACOS_AMD64_SHA: ${{ needs.sign-macos.outputs.amd64-sha256 }}
+          MACOS_AMD64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.amd64-library-sha256 }}
           WINDOWS_SHA: ${{ needs.sign-windows.outputs.sha256 }}
           WINDOWS_LIBRARY_SHA: ${{ needs.sign-windows.outputs.library-sha256 }}
         run: |
@@ -805,10 +839,14 @@ jobs:
             --linux-arm64-library "$RUNNER_TEMP/in-linux-arm64/libpyloros.so" \
             --linux-arm64-sha256 "$LINUX_ARM64_SHA" \
             --linux-arm64-library-sha256 "$LINUX_ARM64_LIBRARY_SHA" \
-            --darwin-arm64-binary "$RUNNER_TEMP/in-macos/pylorosctl" \
-            --darwin-arm64-library "$RUNNER_TEMP/in-macos/libpyloros.dylib" \
-            --darwin-arm64-sha256 "$MACOS_SHA" \
-            --darwin-arm64-library-sha256 "$MACOS_LIBRARY_SHA" \
+            --darwin-arm64-binary "$RUNNER_TEMP/in-macos/arm64/pylorosctl" \
+            --darwin-arm64-library "$RUNNER_TEMP/in-macos/arm64/libpyloros.dylib" \
+            --darwin-amd64-binary "$RUNNER_TEMP/in-macos/amd64/pylorosctl" \
+            --darwin-amd64-library "$RUNNER_TEMP/in-macos/amd64/libpyloros.dylib" \
+            --darwin-arm64-sha256 "$MACOS_ARM64_SHA" \
+            --darwin-arm64-library-sha256 "$MACOS_ARM64_LIBRARY_SHA" \
+            --darwin-amd64-sha256 "$MACOS_AMD64_SHA" \
+            --darwin-amd64-library-sha256 "$MACOS_AMD64_LIBRARY_SHA" \
             --windows-amd64-binary "$RUNNER_TEMP/in-windows/pylorosctl.exe" \
             --windows-amd64-library "$RUNNER_TEMP/in-windows/pyloros.dll" \
             --windows-amd64-sha256 "$WINDOWS_SHA" \
@@ -865,8 +903,10 @@ jobs:
           LINUX_LIBRARY_SHA: ${{ needs.build-linux.outputs.library-sha256 }}
           LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
           LINUX_ARM64_LIBRARY_SHA: ${{ needs.build-linux-arm64.outputs.library-sha256 }}
-          MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
-          MACOS_LIBRARY_SHA: ${{ needs.sign-macos.outputs.library-sha256 }}
+          MACOS_ARM64_SHA: ${{ needs.sign-macos.outputs.arm64-sha256 }}
+          MACOS_ARM64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.arm64-library-sha256 }}
+          MACOS_AMD64_SHA: ${{ needs.sign-macos.outputs.amd64-sha256 }}
+          MACOS_AMD64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.amd64-library-sha256 }}
           WINDOWS_SHA: ${{ needs.sign-windows.outputs.sha256 }}
           WINDOWS_LIBRARY_SHA: ${{ needs.sign-windows.outputs.library-sha256 }}
         run: |
@@ -879,8 +919,10 @@ jobs:
             --linux-amd64-library-sha256 "$LINUX_LIBRARY_SHA" \
             --linux-arm64-sha256 "$LINUX_ARM64_SHA" \
             --linux-arm64-library-sha256 "$LINUX_ARM64_LIBRARY_SHA" \
-            --darwin-arm64-sha256 "$MACOS_SHA" \
-            --darwin-arm64-library-sha256 "$MACOS_LIBRARY_SHA" \
+            --darwin-arm64-sha256 "$MACOS_ARM64_SHA" \
+            --darwin-arm64-library-sha256 "$MACOS_ARM64_LIBRARY_SHA" \
+            --darwin-amd64-sha256 "$MACOS_AMD64_SHA" \
+            --darwin-amd64-library-sha256 "$MACOS_AMD64_LIBRARY_SHA" \
             --windows-amd64-sha256 "$WINDOWS_SHA" \
             --windows-amd64-library-sha256 "$WINDOWS_LIBRARY_SHA" \
             --extract-target linux_amd64 \
@@ -924,8 +966,10 @@ jobs:
           LINUX_LIBRARY_SHA: ${{ needs.build-linux.outputs.library-sha256 }}
           LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
           LINUX_ARM64_LIBRARY_SHA: ${{ needs.build-linux-arm64.outputs.library-sha256 }}
-          MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
-          MACOS_LIBRARY_SHA: ${{ needs.sign-macos.outputs.library-sha256 }}
+          MACOS_ARM64_SHA: ${{ needs.sign-macos.outputs.arm64-sha256 }}
+          MACOS_ARM64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.arm64-library-sha256 }}
+          MACOS_AMD64_SHA: ${{ needs.sign-macos.outputs.amd64-sha256 }}
+          MACOS_AMD64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.amd64-library-sha256 }}
           WINDOWS_SHA: ${{ needs.sign-windows.outputs.sha256 }}
           WINDOWS_LIBRARY_SHA: ${{ needs.sign-windows.outputs.library-sha256 }}
         run: |
@@ -939,8 +983,10 @@ jobs:
             --linux-amd64-library-sha256 "$LINUX_LIBRARY_SHA" \
             --linux-arm64-sha256 "$LINUX_ARM64_SHA" \
             --linux-arm64-library-sha256 "$LINUX_ARM64_LIBRARY_SHA" \
-            --darwin-arm64-sha256 "$MACOS_SHA" \
-            --darwin-arm64-library-sha256 "$MACOS_LIBRARY_SHA" \
+            --darwin-arm64-sha256 "$MACOS_ARM64_SHA" \
+            --darwin-arm64-library-sha256 "$MACOS_ARM64_LIBRARY_SHA" \
+            --darwin-amd64-sha256 "$MACOS_AMD64_SHA" \
+            --darwin-amd64-library-sha256 "$MACOS_AMD64_LIBRARY_SHA" \
             --windows-amd64-sha256 "$WINDOWS_SHA" \
             --windows-amd64-library-sha256 "$WINDOWS_LIBRARY_SHA" \
             --extract-target linux_arm64 \
@@ -950,15 +996,22 @@ jobs:
           echo "checksums-sha256=${out#checksums_sha256=}" >> "$GITHUB_OUTPUT"
 
   verify-macos-archive:
-    name: Verify final macOS archive and signature before publish
+    name: Verify final macOS archive and signature (darwin_${{ matrix.arch }}) before publish
     needs: [check-release, build-linux, build-linux-arm64, sign-macos, sign-windows, package]
     if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
-    runs-on: macos-15
+    strategy:
+      matrix:
+        include:
+          - { arch: arm64, machine: arm64, runner: macos-15 }
+          - { arch: amd64, machine: x86_64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     permissions:
       contents: read
+    # Each matrix job sets only the output of its own architecture.
     outputs:
-      checksums-sha256: ${{ steps.verify.outputs.checksums-sha256 }}
+      arm64-checksums-sha256: ${{ steps.verify.outputs.arm64-checksums-sha256 }}
+      amd64-checksums-sha256: ${{ steps.verify.outputs.amd64-checksums-sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -975,18 +1028,22 @@ jobs:
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          MACHINE: ${{ matrix.machine }}
           EXPECTED_CHECKSUMS_SHA256: ${{ needs.package.outputs.checksums-sha256 }}
           LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
           LINUX_LIBRARY_SHA: ${{ needs.build-linux.outputs.library-sha256 }}
           LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
           LINUX_ARM64_LIBRARY_SHA: ${{ needs.build-linux-arm64.outputs.library-sha256 }}
-          MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
-          MACOS_LIBRARY_SHA: ${{ needs.sign-macos.outputs.library-sha256 }}
+          MACOS_ARM64_SHA: ${{ needs.sign-macos.outputs.arm64-sha256 }}
+          MACOS_ARM64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.arm64-library-sha256 }}
+          MACOS_AMD64_SHA: ${{ needs.sign-macos.outputs.amd64-sha256 }}
+          MACOS_AMD64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.amd64-library-sha256 }}
           WINDOWS_SHA: ${{ needs.sign-windows.outputs.sha256 }}
           WINDOWS_LIBRARY_SHA: ${{ needs.sign-windows.outputs.library-sha256 }}
         run: |
           set -euo pipefail
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = "$MACHINE"
           out="$(python3 -B .github/scripts/stage_prerelease.py verify-bundle \
             --bundle-dir "$RUNNER_TEMP/release-bundle" \
             --version "$RELEASE_VERSION" \
@@ -995,11 +1052,13 @@ jobs:
             --linux-amd64-library-sha256 "$LINUX_LIBRARY_SHA" \
             --linux-arm64-sha256 "$LINUX_ARM64_SHA" \
             --linux-arm64-library-sha256 "$LINUX_ARM64_LIBRARY_SHA" \
-            --darwin-arm64-sha256 "$MACOS_SHA" \
-            --darwin-arm64-library-sha256 "$MACOS_LIBRARY_SHA" \
+            --darwin-arm64-sha256 "$MACOS_ARM64_SHA" \
+            --darwin-arm64-library-sha256 "$MACOS_ARM64_LIBRARY_SHA" \
+            --darwin-amd64-sha256 "$MACOS_AMD64_SHA" \
+            --darwin-amd64-library-sha256 "$MACOS_AMD64_LIBRARY_SHA" \
             --windows-amd64-sha256 "$WINDOWS_SHA" \
             --windows-amd64-library-sha256 "$WINDOWS_LIBRARY_SHA" \
-            --extract-target darwin_arm64 \
+            --extract-target "darwin_$ARCH" \
             --extract-out "$RUNNER_TEMP/macos-verified" \
             --check-links \
             --run-binary | tail -n 1)"
@@ -1007,7 +1066,7 @@ jobs:
           binary="$RUNNER_TEMP/macos-verified/pylorosctl"
           library="$RUNNER_TEMP/macos-verified/libpyloros.dylib"
           for macho in "$binary" "$library"; do
-            lipo -archs "$macho" | grep -Fx 'arm64'
+            lipo -archs "$macho" | grep -Fx "$MACHINE"
             codesign --verify --strict --verbose=2 "$macho"
             codesign -dv --verbose=4 "$macho" 2>&1 | tee "$RUNNER_TEMP/macos-signature.txt"
             grep -Fx "Authority=${EXPECTED_MACOS_IDENTITY}" "$RUNNER_TEMP/macos-signature.txt"
@@ -1018,7 +1077,7 @@ jobs:
             grep -Fx "$macho: accepted" "$RUNNER_TEMP/macos-assessment.txt"
             grep -Fx 'source=Notarized Developer ID' "$RUNNER_TEMP/macos-assessment.txt"
           done
-          echo "checksums-sha256=${out#checksums_sha256=}" >> "$GITHUB_OUTPUT"
+          echo "$ARCH-checksums-sha256=${out#checksums_sha256=}" >> "$GITHUB_OUTPUT"
 
   verify-windows-archive:
     name: Verify final Windows archive and Authenticode before publish
@@ -1051,8 +1110,10 @@ jobs:
           LINUX_LIBRARY_SHA: ${{ needs.build-linux.outputs.library-sha256 }}
           LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
           LINUX_ARM64_LIBRARY_SHA: ${{ needs.build-linux-arm64.outputs.library-sha256 }}
-          MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
-          MACOS_LIBRARY_SHA: ${{ needs.sign-macos.outputs.library-sha256 }}
+          MACOS_ARM64_SHA: ${{ needs.sign-macos.outputs.arm64-sha256 }}
+          MACOS_ARM64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.arm64-library-sha256 }}
+          MACOS_AMD64_SHA: ${{ needs.sign-macos.outputs.amd64-sha256 }}
+          MACOS_AMD64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.amd64-library-sha256 }}
           WINDOWS_SHA: ${{ needs.sign-windows.outputs.sha256 }}
           WINDOWS_LIBRARY_SHA: ${{ needs.sign-windows.outputs.library-sha256 }}
         run: |
@@ -1068,8 +1129,10 @@ jobs:
             --linux-amd64-library-sha256 $env:LINUX_LIBRARY_SHA `
             --linux-arm64-sha256 $env:LINUX_ARM64_SHA `
             --linux-arm64-library-sha256 $env:LINUX_ARM64_LIBRARY_SHA `
-            --darwin-arm64-sha256 $env:MACOS_SHA `
-            --darwin-arm64-library-sha256 $env:MACOS_LIBRARY_SHA `
+            --darwin-arm64-sha256 $env:MACOS_ARM64_SHA `
+            --darwin-arm64-library-sha256 $env:MACOS_ARM64_LIBRARY_SHA `
+            --darwin-amd64-sha256 $env:MACOS_AMD64_SHA `
+            --darwin-amd64-library-sha256 $env:MACOS_AMD64_LIBRARY_SHA `
             --windows-amd64-sha256 $env:WINDOWS_SHA `
             --windows-amd64-library-sha256 $env:WINDOWS_LIBRARY_SHA `
             --extract-target windows_amd64 `
@@ -1160,21 +1223,25 @@ jobs:
           PACKAGE_SHA: ${{ needs.package.outputs.checksums-sha256 }}
           LINUX_VERIFIED_SHA: ${{ needs.verify-linux-archive.outputs.checksums-sha256 }}
           LINUX_ARM64_VERIFIED_SHA: ${{ needs.verify-linux-arm64-archive.outputs.checksums-sha256 }}
-          MACOS_VERIFIED_SHA: ${{ needs.verify-macos-archive.outputs.checksums-sha256 }}
+          MACOS_ARM64_VERIFIED_SHA: ${{ needs.verify-macos-archive.outputs.arm64-checksums-sha256 }}
+          MACOS_AMD64_VERIFIED_SHA: ${{ needs.verify-macos-archive.outputs.amd64-checksums-sha256 }}
           WINDOWS_VERIFIED_SHA: ${{ needs.verify-windows-archive.outputs.checksums-sha256 }}
           LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
           LINUX_LIBRARY_SHA: ${{ needs.build-linux.outputs.library-sha256 }}
           LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
           LINUX_ARM64_LIBRARY_SHA: ${{ needs.build-linux-arm64.outputs.library-sha256 }}
-          MACOS_SHA: ${{ needs.sign-macos.outputs.sha256 }}
-          MACOS_LIBRARY_SHA: ${{ needs.sign-macos.outputs.library-sha256 }}
+          MACOS_ARM64_SHA: ${{ needs.sign-macos.outputs.arm64-sha256 }}
+          MACOS_ARM64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.arm64-library-sha256 }}
+          MACOS_AMD64_SHA: ${{ needs.sign-macos.outputs.amd64-sha256 }}
+          MACOS_AMD64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.amd64-library-sha256 }}
           WINDOWS_SHA: ${{ needs.sign-windows.outputs.sha256 }}
           WINDOWS_LIBRARY_SHA: ${{ needs.sign-windows.outputs.library-sha256 }}
         run: |
           set -euo pipefail
           test "$PACKAGE_SHA" = "$LINUX_VERIFIED_SHA"
           test "$PACKAGE_SHA" = "$LINUX_ARM64_VERIFIED_SHA"
-          test "$PACKAGE_SHA" = "$MACOS_VERIFIED_SHA"
+          test "$PACKAGE_SHA" = "$MACOS_ARM64_VERIFIED_SHA"
+          test "$PACKAGE_SHA" = "$MACOS_AMD64_VERIFIED_SHA"
           test "$PACKAGE_SHA" = "$WINDOWS_VERIFIED_SHA"
           python3 -B .github/scripts/stage_prerelease.py verify-bundle \
             --bundle-dir "$RUNNER_TEMP/release-bundle" \
@@ -1184,8 +1251,10 @@ jobs:
             --linux-amd64-library-sha256 "$LINUX_LIBRARY_SHA" \
             --linux-arm64-sha256 "$LINUX_ARM64_SHA" \
             --linux-arm64-library-sha256 "$LINUX_ARM64_LIBRARY_SHA" \
-            --darwin-arm64-sha256 "$MACOS_SHA" \
-            --darwin-arm64-library-sha256 "$MACOS_LIBRARY_SHA" \
+            --darwin-arm64-sha256 "$MACOS_ARM64_SHA" \
+            --darwin-arm64-library-sha256 "$MACOS_ARM64_LIBRARY_SHA" \
+            --darwin-amd64-sha256 "$MACOS_AMD64_SHA" \
+            --darwin-amd64-library-sha256 "$MACOS_AMD64_LIBRARY_SHA" \
             --windows-amd64-sha256 "$WINDOWS_SHA" \
             --windows-amd64-library-sha256 "$WINDOWS_LIBRARY_SHA"
 

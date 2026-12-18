@@ -34,6 +34,7 @@ VALID_ARCH = ("amd64", "arm64")
 RELEASE_TARGETS: tuple[tuple[str, str], ...] = (
     ("linux", "amd64"),
     ("linux", "arm64"),
+    ("darwin", "amd64"),
     ("darwin", "arm64"),
     ("windows", "amd64"),
 )

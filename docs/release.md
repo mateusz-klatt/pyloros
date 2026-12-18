@@ -1,7 +1,7 @@
 # Verifiable signed releases
 
 Pyloros publishes signed CLI archives (`pylorosctl` / `pylorosctl.exe`) for
-`linux_amd64`, `linux_arm64`, `darwin_arm64`, and `windows_amd64` together with
+`linux_amd64`, `linux_arm64`, `darwin_arm64`, `darwin_amd64`, and `windows_amd64` together with
 `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, a Cosign-signed SHA-256 manifest
 (`checksums.txt` + `checksums.txt.sigstore.json`), and GitHub build provenance
 attestations.
@@ -17,7 +17,9 @@ from source with `sudo cmake --install build` (see the
 - `linux_amd64` / `linux_arm64`: glibc 2.38 or newer, `libstdc++.so.6` with
   `GLIBCXX_3.4.32`, and `libpcsclite.so.1`. Ubuntu 24.04 provides these
   dependencies. Build from source on Ubuntu 22.04, Debian 12, or RHEL 9.
-- `darwin_arm64`: macOS 15 or newer.
+- `darwin_arm64` (Apple silicon) / `darwin_amd64` (Intel): macOS 15 or newer on
+  both architectures. The Intel files are built and tested on an Intel Mac, not
+  under Rosetta.
 - `windows_amd64`: Windows 10 or newer on x64 (static OpenSSL and MSVC runtime).
 
 The CLI archives link OpenSSL statically. The `v1.0.0` archives embed OpenSSL 3.0.13
@@ -87,7 +89,7 @@ follows the same isolated draft-release model used by Proxenos and Iris:
     `2027-11-10`).
 - **Two archives per platform:** `pyloros_<version>_<os>_<arch>` holds the CLI and
   `libpyloros_<version>_<os>_<arch>` holds the C library, `include/pyloros/pyloros.h`
-  and the notices. All eight archives share one `checksums.txt`, so the Cosign
+  and the notices. All ten archives share one `checksums.txt`, so the Cosign
   signature and the provenance attestation cover each of them. The packaged header
   must match the frozen C ABI 1.0 SHA-256
   `3658113f89737a6a729fed95d00d111c83b8eeab5e18026baea500ad1dc61c4e`.
@@ -116,7 +118,7 @@ follows the same isolated draft-release model used by Proxenos and Iris:
   the approved signing jobs and all verification jobs succeed. It verifies its
   own Cosign signature and attestations before handing over the bundle.
 - **Draft-first publication:** no job pushes a git tag. `Upload the verified
-  GitHub release draft` uploads all 6 verified assets to a draft GitHub release
+  GitHub release draft` uploads all 12 verified assets to a draft GitHub release
   targeting the exact dispatched `master` commit SHA, checks every uploaded
   digest, and prints the verification and publish commands in the workflow
   summary.
@@ -176,7 +178,7 @@ run.
    ```
 
 3. **Verify native platform signatures after extracting:**
-   - **macOS (`darwin_arm64`):**
+   - **macOS (`darwin_arm64`, `darwin_amd64`):**
      ```sh
      # Use libpyloros.dylib instead of pylorosctl for the library archive.
      codesign --verify --strict --verbose=2 pylorosctl
