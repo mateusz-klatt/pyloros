@@ -331,16 +331,13 @@ std::optional<ApprovalPrompt> ApprovalController::active_request() const
 
 bool ApprovalController::reject_target(std::optional<std::uint64_t> expected_id)
 {
-    std::string target_id;
-    bool first = false;
-    {
-        std::scoped_lock lock(mutex_);
-        if (!active_.has_value() || (expected_id.has_value() && active_->numeric_id != *expected_id)) {
-            return false;
-        }
-        target_id = active_->request_id;
-        first = !active_->rejected->exchange(true);
+    std::unique_lock lock(mutex_);
+    if (!active_.has_value() || (expected_id.has_value() && active_->numeric_id != *expected_id)) {
+        return false;
     }
+    const std::string target_id = active_->request_id;
+    const bool first = !active_->rejected->exchange(true);
+    lock.unlock();
     // Also when another thread rejected it first: that thread may not have stopped the
     // reader yet, and the caller may resume the reader as soon as this returns.
     static_cast<void>(reader_.disconnect(target_id));
