@@ -63,9 +63,9 @@ struct ProxyRuntime {
     presentation::Clock rejection_log_clock{std::chrono::steady_clock::now};
     // Longest time a JSONL line may wait for the supervisor before the proxy stops.
     std::chrono::milliseconds jsonl_write_timeout{5000};
-    // Set to true when a write is still blocked on return. The writer thread then
-    // still refers to the output stream, so the caller must keep the stream alive.
-    bool* output_stalled{nullptr};
+    // Called last with the exit status when a write is still blocked. The writer
+    // thread then still refers to the output stream, which must stay alive.
+    std::function<void(int)> on_output_stalled{};
 };
 
 int run_proxy_cli(std::span<const std::string_view> args,

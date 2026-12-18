@@ -801,6 +801,11 @@ int main()
             const std::array<std::string_view, 4> args{"--config", conf_path, "--approval-mode", "jsonl"};
             check(pyloros::run_proxy_cli(args, closed_out, err, runtime) == 1,
                   "JSONL startup continued with unreadable stdout");
+            std::filebuf closed_file;
+            std::ostream throwing_out(&closed_file);
+            throwing_out.exceptions(std::ios::badbit);
+            check(pyloros::run_proxy_cli(args, throwing_out, err, runtime) == 1,
+                  "JSONL startup continued after stdout threw");
             runtime.wait_until_stop = {};
             const auto closed_stdin = run_with_runtime({"--config", conf_path, "--approval-mode", "jsonl"}, runtime);
             check(closed_stdin.status == 0 && closed_stdin.out.starts_with("{\"type\":\"ready\""),
@@ -958,8 +963,11 @@ int main()
                             rr::PendingAttempt denied_attempt("reader.home.internal", "mateusz",
                                                               std::vector<EnrolledKey>{{Kind::piv_p256, enrolled}},
                                                               pyloros::piv::generate_challenge(), 5s);
-                            const auto denied = rt::request_remote_proof(stranger, denied_attempt);
-                            check(denied.http_status == 403 && !denied.reserved, "JSONL changed pre-auth rejection");
+                            for (int attempt_number = 0; attempt_number < 2; ++attempt_number) {
+                                const auto denied = rt::request_remote_proof(stranger, denied_attempt);
+                                check(denied.http_status == 403 && !denied.reserved,
+                                      "JSONL changed pre-auth rejection");
+                            }
                         } else if (flow == JsonlFlow::expire) {
                             check(result.http_status == 504 && polls.load() == 1,
                                   "JSONL without ACK did not expire before polling");
@@ -997,8 +1005,9 @@ int main()
                       && res.out.find("Rejected before reservation") == std::string::npos,
                   "JSONL stdout was not reserved for protocol events");
             if (flow == JsonlFlow::approve) {
-                check(res.err.find("Rejected before reservation: [unidentified client] HTTP 403") != std::string::npos,
-                      "JSONL did not send pre-reservation diagnostics to stderr");
+                const auto rejected = res.err.find("Rejected before reservation: [unidentified client] HTTP 403");
+                check(rejected != std::string::npos && rejected == res.err.rfind("Rejected before reservation"),
+                      "JSONL did not send one throttled pre-reservation diagnostic to stderr");
                 check(res.out.find("{\"type\":\"approved\",\"client\":\"workstation-1\",\"id\":1}") != std::string::npos
                           && res.out.find("{\"type\":\"busy\",\"client\":\"workstation-1\"}") != std::string::npos
                           && res.out.find("\"busy\"") == res.out.rfind("\"busy\""),
@@ -1010,8 +1019,10 @@ int main()
         }
 
         // A supervisor that stops reading must not hold the proxy: a shutdown command
-        // works at once, and without one the write timeout stops the proxy.
-        for (const bool by_command : {true, false}) {
+        // works at once, and without one the write timeout stops the proxy. Events
+        // after the timeout are dropped.
+        enum class Stall { by_command, by_timeout, after_timeout };
+        for (const auto stall : {Stall::by_command, Stall::by_timeout, Stall::after_timeout}) {
             const auto command_stream = std::make_shared<StreamSync>();
             auto command_in = std::make_shared<SyncInputStream>(command_stream);
             const auto key = generate_p256_key();
@@ -1027,8 +1038,10 @@ int main()
 
             pyloros::ProxyRuntime runtime;
             runtime.override_listen_port = static_cast<std::uint16_t>(0);
-            runtime.jsonl_write_timeout = by_command ? 1500ms : 200ms;
-            runtime.output_stalled = &stalled;
+            runtime.jsonl_write_timeout = stall == Stall::by_command ? 1500ms : 200ms;
+            if (stall != Stall::by_timeout) {
+                runtime.on_output_stalled = [&](int exit_status) { stalled = exit_status == 1; };
+            }
             runtime.list_readers = [] { return std::vector<std::string>{kReaderA}; };
             runtime.pilot_deps.watch_status =
                 [&](const std::string&, const std::function<void(const pyloros::ReaderStatusPoll&)>& use) {
@@ -1042,7 +1055,7 @@ int main()
                                           pyloros::ProxyConsole& console) {
                 output_mutex = console.output_mutex;
                 gate.set_blocked(true);
-                client = std::async(std::launch::async, [&, port = server.bound_port()] {
+                const auto request = [&, port = server.bound_port()] {
                     rt::ClientEndpoint endpoint;
                     endpoint.connect_host = "127.0.0.1";
                     endpoint.port = port;
@@ -1058,7 +1071,8 @@ int main()
                     } catch (const std::runtime_error&) {
                         // Stopping the server can close TLS before a terminal status.
                     }
-                });
+                };
+                client = std::async(std::launch::async, request);
                 const auto deadline = std::chrono::steady_clock::now() + 2s;
                 for (bool displayed = false; !displayed;) {
                     std::this_thread::sleep_for(2ms);
@@ -1066,8 +1080,11 @@ int main()
                     displayed = console.displayed_request_id == 1;
                     check(std::chrono::steady_clock::now() < deadline, "Blocked output held the console lock");
                 }
-                if (by_command) {
+                if (stall == Stall::by_command) {
                     push_stream_text(command_stream, R"({"type":"shutdown"})" "\n");
+                } else if (stall == Stall::after_timeout) {
+                    std::this_thread::sleep_for(250ms);
+                    request(); // Reports busy, which the writer no longer accepts.
                 }
                 const auto started = std::chrono::steady_clock::now();
                 pyloros::wait_for_proxy_shutdown(server, approval, console, command_in);
@@ -1083,7 +1100,7 @@ int main()
             }
             client.get();
             close_stream(command_stream);
-            check(status == 1 && stalled && waited < 1s && polls.load() == 1,
+            check(status == 1 && stalled == (stall != Stall::by_timeout) && waited < 1s && polls.load() == 1,
                   "Blocked JSONL output delayed shutdown or allowed reader polling");
         }
 

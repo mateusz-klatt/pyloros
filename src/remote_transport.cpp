@@ -436,7 +436,8 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         sign_req.connected = true;
         // Latch the result: an observer that stops waiting on a disconnect relies on
         // the reader seeing the same disconnect before it polls for a tap.
-        const auto check_disconnected = [&request, gone = std::make_shared<std::atomic<bool>>(false)] {
+        const auto gone = std::make_shared<std::atomic<bool>>(false);
+        const auto check_disconnected = [&request, gone] {
             if (!gone->load() && request.check_disconnected && request.check_disconnected()) {
                 gone->store(true);
             }

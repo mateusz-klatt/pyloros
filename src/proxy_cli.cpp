@@ -876,10 +876,11 @@ void wait_for_posix_proxy_console(const remote_transport::RemoteReaderServer&,
 }
 #endif
 
-int run_proxy_cli(std::span<const std::string_view> args,
-                  std::ostream& out,
-                  std::ostream& err,
-                  ProxyRuntime runtime)
+static int serve_proxy(std::span<const std::string_view> args,
+                       std::ostream& out,
+                       std::ostream& err,
+                       ProxyRuntime& runtime,
+                       bool& stalled)
 {
     ProxyOptions options;
     if (!parse_proxy_options(args, options)) {
@@ -908,7 +909,6 @@ int run_proxy_cli(std::span<const std::string_view> args,
 
     ProxyConsole console{out};
     console.jsonl = options.jsonl.value_or(false);
-    bool stalled = false;
     std::optional<LineWriter> events;
     std::optional<LineWriter> diagnostics;
     if (console.jsonl) {
@@ -972,12 +972,22 @@ int run_proxy_cli(std::span<const std::string_view> args,
         status = events->flush() ? 0 : 1;
         events.reset();
         diagnostics.reset();
-        if (runtime.output_stalled != nullptr) {
-            *runtime.output_stalled = stalled;
-        }
     } else {
         std::scoped_lock lock(console.mutex);
         out << "Proxy stopped.\n";
+    }
+    return status;
+}
+
+int run_proxy_cli(std::span<const std::string_view> args,
+                  std::ostream& out,
+                  std::ostream& err,
+                  ProxyRuntime runtime)
+{
+    bool stalled = false;
+    const int status = serve_proxy(args, out, err, runtime, stalled);
+    if (stalled && runtime.on_output_stalled) {
+        runtime.on_output_stalled(status);
     }
     return status;
 }
@@ -994,14 +1004,9 @@ int run_proxy_cli(std::span<const std::string_view> args, std::ostream& out, std
         runtime.wait_until_stop = wait_for_posix_proxy_console;
     }
 #endif
-    bool output_stalled = false;
-    runtime.output_stalled = &output_stalled;
-    const int status = run_proxy_cli(args, out, err, std::move(runtime));
-    if (output_stalled) {
-        // A normal exit flushes the standard streams and would block on the same pipe.
-        std::_Exit(status);
-    }
-    return status;
+    // A normal exit flushes the standard streams and would block on the same pipe.
+    runtime.on_output_stalled = &std::_Exit;
+    return run_proxy_cli(args, out, err, std::move(runtime));
 }
 
 } // namespace pyloros
