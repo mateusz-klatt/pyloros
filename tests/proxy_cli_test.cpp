@@ -23,6 +23,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <initializer_list>
 #include <iostream>
@@ -1028,6 +1029,106 @@ int main()
             if (flow == JsonlFlow::unplug || flow == JsonlFlow::bad_output) {
                 check(polls.load() == 1 && sessions.load() == 0, "Closed JSONL pipe allowed reader polling");
             }
+        }
+
+        // Late commands for an earlier request must not affect the next one, and a reject still
+        // works after the display acknowledgement and when it is sent twice.
+        {
+            const auto key = generate_p256_key();
+            const auto enrolled = pyloros::piv::read_public_key_pem(write_pubkey_pem(key.get()));
+            const auto command_stream = std::make_shared<StreamSync>();
+            auto command_in = std::make_shared<SyncInputStream>(command_stream);
+            std::atomic<int> polls{0};
+            std::atomic<int> sessions{0};
+
+            pyloros::ProxyRuntime runtime;
+            runtime.override_listen_port = static_cast<std::uint16_t>(0);
+            runtime.list_readers = [] { return std::vector<std::string>{kReaderA}; };
+            runtime.pilot_deps.watch_status =
+                [&](const std::string&, const std::function<void(const pyloros::ReaderStatusPoll&)>& use) {
+                    use([&](std::chrono::milliseconds timeout) -> pyloros::ReaderObservation {
+                        ++polls;
+                        std::this_thread::sleep_for((std::min)(timeout, std::chrono::milliseconds(5)));
+                        return {pyloros::ReaderCardState::empty, false};
+                    });
+                };
+            runtime.pilot_deps.with_card_session =
+                [&](const std::string&, const std::function<void(const pyloros::ApduExchange&)>&) { ++sessions; };
+
+            std::future<void> driver;
+            runtime.wait_until_stop = [&](const rt::RemoteReaderServer& server,
+                                          rt::ApprovalController& approval,
+                                          pyloros::ProxyConsole& console) {
+                driver = std::async(std::launch::async, [&] {
+                    try {
+                        rt::ClientEndpoint endpoint;
+                        endpoint.connect_host = "127.0.0.1";
+                        endpoint.port = server.bound_port();
+                        endpoint.server_dns_name = "reader.home.internal";
+                        endpoint.host_header = "reader.home.internal:8443";
+                        endpoint.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                        // The proxy answers 409 for a short time after a rejected request.
+                        const auto request = [&] {
+                            for (;;) {
+                                rr::PendingAttempt attempt("reader.home.internal", "mateusz",
+                                                           std::vector<EnrolledKey>{{Kind::piv_p256, enrolled}},
+                                                           pyloros::piv::generate_challenge(), 5s);
+                                const auto status = rt::request_remote_proof(endpoint, attempt).http_status;
+                                if (status != 409) {
+                                    return status;
+                                }
+                                std::this_thread::sleep_for(50ms);
+                            }
+                        };
+                        const auto wait_for = [](const std::function<bool()>& done, const char* message) {
+                            const auto deadline = std::chrono::steady_clock::now() + 5s;
+                            while (!done()) {
+                                check(std::chrono::steady_clock::now() < deadline, message);
+                                std::this_thread::sleep_for(2ms);
+                            }
+                        };
+                        const auto displayed = [&](std::uint64_t id) {
+                            std::scoped_lock lock(console.mutex);
+                            return console.displayed_request_id == id;
+                        };
+
+                        auto first = std::async(std::launch::async, request);
+                        wait_for([&] { return displayed(1); }, "Missing first JSONL request");
+                        push_stream_text(command_stream, R"({"type":"displayed","id":1})" "\n");
+                        wait_for([&] { return polls.load() >= 3; }, "JSONL acknowledgement did not start polling");
+                        push_stream_text(command_stream, R"({"type":"reject","id":1})" "\n"
+                                                         R"({"type":"reject","id":1})" "\n");
+                        check(first.get() == 403, "JSONL reject after the acknowledgement did not cancel");
+
+                        auto second = std::async(std::launch::async, request);
+                        wait_for([&] { return displayed(2); }, "Missing second JSONL request");
+                        const int before = polls.load();
+                        push_stream_text(command_stream, R"({"type":"displayed","id":1})" "\n"
+                                                         R"({"type":"reject","id":1})" "\n");
+                        std::this_thread::sleep_for(75ms);
+                        check(displayed(2) && polls.load() == before,
+                              "A late JSONL command for the first request affected the second");
+                        push_stream_text(command_stream, R"({"type":"displayed","id":2})" "\n");
+                        wait_for([&] { return polls.load() >= before + 2; }, "JSONL ignored the second acknowledgement");
+                        push_stream_text(command_stream, R"({"type":"reject","id":2})" "\n");
+                        check(second.get() == 403 && sessions.load() == 0, "JSONL did not reject the second request");
+                        push_stream_text(command_stream, R"({"type":"shutdown"})" "\n");
+                    } catch (...) {
+                        close_stream(command_stream);
+                        throw;
+                    }
+                });
+                pyloros::wait_for_proxy_shutdown(server, approval, console, command_in);
+            };
+
+            const auto res = run_with_runtime({"--config", conf_two_hosts, "--approval-mode", "jsonl"},
+                                              std::move(runtime));
+            close_stream(command_stream);
+            driver.get();
+            check(res.status == 0
+                      && res.out.find(R"({"type":"rejected","client":"workstation-1","id":1})") != std::string::npos
+                      && res.out.find(R"({"type":"rejected","client":"workstation-1","id":2})") != std::string::npos,
+                  "JSONL events for two requests incorrect");
         }
 
         // A supervisor that stops reading must not hold the proxy: a shutdown command
