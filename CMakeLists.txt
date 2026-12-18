@@ -223,6 +223,14 @@ if(BUILD_TESTING)
         target_link_libraries(proxy_cli_test PRIVATE ws2_32)
     endif()
     add_test(NAME proxy_cli COMMAND proxy_cli_test)
+    if(WIN32)
+        add_executable(proxy_process_test tests/proxy_process_test.cpp src/proxy_cli.cpp)
+        target_include_directories(proxy_process_test PRIVATE src)
+        target_link_libraries(proxy_process_test PRIVATE pyloros_diagnostics pyloros_pki pyloros_remote_config
+                                                         pyloros_remote_transport OpenSSL::SSL OpenSSL::Crypto
+                                                         Threads::Threads ws2_32)
+        add_test(NAME proxy_process COMMAND proxy_process_test)
+    endif()
 
     add_executable(remote_cli_test tests/remote_cli_test.cpp src/remote_cli.cpp)
     target_include_directories(remote_cli_test PRIVATE src)
