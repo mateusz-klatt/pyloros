@@ -1,7 +1,7 @@
 # Remote client C ABI 1.0
 
 The [public header](../include/pyloros/pyloros.h) defines the client interface
-under development for Pyloros 1.1.0. The [fixtures](../tests/abi/README.md)
+available since Pyloros 1.1.0. The [fixtures](../tests/abi/README.md)
 exercise a reference model. Use the runtime tests to verify the compiled
 library and its exchange with the reader proxy.
 
@@ -68,7 +68,7 @@ apply. CI uses synthetic fixtures only.
    validate type, ownership and permissions on the same handle used for
    reading. Reject links, reparse points and writes by untrusted identities.
    Additionally reject private keys readable by unrelated principals. Check
-   Windows ACLs before reading. This enforcement belongs to 1.1.0.
+   Windows ACLs before reading.
 3. Build `pyloros_start_v1`. Supply a UTF-8 account reference of
    1–256 bytes, 1–16 distinct trusted keys in registry order, and a nonzero mask of known profiles.
    Each key has exactly one supported profile and a single public PEM of at
