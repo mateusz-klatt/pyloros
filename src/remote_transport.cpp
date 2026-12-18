@@ -100,6 +100,7 @@ struct CredentialCleanser {
     CredentialCleanser& operator=(CredentialCleanser&&) = delete;
 };
 
+#ifdef PYLOROS_ENABLE_TEST_HOOKS
 std::atomic<int> g_next_accept_fault{static_cast<int>(detail::AcceptFault::none)};
 
 detail::AcceptFault take_accept_fault() noexcept
@@ -107,6 +108,12 @@ detail::AcceptFault take_accept_fault() noexcept
     return static_cast<detail::AcceptFault>(
         g_next_accept_fault.exchange(static_cast<int>(detail::AcceptFault::none)));
 }
+#else
+constexpr detail::AcceptFault take_accept_fault() noexcept
+{
+    return detail::AcceptFault::none;
+}
+#endif
 
 bool is_ipv4_mapped_ipv6(const std::array<std::uint8_t, 16>& bytes) noexcept
 {
@@ -903,10 +910,12 @@ void RemoteReaderServer::stop()
 
 namespace detail {
 
+#ifdef PYLOROS_ENABLE_TEST_HOOKS
 void arm_next_accept_fault_for_tests(AcceptFault fault) noexcept
 {
     g_next_accept_fault.store(static_cast<int>(fault));
 }
+#endif
 
 std::optional<std::string> peer_preauth_bucket_from_sockaddr(const void* addr, std::size_t addr_len)
 {

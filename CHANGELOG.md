@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Release builds:** `pylorosctl` no longer contains fault injection used by
+  the tests, and `libpyloros.so` binds its symbols at load time (`BIND_NOW`).
+
 ## [1.1.0] - 2026-12-18
 
 ### Added

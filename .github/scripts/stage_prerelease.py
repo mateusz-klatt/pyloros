@@ -17,8 +17,18 @@ import zipfile
 
 NOTICE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md")
 SDK_HEADER_RELPATH = "include/pyloros/pyloros.h"
-# Every test hook has this suffix, so a new one needs no entry here.
-SDK_TEST_HOOK_MARKER = b"_for_tests"
+# Every test hook has this suffix, so a new one needs no entry here. The search works only while
+# a file keeps its symbol names: not after strip, and not in an MSVC EXE or DLL. Release builds
+# are safe because PYLOROS_TEST_HOOKS is off; this is a second check.
+TEST_HOOK_MARKER = b"_for_tests"
+# MSVC keeps symbol names in object files and static libraries, so Windows builds check these.
+# Add the file here when another source gets its first test hook.
+WINDOWS_HOOK_INPUTS = (
+    "pyloros.dir/Release/c_api.obj",
+    "pyloros.dir/Release/c_api_transport.obj",
+    "Release/pyloros_remote_config.lib",
+    "Release/pyloros_remote_transport.lib",
+)
 VALID_OS = ("linux", "darwin", "windows")
 VALID_ARCH = ("amd64", "arm64")
 RELEASE_TARGETS: tuple[tuple[str, str], ...] = (
@@ -623,6 +633,9 @@ def verify_windows_dll(
     resolve_release_version(repo_root, expected_version)
     _validate_regular_file(repo_root / SDK_HEADER_RELPATH, "C ABI header")
     verify_windows_static_mt_cmake_cache(build_dir)
+    for name in WINDOWS_HOOK_INPUTS:
+        _validate_regular_file(build_dir / name, "Windows linker input")
+        check_no_test_hooks(build_dir / name)
     imports = check_windows_dll_pe(dll_path)
     tool_dir = find_msvc_tool_dir(build_dir)
     return imports, tool_dir
@@ -684,10 +697,10 @@ def check_macos_sdk_otool_output(
     return libs
 
 
-def check_sdk_no_test_hooks(library_path: Path) -> None:
-    if SDK_TEST_HOOK_MARKER in library_path.read_bytes():
+def check_no_test_hooks(path: Path) -> None:
+    if TEST_HOOK_MARKER in path.read_bytes():
         raise ValueError(
-            f"Shipped SDK library contains test-hook marker: {SDK_TEST_HOOK_MARKER.decode('ascii')}"
+            f"{path.name} contains test-hook marker: {TEST_HOOK_MARKER.decode('ascii')}"
         )
 
 
@@ -914,6 +927,7 @@ def verify_archive(
             "binary",
             expected_binary_sha256,
         )
+        check_no_test_hooks(extracted_bin)
 
         if check_links:
             libs = check_dynamic_links(extracted_bin, target_os)
@@ -966,7 +980,7 @@ def verify_sdk_archive(
             "SDK library",
             expected_library_sha256,
         )
-        check_sdk_no_test_hooks(extracted_lib)
+        check_no_test_hooks(extracted_lib)
         if check_links:
             for lib in check_sdk_dynamic_links(extracted_lib, target_os):
                 print(f"sdk-linked: {lib}")
@@ -1269,6 +1283,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "verify-binary":
         _validate_regular_file(args.binary, "Binary")
+        check_no_test_hooks(args.binary)
         for lib in check_dynamic_links(args.binary, args.target_os):
             print(f"linked: {lib}")
         run_extracted_binary(args.binary, args.target_os, expected_version=args.expected_version)
@@ -1277,7 +1292,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "verify-library":
         _validate_regular_file(args.library, "SDK shared library")
-        check_sdk_no_test_hooks(args.library)
+        check_no_test_hooks(args.library)
         for lib in check_sdk_dynamic_links(args.library, args.target_os):
             print(f"sdk-linked: {lib}")
         load_extracted_library(args.library, args.target_os)

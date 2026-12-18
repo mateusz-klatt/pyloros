@@ -22,7 +22,7 @@ from stage_prerelease import (
     check_linux_sdk_ldd_output,
     check_macos_sdk_otool_output,
     check_pe_import_policy,
-    check_sdk_no_test_hooks,
+    check_no_test_hooks,
     check_windows_dll_pe,
     find_msvc_tool_dir,
     library_name,
@@ -40,6 +40,7 @@ from stage_prerelease import (
     verify_bundle,
     verify_sdk_archive,
     verify_windows_dll,
+    WINDOWS_HOOK_INPUTS,
     verify_windows_static_mt_cmake_cache,
 )
 
@@ -145,6 +146,13 @@ class StagePrereleaseTest(unittest.TestCase):
             make_fake_repo(root)
             binary = Path(tmp) / "pylorosctl.exe"
             binary.write_bytes(b"MZfake-pe")
+
+            clean = binary.read_bytes()
+            binary.write_bytes(clean + b"arm_next_accept_fault_for_tests")
+            hooked, hooked_sums = stage_archive(root, binary, "windows", "amd64", Path(tmp) / "hooked", "0.2.0")
+            with self.assertRaisesRegex(ValueError, "test-hook marker"):
+                verify_archive(hooked, hooked_sums, "0.2.0", "windows", "amd64")
+            binary.write_bytes(clean)
 
             out = Path(tmp) / "out"
             archive, checksums = stage_archive(root, binary, "windows", "amd64", out, "0.2.0")
@@ -465,7 +473,9 @@ class StagePrereleaseTest(unittest.TestCase):
             header.write_text("#pragma once\n", encoding="utf-8")
             build_dir, tool_dir = self._make_fake_windows_build(base)
             dll_path = build_dir / "Release" / "pyloros.dll"
-            dll_path.parent.mkdir(parents=True)
+            for name in WINDOWS_HOOK_INPUTS:
+                (build_dir / name).parent.mkdir(parents=True, exist_ok=True)
+                (build_dir / name).write_bytes(b"object code")
             dll_path.write_bytes(
                 make_synthetic_pe64(
                     [KERNEL32_DLL, "CRYPT32.dll", "WS2_32.dll", "ADVAPI32.dll"],
@@ -498,6 +508,16 @@ class StagePrereleaseTest(unittest.TestCase):
             lines = buf.getvalue().splitlines()
             self.assertIn("linked: WS2_32.dll", lines)
             self.assertEqual(lines[-1], f"compiler_dir={tool_dir.as_posix()}")
+
+            for name in WINDOWS_HOOK_INPUTS:
+                with self.subTest(name=name):
+                    (build_dir / name).write_bytes(b"?set_resolver_for_tests@@")
+                    with self.assertRaisesRegex(ValueError, "test-hook marker"):
+                        verify_windows_dll(repo, build_dir, dll_path, expected_version="1.0.1")
+                    (build_dir / name).unlink()
+                    with self.assertRaisesRegex(ValueError, "Windows linker input"):
+                        verify_windows_dll(repo, build_dir, dll_path, expected_version="1.0.1")
+                    (build_dir / name).write_bytes(b"object code")
 
     def test_check_windows_dll_pe_rejects_md_openssl_pcsc_nonsystem_and_non_dll(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -688,7 +708,7 @@ class StagePrereleaseTest(unittest.TestCase):
             for hook in (b"set_runtime_overrides_for_tests", b"set_resolver_for_tests"):
                 tainted.write_bytes(b"\x7fELF" + hook)
                 with self.assertRaisesRegex(ValueError, "test-hook marker"):
-                    check_sdk_no_test_hooks(tainted)
+                    check_no_test_hooks(tainted)
             bad_tar = base / f"libpyloros_{sdk_version}_linux_amd64.tar.gz"
             with tarfile.open(bad_tar, "w:gz") as tf:
                 for rel in (

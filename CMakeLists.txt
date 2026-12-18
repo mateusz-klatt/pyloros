@@ -9,6 +9,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     option(PYLOROS_BUILD_PAM "Build the Linux-PAM module" ON)
 endif()
 
+# Fault injection for the tests. A release build has no tests and no hooks. Turn this off to
+# build release targets in a tree that has tests; the tests that need hooks then do not compile.
+option(BUILD_TESTING "Build the tests" ON)
+include(CMakeDependentOption)
+cmake_dependent_option(PYLOROS_TEST_HOOKS "Compile fault injection into the libraries" ON "BUILD_TESTING" OFF)
+
 add_library(pyloros_diagnostics STATIC src/diagnostics.cpp)
 target_include_directories(pyloros_diagnostics PUBLIC include)
 
@@ -35,6 +41,9 @@ target_link_libraries(pyloros_remote_reader PUBLIC pyloros_token PRIVATE OpenSSL
 add_library(pyloros_remote_config STATIC src/remote_config.cpp)
 target_include_directories(pyloros_remote_config PUBLIC include)
 target_link_libraries(pyloros_remote_config PUBLIC pyloros_remote_reader)
+if(PYLOROS_TEST_HOOKS)
+    target_compile_definitions(pyloros_remote_config PUBLIC PYLOROS_ENABLE_TEST_HOOKS)
+endif()
 
 add_library(pyloros_pki STATIC src/pki.cpp)
 target_include_directories(pyloros_pki PUBLIC include)
@@ -70,6 +79,9 @@ add_library(pyloros_remote_transport STATIC src/remote_transport.cpp)
 target_include_directories(pyloros_remote_transport PUBLIC include)
 target_link_libraries(pyloros_remote_transport PUBLIC pyloros_remote_client pyloros_pilot_reader
                                                PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+if(PYLOROS_TEST_HOOKS)
+    target_compile_definitions(pyloros_remote_transport PUBLIC PYLOROS_ENABLE_TEST_HOOKS)
+endif()
 if(WIN32)
     target_link_libraries(pyloros_remote_transport PRIVATE ws2_32)
 endif()

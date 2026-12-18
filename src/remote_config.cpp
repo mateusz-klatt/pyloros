@@ -405,8 +405,21 @@ void apply_proxy_entry(std::string_view key,
 }
 
 #ifdef _WIN32
+#ifdef PYLOROS_ENABLE_TEST_HOOKS
 std::atomic<detail::WindowsAclFault> next_windows_acl_fault{detail::WindowsAclFault::none};
 std::atomic<detail::WindowsAclFault> next_windows_public_acl_fault{detail::WindowsAclFault::none};
+
+detail::WindowsAclFault take_windows_acl_fault(bool private_key) noexcept
+{
+    auto& fault_slot = private_key ? next_windows_acl_fault : next_windows_public_acl_fault;
+    return fault_slot.exchange(detail::WindowsAclFault::none, std::memory_order_acq_rel);
+}
+#else
+constexpr detail::WindowsAclFault take_windows_acl_fault(bool) noexcept
+{
+    return detail::WindowsAclFault::none;
+}
+#endif
 
 struct WinHandleCloser {
     void operator()(HANDLE handle) const noexcept
@@ -671,8 +684,7 @@ void read_bounded_windows_file(const std::filesystem::path& path,
                                bool private_key)
 {
     const std::string subject = private_key ? "Private key file" : label;
-    auto& fault_slot = private_key ? next_windows_acl_fault : next_windows_public_acl_fault;
-    const auto fault = fault_slot.exchange(detail::WindowsAclFault::none, std::memory_order_acq_rel);
+    const auto fault = take_windows_acl_fault(private_key);
     const auto handle = detail::open_windows_file_for_read(path, subject, open_error);
 
     const auto findings = inspect_windows_file_handle(
@@ -716,6 +728,7 @@ void read_bounded_windows_file(const std::filesystem::path& path,
 } // namespace
 
 #ifdef _WIN32
+#ifdef PYLOROS_ENABLE_TEST_HOOKS
 void detail::arm_next_windows_acl_fault_for_tests(WindowsAclFault fault) noexcept
 {
     next_windows_acl_fault.store(fault, std::memory_order_release);
@@ -725,6 +738,7 @@ void detail::arm_next_windows_public_acl_fault_for_tests(WindowsAclFault fault) 
 {
     next_windows_public_acl_fault.store(fault, std::memory_order_release);
 }
+#endif
 
 detail::WindowsFileHandle detail::open_windows_file_for_read(const std::filesystem::path& path,
                                                              const std::string& subject,
@@ -758,7 +772,7 @@ std::vector<detail::WindowsKeyAclFinding> detail::inspect_windows_key_acl(const 
 std::vector<detail::WindowsKeyAclFinding> detail::inspect_windows_file_acl(const std::filesystem::path& path,
                                                                            bool private_key)
 {
-    const auto fault = next_windows_acl_fault.exchange(WindowsAclFault::none, std::memory_order_acq_rel);
+    const auto fault = take_windows_acl_fault(true);
     const HANDLE raw_handle = ::CreateFileW(
         path.c_str(), READ_CONTROL,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
