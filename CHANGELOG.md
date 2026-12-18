@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **macOS on Intel:** releases now include signed and notarized `darwin_amd64`
+  archives of the CLI and the C library, for macOS 15 or newer.
+
 ### Changed
 
 - **Release builds:** `pylorosctl` no longer contains fault injection used by

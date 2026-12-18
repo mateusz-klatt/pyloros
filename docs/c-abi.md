@@ -327,6 +327,7 @@ from C into the runtime.
 | `runtimes/linux-x64/native/` | `libpyloros.so` |
 | `runtimes/linux-arm64/native/` | `libpyloros.so` |
 | `runtimes/osx-arm64/native/` | `libpyloros.dylib` |
+| `runtimes/osx-x64/native/` | `libpyloros.dylib` |
 
 Run xUnit and install the built nupkg into a clean consumer on each target.
 Publish and execute both JIT and Native AOT variants on matching hardware.

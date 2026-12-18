@@ -93,7 +93,7 @@ class ReleaseAssetsTest(unittest.TestCase):
         for name in [*release_archive_names(VERSION), "checksums.txt", "checksums.txt.sigstore.json"]:
             (self.bundle / name).write_bytes(name.encode())
         self.assets = load_assets(self.bundle, VERSION)
-        self.assertEqual(len(self.assets), 10)
+        self.assertEqual(len(self.assets), 12)
         self.intent = DraftIntent(f"v{VERSION}", COMMIT, True, "123", bundle_digest(self.assets))
         self.api = FakeGitHub()
 

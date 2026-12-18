@@ -17,6 +17,7 @@ notices:
 - `pyloros_<version>_linux_arm64.tar.gz`
 - `pyloros_<version>_windows_amd64.zip`
 - `pyloros_<version>_darwin_arm64.tar.gz`
+- `pyloros_<version>_darwin_amd64.tar.gz`
 
 Each archive contains one top-level directory matching the archive stem with
 four files:
@@ -42,7 +43,7 @@ records SHA-256 digests in `checksums.txt`, extracts the archive into an
 isolated temporary directory, inspects shared-library links, and executes the
 extracted binary (`--help` and `emv challenge`):
 
-- **macOS (`darwin_arm64`)**: configure with `-DOPENSSL_USE_STATIC_LIBS=ON` so
+- **macOS (`darwin_arm64`, `darwin_amd64`)**: configure with `-DOPENSSL_USE_STATIC_LIBS=ON` so
   `pylorosctl` links only Apple system libraries (`PCSC.framework`,
   `libc++.1.dylib`, `libSystem.B.dylib`) with no Homebrew dylib dependency.
   Verification fails if `otool -L` reports any library outside
@@ -69,5 +70,5 @@ The signed release pipeline relies on these repository settings, all in place:
 2. **Protected `release` environment** holding the Apple Developer ID and
    notarization secrets and the Windows Certum Authenticode secrets, limited to
    `master` and requiring the owner's approval.
-3. **Architecture matrix**: `linux_amd64`, `linux_arm64`, `darwin_arm64`, and
-   `windows_amd64`.
+3. **Architecture matrix**: `linux_amd64`, `linux_arm64`, `darwin_arm64`,
+   `darwin_amd64`, and `windows_amd64`.

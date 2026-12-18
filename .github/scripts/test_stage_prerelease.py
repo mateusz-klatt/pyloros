@@ -192,7 +192,7 @@ class StagePrereleaseTest(unittest.TestCase):
                 {p.name for p in bundle_dir.iterdir()},
                 {"checksums.txt", *release_archive_names(version)},
             )
-            self.assertEqual(len(checksums_path.read_text(encoding="utf-8").splitlines()), 8)
+            self.assertEqual(len(checksums_path.read_text(encoding="utf-8").splitlines()), 10)
 
             extract_dir = base / "extracted"
             verified_sha = verify_bundle(
