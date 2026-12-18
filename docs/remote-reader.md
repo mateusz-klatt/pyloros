@@ -208,7 +208,8 @@ deadline still applies. The reservation also ends when the client disconnects.
 
 Keep reading stdout and stderr. If stdout stays blocked for 5 seconds, or a
 write to it fails, the proxy cancels the outstanding reservation and exits
-with status 1.
+with status 1. A blocked stderr only loses diagnostics; it does not stop
+the proxy.
 
 The proxy also emits `approved`, `rejected`, `expired`, and `failed` with
 `id` and `client`, and `busy` with only `client`, at most once every 5 seconds
