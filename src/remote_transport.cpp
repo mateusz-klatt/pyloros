@@ -434,9 +434,19 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         sign_req.allowed_token_kinds = request.allowed_token_kinds;
         sign_req.deadline = request.deadline;
         sign_req.connected = true;
-        sign_req.check_disconnected = request.check_disconnected;
+        // Latch the result: an observer that stops waiting on a disconnect relies on
+        // the reader seeing the same disconnect before it polls for a tap.
+        const auto gone = std::make_shared<std::atomic<bool>>(false);
+        const auto check_disconnected = [&request, gone] {
+            if (!gone->load() && request.check_disconnected && request.check_disconnected()) {
+                gone->store(true);
+            }
+            return gone->load();
+        };
+        sign_req.check_disconnected = check_disconnected;
         sign_req.refresh_baseline_after_prompt = refresh_baseline_after_prompt_;
-        sign_req.on_reserved = [this, &request, numeric_id, &request_id, &reserved_entered, rejected_flag] {
+        sign_req.on_reserved = [this, &request, numeric_id, &request_id, &reserved_entered, rejected_flag,
+                                check_disconnected] {
             reserved_entered = true;
             const auto remaining = remaining_until(request.deadline);
             if (request.on_reserved && !request.on_reserved(remaining)) {
@@ -453,13 +463,15 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
                     rejected_flag,
                 };
             }
-            notify(request, ApprovalEvent{
+            ApprovalEvent requested{
                 ApprovalEventKind::requested,
                 request.authorized_client_host,
                 request.comparison_code,
                 remaining,
                 numeric_id,
-            });
+            };
+            requested.check_disconnected = check_disconnected;
+            notify(request, std::move(requested));
         };
         result = reader_.sign_fresh_presentation(sign_req);
         signed_ok = (result.outcome == presentation::Outcome::signed_ok);

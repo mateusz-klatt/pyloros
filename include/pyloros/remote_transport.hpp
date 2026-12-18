@@ -74,6 +74,8 @@ struct ApprovalEvent {
     remote_reader::TokenKindMask allowed_token_kinds{remote_reader::token_kind_mask_all};
     bool protocol_v3{false};
     presentation::TimePoint deadline{};
+    // Set for requested events. Once it reports true it stays true for the attempt.
+    std::function<bool()> check_disconnected{};
 };
 
 using ApprovalEventObserver = std::function<void(const ApprovalEvent&)>;

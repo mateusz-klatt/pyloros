@@ -22,6 +22,8 @@ inline constexpr std::string_view proxy_usage =
     "       pylorosctl serve-proxy --config <proxy.conf> [--reader <exact PC/SC name>] [--check-config]\n"
     "                              [--approval-mode console|jsonl]\n";
 
+class LineWriter;
+
 struct ProxyConsole {
     std::ostream& out;
     std::mutex mutex{};
@@ -31,6 +33,10 @@ struct ProxyConsole {
     bool commands_closed{false};
     std::optional<std::uint64_t> acknowledged_request_id{};
     std::condition_variable approval_ready{};
+    // JSONL mode only. Lines are written on the writer's own thread under output_mutex,
+    // so a supervisor that stops reading never holds `mutex`.
+    LineWriter* output{nullptr};
+    std::shared_ptr<std::mutex> output_mutex{};
 };
 
 // Wait until SIGINT/SIGTERM or an interactive 'q'/'quit' command stops the proxy,
@@ -55,6 +61,11 @@ struct ProxyRuntime {
     std::shared_ptr<std::istream> command_in{};
     std::optional<std::uint16_t> override_listen_port{};
     presentation::Clock rejection_log_clock{std::chrono::steady_clock::now};
+    // Longest time a JSONL line may wait for the supervisor before the proxy stops.
+    std::chrono::milliseconds jsonl_write_timeout{5000};
+    // Called last with the exit status when a write is still blocked. The writer
+    // thread then still refers to the output stream, which must stay alive.
+    std::function<void(int)> on_output_stalled{};
 };
 
 int run_proxy_cli(std::span<const std::string_view> args,

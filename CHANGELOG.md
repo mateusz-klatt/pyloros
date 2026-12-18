@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.1.0] - 2026-12-17
+## [1.1.0] - 2026-12-18
 
 ### Added
 
@@ -33,7 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add `pylorosctl serve-proxy --approval-mode jsonl` for the Windows tray.
   The proxy waits for the matching display acknowledgment before accepting
   a fresh tap. The tray can reject the matching request or shut down the
-  proxy over the command pipe.
+  proxy over the command pipe. If the tray stops reading for 5 seconds, the
+  proxy cancels the request and exits with status 1. A client that disconnects
+  before the acknowledgment releases the reader, and `busy` is reported at most
+  once every 5 seconds per client.
 - The reader proxy accepts protocol v3 alongside v2. A v3 client names its
   allowed token profiles, and the proxy intersects them with its optional
   `allowed_token_kinds` policy before reserving the reader. An empty

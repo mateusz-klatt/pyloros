@@ -204,10 +204,16 @@ Send `{"type":"reject","id":1}` to cancel the matching request, or
 `{"type":"shutdown"}` to stop the proxy. Use one object per line, up to 4096
 bytes. A closed command pipe cancels the outstanding reservation and stops
 the proxy. Without a display acknowledgement, the existing request
-deadline still applies.
+deadline still applies. The reservation also ends when the client disconnects.
+
+Keep reading stdout and stderr. If stdout stays blocked for 5 seconds, or a
+write to it fails, the proxy cancels the outstanding reservation and exits
+with status 1. A blocked stderr only loses diagnostics; it does not stop
+the proxy.
 
 The proxy also emits `approved`, `rejected`, `expired`, and `failed` with
-`id` and `client`, and `busy` with only `client`. Comparison codes are sent
+`id` and `client`, and `busy` with only `client`, at most once every 5 seconds
+per client. Comparison codes are sent
 only in `requested` events.
 
 ## Run the C++20 stateless HTTPS mTLS proxy
