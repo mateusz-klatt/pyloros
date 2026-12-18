@@ -7,6 +7,108 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-17
+
+### Added
+
+- **Native remote client C ABI 1.0 (`include/pyloros/pyloros.h`, `PYLOROS_ABI_V1_0`):**
+  - Ten C entry points (`pyloros_abi_version`, `pyloros_client_open_remote`,
+    `pyloros_attempt_start`, `pyloros_attempt_poll`, `pyloros_attempt_get_prompt`,
+    `pyloros_attempt_ack_prompt`, `pyloros_attempt_cancel`,
+    `pyloros_attempt_release`, `pyloros_client_close`, `pyloros_client_release`)
+    over generation-tagged opaque handles with bounded worker concurrency,
+    prompt acknowledgement tracking (`PYLOROS_RESULT_RESPONSE_BEFORE_ACK`), and
+    cancellation wakeup pipes/loopback sockets (`libpyloros.so` on Linux
+    `x86_64`/`arm64`, `libpyloros.dylib` on macOS `arm64` with
+    `@rpath/libpyloros.dylib`, and `pyloros.dll` on Windows `x64` with
+    `VS_VERSION_INFO`, `/MT` static CRT, and `/DEPENDENTLOADFLAG:0x800`).
+  - Split `pyloros_remote_client` from PC/SC, Linux-PAM, and server transport
+    dependencies so SDK consumers carry zero smart-card or PAM link
+    dependencies, and stage 4-RID SDK archives
+    (`libpyloros_<version>_<os>_<arch>.{tar.gz,zip}`) verified for exact symbol
+    exports, hidden C++/OpenSSL symbols, absence of test hooks, and system-only
+    dynamic imports.
+- Add `pylorosctl serve-proxy --approval-mode jsonl` for the Windows tray.
+  The proxy waits for the matching display acknowledgment before accepting
+  a fresh tap. The tray can reject the matching request or shut down the
+  proxy over the command pipe.
+- The reader proxy accepts protocol v3 alongside v2. A v3 client names its
+  allowed token profiles, and the proxy intersects them with its optional
+  `allowed_token_kinds` policy before reserving the reader. An empty
+  intersection returns HTTP 422. The proxy also enforces its configured
+  policy for v2 clients.
+
+### Security
+
+- Enforce Windows NTFS private key ACL checks at read time across TLS
+  credential loaders (`pylorosctl serve-proxy`, `pylorosctl remote`, and
+  `pylorosctl doctor`): private key files are opened with
+  `FILE_FLAG_OPEN_REPARSE_POINT` (final path component), and loaders reject
+  reparse points, non-regular files, untrusted owners, null DACLs, unsupported
+  ACE types (closed set: `ACCESS_ALLOWED`/`ACCESS_DENIED`), and read, write,
+  append, delete, `WRITE_DAC`, or `WRITE_OWNER` access by accounts other than
+  the current user, `SYSTEM`, and `Administrators` (upgrading the `1.0.1`
+  `doctor` warning to fail-closed enforcement).
+- Apply the same Windows checks to `proxy.conf`, `remote.conf`, the CA anchor
+  and the certificate, matching the POSIX loaders: reparse points, non-regular
+  files, untrusted owners, null DACLs and unsupported ACE types are rejected,
+  and so are write, append, delete, `WRITE_DAC` and `WRITE_OWNER` rights for
+  other accounts. Other accounts may still read these files. Only ACEs that
+  apply to the file count, so inherit-only entries and the right to create
+  files in the parent directory are not treated as write access.
+- Treat an `OWNER RIGHTS` (`S-1-3-4`) entry as the file's owner on Windows:
+  it is accepted only when the owner passes the owner check, on every file
+  including private keys. Python 3.13 and later put this entry on
+  `tempfile.mkdtemp()` directories. A file with an untrusted owner is still
+  rejected, and the entry never hides another account's rights.
+- Open every configuration and credential file on Windows without write
+  sharing, so its content cannot change while it is read. A read fails with
+  "is open for writing or locked by another process" while another program has the file
+  open for writing, and a rename over a file that is being read must be retried.
+- Isolate private static OpenSSL and socket runtimes in packaged SDK libraries:
+  static-OpenSSL builds initialize their embedded OpenSSL copy once in
+  `pyloros_client_open_remote` with
+  `OPENSSL_INIT_NO_LOAD_CONFIG | OPENSSL_INIT_NO_ATEXIT` before reading or
+  cleansing TLS credentials, never call `OPENSSL_cleanup()`, self-pin the shared
+  library image before spawning workers, release private OpenSSL thread-local
+  state via `OPENSSL_thread_stop()` on Windows, and keep the Winsock runtime
+  alive across process exit so host `OPENSSL_CONF` / `OPENSSL_MODULES` cannot
+  reconfigure the packaged library and process exit with an active worker remains
+  safe. Packaged SDK binaries make no FIPS compliance claim.
+
+### Changed
+
+- The proxy's approval prompt shows the protocol version and effective token
+  profiles. A v2 request carrying the v3-only `X-Pyloros-Token-Kinds` header
+  receives HTTP 400 before reader reservation.
+- **Windows:** a configuration, CA or certificate file that another account
+  can write, or that another account owns, no longer loads. Files under
+  `%ProgramData%` that keep the default inherited ACL still load when the
+  account that created them also runs Pyloros; see `examples/windows/README.md`
+  for `icacls` repair steps.
+- **Windows:** `ca_cert`, `client_cert` and `client_key` in a client
+  configuration must start with a drive letter (`C:\...` or `C:/...`). UNC
+  paths (`\\server\share\...`) and the `\\?\` and `\\.\` namespaces, which 1.0.x
+  accepted as absolute, are rejected. In a proxy configuration relative paths
+  still work, but UNC and device paths are rejected too. Files on a mapped
+  network drive still load.
+- A non-ASCII character in a configuration file is now reported as such
+  ("values, including paths, must be ASCII") instead of as an invalid control
+  character. Configuration files were already ASCII-only.
+
+### Fixed
+
+- Fix ThreadSanitizer data races in POSIX signal flags and deadline-supervisor
+  tests, and add Linux ASan+UBSan and TSan CI checks alongside C11 and C++20
+  public C ABI consumer verification.
+
+### Documentation
+
+- Document remote mTLS 1.3 transport over Cloudflare Tunnel TCP passthrough
+  (`docs/cloudflare-tunnel.md`), the C ABI 1.0 and shared SDK contract
+  (`docs/c-abi.md`, `docs/windows-c-abi.md`), and the `1.1.0` verification
+  scope.
+
 ## [1.0.1] - 2026-12-15
 
 ### Changed

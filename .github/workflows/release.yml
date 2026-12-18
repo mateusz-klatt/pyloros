@@ -372,8 +372,11 @@ jobs:
           cmake -S . -B "$build_dir" -G "Visual Studio 17 2022" -A x64 \
             -DBUILD_TESTING=OFF -DOPENSSL_USE_STATIC_LIBS=ON \
             -DOPENSSL_MSVC_STATIC_RT=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
-          cmake --build "$build_dir" --config Release --target pylorosctl --parallel
+          cmake --build "$build_dir" --config Release --target pylorosctl pyloros --parallel
           bin="$build_dir/Release/pylorosctl.exe"
+          dll="$build_dir/Release/pyloros.dll"
+          test -f "$bin"
+          test -f "$dll"
           python -B .github/scripts/stage_prerelease.py verify-binary \
             --binary "$bin" --os windows --expected-version "$RELEASE_VERSION"
           base_version="${RELEASE_VERSION%%-*}"
@@ -382,6 +385,31 @@ jobs:
             -Executable "$bin" \
             -ExpectedVersion "$base_version" \
             -ExpectedConfig Release
+          dll_out="$(python -B .github/scripts/stage_prerelease.py verify-windows-dll \
+            --repo . \
+            --build-dir "$build_dir" \
+            --dll "$dll" \
+            --expected-version "$RELEASE_VERSION" | tr -d '\r')"
+          printf '%s\n' "$dll_out"
+          compiler_dir_line="$(printf '%s\n' "$dll_out" | tail -n 1)"
+          [[ "$compiler_dir_line" == compiler_dir=* ]]
+          compiler_dir="${compiler_dir_line#compiler_dir=}"
+          test -n "$compiler_dir"
+          test -f "$compiler_dir/dumpbin.exe"
+          cmake \
+            "-DMODULE=$dll" \
+            "-DHEADER=include/pyloros/pyloros.h" \
+            "-DCOMPILER_DIR=$compiler_dir" \
+            -DOPENSSL_STATIC=ON \
+            -DSYSTEM_DLLS_ONLY=ON \
+            -DREQUIRE_DEPENDENT_LOAD_FLAG=ON \
+            -P tests/c_api_exports_windows.cmake
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+            -File tests/verify_windows_resources.ps1 \
+            -Executable "$dll" \
+            -ExpectedVersion "$base_version" \
+            -ExpectedConfig Release \
+            -TargetKind Dll
           digest="$(sha256sum "$bin" | awk '{print $1}')"
           echo "sha256=$digest" >> "$GITHUB_OUTPUT"
           echo "binary_path=$bin" >> "$GITHUB_OUTPUT"

@@ -141,7 +141,7 @@ bool ReaderCoordinator::disconnect(std::string_view request_id)
     return true;
 }
 
-std::optional<Outcome> ReaderCoordinator::observe(const ReaderObservation& observation)
+std::optional<Outcome> ReaderCoordinator::observe(const ReaderObservation& observation, bool baseline_only)
 {
     if (!active_.has_value()) {
         return std::nullopt;
@@ -157,10 +157,8 @@ std::optional<Outcome> ReaderCoordinator::observe(const ReaderObservation& obser
         return Outcome::unavailable;
     }
 
-    if (active_->snapshot.phase == Phase::wait_empty) {
-        if (observation.state == ReaderState::empty) {
-            active_->snapshot.phase = Phase::wait_present;
-        }
+    if (baseline_only || active_->snapshot.phase == Phase::wait_empty) {
+        active_->snapshot.phase = observation.state == ReaderState::empty ? Phase::wait_present : Phase::wait_empty;
         return active_->snapshot.outcome;
     }
 

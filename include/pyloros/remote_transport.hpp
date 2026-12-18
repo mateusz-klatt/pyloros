@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pyloros/pilot_reader.hpp"
+#include "pyloros/remote_client.hpp"
 #include "pyloros/remote_reader.hpp"
 
 #include <atomic>
@@ -26,26 +27,6 @@ inline constexpr std::chrono::milliseconds max_accept_poll_interval{1000};
 inline constexpr std::chrono::milliseconds default_post_cancel_cooldown{2000};
 inline constexpr std::chrono::milliseconds max_post_cancel_cooldown{60000};
 
-// Short out-of-band comparison context derived from the negotiated TLS 1.3
-// session exporter secret and the full 32-byte authentication challenge.
-struct ApprovalPrompt {
-    std::string peer_host;
-    std::string comparison_code;
-    std::chrono::milliseconds remaining{0};
-    std::uint64_t request_id{0};
-};
-
-using ApprovalPromptObserver = std::function<void(const ApprovalPrompt&)>;
-
-struct ClientEndpoint {
-    std::string connect_host;
-    std::uint16_t port{0};
-    std::string server_dns_name;
-    std::string host_header;
-    remote_reader::TlsCredentials credentials;
-    ApprovalPromptObserver on_approval_prompt{};
-};
-
 struct ProxyResponse {
     int http_status{503};
     std::string reason;
@@ -62,6 +43,9 @@ struct ApprovalRequest {
     // reader is reserved, to emit HTTP 102 Processing. Returning false aborts
     // the reservation before waiting for a card tap.
     std::function<bool(std::chrono::milliseconds)> on_reserved{};
+    // Effective policy for this attempt. Handlers must apply it before using the token.
+    remote_reader::TokenKindMask allowed_token_kinds{remote_reader::token_kind_mask_all};
+    bool protocol_v3{false};
 };
 
 using ChallengeHandler = std::function<ProxyResponse(const token::Challenge& challenge,
@@ -87,6 +71,9 @@ struct ApprovalEvent {
     std::uint64_t request_id{0};
     pilot_reader::FailureCategory failure_category{pilot_reader::FailureCategory::none};
     std::optional<std::uint32_t> pcsc_status{};
+    remote_reader::TokenKindMask allowed_token_kinds{remote_reader::token_kind_mask_all};
+    bool protocol_v3{false};
+    presentation::TimePoint deadline{};
 };
 
 using ApprovalEventObserver = std::function<void(const ApprovalEvent&)>;
@@ -95,6 +82,8 @@ struct PreReservationRejection {
     int http_status{400};
     std::string reason;
     std::string authorized_client_host;
+    remote_reader::TokenKindMask allowed_token_kinds{0};
+    bool protocol_v3{false};
 };
 
 using PreReservationRejectionObserver = std::function<void(const PreReservationRejection&)>;
@@ -102,6 +91,7 @@ using PreReservationRejectionObserver = std::function<void(const PreReservationR
 struct ApprovalControllerOptions {
     presentation::Clock clock{};
     std::chrono::milliseconds post_cancel_cooldown{default_post_cancel_cooldown};
+    bool refresh_baseline_after_prompt{false};
 };
 
 // Tag selecting the conscious-approval RemoteReaderServer constructor.
@@ -150,12 +140,13 @@ private:
     bool take_reject_target(std::optional<std::uint64_t> expected_id, std::string& target_id);
     bool reject_target(std::optional<std::uint64_t> expected_id);
     void clear_active_slot(bool arm_cooldown);
-    void notify(const ApprovalEvent& event) const;
+    void notify(const ApprovalRequest& request, ApprovalEvent event) const;
 
     pilot_reader::PilotReader& reader_;
     ApprovalEventObserver observer_;
     presentation::Clock clock_;
     std::chrono::milliseconds post_cancel_cooldown_;
+    bool refresh_baseline_after_prompt_;
     mutable std::mutex mutex_;
     std::uint64_t next_id_{0};
     bool in_flight_{false};
@@ -165,13 +156,6 @@ private:
 
 // Build an ApprovalChallengeHandler backed by an ApprovalController.
 [[nodiscard]] ApprovalChallengeHandler make_approval_handler(ApprovalController& controller);
-
-// Execute one mTLS 1.3 /v1/pyloros/challenge exchange over a TCP socket within
-// attempt.deadline(), enforcing RFC 9525 exact DNS SAN verification, strict
-// HTTP/1.1 multi-token proof framing, and single-use local verification against
-// the account's enrolled keys in attempt.
-[[nodiscard]] remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoint,
-                                                                 remote_reader::PendingAttempt& attempt);
 
 struct ServerConfig {
     std::string listen_host;
@@ -184,6 +168,7 @@ struct ServerConfig {
     std::chrono::milliseconds accept_poll_interval{default_accept_poll_interval};
     std::size_t max_preauth_connections_per_peer{default_max_preauth_connections_per_peer};
     PreReservationRejectionObserver on_pre_reservation_rejection{};
+    remote_reader::TokenKindMask allowed_token_kinds{remote_reader::token_kind_mask_all};
 };
 
 // Stateless HTTPS mTLS 1.3 reader proxy server over TCP. Holds no user account
@@ -193,6 +178,8 @@ struct ServerConfig {
 // the signed proof without storing user state.
 class RemoteReaderServer {
 public:
+    // The legacy callback cannot enforce a per-request mask or signal reservation.
+    // Use with_approval for v3 or a restricted proxy policy.
     RemoteReaderServer(ServerConfig config,
                        const remote_reader::ClientAllowlist& allowlist,
                        ChallengeHandler handler);

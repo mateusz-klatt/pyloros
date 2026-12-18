@@ -1,5 +1,6 @@
 #include "remote_config_internal.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <functional>
@@ -151,6 +152,7 @@ void read_bounded_file(const std::filesystem::path& path,
                        const char* open_error,
                        const char* size_error,
                        std::string& out,
+                       [[maybe_unused]] const char* label,
                        KeyFilePolicy policy = KeyFilePolicy::standard)
 {
     const ScopedFd file{::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | O_NOFOLLOW)};
@@ -176,20 +178,24 @@ void read_bounded_file(const std::filesystem::path& path,
     }
 }
 #else
+void read_bounded_windows_file(const std::filesystem::path& path,
+                               std::size_t max_bytes,
+                               const char* open_error,
+                               const char* size_error,
+                               std::string& out,
+                               const char* label,
+                               bool private_key);
+
 void read_bounded_file(const std::filesystem::path& path,
                        std::size_t max_bytes,
                        const char* open_error,
                        const char* size_error,
                        std::string& out,
+                       const char* label,
                        KeyFilePolicy policy = KeyFilePolicy::standard)
 {
-    static_cast<void>(policy);
-    std::ifstream input(path, std::ios::binary);
-    require(input.is_open(), open_error);
-    out.assign(max_bytes + 1, '\0');
-    input.read(out.data(), static_cast<std::streamsize>(out.size()));
-    require(input.eof(), size_error);
-    out.resize(static_cast<std::size_t>(input.gcount()));
+    read_bounded_windows_file(path, max_bytes, open_error, size_error, out, label,
+                              policy != KeyFilePolicy::standard);
 }
 #endif
 
@@ -228,6 +234,8 @@ void for_each_config_entry(std::string_view text,
         }
         line = trim_spaces(line);
         if (!line.empty() && line.front() != '#') {
+            require(std::ranges::none_of(line, [](unsigned char ch) { return ch >= 0x80; }),
+                    "Configuration contains non-ASCII characters; values, including paths, must be ASCII");
             require(is_clean_printable(line), "Configuration contains invalid control characters");
             const auto eq = line.find('=');
             require(eq != std::string_view::npos, "Configuration line missing '=' separator");
@@ -381,6 +389,15 @@ void apply_proxy_entry(std::string_view key,
         return;
     }
     mark_unique_key(seen_keys, key);
+    if (key == "allowed_token_kinds") {
+        try {
+            config.allowed_token_kinds = remote_reader::parse_token_kinds_header(value);
+        } catch (const std::runtime_error&) {
+            throw std::runtime_error("Invalid allowed_token_kinds, expected a nonempty ordered subset of "
+                                     "piv-p256,emv-mastercard-cda,emv-visa-fdda");
+        }
+        return;
+    }
     if (apply_proxy_network_entry(key, value, config) || apply_proxy_tls_and_timing_entry(key, value, config)) {
         return;
     }
@@ -389,6 +406,7 @@ void apply_proxy_entry(std::string_view key,
 
 #ifdef _WIN32
 std::atomic<detail::WindowsAclFault> next_windows_acl_fault{detail::WindowsAclFault::none};
+std::atomic<detail::WindowsAclFault> next_windows_public_acl_fault{detail::WindowsAclFault::none};
 
 struct WinHandleCloser {
     void operator()(HANDLE handle) const noexcept
@@ -447,10 +465,19 @@ std::string format_sid_ascii(PSID sid)
     return out;
 }
 
+// Rights another account must not hold on a public configuration, CA anchor or certificate
+// file: the NTFS counterpart of rejecting group/world-writable files on POSIX. Reading is
+// allowed, because those files hold no secrets.
+constexpr DWORD forbidden_other_public_mask =
+    FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | WRITE_DAC | WRITE_OWNER;
+// A private key additionally must not be readable by another account.
+constexpr DWORD forbidden_other_key_mask = forbidden_other_public_mask | FILE_READ_DATA;
+
 template<typename AllowedPred>
-void collect_readable_other_aces(PACL dacl,
-                                 const AllowedPred& is_allowed_sid,
-                                 std::vector<detail::WindowsKeyAclFinding>& findings)
+void collect_accessible_other_aces(PACL dacl,
+                                   DWORD forbidden_mask,
+                                   const AllowedPred& is_allowed_sid,
+                                   std::vector<detail::WindowsKeyAclFinding>& findings)
 {
     GENERIC_MAPPING file_map{
         FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
@@ -458,19 +485,230 @@ void collect_readable_other_aces(PACL dacl,
         LPVOID raw_ace = nullptr;
         require(::GetAce(dacl, i, &raw_ace) != 0, "Could not read DACL entry");
         const auto* header = static_cast<const ACE_HEADER*>(raw_ace);
-        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE
-            || (header->AceFlags & INHERIT_ONLY_ACE) != 0) {
+        if (header->AceType == ACCESS_DENIED_ACE_TYPE) {
+            continue;
+        }
+        require(header->AceType == ACCESS_ALLOWED_ACE_TYPE, "Unsupported DACL entry type");
+        if ((header->AceFlags & INHERIT_ONLY_ACE) != 0) {
             continue;
         }
         auto* allowed = static_cast<ACCESS_ALLOWED_ACE*>(raw_ace);
         DWORD mask = allowed->Mask;
         ::MapGenericMask(&mask, &file_map);
-        if ((mask & FILE_READ_DATA) == 0 || is_allowed_sid(&allowed->SidStart)) {
+        if ((mask & forbidden_mask) == 0 || is_allowed_sid(&allowed->SidStart)) {
             continue;
         }
         findings.push_back(
-            {detail::WindowsKeyAclFindingKind::readable_by_other, format_sid_ascii(&allowed->SidStart)});
+            {detail::WindowsKeyAclFindingKind::accessible_by_other, format_sid_ascii(&allowed->SidStart)});
     }
+}
+
+struct StackBufferCleaner {
+    std::array<char, 4096>& buf;
+
+    explicit StackBufferCleaner(std::array<char, 4096>& target) noexcept
+        : buf(target)
+    {
+    }
+
+    ~StackBufferCleaner() noexcept
+    {
+        SecureZeroMemory(buf.data(), buf.size());
+    }
+
+    StackBufferCleaner(const StackBufferCleaner&) = delete;
+    StackBufferCleaner& operator=(const StackBufferCleaner&) = delete;
+    StackBufferCleaner(StackBufferCleaner&&) = delete;
+    StackBufferCleaner& operator=(StackBufferCleaner&&) = delete;
+};
+
+struct StringBufferGuard {
+    std::string& target;
+    bool armed{true};
+
+    explicit StringBufferGuard(std::string& buf) noexcept
+        : target(buf)
+    {
+    }
+
+    ~StringBufferGuard() noexcept
+    {
+        if (armed) {
+            SecureZeroMemory(target.data(), target.size());
+            target.clear();
+        }
+    }
+
+    StringBufferGuard(const StringBufferGuard&) = delete;
+    StringBufferGuard& operator=(const StringBufferGuard&) = delete;
+    StringBufferGuard(StringBufferGuard&&) = delete;
+    StringBufferGuard& operator=(StringBufferGuard&&) = delete;
+};
+
+std::vector<detail::WindowsKeyAclFinding> inspect_windows_file_handle(
+    HANDLE handle,
+    DWORD forbidden_other_mask,
+    detail::WindowsAclFault fault)
+{
+    try {
+        BY_HANDLE_FILE_INFORMATION file_info{};
+        require(::GetFileInformationByHandle(handle, &file_info) != 0,
+                "Could not inspect file attributes");
+        if ((file_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            return {{detail::WindowsKeyAclFindingKind::reparse_point, {}}};
+        }
+
+        require(fault != detail::WindowsAclFault::get_security_info_failed, "Injected ACL inspection failure");
+        PSID owner_sid = nullptr;
+        PACL dacl = nullptr;
+        PSECURITY_DESCRIPTOR raw_sd = nullptr;
+        require(::GetSecurityInfo(handle, SE_FILE_OBJECT,
+                                  OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                  &owner_sid, nullptr, &dacl, nullptr, &raw_sd) == ERROR_SUCCESS,
+                "Could not read file security descriptor");
+        const LocalMemory sd_guard(raw_sd);
+
+        require(owner_sid != nullptr, "File has no owner SID");
+        const auto user_buf = query_current_user_token();
+        const auto* token_user = static_cast<const TOKEN_USER*>(static_cast<const void*>(user_buf.data()));
+        auto system_sid = make_well_known_sid(WinLocalSystemSid);
+        auto admins_sid = make_well_known_sid(WinBuiltinAdministratorsSid);
+        auto is_allowed_sid = [&](PSID sid) noexcept {
+            return ::EqualSid(sid, token_user->User.Sid) != 0
+                   || ::EqualSid(sid, system_sid.bytes.data()) != 0
+                   || ::EqualSid(sid, admins_sid.bytes.data()) != 0;
+        };
+
+        WellKnownSid injected_owner_sid;
+        if (fault == detail::WindowsAclFault::untrusted_owner_sid) {
+            injected_owner_sid = make_well_known_sid(WinWorldSid);
+            owner_sid = injected_owner_sid.bytes.data();
+        }
+
+        std::vector<detail::WindowsKeyAclFinding> findings;
+        const bool owner_trusted = is_allowed_sid(owner_sid);
+        if (!owner_trusted) {
+            findings.push_back({detail::WindowsKeyAclFindingKind::untrusted_owner, {}});
+        }
+        if (dacl == nullptr) {
+            findings.push_back({detail::WindowsKeyAclFindingKind::null_dacl, {}});
+            return findings;
+        }
+        // OWNER RIGHTS (S-1-3-4) grants rights to whoever owns the file, which was checked above
+        // on the same handle. It is trusted only when that owner is trusted. CREATOR OWNER
+        // (S-1-3-0) is not special: on a file it only appears as an ordinary entry.
+        auto owner_rights_sid = make_well_known_sid(WinCreatorOwnerRightsSid);
+        auto is_allowed_ace_sid = [&](PSID sid) noexcept {
+            return is_allowed_sid(sid)
+                   || (owner_trusted && ::EqualSid(sid, owner_rights_sid.bytes.data()) != 0);
+        };
+        collect_accessible_other_aces(dacl, forbidden_other_mask, is_allowed_ace_sid, findings);
+        return findings;
+    } catch (const std::exception&) {
+        return {{detail::WindowsKeyAclFindingKind::inspect_failed, {}}};
+    }
+}
+
+[[noreturn]] void throw_windows_key_acl_error(const detail::WindowsKeyAclFinding& finding)
+{
+    using Kind = detail::WindowsKeyAclFindingKind;
+    if (finding.kind == Kind::reparse_point) {
+        throw std::runtime_error("Refusing to follow reparse point for private key file");
+    }
+    if (finding.kind == Kind::untrusted_owner) {
+        throw std::runtime_error(
+            "Private key file owner must be the current user, SYSTEM, or Administrators");
+    }
+    if (finding.kind == Kind::null_dacl) {
+        throw std::runtime_error(
+            "Private key file has an unrestricted (null) DACL; restrict it to the current user, "
+            "SYSTEM, and Administrators");
+    }
+    if (finding.kind == Kind::accessible_by_other) {
+        throw std::runtime_error(
+            "Private key file is accessible by other accounts (" + finding.detail
+            + "); restrict it to the current user, SYSTEM, and Administrators");
+    }
+    throw std::runtime_error("Could not verify private key file ACL");
+}
+
+[[noreturn]] void throw_windows_public_acl_error(const detail::WindowsKeyAclFinding& finding,
+                                                 const std::string& label)
+{
+    using Kind = detail::WindowsKeyAclFindingKind;
+    constexpr const char* repair =
+        "; allow write, delete and permission changes only for the current user, SYSTEM, and "
+        "Administrators (see examples/windows/README.md)";
+    if (finding.kind == Kind::reparse_point) {
+        throw std::runtime_error(label + " is a reparse point; refusing to follow it");
+    }
+    if (finding.kind == Kind::untrusted_owner) {
+        throw std::runtime_error(
+            label + " owner must be the current user, SYSTEM, or Administrators");
+    }
+    if (finding.kind == Kind::null_dacl) {
+        throw std::runtime_error(label + " has an unrestricted (null) DACL" + repair);
+    }
+    if (finding.kind == Kind::accessible_by_other) {
+        throw std::runtime_error(
+            label + " is writable by other accounts (" + finding.detail + ")" + repair);
+    }
+    throw std::runtime_error(label + " ACL could not be verified");
+}
+
+// Shared by configuration, CA anchor, certificate and private key files. One handle is opened
+// without following a reparse point in the final path component; ownership, the DACL and the
+// file type are checked on that handle and the bytes are read from the same handle. Sharing
+// excludes FILE_SHARE_WRITE, so no other process can write to the file while it is read: an
+// open writer makes this open fail, and an open here makes an in-place writer fail. Rotation by
+// writing a temporary file and renaming it over this one works once the read has finished.
+void read_bounded_windows_file(const std::filesystem::path& path,
+                               std::size_t max_bytes,
+                               const char* open_error,
+                               const char* size_error,
+                               std::string& out,
+                               const char* label,
+                               bool private_key)
+{
+    const std::string subject = private_key ? "Private key file" : label;
+    auto& fault_slot = private_key ? next_windows_acl_fault : next_windows_public_acl_fault;
+    const auto fault = fault_slot.exchange(detail::WindowsAclFault::none, std::memory_order_acq_rel);
+    const auto handle = detail::open_windows_file_for_read(path, subject, open_error);
+
+    const auto findings = inspect_windows_file_handle(
+        handle.get(), private_key ? forbidden_other_key_mask : forbidden_other_public_mask, fault);
+    if (!findings.empty()) {
+        if (private_key) {
+            throw_windows_key_acl_error(findings.front());
+        }
+        throw_windows_public_acl_error(findings.front(), subject);
+    }
+
+    const std::string regular_error =
+        private_key ? std::string("Private key path must be a regular file")
+                    : subject + " path must be a regular file";
+    BY_HANDLE_FILE_INFORMATION file_info{};
+    require(::GetFileInformationByHandle(handle.get(), &file_info) != 0, open_error);
+    require(::GetFileType(handle.get()) == FILE_TYPE_DISK, regular_error.c_str());
+    require((file_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0, regular_error.c_str());
+
+    out.clear();
+    out.reserve(max_bytes);
+    StringBufferGuard out_guard{out};
+    std::array<char, 4096> chunk{};
+    const StackBufferCleaner clean_chunk{chunk};
+    while (true) {
+        DWORD read_bytes = 0;
+        require(::ReadFile(handle.get(), chunk.data(), static_cast<DWORD>(chunk.size()), &read_bytes, nullptr) != 0,
+                open_error);
+        if (read_bytes == 0) {
+            break;
+        }
+        const auto bytes = static_cast<std::size_t>(read_bytes);
+        require(bytes <= max_bytes - out.size(), size_error);
+        out.append(chunk.data(), bytes);
+    }
+    out_guard.armed = false;
 }
 
 #endif
@@ -483,66 +721,56 @@ void detail::arm_next_windows_acl_fault_for_tests(WindowsAclFault fault) noexcep
     next_windows_acl_fault.store(fault, std::memory_order_release);
 }
 
+void detail::arm_next_windows_public_acl_fault_for_tests(WindowsAclFault fault) noexcept
+{
+    next_windows_public_acl_fault.store(fault, std::memory_order_release);
+}
+
+detail::WindowsFileHandle detail::open_windows_file_for_read(const std::filesystem::path& path,
+                                                             const std::string& subject,
+                                                             const char* open_error)
+{
+    const HANDLE raw_handle = ::CreateFileW(
+        path.c_str(),
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (raw_handle == INVALID_HANDLE_VALUE) {
+        // Read the error before anything else can allocate and overwrite it. Without
+        // FILE_SHARE_WRITE the open fails while another process holds the file open for writing;
+        // report that plainly and never retry with weaker sharing.
+        const DWORD open_status = ::GetLastError();
+        require(open_status != ERROR_SHARING_VIOLATION,
+                (subject + " is open for writing or locked by another process; retry after it is closed").c_str());
+        throw std::runtime_error(open_error);
+    }
+    return WindowsFileHandle(raw_handle, [](void* handle) noexcept { ::CloseHandle(handle); });
+}
+
 std::vector<detail::WindowsKeyAclFinding> detail::inspect_windows_key_acl(const std::filesystem::path& path)
 {
+    return inspect_windows_file_acl(path, true);
+}
+
+std::vector<detail::WindowsKeyAclFinding> detail::inspect_windows_file_acl(const std::filesystem::path& path,
+                                                                           bool private_key)
+{
     const auto fault = next_windows_acl_fault.exchange(WindowsAclFault::none, std::memory_order_acq_rel);
-    try {
-        const HANDLE raw_handle = ::CreateFileW(
-            path.c_str(), READ_CONTROL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr, OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            nullptr);
-        require(raw_handle != INVALID_HANDLE_VALUE, "Could not open key file");
-        const WinHandle handle(raw_handle);
-
-        BY_HANDLE_FILE_INFORMATION file_info{};
-        require(::GetFileInformationByHandle(handle.get(), &file_info) != 0,
-                "Could not inspect key file attributes");
-        if ((file_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-            return {{WindowsKeyAclFindingKind::reparse_point, {}}};
-        }
-
-        require(fault != WindowsAclFault::get_security_info_failed, "Injected ACL inspection failure");
-        PSID owner_sid = nullptr;
-        PACL dacl = nullptr;
-        PSECURITY_DESCRIPTOR raw_sd = nullptr;
-        require(::GetSecurityInfo(handle.get(), SE_FILE_OBJECT,
-                                  OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                                  &owner_sid, nullptr, &dacl, nullptr, &raw_sd) == ERROR_SUCCESS,
-                "Could not read key file security descriptor");
-        const LocalMemory sd_guard(raw_sd);
-
-        require(owner_sid != nullptr, "Key file has no owner SID");
-        const auto user_buf = query_current_user_token();
-        const auto* token_user = static_cast<const TOKEN_USER*>(static_cast<const void*>(user_buf.data()));
-        auto system_sid = make_well_known_sid(WinLocalSystemSid);
-        auto admins_sid = make_well_known_sid(WinBuiltinAdministratorsSid);
-        auto is_allowed_sid = [&](PSID sid) noexcept {
-            return ::EqualSid(sid, token_user->User.Sid) != 0
-                   || ::EqualSid(sid, system_sid.bytes.data()) != 0
-                   || ::EqualSid(sid, admins_sid.bytes.data()) != 0;
-        };
-
-        WellKnownSid injected_owner_sid;
-        if (fault == WindowsAclFault::untrusted_owner_sid) {
-            injected_owner_sid = make_well_known_sid(WinWorldSid);
-            owner_sid = injected_owner_sid.bytes.data();
-        }
-
-        std::vector<WindowsKeyAclFinding> findings;
-        if (!is_allowed_sid(owner_sid)) {
-            findings.push_back({WindowsKeyAclFindingKind::untrusted_owner, {}});
-        }
-        if (dacl == nullptr) {
-            findings.push_back({WindowsKeyAclFindingKind::null_dacl, {}});
-            return findings;
-        }
-        collect_readable_other_aces(dacl, is_allowed_sid, findings);
-        return findings;
-    } catch (const std::exception&) {
+    const HANDLE raw_handle = ::CreateFileW(
+        path.c_str(), READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (raw_handle == INVALID_HANDLE_VALUE) {
         return {{WindowsKeyAclFindingKind::inspect_failed, {}}};
     }
+    const WinHandle handle(raw_handle);
+    return inspect_windows_file_handle(
+        handle.get(), private_key ? forbidden_other_key_mask : forbidden_other_public_mask, fault);
 }
 #else
 void detail::validate_posix_file(const struct stat& st, KeyFilePolicy policy, uid_t effective_uid)
@@ -586,18 +814,60 @@ ClientConfig load_client_config(const std::filesystem::path& path)
 {
     std::string text;
     read_bounded_file(path, max_config_size, "Could not open remote client configuration file",
-                      "Remote client configuration file exceeds maximum size", text);
+                      "Remote client configuration file exceeds maximum size", text,
+                      "Remote client configuration file");
     return parse_client_config(text);
+}
+
+bool detail::is_windows_drive_absolute_path(std::string_view path) noexcept
+{
+    if (path.size() < 3U) {
+        return false;
+    }
+    const auto drive = static_cast<unsigned char>(path[0]);
+    const bool letter = (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z');
+    return letter && path[1] == ':' && (path[2] == '\\' || path[2] == '/');
+}
+
+bool detail::is_windows_unc_or_device_path(std::string_view path) noexcept
+{
+    const auto is_separator = [](char ch) noexcept { return ch == '\\' || ch == '/'; };
+    if (path.size() >= 2U && is_separator(path[0]) && is_separator(path[1])) {
+        return true;
+    }
+    // \??\ is the NT object namespace prefix: CreateFileW opens \??\C:\x and
+    // \??\UNC\host\share\x without normalisation. A relative path never contains '?'.
+    return path.size() >= 4U && is_separator(path[0]) && path[1] == '?' && path[2] == '?'
+        && is_separator(path[3]);
 }
 
 void require_absolute_client_paths(const ClientConfig& config)
 {
+#ifdef _WIN32
+    // std::filesystem::path::is_absolute() accepts UNC and \\?\ paths on Windows. A UNC path
+    // names a host straight from the configuration, and Windows signs in to that host before
+    // any of our checks run; \\?\ and \\.\ skip path normalisation. Drive letters, including
+    // mapped ones, stay accepted. The C ABI path to remote.conf follows the same rule.
+    require(!detail::is_windows_unc_or_device_path(config.ca_cert_path),
+            "Remote ca_cert path must not be a UNC or device path (\\\\server\\share, \\\\?\\, \\\\.\\)");
+    require(!detail::is_windows_unc_or_device_path(config.client_cert_path),
+            "Remote client_cert path must not be a UNC or device path (\\\\server\\share, \\\\?\\, \\\\.\\)");
+    require(!detail::is_windows_unc_or_device_path(config.client_key_path),
+            "Remote client_key path must not be a UNC or device path (\\\\server\\share, \\\\?\\, \\\\.\\)");
+    require(detail::is_windows_drive_absolute_path(config.ca_cert_path),
+            "Remote ca_cert path must be absolute and start with a drive letter, for example C:\\ProgramData\\Pyloros\\ca.pem");
+    require(detail::is_windows_drive_absolute_path(config.client_cert_path),
+            "Remote client_cert path must be absolute and start with a drive letter, for example C:\\ProgramData\\Pyloros\\client.pem");
+    require(detail::is_windows_drive_absolute_path(config.client_key_path),
+            "Remote client_key path must be absolute and start with a drive letter, for example C:\\ProgramData\\Pyloros\\client.key");
+#else
     require(std::filesystem::path(config.ca_cert_path).is_absolute(),
             "Remote ca_cert path must be absolute");
     require(std::filesystem::path(config.client_cert_path).is_absolute(),
             "Remote client_cert path must be absolute");
     require(std::filesystem::path(config.client_key_path).is_absolute(),
             "Remote client_key path must be absolute");
+#endif
 }
 
 ProxyConfig parse_proxy_config(std::string_view text)
@@ -615,6 +885,16 @@ ProxyConfig parse_proxy_config(std::string_view text)
     require(!config.server_cert_path.empty(), "Missing required server_cert");
     require(!config.server_key_path.empty(), "Missing required server_key");
     require(!config.allowed_clients.empty(), "At least one allow_client entry is required");
+#ifdef _WIN32
+    // Proxy paths may stay relative to the working directory, as in 1.0.x, but never point at
+    // another host or a device namespace.
+    require(!detail::is_windows_unc_or_device_path(config.ca_cert_path),
+            "Proxy ca_cert path must not be a UNC or device path (\\\\server\\share, \\\\?\\, \\\\.\\)");
+    require(!detail::is_windows_unc_or_device_path(config.server_cert_path),
+            "Proxy server_cert path must not be a UNC or device path (\\\\server\\share, \\\\?\\, \\\\.\\)");
+    require(!detail::is_windows_unc_or_device_path(config.server_key_path),
+            "Proxy server_key path must not be a UNC or device path (\\\\server\\share, \\\\?\\, \\\\.\\)");
+#endif
     return config;
 }
 
@@ -622,7 +902,8 @@ ProxyConfig load_proxy_config(const std::filesystem::path& path)
 {
     std::string text;
     read_bounded_file(path, max_config_size, "Could not open remote proxy configuration file",
-                      "Remote proxy configuration file exceeds maximum size", text);
+                      "Remote proxy configuration file exceeds maximum size", text,
+                      "Remote proxy configuration file");
     return parse_proxy_config(text);
 }
 
@@ -635,13 +916,16 @@ remote_reader::TlsCredentials load_tls_credentials(const std::filesystem::path& 
     KeyCleanserGuard guard{creds};
     read_bounded_file(ca_cert_path, remote_reader::max_pem_size,
                       "Could not open CA certificate PEM file",
-                      "CA certificate PEM file exceeds maximum size", creds.ca_pem);
+                      "CA certificate PEM file exceeds maximum size", creds.ca_pem,
+                      "CA certificate PEM file");
     read_bounded_file(cert_path, remote_reader::max_pem_size,
                       "Could not open host certificate PEM file",
-                      "Host certificate PEM file exceeds maximum size", creds.cert_pem);
+                      "Host certificate PEM file exceeds maximum size", creds.cert_pem,
+                      "Host certificate PEM file");
     read_bounded_file(key_path, remote_reader::max_pem_size,
                       "Could not open host private key PEM file",
-                      "Host private key PEM file exceeds maximum size", creds.key_pem, key_policy);
+                      "Host private key PEM file exceeds maximum size", creds.key_pem,
+                      "Private key file", key_policy);
     require(!creds.key_pem.empty(), "Host private key PEM file is empty");
     remote_reader::validate_tls_credentials(creds);
     guard.armed = false;

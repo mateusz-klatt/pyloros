@@ -16,6 +16,7 @@
 namespace pyloros::remote_reader {
 
 using Fingerprint = std::array<std::uint8_t, 32>;
+using TokenKindMask = std::uint32_t;
 using Clock = std::function<std::chrono::steady_clock::time_point()>;
 using Signer = std::function<piv::Bytes(const piv::Challenge&)>;
 using ProofSigner = std::function<token::Proof(const token::Challenge&)>;
@@ -24,10 +25,17 @@ inline constexpr std::string_view challenge_path{"/v1/pyloros/challenge"};
 inline constexpr std::string_view content_type{"application/octet-stream"};
 inline constexpr std::string_view protocol_version_header{"X-Pyloros-Protocol"};
 inline constexpr std::string_view protocol_version_v2{"2"};
+inline constexpr std::string_view protocol_version_v3{"3"};
+inline constexpr std::string_view token_kinds_header{"X-Pyloros-Token-Kinds"};
 inline constexpr std::string_view reserved_header{"X-Pyloros-Reserved"};
 inline constexpr std::string_view remaining_ms_header{"X-Pyloros-Remaining-Ms"};
 inline constexpr std::string_view token_kind_header{"X-Pyloros-Token-Kind"};
 inline constexpr std::string_view card_auth_data_header{"X-Pyloros-Card-Auth-Data"};
+inline constexpr int http_status_profile_denied = 422;
+inline constexpr TokenKindMask token_kind_mask_piv_p256 = token::mask_piv_p256;
+inline constexpr TokenKindMask token_kind_mask_emv_mastercard_cda = token::mask_emv_mastercard_cda;
+inline constexpr TokenKindMask token_kind_mask_emv_visa_fdda = token::mask_emv_visa_fdda;
+inline constexpr TokenKindMask token_kind_mask_all = token::mask_all;
 inline constexpr std::size_t max_http_message_size = 4096;
 inline constexpr std::size_t max_pem_size = 16384;
 inline constexpr std::size_t max_enrolled_keys = 16;
@@ -61,7 +69,41 @@ Fingerprint certificate_sha256_pem(std::string_view cert_pem);
 std::string fingerprint_hex(const Fingerprint& fingerprint);
 Fingerprint parse_fingerprint_hex(std::string_view hex);
 
-// Strict HTTP/1.1 framing for the /v1/pyloros/challenge exchange.
+enum class ProtocolVersion {
+    v2 = 2,
+    v3 = 3,
+};
+
+enum class RequestParseStatus {
+    ok,
+    bad_request,
+    upgrade_required,
+};
+
+// Callers must check status == RequestParseStatus::ok before reading version,
+// challenge, or requested_token_kinds. On bad_request or upgrade_required,
+// version is always ProtocolVersion::v2, challenge is zeroed, and
+// requested_token_kinds is empty.
+struct VersionedChallengeRequest {
+    RequestParseStatus status{RequestParseStatus::bad_request};
+    ProtocolVersion version{ProtocolVersion::v2};
+    piv::Challenge challenge{};
+    std::optional<TokenKindMask> requested_token_kinds;
+};
+
+struct ParsedErrorResponse {
+    int status_code{0};
+    bool protocol_v3_confirmed{false};
+};
+
+// Canonical bitmask helpers for Protocol v3 profile negotiation (bits 1, 2, 4).
+[[nodiscard]] TokenKindMask token_kind_bit(token::Kind kind) noexcept;
+[[nodiscard]] std::string format_token_kinds_header(TokenKindMask mask);
+[[nodiscard]] TokenKindMask parse_token_kinds_header(std::string_view value);
+[[nodiscard]] TokenKindMask intersect_token_kinds(TokenKindMask proxy_policy,
+                                                  std::optional<TokenKindMask> requested) noexcept;
+
+// Strict HTTP/1.1 framing for the /v1/pyloros/challenge exchange (v2 unchanged).
 piv::Bytes format_challenge_request(std::string_view host_header, const piv::Challenge& challenge);
 piv::Challenge parse_challenge_request(std::span<const std::uint8_t> raw, std::string_view expected_host);
 piv::Bytes format_challenge_response(std::span<const std::uint8_t> der_signature);
@@ -71,6 +113,24 @@ piv::Bytes format_error_response(int status_code, std::string_view reason);
 piv::Bytes parse_challenge_response(std::span<const std::uint8_t> raw);
 token::Proof parse_proof_response(std::span<const std::uint8_t> raw);
 std::chrono::milliseconds parse_processing_response(std::span<const std::uint8_t> raw);
+
+// Protocol v3 strict HTTP/1.1 framing and version-aware parsing.
+// parse_versioned_challenge_request maps all data/framing validation failures
+// (std::runtime_error) to RequestParseStatus::bad_request and lets non-data
+// exceptions (e.g., std::bad_alloc) propagate to the caller.
+[[nodiscard]] piv::Bytes format_challenge_request_v3(std::string_view host_header,
+                                                     const piv::Challenge& challenge,
+                                                     TokenKindMask allowed_token_kinds);
+[[nodiscard]] VersionedChallengeRequest parse_versioned_challenge_request(
+    std::span<const std::uint8_t> raw, std::string_view expected_host);
+[[nodiscard]] piv::Bytes format_proof_response_v3(const token::Proof& proof);
+[[nodiscard]] piv::Bytes format_processing_response_v3(std::chrono::milliseconds remaining);
+[[nodiscard]] piv::Bytes format_error_response_v3(int status_code, std::string_view reason);
+[[nodiscard]] piv::Bytes format_profile_denied_response();
+[[nodiscard]] token::Proof parse_proof_response_v3(std::span<const std::uint8_t> raw);
+[[nodiscard]] std::chrono::milliseconds parse_processing_response_v3(std::span<const std::uint8_t> raw);
+[[nodiscard]] ParsedErrorResponse parse_error_response(std::span<const std::uint8_t> raw);
+[[nodiscard]] bool is_v3_profile_denied_response(const ParsedErrorResponse& response) noexcept;
 
 // Thread-safe allowlist of enrolled client leaf certificate SHA-256 fingerprints.
 class ClientAllowlist {

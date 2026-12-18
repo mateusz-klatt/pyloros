@@ -2,6 +2,9 @@
 #include "emv_vectors.hpp"
 #include "proxy_cli.hpp"
 #include "pyloros/remote_config.hpp"
+#include "remote_socket_internal.hpp"
+#include "remote_tls_internal.hpp"
+#include "windows_acl_test_helper.hpp"
 
 #include <openssl/bio.h>
 #include <openssl/bn.h>
@@ -85,6 +88,9 @@ struct TempDir {
     TempDir()
     {
         check(std::filesystem::create_directory(path), "Failed to create temporary directory");
+#ifdef _WIN32
+        pyloros::test_support::restrict_windows_test_dir(path);
+#endif
     }
     TempDir(const TempDir&) = delete;
     TempDir& operator=(const TempDir&) = delete;
@@ -103,6 +109,10 @@ struct TempDir {
         out.close();
 #ifndef _WIN32
         check(::chmod(file.c_str(), 0600) == 0, "Failed to tighten temporary file permissions");
+#else
+        if (name.ends_with(".key")) {
+            pyloros::test_support::restrict_windows_key_file(file);
+        }
 #endif
         return file.string();
     }
@@ -524,6 +534,10 @@ int main()
         expect_usage({"--config", conf_path, "--check-config", "--check-config"});
         expect_usage({"--check-config"});
         expect_usage({"--unknown"});
+        expect_usage({"--config", conf_path, "--approval-mode"});
+        expect_usage({"--config", conf_path, "--approval-mode", "unknown"});
+        expect_usage({"--config", conf_path, "--approval-mode", "console", "--approval-mode", "jsonl"});
+        expect_usage({"--config", conf_path, "--approval-mode", "jsonl", "--check-config"});
 
         // 2. --check-config validates config & PEMs without touching PC/SC or binding sockets.
         {
@@ -540,8 +554,15 @@ int main()
                   "--check-config failed");
 
             const auto res_override =
-                run_with_runtime({"--config", conf_with_reader, "--reader", kReaderB, "--check-config"}, rt_check);
+                run_with_runtime(
+                    {"--config", conf_with_reader, "--reader", kReaderB, "--approval-mode", "console", "--check-config"},
+                    rt_check);
             check(res_override.status == 0 && list_calls == 0, "--check-config with --reader failed");
+            const auto bad_profiles = make_proxy_conf(
+                "proxy_bad_profiles.conf", 8443, "allowed_token_kinds = emv-visa-fdda,piv-p256\n");
+            expect_throws([&] { return run_with_runtime({"--config", bad_profiles, "--check-config"}, rt_check); },
+                          "Invalid allowed_token_kinds", "Invalid profile policy passed --check-config");
+            check(list_calls == 0, "Invalid profile policy triggered reader access");
 #ifndef _WIN32
             check(::chmod(srv_key_path.c_str(), 0644) == 0, "Failed to make test key world-readable");
             expect_throws(
@@ -553,6 +574,21 @@ int main()
             check(run_with_runtime({"--config", conf_path, "--check-config"}, rt_check).status == 0
                       && list_calls == 0,
                   "Group-readable key check failed or used PC/SC");
+#else
+            const std::wstring me = pyloros::test_support::current_user_sid_string();
+            const std::wstring base_aces = L"(A;;GA;;;" + me + L")(A;;GA;;;SY)";
+            pyloros::test_support::apply_protected_sddl(srv_key_path, L"D:P" + base_aces + L"(A;;GR;;;BU)");
+            expect_throws(
+                [&] { return run_with_runtime({"--config", conf_path, "--check-config"}, rt_check); },
+                "accessible by other accounts (S-1-5-32-545)",
+                "Proxy --check-config accepted a Windows key accessible by BUILTIN\\Users");
+            expect_throws([&] { return run_with_runtime({"--config", conf_path}, rt_check); },
+                          "accessible by other accounts (S-1-5-32-545)",
+                          "Proxy startup accepted a Windows key accessible by BUILTIN\\Users");
+            pyloros::test_support::apply_protected_sddl(srv_key_path, L"D:P" + base_aces + L"(A;;GA;;;BA)");
+            check(run_with_runtime({"--config", conf_path, "--check-config"}, rt_check).status == 0
+                      && list_calls == 0,
+                  "Protected user+SY+BA Windows key check failed or used PC/SC");
 #endif
         }
 
@@ -713,6 +749,8 @@ int main()
                       && res.out.find("for reader '" + kReaderB + "'") != std::string::npos
                       && res.out.find("Approval requested: [workstation-1] code " + observed_codes[0])
                              != std::string::npos
+                      && res.out.find("[protocol v2, profiles piv-p256,emv-mastercard-cda,emv-visa-fdda] - tap token")
+                             != std::string::npos
                       && res.out.find("Approved: [workstation-1] code " + observed_codes[2] + ".\n")
                              != std::string::npos
                       && forbidden_line != std::string::npos && forbidden_line == res.out.rfind(forbidden_log)
@@ -723,6 +761,237 @@ int main()
                       && res.out.find("Proxy stopped.\n") != std::string::npos,
                   "Live serve-proxy test output mismatch");
         }
+
+        {
+            pyloros::ProxyRuntime runtime;
+            runtime.override_listen_port = static_cast<std::uint16_t>(0);
+            runtime.list_readers = [] { return std::vector<std::string>{kReaderA}; };
+            runtime.wait_until_stop = [](const auto&, auto&, auto&) {
+                throw std::runtime_error("Proxy used unreadable JSONL stdout");
+            };
+            std::ostringstream closed_out;
+            std::ostringstream err;
+            closed_out.setstate(std::ios::badbit);
+            const std::array<std::string_view, 4> args{"--config", conf_path, "--approval-mode", "jsonl"};
+            check(pyloros::run_proxy_cli(args, closed_out, err, runtime) == 1,
+                  "JSONL startup continued with unreadable stdout");
+            runtime.wait_until_stop = {};
+            const auto closed_stdin = run_with_runtime({"--config", conf_path, "--approval-mode", "jsonl"}, runtime);
+            check(closed_stdin.status == 0 && closed_stdin.out.starts_with("{\"type\":\"ready\""),
+                  "JSONL startup without stdin did not stop");
+            runtime.command_in = std::make_shared<std::istringstream>(std::string(4096, '\n'));
+            const auto backlog = run_with_runtime({"--config", conf_path, "--approval-mode", "jsonl"}, runtime);
+            check(backlog.status == 0, "Excessive JSONL command backlog did not stop the proxy");
+        }
+
+        // A JSONL reservation waits for a matching display acknowledgement,
+        // then observes a fresh baseline without accepting a card already held.
+        enum class JsonlFlow { approve, reject, expire, unplug, bad_output, failed, disconnect };
+        for (const auto flow : {JsonlFlow::approve, JsonlFlow::reject, JsonlFlow::expire,
+                                JsonlFlow::unplug, JsonlFlow::bad_output, JsonlFlow::failed, JsonlFlow::disconnect}) {
+            const auto key = generate_p256_key();
+            const auto enrolled = pyloros::piv::read_public_key_pem(write_pubkey_pem(key.get()));
+            const auto command_stream = std::make_shared<StreamSync>();
+            auto command_in = std::make_shared<SyncInputStream>(command_stream);
+            std::atomic<int> polls{0};
+            std::atomic<int> sessions{0};
+
+            pyloros::ProxyRuntime runtime;
+            runtime.override_listen_port = static_cast<std::uint16_t>(0);
+            runtime.list_readers = [] { return std::vector<std::string>{kReaderA}; };
+            runtime.pilot_deps.watch_status =
+                [&](const std::string&, const std::function<void(const pyloros::ReaderStatusPoll&)>& use) {
+                    use([&](std::chrono::milliseconds timeout) -> pyloros::ReaderObservation {
+                        const int position = ++polls;
+                        if (position == 1 || position == 4) {
+                            return {pyloros::ReaderCardState::empty, false};
+                        }
+                        if (position == 2) {
+                            check(timeout == 0ms, "JSONL acknowledgement did not refresh the baseline");
+                            if (flow == JsonlFlow::failed) {
+                                return {pyloros::ReaderCardState::unavailable, false};
+                            }
+                        }
+                        return {pyloros::ReaderCardState::present_usable, false};
+                    });
+                };
+            runtime.pilot_deps.with_card_session =
+                [&](const std::string&, const std::function<void(const pyloros::ApduExchange&)>& use) {
+                    check(polls.load() == 5, "JSONL accepted a tap from before the display acknowledgement");
+                    ++sessions;
+                    use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                        if (std::ranges::equal(cmd, pyloros::piv::build_select_command())) {
+                            return {0x90, 0x00};
+                        }
+                        const auto signature = sign_p256_digest(key.get(), cmd.subspan(11, 32));
+                        Bytes reply{0x7c, static_cast<std::uint8_t>(signature.size() + 2), 0x82,
+                                    static_cast<std::uint8_t>(signature.size())};
+                        reply.insert(reply.end(), signature.begin(), signature.end());
+                        reply.insert(reply.end(), {0x90, 0x00});
+                        return reply;
+                    });
+                };
+
+            std::future<void> driver;
+            runtime.wait_until_stop = [&](const rt::RemoteReaderServer& server,
+                                          rt::ApprovalController& approval,
+                                          pyloros::ProxyConsole& console) {
+                driver = std::async(std::launch::async, [&] {
+                    try {
+                        rt::ClientEndpoint endpoint;
+                        endpoint.connect_host = "127.0.0.1";
+                        endpoint.port = server.bound_port();
+                        endpoint.server_dns_name = "reader.home.internal";
+                        endpoint.host_header = "reader.home.internal:8443";
+                        endpoint.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                        rr::PendingAttempt attempt("reader.home.internal", "mateusz",
+                                                   std::vector<EnrolledKey>{{Kind::piv_p256, enrolled}},
+                                                   pyloros::piv::generate_challenge(), 5s);
+                        if (flow == JsonlFlow::bad_output) {
+                            std::scoped_lock lock(console.mutex);
+                            console.out.setstate(std::ios::badbit);
+                        }
+                        if (flow == JsonlFlow::disconnect) {
+                            endpoint.on_approval_prompt = [](const rt::ApprovalPrompt&) {
+                                throw std::runtime_error("Closing the client transport");
+                            };
+                        }
+                        auto response = std::async(std::launch::async, [&] {
+                            return rt::request_remote_proof(endpoint, attempt);
+                        });
+                        if (flow != JsonlFlow::bad_output) {
+                            const auto deadline = std::chrono::steady_clock::now() + 2s;
+                            for (;;) {
+                                {
+                                    std::scoped_lock lock(console.mutex);
+                                    if (console.displayed_request_id == 1) {
+                                        break;
+                                    }
+                                }
+                                check(std::chrono::steady_clock::now() < deadline, "Missing JSONL request");
+                                std::this_thread::sleep_for(2ms);
+                            }
+                        }
+                        if (flow == JsonlFlow::approve) {
+                            rr::PendingAttempt contender("reader.home.internal", "mateusz",
+                                                         std::vector<EnrolledKey>{{Kind::piv_p256, enrolled}},
+                                                         pyloros::piv::generate_challenge(), 5s);
+                            const auto busy = rt::request_remote_proof(endpoint, contender);
+                            check(busy.http_status == 409, "JSONL lost exclusive reservation before ACK");
+                            push_stream_text(command_stream, std::string(4097, 'x') + "\n"
+                                             "not-json\n"
+                                             R"({"type":"shutdown","id":1})" "\n"
+                                             R"({"type":"displayed"})" "\n"
+                                             R"({"type":"displayed","id":18446744073709551616})" "\n"
+                                             R"({"type":"displayed","id":2})" "\n");
+                            std::this_thread::sleep_for(75ms);
+                            check(polls.load() == 1 && sessions.load() == 0, "Invalid ACK started reader polling");
+                        }
+                        if (flow == JsonlFlow::disconnect) {
+                            expect_throws([&] { return response.get(); }, "Closing the client transport",
+                                          "Closing the client transport did not interrupt the attempt");
+                            push_stream_text(command_stream, R"({"type":"displayed","id":1})" "\n");
+                            const auto deadline = std::chrono::steady_clock::now() + 2s;
+                            for (;;) {
+                                {
+                                    std::scoped_lock lock(console.mutex);
+                                    const auto& output = static_cast<std::ostringstream&>(console.out);
+                                    if (output.str().find(R"({"type":"failed","client":"workstation-1","id":1})")
+                                            != std::string::npos) {
+                                        break;
+                                    }
+                                }
+                                check(std::chrono::steady_clock::now() < deadline, "Missing disconnect event");
+                                std::this_thread::sleep_for(2ms);
+                            }
+                            check(polls.load() == 1, "Closed client transport allowed a reader poll");
+                            push_stream_text(command_stream, R"({"type":"shutdown"})" "\n");
+                            return;
+                        }
+                        if (flow == JsonlFlow::approve || flow == JsonlFlow::failed) {
+                            push_stream_text(command_stream, "{ \"type\" : \"displayed\", \"id\":1 }\r\n");
+                        } else if (flow == JsonlFlow::reject) {
+                            push_stream_text(command_stream, R"({"type":"reject","id":1})" "\n");
+                        } else if (flow == JsonlFlow::unplug) {
+                            close_stream(command_stream);
+                            return; // Server shutdown can close TLS before sending a terminal status.
+                        }
+                        const auto result = response.get();
+                        if (flow == JsonlFlow::approve) {
+                            check(result.verified && polls.load() == 5 && sessions.load() == 1,
+                                  "JSONL did not sign the fresh post-ACK tap");
+                            auto stranger = endpoint;
+                            stranger.credentials = {ca.cert_pem, unenrolled_cert.cert_pem, unenrolled_cert.key_pem};
+                            rr::PendingAttempt denied_attempt("reader.home.internal", "mateusz",
+                                                              std::vector<EnrolledKey>{{Kind::piv_p256, enrolled}},
+                                                              pyloros::piv::generate_challenge(), 5s);
+                            const auto denied = rt::request_remote_proof(stranger, denied_attempt);
+                            check(denied.http_status == 403 && !denied.reserved, "JSONL changed pre-auth rejection");
+                        } else if (flow == JsonlFlow::expire) {
+                            check(result.http_status == 504 && polls.load() == 1,
+                                  "JSONL without ACK did not expire before polling");
+                        } else if (flow == JsonlFlow::failed) {
+                            check(result.http_status == 503 && polls.load() == 2,
+                                  "JSONL failed to stop when the reader disappeared after ACK");
+                        } else {
+                            check(result.http_status == 403 && polls.load() == 1,
+                                  "JSONL reject did not cancel before polling");
+                        }
+                        if (flow == JsonlFlow::bad_output) {
+                            std::scoped_lock lock(console.mutex);
+                            console.out.clear();
+                        }
+                        push_stream_text(command_stream, R"({"type":"shutdown"})" "\n");
+                    } catch (...) {
+                        close_stream(command_stream);
+                        throw;
+                    }
+                });
+                pyloros::wait_for_proxy_shutdown(server, approval, console, command_in);
+            };
+
+            const auto res = run_with_runtime(
+                {"--config", flow == JsonlFlow::expire ? conf_short_timeout : conf_two_hosts,
+                 "--approval-mode", "jsonl"}, std::move(runtime));
+            push_stream_text(command_stream, "\n");
+            close_stream(command_stream);
+            command_in.reset();
+            {
+                std::unique_lock lock(command_stream->mutex);
+                check(command_stream->cv.wait_for(lock, 2s, [&] { return command_stream->stream_destroyed; }),
+                      "JSONL reader thread did not exit after shutdown");
+            }
+            driver.get();
+            check(res.status == 0 && res.out.starts_with("{\"type\":\"ready\",\"listen\":\"127.0.0.1:")
+                      && res.out.find("Proxy stopped") == std::string::npos
+                      && res.out.find("Rejected before reservation") == std::string::npos,
+                  "JSONL stdout was not reserved for protocol events");
+            if (flow == JsonlFlow::approve) {
+                check(res.err.find("Rejected before reservation: [unidentified client] HTTP 403") != std::string::npos,
+                      "JSONL did not send pre-reservation diagnostics to stderr");
+                check(res.out.find("{\"type\":\"approved\",\"client\":\"workstation-1\",\"id\":1}") != std::string::npos
+                          && res.out.find("{\"type\":\"busy\",\"client\":\"workstation-1\"}") != std::string::npos,
+                      "JSONL approved/busy events incorrect");
+            }
+            if (flow == JsonlFlow::unplug) {
+                check(polls.load() == 1 && sessions.load() == 0, "Closed JSONL pipe allowed reader polling");
+            }
+        }
+
+#ifndef _WIN32
+        {
+            ScopedStdinPipe pipe;
+            pipe.write("not-json\n" R"({"type":"displayed","id":1})");
+            pipe.close_writer();
+            pyloros::ProxyRuntime runtime;
+            runtime.override_listen_port = static_cast<std::uint16_t>(0);
+            runtime.list_readers = [] { return std::vector<std::string>{kReaderA}; };
+            runtime.wait_until_stop = pyloros::wait_for_posix_proxy_console;
+            const auto res = run_with_runtime({"--config", conf_path, "--approval-mode", "jsonl"}, std::move(runtime));
+            check(res.status == 0 && res.out.starts_with("{\"type\":\"ready\"") && res.err.empty(),
+                  "POSIX JSONL pipe EOF with partial command failed");
+        }
+#endif
 
         // 5. Interactive console approval UX: active Reject via 'reject', busy 2nd host,
         //    unknown command, idle 'R', whitespace trimming, and clean 'q'/'QUIT' shutdown!
@@ -801,6 +1070,15 @@ int main()
                     rt::ClientEndpoint ep2 = ep1;
                     ep2.credentials = {ca.cert_pem, client2_cert.cert_pem, client2_cert.key_pem};
 
+                    // A v3 failure before reservation still reports the effective profiles.
+                    rt::ApprovalRequest unavailable_v3;
+                    unavailable_v3.authorized_client_host = "workstation-1";
+                    unavailable_v3.comparison_code = "ABCD-5678";
+                    unavailable_v3.deadline = std::chrono::steady_clock::now() + 5s;
+                    unavailable_v3.protocol_v3 = true;
+                    check(approval.handle_request(unavailable_v3).http_status == 503,
+                          "Unavailable reader must return 503 for v3");
+
                     // Exercise reader failure before the console rejection starts the cooldown.
                     rr::PendingAttempt unavailable("reader.home.internal", "mateusz", account_keys,
                                                    pyloros::piv::generate_challenge(), 5s);
@@ -849,6 +1127,19 @@ int main()
                         const auto busy = rt::request_remote_proof(endpoint, contender);
                         check(!busy.verified && busy.http_status == 409, "Contending workstation must get 409");
                     }
+                    // Report the effective profiles without exposing a busy request's comparison code.
+                    rejection_time_ms.store(10000);
+                    rt::ApprovalRequest restricted_busy;
+                    restricted_busy.authorized_client_host = "workstation-2";
+                    restricted_busy.comparison_code = "ABCD-1234";
+                    restricted_busy.deadline = std::chrono::steady_clock::now() + 5s;
+                    restricted_busy.protocol_v3 = true;
+                    restricted_busy.allowed_token_kinds = rr::token_kind_mask_piv_p256;
+                    check(approval.handle_request(restricted_busy).http_status == 409, "Expected busy v3 request");
+
+                    rejection_time_ms.store(15000);
+                    restricted_busy.protocol_v3 = false;
+                    check(approval.handle_request(restricted_busy).http_status == 409, "Expected restricted busy v2 request");
 
                     const auto active = approval.active_request();
                     check(active && active->request_id > 1, "Expected the second request to be active");
@@ -896,6 +1187,14 @@ int main()
                              != std::string::npos
                       && res.out.find("Busy: refused request from [workstation-1] (reader reserved or in the 2 s pause).\n")
                              != std::string::npos
+                      && res.out.find("Busy: refused request from [workstation-2] (reader reserved or in the 2 s pause)"
+                                      " [protocol v3, profiles piv-p256].\n") != std::string::npos
+                      && res.out.find("Busy: refused request from [workstation-2] (reader reserved or in the 2 s pause)"
+                                      " [protocol v2, profiles piv-p256].\n") != std::string::npos
+                      && res.out.find("Failed: [workstation-1] code ABCD-5678 (reader unavailable)"
+                                      " [protocol v3, profiles piv-p256,emv-mastercard-cda,emv-visa-fdda].\n")
+                             != std::string::npos
+                      && res.out.find("ABCD-1234") == std::string::npos
                       && res.out.find("Rejected: [workstation-1] code ") != std::string::npos
                       && res.out.find("Failed: [workstation-1] code ") != std::string::npos
                       && res.out.find("Proxy stopped.\n") != std::string::npos,
@@ -1142,12 +1441,15 @@ int main()
                 reader_unavail_with_code,
                 token_err,
                 unsupported,
+                profile_denied,
             };
             struct FailExpectation {
                 FailMode mode;
                 std::string_view expected_suffix;
             };
-            const std::array<FailExpectation, 8> five_oh_two_cases{{
+            const auto emv_only = make_proxy_conf(
+                "proxy_emv.conf", 8443, "allowed_token_kinds = emv-mastercard-cda\n");
+            const std::array<FailExpectation, 9> five_oh_two_cases{{
                 {FailMode::busy, " (card busy in another program, PC/SC 0x8010000b).\n"},
                 {FailMode::removed, " (card removed during exchange, PC/SC 0x80100069).\n"},
                 {FailMode::reset, " (card reset by another program, PC/SC 0x80100068).\n"},
@@ -1156,10 +1458,13 @@ int main()
                 {FailMode::reader_unavail_with_code, " (reader unavailable, PC/SC 0x80100017).\n"},
                 {FailMode::token_err, " (token returned an error).\n"},
                 {FailMode::unsupported, " (unsupported token).\n"},
+                {FailMode::profile_denied, " (token profile denied) [protocol v2, profiles emv-mastercard-cda].\n"},
             }};
 
             for (const auto& entry : five_oh_two_cases) {
                 std::string seen_code;
+                std::atomic<unsigned int> card_commands{0};
+                const bool denied = entry.mode == FailMode::profile_denied;
                 pyloros::ProxyRuntime rt_fail;
                 rt_fail.override_listen_port = static_cast<std::uint16_t>(0);
                 rt_fail.list_readers = [] { return std::vector<std::string>{kReaderA}; };
@@ -1174,8 +1479,8 @@ int main()
                         });
                     };
                 rt_fail.pilot_deps.with_card_session =
-                    [mode = entry.mode, &select_piv](const std::string&,
-                                                     const std::function<void(const pyloros::ApduExchange&)>& use) {
+                    [mode = entry.mode, &select_piv, &card_commands](
+                        const std::string&, const std::function<void(const pyloros::ApduExchange&)>& use) {
                         if (mode == FailMode::busy) {
                             throw pyloros::PcscError(0x8010000bU, pyloros::PcscErrorCategory::card_busy,
                                                      "SENSITIVE_CARD_DATA_MUST_NOT_LEAK");
@@ -1199,8 +1504,9 @@ int main()
                             throw pyloros::PcscError(0x80100017U, pyloros::PcscErrorCategory::reader_unavailable,
                                                      "SENSITIVE_CARD_DATA_MUST_NOT_LEAK");
                         }
-                        if (mode == FailMode::token_err) {
+                        if (mode == FailMode::token_err || mode == FailMode::profile_denied) {
                             use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                                ++card_commands;
                                 if (cmd.size() == select_piv.size()
                                     && std::equal(cmd.begin(), cmd.end(), select_piv.begin())) {
                                     return {0x90, 0x00};
@@ -1220,6 +1526,23 @@ int main()
                     ep.server_dns_name = "reader.home.internal";
                     ep.host_header = "reader.home.internal:8443";
                     ep.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                    if (denied) {
+                        const auto tls = rr::detail::create_mtls_context(ep.credentials, false);
+                        const std::string address = ep.connect_host + ":" + std::to_string(ep.port);
+                        OpenSslPtr<SSL, SSL_free> ssl(SSL_new(tls.get()), SSL_free);
+                        OpenSslPtr<BIO, BIO_free> connection(BIO_new_connect(address.c_str()), BIO_free);
+                        check(ssl && connection, "Could not create test TLS client");
+                        BIO* socket = connection.release();
+                        SSL_set_bio(ssl.get(), socket, socket);
+                        rr::detail::configure_client_hostname_check(ssl.get(), ep.server_dns_name);
+                        check(SSL_connect(ssl.get()) == 1, "Could not connect to restricted proxy");
+                        const auto request = rr::format_challenge_request_v3(
+                            ep.host_header, pyloros::piv::generate_challenge(), rr::token_kind_mask_piv_p256);
+                        rt::detail::write_tls_message(ssl.get(), request);
+                        check(rt::detail::TlsHttpStream(ssl.get()).read_message() == rr::format_profile_denied_response(),
+                              "Disjoint v3 policy must return 422 before reservation");
+                        check(card_commands.load() == 0, "Proxy contacted reader for a disjoint v3 policy");
+                    }
                     ep.on_approval_prompt = [&](const rt::ApprovalPrompt& prompt) {
                         seen_code = prompt.comparison_code;
                     };
@@ -1229,7 +1552,15 @@ int main()
                     check(!r.verified && r.reserved && r.http_status == 502,
                           "Signing failure category must still return HTTP 502 after 102");
                 };
-                const auto res = run_with_runtime({"--config", conf_path}, std::move(rt_fail));
+                const auto res = run_with_runtime({"--config", denied ? emv_only : conf_path}, std::move(rt_fail));
+                if (denied) {
+                    check(card_commands.load() == 1, "Proxy contacted excluded PIV token after SELECT");
+                    check(res.out.find("[protocol v2, profiles emv-mastercard-cda] - tap token") != std::string::npos,
+                          "Proxy prompt omitted the restricted profile list");
+                    check(res.out.find("Rejected before reservation: [workstation-1] HTTP 422 (No permitted token profile)"
+                                       " [protocol v3, profiles none].\n") != std::string::npos,
+                          "Proxy log omitted the empty profile intersection");
+                }
                 const std::string expected_line =
                     "Failed: [workstation-1] code " + seen_code + std::string(entry.expected_suffix);
                 check(res.status == 0 && res.err.empty() && !seen_code.empty()

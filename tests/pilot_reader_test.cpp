@@ -357,7 +357,8 @@ void test_multi_token_interchangeable_fresh_presentations()
 
     // 1. YubiKey PIV P-256: empty -> timeout -> unchanged -> empty -> present_usable.
     {
-        const auto req = make_request("tap-piv", clock() + 1000ms);
+        auto req = make_request("tap-piv", clock() + 1000ms);
+        req.allowed_token_kinds = pyloros::token::mask_piv_p256;
         active_card = make_piv_exchange(yubikey_evp.get());
         events = {
             {ReaderCardState::empty, false},
@@ -379,7 +380,8 @@ void test_multi_token_interchangeable_fresh_presentations()
 
     // 2. Walletmor / Mastercard CDA: already present -> repeated present -> empty -> present_usable.
     {
-        const auto req = make_request("tap-walletmor", clock() + 2000ms);
+        auto req = make_request("tap-walletmor", clock() + 2000ms);
+        req.allowed_token_kinds = pyloros::token::mask_emv_mastercard_cda;
         const auto emv_un = pyloros::token::derive_emv_challenge(req.challenge);
         active_card = make_emv_exchange(walletmor_mc.mastercard_replies(emv_un));
         events = {
@@ -399,7 +401,8 @@ void test_multi_token_interchangeable_fresh_presentations()
 
     // 3. Old Visa fDDA: empty -> present_mute -> present_usable (must NOT sign!) -> empty -> present_usable.
     {
-        const auto req = make_request("tap-visa", clock() + 2000ms);
+        auto req = make_request("tap-visa", clock() + 2000ms);
+        req.allowed_token_kinds = pyloros::token::mask_emv_visa_fdda;
         const auto emv_un = pyloros::token::derive_emv_challenge(req.challenge);
         active_card = make_emv_exchange(old_visa.visa_replies(emv_un));
         events = {
@@ -964,6 +967,41 @@ void test_failure_category_classification()
         deps.with_card_session = std::move(session);
         return PilotReader(std::string(kReader), std::move(deps));
     };
+
+    // Only discovery commands may run for excluded profiles. In particular,
+    // no GENERAL AUTHENTICATE, GPO or GENERATE AC may reach the card.
+    const auto ppse_select = emv_fixture::hex("00A404000E325041592E5359532E444446303100");
+    const auto check_denied = [&](std::uint32_t mask, const std::vector<Bytes>& discovery_replies) {
+        std::size_t calls = 0;
+        unsigned int reservations = 0;
+        unsigned int sessions = 0;
+        auto pilot = make_pilot([&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+            ++sessions;
+            use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                const auto index = calls++;
+                require(std::ranges::equal(cmd, index == 0 ? piv_select : ppse_select),
+                        "Unexpected APDU for an excluded profile");
+                return discovery_replies.at(index);
+            });
+        });
+        auto req = make_request("denied", clock() + 1000ms);
+        req.allowed_token_kinds = mask;
+        req.on_reserved = [&] { ++reservations; };
+        const auto res = pilot.sign_fresh_presentation(req);
+        require(res.outcome == Outcome::signing_failed && res.failure_category == FailureCategory::profile_denied
+                    && !res.proof && !res.pcsc_status && !pilot.owner(),
+                "Excluded profile must release the reader and report a policy failure");
+        const auto expected_sessions = discovery_replies.empty() ? 0U : 1U;
+        require(calls == discovery_replies.size() && reservations == expected_sessions && sessions == expected_sessions,
+                "Policy denial performed unexpected card work");
+    };
+    check_denied(0U, {});
+    check_denied(pyloros::token::mask_all | 8U, {});
+    check_denied(pyloros::token::mask_emv_mastercard_cda, {{0x90, 0x00}});
+    check_denied(pyloros::token::mask_emv_visa_fdda,
+                 {{0x6a, 0x82}, emv_fixture::replies(Profile::mastercard_cda).front()});
+    check_denied(pyloros::token::mask_emv_mastercard_cda,
+                 {{0x6a, 0x82}, emv_fixture::replies(Profile::visa_fdda).front()});
 
     // 1. Typed PcscError maps every PC/SC category and preserves the hex status code.
     struct PcscCase {

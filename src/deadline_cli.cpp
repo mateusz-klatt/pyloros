@@ -4,6 +4,7 @@
 #include "pyloros/token.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <csignal>
 #include <cstdio>
@@ -27,11 +28,12 @@ constexpr std::chrono::milliseconds recovery_poll_slice{10};
 constexpr int fallback_fd_limit = 1024;
 constexpr uid_t invalid_uid = static_cast<uid_t>(-1);
 
-volatile std::sig_atomic_t g_deadline_shutdown = 0;
+static_assert(std::atomic<std::sig_atomic_t>::is_always_lock_free);
+std::atomic<std::sig_atomic_t> g_deadline_shutdown{0};
 
 void handle_deadline_signal(int) noexcept
 {
-    g_deadline_shutdown = 1;
+    g_deadline_shutdown.store(1);
 }
 
 class SignalGuard {
@@ -385,7 +387,7 @@ bool probe_pcsc_reader_recovery(const std::optional<std::string>& requested_read
 
 void run_deadline_supervisor_loop(deadline::Supervisor& supervisor)
 {
-    while (g_deadline_shutdown == 0) {
+    while (g_deadline_shutdown.load() == 0) {
         supervisor.step(supervisor_poll_slice);
     }
 }
@@ -439,7 +441,7 @@ int run_deadline_cli(std::span<const std::string_view> args,
 
     deadline::Supervisor supervisor(std::move(config));
 
-    g_deadline_shutdown = 0;
+    g_deadline_shutdown.store(0);
     const SignalGuard signal_guard;
     out << "Deadline supervisor listening on " << options.socket_path
         << " (timeout " << options.timeout.count() << " ms, "

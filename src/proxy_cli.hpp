@@ -4,6 +4,7 @@
 #include "pyloros/remote_transport.hpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <iosfwd>
@@ -18,13 +19,18 @@
 namespace pyloros {
 
 inline constexpr std::string_view proxy_usage =
-    "       pylorosctl serve-proxy --config <proxy.conf> [--reader <exact PC/SC name>] [--check-config]\n";
+    "       pylorosctl serve-proxy --config <proxy.conf> [--reader <exact PC/SC name>] [--check-config]\n"
+    "                              [--approval-mode console|jsonl]\n";
 
 struct ProxyConsole {
     std::ostream& out;
     std::mutex mutex{};
     // Protected by mutex, together with the output that tells the operator what they can reject.
     std::optional<std::uint64_t> displayed_request_id{};
+    bool jsonl{false};
+    bool commands_closed{false};
+    std::optional<std::uint64_t> acknowledged_request_id{};
+    std::condition_variable approval_ready{};
 };
 
 // Wait until SIGINT/SIGTERM or an interactive 'q'/'quit' command stops the proxy,

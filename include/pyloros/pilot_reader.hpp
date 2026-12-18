@@ -44,6 +44,9 @@ struct SignRequest {
     // Optional predicate polled between wait slices; returning true cancels the
     // active reservation as disconnected (e.g. when a remote peer closes TCP).
     std::function<bool()> check_disconnected{};
+    // Effective policy for this attempt, applied before signing or EMV processing.
+    std::uint32_t allowed_token_kinds{token::mask_all};
+    bool refresh_baseline_after_prompt{false};
 };
 
 enum class FailureCategory {
@@ -55,6 +58,7 @@ enum class FailureCategory {
     card_exchange_error,
     token_error,
     unsupported_token,
+    profile_denied,
 };
 
 struct SignResult {
@@ -109,7 +113,7 @@ private:
                                                                    presentation::ReaderState initial_state);
     [[nodiscard]] std::chrono::milliseconds next_poll_timeout(presentation::TimePoint deadline) const;
     [[nodiscard]] std::optional<presentation::Outcome> check_cancelled_before_poll() const;
-    [[nodiscard]] WatchStep apply_observation(const ReaderObservation& observation);
+    [[nodiscard]] WatchStep apply_observation(const ReaderObservation& observation, bool baseline_only = false);
     [[nodiscard]] WatchStep expire_if_needed();
     [[nodiscard]] bool probe_backend_recovery() const;
     void finish_cleanup_unlocked(std::unique_lock<std::mutex>& lock);

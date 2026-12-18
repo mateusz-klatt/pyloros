@@ -114,7 +114,7 @@ struct ClassifiedProof {
 
 ClassifiedProof collect_proof_classified(const CardSession& with_card_session,
                                          const std::string& reader_name,
-                                         const token::Challenge& challenge)
+                                         const SignRequest& request)
 {
     detail::ExchangeStageTracker tracker;
     try {
@@ -122,9 +122,11 @@ ClassifiedProof collect_proof_classified(const CardSession& with_card_session,
         with_card_session(reader_name, [&](const ApduExchange& exchange) {
             proof = token::sign_challenge(
                 [&](std::span<const std::uint8_t> command) { return tracker.invoke(exchange, command); },
-                challenge);
+                request.challenge, request.allowed_token_kinds);
         });
         return {std::move(proof), FailureCategory::none, std::nullopt};
+    } catch (const token::ProfileDenied&) {
+        return {std::nullopt, FailureCategory::profile_denied, std::nullopt};
     } catch (const PcscError& error) {
         return {std::nullopt, failure_category_for_pcsc(error.category()), error.status_code()};
     } catch (const std::exception&) {
@@ -257,6 +259,10 @@ std::optional<SignResult> PilotReader::begin_reservation(const SignRequest& requ
     if (clock_() >= request.deadline) {
         return make_failure(request.request_id, presentation::Outcome::deadline);
     }
+    if (!token::valid_kind_mask(request.allowed_token_kinds)) {
+        return make_failure(request.request_id, presentation::Outcome::signing_failed, 0,
+                            FailureCategory::profile_denied);
+    }
 
     static_cast<void>(coordinator_.check_deadline());
     if (reserving_id_.has_value() || coordinator_.owner().has_value()) {
@@ -309,12 +315,12 @@ std::optional<presentation::Outcome> PilotReader::check_cancelled_before_poll() 
     return std::nullopt;
 }
 
-PilotReader::WatchStep PilotReader::apply_observation(const ReaderObservation& observation)
+PilotReader::WatchStep PilotReader::apply_observation(const ReaderObservation& observation, bool baseline_only)
 {
     std::scoped_lock lock(mutex_);
     const auto mapped = observation.timed_out ? std::nullopt : to_presentation_state(observation.state);
     if (mapped.has_value()) {
-        static_cast<void>(coordinator_.observe({*mapped, true}));
+        static_cast<void>(coordinator_.observe({*mapped, true}, baseline_only));
     } else {
         static_cast<void>(coordinator_.check_deadline());
     }
@@ -411,6 +417,7 @@ std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignReq
                 request.on_reserved();
             }
 
+            bool refresh_baseline = request.refresh_baseline_after_prompt;
             for (;;) {
                 if (request.check_disconnected && request.check_disconnected()) {
                     static_cast<void>(disconnect(request.request_id));
@@ -421,9 +428,12 @@ std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignReq
                     return;
                 }
                 const auto timeout = next_poll_timeout(request.deadline);
+                // An unchanged result retains the first observation. A
+                // present card after acknowledgement needs removal and a new tap.
+                const bool baseline = std::exchange(refresh_baseline, false);
                 const auto step = (timeout == std::chrono::milliseconds::zero())
                     ? expire_if_needed()
-                    : apply_observation(poll(timeout));
+                    : apply_observation(poll(baseline ? std::chrono::milliseconds::zero() : timeout), baseline);
                 if (step.action == WatchAction::keep_waiting) {
                     continue;
                 }
@@ -475,7 +485,7 @@ SignResult PilotReader::execute_signing(const SignRequest& request)
         }
     }
 
-    auto collected = collect_proof_classified(with_card_session_, coordinator_.reader_name(), request.challenge);
+    auto collected = collect_proof_classified(with_card_session_, coordinator_.reader_name(), request);
 
     std::unique_lock lock(mutex_);
     std::optional<presentation::Bytes> signature_bytes;

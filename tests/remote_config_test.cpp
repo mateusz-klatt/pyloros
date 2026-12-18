@@ -1,4 +1,5 @@
 #include "../src/remote_config_internal.hpp"
+#include "windows_acl_test_helper.hpp"
 
 #include <openssl/bio.h>
 #include <openssl/evp.h>
@@ -9,24 +10,16 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #ifndef _WIN32
 #include <sys/stat.h>
-#else
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <aclapi.h>
-#include <sddl.h>
 #endif
 
 namespace {
@@ -65,6 +58,9 @@ struct TempDir {
     TempDir()
     {
         check(std::filesystem::create_directory(path), "Failed to create temporary test directory");
+#ifdef _WIN32
+        pyloros::test_support::restrict_windows_test_dir(path);
+#endif
     }
     TempDir(const TempDir&) = delete;
     TempDir& operator=(const TempDir&) = delete;
@@ -83,6 +79,10 @@ struct TempDir {
         out.close();
 #ifndef _WIN32
         check(::chmod(file.c_str(), 0600) == 0, "Failed to restrict temporary config or credential permissions");
+#else
+        if (name.ends_with(".key")) {
+            pyloros::test_support::restrict_windows_key_file(file);
+        }
 #endif
         return file;
     }
@@ -189,6 +189,8 @@ void test_client_config(const TempDir& dir)
                      "Duplicate configuration key", "Duplicate client key accepted");
     expect_rejection([] { return rc::parse_client_config("unknown_key = 1\n"); },
                      "Unknown client configuration key", "Unknown client key accepted");
+    expect_rejection([&] { return rc::parse_client_config(minimal + "\nallowed_token_kinds = piv-p256\n"); },
+                     "Unknown client configuration key", "Proxy profile policy accepted in client config");
     expect_rejection([] { return rc::parse_client_config("connect_host = a b\n"); },
                      "Invalid connect_host", "Space in connect_host accepted");
     expect_rejection([] { return rc::parse_client_config("server_dns_name = a\tb\n"); },
@@ -263,6 +265,85 @@ void test_client_config(const TempDir& dir)
     }
 }
 
+void test_windows_path_shapes()
+{
+    for (const char* path : {"C:\\ProgramData\\Pyloros\\ca.pem", "c:/ProgramData/ca.pem", "Z:\\x"}) {
+        check(rc::detail::is_windows_drive_absolute_path(path), "Drive-absolute path not recognised");
+        check(!rc::detail::is_windows_unc_or_device_path(path), "Drive-absolute path seen as UNC");
+    }
+    for (const char* path : {"\\\\server\\share\\ca.pem", "//server/share/ca.pem", "\\/server/ca.pem",
+                             "/\\server\\ca.pem", "\\\\?\\C:\\ca.pem", "\\\\.\\C:\\ca.pem", "//?/C:/ca.pem",
+                             "\\\\?\\UNC\\server\\share\\ca.pem", "\\??\\C:\\x", "\\??\\UNC\\server\\share\\x",
+                             "/?" "?/C:/x"}) { // split: ??/ is a trigraph spelling
+        check(rc::detail::is_windows_unc_or_device_path(path), "UNC or device path not recognised");
+        check(!rc::detail::is_windows_drive_absolute_path(path), "UNC or device path seen as drive-absolute");
+    }
+    for (const char* path : {"", "C", "C:", "C:ca.pem", "\\ca.pem", "/ca.pem", "ca.pem", "1:\\ca.pem", "_:\\ca.pem", "~:\\ca.pem",
+                             "relative\\ca.pem"}) {
+        check(!rc::detail::is_windows_drive_absolute_path(path), "Non drive-absolute path accepted");
+    }
+    for (const char* path : {"", "\\", "/", "\\ca.pem", "/ca.pem", "C:\\ca.pem", "ca.pem", "\\?", "\\??",
+                             "\\??x", "\\?x\\", "\\x?\\", "?\\x"}) {
+        check(!rc::detail::is_windows_unc_or_device_path(path), "Single-separator path seen as UNC");
+    }
+}
+
+#ifdef _WIN32
+void test_windows_credential_path_rules(const TempDir& dir)
+{
+    rc::ClientConfig base;
+    base.ca_cert_path = (dir.path / "ca.pem").string();
+    base.client_cert_path = (dir.path / "client.pem").string();
+    base.client_key_path = (dir.path / "client.key").string();
+    rc::require_absolute_client_paths(base);
+    rc::ClientConfig forward = base;
+    forward.ca_cert_path = "C:/ProgramData/Pyloros/ca.pem";
+    rc::require_absolute_client_paths(forward);
+
+    struct Case {
+        std::string rc::ClientConfig::*field;
+        const char* name;
+    };
+    for (const auto& item : {Case{&rc::ClientConfig::ca_cert_path, "ca_cert"},
+                             Case{&rc::ClientConfig::client_cert_path, "client_cert"},
+                             Case{&rc::ClientConfig::client_key_path, "client_key"}}) {
+        const std::string unc_message = std::string(item.name) + " path must not be a UNC or device path";
+        for (const char* path : {"\\\\server\\share\\file.pem", "//server/share/file.pem",
+                                 "\\\\?\\C:\\file.pem", "\\\\.\\C:\\file.pem",
+                                 "\\\\?\\UNC\\server\\share\\file.pem"}) {
+            rc::ClientConfig cfg = base;
+            cfg.*item.field = path;
+            // std::filesystem accepts all of these as absolute on Windows; the rule must not.
+            expect_rejection([&] { rc::require_absolute_client_paths(cfg); return 0; },
+                             unc_message.c_str(), "UNC or device credential path accepted");
+        }
+        const std::string drive_message = std::string(item.name) + " path must be absolute and start with a drive letter";
+        for (const char* path : {"\\ProgramData\\file.pem", "/ProgramData/file.pem", "C:file.pem", "file.pem"}) {
+            rc::ClientConfig cfg = base;
+            cfg.*item.field = path;
+            expect_rejection([&] { rc::require_absolute_client_paths(cfg); return 0; },
+                             drive_message.c_str(), "Non drive-absolute credential path accepted");
+        }
+    }
+
+    const std::string fp(64, 'a');
+    const auto proxy_text = [&](const std::string& ca, const std::string& cert, const std::string& key) {
+        return "listen_port = 8443\nexpected_host_header = reader.example:8443\nca_cert = " + ca
+            + "\nserver_cert = " + cert + "\nserver_key = " + key + "\nallow_client = " + fp + " workstation-a\n";
+    };
+    // Relative and drive-absolute proxy paths still load as in 1.0.x.
+    static_cast<void>(rc::parse_proxy_config(proxy_text("ca.pem", "certs\\server.pem", "C:\\ProgramData\\server.key")));
+    expect_rejection([&] { return rc::parse_proxy_config(proxy_text("\\\\server\\share\\ca.pem", "s.pem", "s.key")); },
+                     "Proxy ca_cert path must not be a UNC or device path", "UNC proxy ca_cert accepted");
+    expect_rejection([&] { return rc::parse_proxy_config(proxy_text("ca.pem", "//server/share/s.pem", "s.key")); },
+                     "Proxy server_cert path must not be a UNC or device path", "UNC proxy server_cert accepted");
+    expect_rejection([&] { return rc::parse_proxy_config(proxy_text("ca.pem", "s.pem", "\\\\?\\C:\\s.key")); },
+                     "Proxy server_key path must not be a UNC or device path", "Device proxy server_key accepted");
+    expect_rejection([&] { return rc::parse_proxy_config(proxy_text("\\??\\UNC\\server\\share\\ca.pem", "s.pem", "s.key")); },
+                     "Proxy ca_cert path must not be a UNC or device path", "NT-prefix proxy ca_cert accepted");
+}
+#endif
+
 void test_proxy_config_and_allowlist(const TempDir& dir)
 {
     const std::string fp1(64, 'a');
@@ -285,6 +366,7 @@ void test_proxy_config_and_allowlist(const TempDir& dir)
     check(parsed.handshake_timeout == rc::default_handshake_timeout, "Wrong default handshake_timeout");
     check(parsed.request_timeout == rc::default_request_timeout, "Wrong default request_timeout");
     check(parsed.poll_slice == rc::default_poll_slice, "Wrong default poll_slice");
+    check(parsed.allowed_token_kinds == rr::token_kind_mask_all, "Default proxy policy must allow all profiles");
     check(parsed.allowed_clients.size() == 1 && parsed.allowed_clients[0].host_name == "workstation-a",
           "Wrong allowed_clients entry");
 
@@ -302,6 +384,7 @@ void test_proxy_config_and_allowlist(const TempDir& dir)
         "handshake_timeout_ms = 3000\n"
         "request_timeout_ms = 10000\n"
         "poll_slice_ms = 100\n"
+        "allowed_token_kinds = piv-p256,emv-visa-fdda\n"
         "allow_client = " + fp1 + "\tworkstation-a\n"
         "allow_client = " + fp2 + "  workstation-b\n");
     const auto loaded = rc::load_proxy_config(full_path);
@@ -312,6 +395,24 @@ void test_proxy_config_and_allowlist(const TempDir& dir)
               && loaded.request_timeout == 10000ms && loaded.poll_slice == 100ms,
           "Wrong proxy limits/timeouts");
     check(loaded.allowed_clients.size() == 2, "Expected 2 allowed clients");
+    check(loaded.allowed_token_kinds == (rr::token_kind_mask_piv_p256 | rr::token_kind_mask_emv_visa_fdda),
+          "Wrong effective profile list in loaded proxy config");
+
+    const auto policy = minimal + "allowed_token_kinds = ";
+    for (rr::TokenKindMask mask = 1; mask <= rr::token_kind_mask_all; ++mask) {
+        const auto text = policy + rr::format_token_kinds_header(mask) + "\r\n";
+        check(rc::parse_proxy_config(text).allowed_token_kinds == mask, "Canonical token profile list rejected");
+    }
+    expect_rejection([&] { return rc::parse_proxy_config(policy + "  \n"); },
+                     "must not be empty", "Empty token profile list accepted");
+    expect_rejection([&] { return rc::parse_proxy_config(policy + "piv-p256\nallowed_token_kinds = piv-p256\n"); },
+                     "Duplicate configuration key", "Repeated token profile list accepted");
+    for (const auto* invalid : {"all", "PIV-P256", "piv-p256,unknown", "piv-p256,", ",piv-p256",
+                                "piv-p256,,emv-visa-fdda", "piv-p256, emv-visa-fdda", "piv-p256,piv-p256",
+                                "emv-mastercard-cda,piv-p256"}) {
+        expect_rejection([&] { return rc::parse_proxy_config(policy + invalid + "\n"); },
+                         "Invalid allowed_token_kinds", "Malformed token profile policy accepted");
+    }
 
     rr::ClientAllowlist allowlist;
     rc::populate_client_allowlist(loaded, allowlist);
@@ -510,87 +611,107 @@ void test_load_tls_credentials(const TempDir& dir)
     const auto own_ok = rc::load_tls_credentials(ca_path, leaf_path, key_0600, rc::KeyFilePolicy::owner_only);
     check(own_ok.key_pem == key_pem, "0600 key rejected under owner_only");
 #else
-    const auto own_ok = rc::load_tls_credentials(ca_path, leaf_path, key_path, rc::KeyFilePolicy::owner_only);
-    check(own_ok.key_pem == key_pem, "Windows key rejected under owner_only");
-
-    auto current_user_sid_string = []() {
-        HANDLE raw_token = nullptr;
-        check(::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &raw_token) != 0,
-              "OpenProcessToken failed");
-        std::unique_ptr<void, decltype(&::CloseHandle)> token(raw_token, &::CloseHandle);
-        DWORD needed = 0;
-        static_cast<void>(::GetTokenInformation(token.get(), TokenUser, nullptr, 0, &needed));
-        std::vector<std::uint8_t> buf(needed);
-        check(::GetTokenInformation(token.get(), TokenUser, buf.data(), needed, &needed) != 0,
-              "GetTokenInformation failed");
-        const auto* user = static_cast<const TOKEN_USER*>(static_cast<const void*>(buf.data()));
-        LPWSTR raw_sid = nullptr;
-        check(::ConvertSidToStringSidW(user->User.Sid, &raw_sid) != 0, "ConvertSidToStringSidW failed");
-        std::unique_ptr<void, decltype(&::LocalFree)> guard(raw_sid, &::LocalFree);
-        return std::wstring(raw_sid);
-    };
-    auto apply_protected_sddl = [](const std::filesystem::path& target, const std::wstring& sddl) {
-        PSECURITY_DESCRIPTOR raw_sd = nullptr;
-        check(::ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                  sddl.c_str(), SDDL_REVISION_1, &raw_sd, nullptr) != 0,
-              "ConvertStringSecurityDescriptorToSecurityDescriptorW failed");
-        std::unique_ptr<void, decltype(&::LocalFree)> guard(raw_sd, &::LocalFree);
-        BOOL present = FALSE;
-        BOOL defaulted = FALSE;
-        PACL dacl = nullptr;
-        check(::GetSecurityDescriptorDacl(raw_sd, &present, &dacl, &defaulted) != 0 && present != FALSE,
-              "GetSecurityDescriptorDacl failed");
-        std::wstring mutable_path = target.wstring();
-        check(::SetNamedSecurityInfoW(mutable_path.data(), SE_FILE_OBJECT,
-                                      DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                                      nullptr, nullptr, dacl, nullptr) == ERROR_SUCCESS,
-              "SetNamedSecurityInfoW failed");
-    };
+    using pyloros::test_support::apply_null_dacl;
+    using pyloros::test_support::apply_protected_sddl;
+    using pyloros::test_support::current_user_sid_string;
+    using pyloros::test_support::restrict_windows_key_file;
 
     const std::wstring me = current_user_sid_string();
     const std::wstring base_aces = L"(A;;GA;;;" + me + L")(A;;GA;;;SY)";
     using Kind = rc::detail::WindowsKeyAclFindingKind;
 
-    // 1. Protected user+SY and user+SY+BA -> 0 findings.
+    // 1. Protected user+SY and user+SY+BA -> 0 findings and accepted under both key policies.
     const auto acl_key = dir.write("acl.key", key_pem);
     apply_protected_sddl(acl_key, L"D:P" + base_aces);
     check(rc::detail::inspect_windows_key_acl(acl_key).empty(), "user+SY DACL should produce 0 findings");
+    check(rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only).key_pem == key_pem,
+          "user+SY key rejected under owner_only");
+    check(rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_or_group_read).key_pem
+              == key_pem,
+          "user+SY key rejected under owner_or_group_read");
     apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;GA;;;BA)");
     check(rc::detail::inspect_windows_key_acl(acl_key).empty(), "user+SY+BA DACL should produce 0 findings");
+    check(rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only).key_pem == key_pem,
+          "user+SY+BA key rejected under owner_only");
 
     // 2. Non-read ACE on file and genuine INHERIT_ONLY_ACE on a directory -> 0 findings.
     apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;0x00100100;;;WD)");
     check(rc::detail::inspect_windows_key_acl(acl_key).empty(),
           "Non-read ACE should produce 0 findings");
+    check(rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only).key_pem == key_pem,
+          "Key with non-read ACE rejected under owner_only");
     const auto io_dir = dir.path / "inherit-only-dir";
     check(std::filesystem::create_directory(io_dir), "Failed to create inherit-only dir");
     apply_protected_sddl(
         io_dir, L"D:P(A;OICI;GA;;;" + me + L")(A;OICI;GA;;;SY)(A;OICIIO;GR;;;WD)");
     check(rc::detail::inspect_windows_key_acl(io_dir).empty(),
           "Inherit-only ACE on directory should produce 0 findings");
+    expect_rejection(
+        [&] { return rc::load_tls_credentials(ca_path, leaf_path, io_dir, rc::KeyFilePolicy::owner_only); },
+        "must be a regular file", "Directory accepted as private key under owner_only");
 
-    // 3. BUILTIN\Users read, Everyone read, and Deny+Allow (conservative: deny does not cancel).
+    // 3. BUILTIN\Users read, Everyone read, Deny+Allow (conservative: deny does not cancel),
+    //    and foreign non-read forbidden rights (FILE_WRITE_DATA, FILE_APPEND_DATA, DELETE, WRITE_DAC, WRITE_OWNER).
     apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;GR;;;BU)");
     {
         const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
-        check(findings.size() == 1 && findings[0].kind == Kind::readable_by_other
+        check(findings.size() == 1 && findings[0].kind == Kind::accessible_by_other
                   && findings[0].detail == "S-1-5-32-545",
               "BUILTIN\\Users read ACE must be reported");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_or_group_read); },
+            "accessible by other accounts (S-1-5-32-545)",
+            "BUILTIN\\Users readable key accepted under owner_or_group_read");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+            "accessible by other accounts (S-1-5-32-545)",
+            "BUILTIN\\Users readable key accepted under owner_only");
     }
     apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;GR;;;WD)");
     {
         const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
-        check(findings.size() == 1 && findings[0].kind == Kind::readable_by_other
+        check(findings.size() == 1 && findings[0].kind == Kind::accessible_by_other
                   && findings[0].detail == "S-1-1-0",
               "Everyone read ACE must be reported");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+            "accessible by other accounts (S-1-1-0)",
+            "Everyone readable key accepted under owner_only");
     }
     apply_protected_sddl(acl_key, L"D:P(D;;GR;;;AN)" + base_aces + L"(A;;GR;;;AN)");
     {
         const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
-        check(findings.size() == 1 && findings[0].kind == Kind::readable_by_other
+        check(findings.size() == 1 && findings[0].kind == Kind::accessible_by_other
                   && findings[0].detail == "S-1-5-7",
-              "Deny ACE must not cancel outside read finding");
+              "Deny ACE must not cancel outside access finding");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+            "accessible by other accounts (S-1-5-7)",
+            "Deny+Allow outside access key accepted under owner_only");
     }
+    for (const auto* forbidden_mask : {L"0x00000002", L"0x00000004", L"0x00010000", L"0x00040000", L"0x00080000"}) {
+        apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(A;;" + forbidden_mask + L";;;BU)");
+        const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
+        check(findings.size() == 1 && findings[0].kind == Kind::accessible_by_other
+                  && findings[0].detail == "S-1-5-32-545",
+              "Foreign write/append/delete/WRITE_DAC/WRITE_OWNER ACE without read must be reported");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+            "accessible by other accounts (S-1-5-32-545)",
+            "Foreign write/append/delete/WRITE_DAC/WRITE_OWNER key accepted under owner_only");
+    }
+    // 3b. Conditional ACE (ACCESS_ALLOWED_CALLBACK_ACE_TYPE) -> closed-set fail closed (inspect_failed).
+    apply_protected_sddl(acl_key, L"D:P" + base_aces + L"(XA;;GR;;;WD;(Member_of {SID(WD)}))");
+    {
+        const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
+        check(findings.size() == 1 && findings[0].kind == Kind::inspect_failed,
+              "Conditional ACE must fail closed as inspect_failed");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+            "Could not verify private key file ACL",
+            "Key with conditional ACE accepted under owner_only");
+    }
+    apply_protected_sddl(acl_key, L"D:P" + base_aces);
 
     // 4. Inherited ACE for BUILTIN\Users from parent directory.
     const auto inherited_dir = dir.path / "inherited-users";
@@ -604,21 +725,25 @@ void test_load_tls_credentials(const TempDir& dir)
     }
     {
         const auto findings = rc::detail::inspect_windows_key_acl(inherited_key);
-        check(findings.size() == 1 && findings[0].kind == Kind::readable_by_other
+        check(findings.size() == 1 && findings[0].kind == Kind::accessible_by_other
                   && findings[0].detail == "S-1-5-32-545",
               "Inherited BUILTIN\\Users ACE must be reported");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, inherited_key, rc::KeyFilePolicy::owner_or_group_read); },
+            "accessible by other accounts (S-1-5-32-545)",
+            "Inherited BUILTIN\\Users key accepted under owner_or_group_read");
     }
 
     // 5. NULL DACL.
     {
-        std::wstring mutable_path = acl_key.wstring();
-        check(::SetNamedSecurityInfoW(mutable_path.data(), SE_FILE_OBJECT,
-                                      DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                                      nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS,
-              "Failed to apply NULL DACL");
+        apply_null_dacl(acl_key);
         const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
         check(findings.size() == 1 && findings[0].kind == Kind::null_dacl,
               "NULL DACL must be reported");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+            "unrestricted (null) DACL",
+            "NULL DACL key accepted under owner_only");
         apply_protected_sddl(acl_key, L"D:P" + base_aces);
     }
 
@@ -632,28 +757,296 @@ void test_load_tls_credentials(const TempDir& dir)
         const auto findings = rc::detail::inspect_windows_key_acl(symlink_key);
         check(findings.size() == 1 && findings[0].kind == Kind::reparse_point,
               "Reparse point must be reported");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, symlink_key, rc::KeyFilePolicy::owner_only); },
+            "reparse point",
+            "Reparse point key accepted under owner_only");
     }
 
-    // 7. Untrusted owner & failing GetSecurityInfo via test seams + missing file.
+    // 7. Untrusted owner & failing GetSecurityInfo via test seams + missing & oversized key files.
     rc::detail::arm_next_windows_acl_fault_for_tests(rc::detail::WindowsAclFault::untrusted_owner_sid);
     {
         const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
         check(findings.size() == 1 && findings[0].kind == Kind::untrusted_owner,
               "Untrusted owner must be reported");
     }
+    rc::detail::arm_next_windows_acl_fault_for_tests(rc::detail::WindowsAclFault::untrusted_owner_sid);
+    expect_rejection(
+        [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+        "owner must be the current user, SYSTEM, or Administrators",
+        "Untrusted owner key accepted under owner_only");
+
     rc::detail::arm_next_windows_acl_fault_for_tests(rc::detail::WindowsAclFault::get_security_info_failed);
     {
         const auto findings = rc::detail::inspect_windows_key_acl(acl_key);
         check(findings.size() == 1 && findings[0].kind == Kind::inspect_failed,
               "Failing GetSecurityInfo must report inspect_failed");
     }
+    rc::detail::arm_next_windows_acl_fault_for_tests(rc::detail::WindowsAclFault::get_security_info_failed);
+    expect_rejection(
+        [&] { return rc::load_tls_credentials(ca_path, leaf_path, acl_key, rc::KeyFilePolicy::owner_only); },
+        "Could not verify private key file ACL",
+        "Key with failing ACL check accepted under owner_only");
+
     {
         const auto findings = rc::detail::inspect_windows_key_acl(missing);
         check(findings.size() == 1 && findings[0].kind == Kind::inspect_failed,
               "Missing key path must report inspect_failed");
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, missing, rc::KeyFilePolicy::owner_only); },
+            "Could not open host private key",
+            "Missing key path accepted under owner_only");
+    }
+    {
+        const auto huge_key = dir.write("huge.key", std::string(rr::max_pem_size + 1, 'A'));
+        restrict_windows_key_file(huge_key);
+        expect_rejection(
+            [&] { return rc::load_tls_credentials(ca_path, leaf_path, huge_key, rc::KeyFilePolicy::owner_only); },
+            "Host private key PEM file exceeds",
+            "Oversized key accepted under owner_only");
     }
 #endif
 }
+
+void test_config_paths_are_ascii()
+{
+    // Configuration text is ASCII-only, so a configured path is the same in every Windows ANSI
+    // code page. A non-ASCII path (here "zażółć" as UTF-8) is refused instead of being
+    // reinterpreted in the local code page.
+    const std::string config =
+        "connect_host = 192.168.1.50\nport = 8443\nserver_dns_name = reader.home.internal\n"
+        "ca_cert = /etc/pyloros/za\xC5\xBC\xC3\xB3\xC5\x82\xC4\x87/ca.pem\n"
+        "client_cert = /etc/pyloros/client.pem\nclient_key = /etc/pyloros/client.key\n";
+    expect_rejection([&] { return rc::parse_client_config(config); },
+                     "non-ASCII characters; values, including paths, must be ASCII",
+                     "Non-ASCII configured path accepted");
+    expect_rejection([] { return rc::parse_proxy_config("server_key = C:/Pyloros/\xC3\xA9.key\n"); },
+                     "non-ASCII characters", "Non-ASCII proxy path accepted");
+}
+
+#ifdef _WIN32
+void test_windows_public_file_integrity(const TempDir& dir)
+{
+    using pyloros::test_support::apply_null_dacl;
+    using pyloros::test_support::apply_protected_sddl;
+    using pyloros::test_support::current_user_sid_string;
+    using Kind = rc::detail::WindowsKeyAclFindingKind;
+
+    const auto [cert_pem, key_pem] = make_self_signed_cert_and_key();
+    const auto ca_path = dir.write("public-ca.pem", cert_pem);
+    const auto leaf_path = dir.write("public-leaf.pem", cert_pem);
+    const auto key_path = dir.write("public-leaf.key", key_pem);
+    const std::string config_text =
+        "connect_host = 192.168.1.50\nport = 8443\nserver_dns_name = reader.home.internal\n"
+        "ca_cert = C:/pyloros/ca.pem\nclient_cert = C:/pyloros/client.pem\n"
+        "client_key = C:/pyloros/client.key\n";
+    const auto config_path = dir.write("public-remote.conf", config_text);
+    const std::wstring me = current_user_sid_string();
+    const std::wstring base_aces = L"(A;;GA;;;" + me + L")(A;;GA;;;SY)";
+    const auto load_all = [&] { return rc::load_tls_credentials(ca_path, leaf_path, key_path); };
+
+    // 1. Read access for other accounts is fine on public files; only the key must stay private.
+    for (const auto& file : {ca_path, leaf_path, config_path}) {
+        apply_protected_sddl(file, L"D:P" + base_aces + L"(A;;GR;;;BU)(A;;GR;;;WD)");
+    }
+    check(rc::detail::inspect_windows_file_acl(ca_path, false).empty(),
+          "Users read on a public file must produce 0 findings");
+    check(load_all().ca_pem == cert_pem, "World-readable CA and certificate rejected");
+    check(rc::load_client_config(config_path).port == 8443, "World-readable configuration rejected");
+    {
+        const auto findings = rc::detail::inspect_windows_file_acl(ca_path, true);
+        check(findings.size() == 2 && findings[0].kind == Kind::accessible_by_other,
+              "The private-key rules must still reject read access by other accounts");
+    }
+
+    // 2. Every foreign write, append, delete, WRITE_DAC and WRITE_OWNER right is rejected,
+    //    with and without read access, on the CA, the certificate and the configuration.
+    for (const auto* forbidden_mask :
+         {L"0x00000002", L"0x00000004", L"0x00010000", L"0x00040000", L"0x00080000", L"GW", L"GA"}) {
+        const std::wstring bad_dacl = L"D:P" + base_aces + L"(A;;GR;;;WD)(A;;" + forbidden_mask + L";;;BU)";
+        apply_protected_sddl(ca_path, bad_dacl);
+        const auto findings = rc::detail::inspect_windows_file_acl(ca_path, false);
+        check(findings.size() == 1 && findings[0].kind == Kind::accessible_by_other
+                  && findings[0].detail == "S-1-5-32-545",
+              "Foreign write/append/delete/WRITE_DAC/WRITE_OWNER on a public file must be reported");
+        expect_rejection(load_all, "CA certificate PEM file is writable by other accounts (S-1-5-32-545)",
+                         "Writable CA anchor accepted");
+        apply_protected_sddl(ca_path, L"D:P" + base_aces);
+
+        apply_protected_sddl(leaf_path, bad_dacl);
+        expect_rejection(load_all, "Host certificate PEM file is writable by other accounts (S-1-5-32-545)",
+                         "Writable certificate accepted");
+        apply_protected_sddl(leaf_path, L"D:P" + base_aces);
+
+        apply_protected_sddl(config_path, bad_dacl);
+        expect_rejection([&] { return rc::load_client_config(config_path); },
+                         "Remote client configuration file is writable by other accounts (S-1-5-32-545)",
+                         "Writable client configuration accepted");
+        expect_rejection([&] { return rc::load_proxy_config(config_path); },
+                         "Remote proxy configuration file is writable by other accounts",
+                         "Writable proxy configuration accepted");
+        apply_protected_sddl(config_path, L"D:P" + base_aces);
+    }
+
+    // 3. Only ACEs that apply to the file count. An inherit-only ACE on the file itself does
+    //    not grant access to it, and the right to create files in the parent directory is not
+    //    write access to an existing file; a right inherited by new files is.
+    apply_protected_sddl(ca_path, L"D:P" + base_aces + L"(A;OIIO;GA;;;BU)");
+    check(rc::detail::inspect_windows_file_acl(ca_path, false).empty(),
+          "Inherit-only ACE on the file itself must be ignored");
+    check(load_all().ca_pem == cert_pem, "CA with an inherit-only Users ACE rejected");
+    apply_protected_sddl(ca_path, L"D:P" + base_aces);
+
+    const auto create_dir = dir.path / "users-may-create";
+    check(std::filesystem::create_directory(create_dir), "Failed to create directory for create-right test");
+    apply_protected_sddl(create_dir, L"D:P(A;OICI;GA;;;" + me + L")(A;OICI;GA;;;SY)(A;OICI;GR;;;BU)"
+                                     L"(A;;0x00000002;;;BU)(A;CIIO;GA;;;BU)");
+    const auto created_ca = create_dir / "ca.pem";
+    {
+        std::ofstream out(created_ca, std::ios::binary);
+        out << cert_pem;
+    }
+    check(rc::detail::inspect_windows_file_acl(created_ca, false).empty(),
+          "Directory create-file right must not count as write access to the file");
+    check(rc::load_tls_credentials(created_ca, leaf_path, key_path).ca_pem == cert_pem,
+          "CA in a directory where Users may create files rejected");
+
+    const auto inherit_dir = dir.path / "users-may-write-new-files";
+    check(std::filesystem::create_directory(inherit_dir), "Failed to create directory for inheritance test");
+    apply_protected_sddl(inherit_dir, L"D:P(A;OICI;GA;;;" + me + L")(A;OICI;GA;;;SY)(A;OIIO;GW;;;BU)");
+    const auto inherited_ca = inherit_dir / "ca.pem";
+    {
+        std::ofstream out(inherited_ca, std::ios::binary);
+        out << cert_pem;
+    }
+    expect_rejection([&] { return rc::load_tls_credentials(inherited_ca, leaf_path, key_path); },
+                     "CA certificate PEM file is writable by other accounts (S-1-5-32-545)",
+                     "CA with an inherited Users write right accepted");
+
+    // 4. NULL DACL, unsupported ACE type, reparse point, directory and fault seams.
+    apply_null_dacl(leaf_path);
+    expect_rejection(load_all, "Host certificate PEM file has an unrestricted (null) DACL",
+                     "Certificate with a NULL DACL accepted");
+    apply_protected_sddl(leaf_path, L"D:P" + base_aces);
+    apply_protected_sddl(config_path, L"D:P" + base_aces + L"(XA;;GR;;;WD;(Member_of {SID(WD)}))");
+    expect_rejection([&] { return rc::load_client_config(config_path); },
+                     "Remote client configuration file ACL could not be verified",
+                     "Configuration with a conditional ACE accepted");
+    apply_protected_sddl(config_path, L"D:P" + base_aces);
+
+    const auto ca_link = dir.path / "public-ca-link.pem";
+    const DWORD symlink_flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    check(::CreateSymbolicLinkW(ca_link.c_str(), ca_path.c_str(), symlink_flags) != 0
+              || ::CreateSymbolicLinkW(ca_link.c_str(), ca_path.c_str(), 0) != 0,
+          "CreateSymbolicLinkW failed");
+    expect_rejection([&] { return rc::load_tls_credentials(ca_link, leaf_path, key_path); },
+                     "CA certificate PEM file is a reparse point", "Reparse point CA followed");
+    expect_rejection([&] { return rc::load_client_config(dir.path); },
+                     "Remote client configuration file path must be a regular file",
+                     "Directory accepted as configuration file");
+
+    rc::detail::arm_next_windows_public_acl_fault_for_tests(rc::detail::WindowsAclFault::untrusted_owner_sid);
+    expect_rejection([&] { return rc::load_client_config(config_path); },
+                     "Remote client configuration file owner must be the current user, SYSTEM, or Administrators",
+                     "Configuration with an untrusted owner accepted");
+    rc::detail::arm_next_windows_public_acl_fault_for_tests(rc::detail::WindowsAclFault::get_security_info_failed);
+    expect_rejection(load_all, "CA certificate PEM file ACL could not be verified",
+                     "CA with a failing ACL check accepted");
+    rc::detail::arm_next_windows_acl_fault_for_tests(rc::detail::WindowsAclFault::untrusted_owner_sid);
+    {
+        const auto findings = rc::detail::inspect_windows_file_acl(config_path, false);
+        check(findings.size() == 1 && findings[0].kind == Kind::untrusted_owner,
+              "Untrusted owner of a public file must be reported");
+    }
+    check(load_all().ca_pem == cert_pem, "Fault seams must not leak into the next read");
+
+    // 5. OWNER RIGHTS (S-1-3-4), as Python 3.13+ puts on mkdtemp() directories, grants rights to
+    //    the file's owner. With a trusted owner it is accepted on public files and on the key;
+    //    with an untrusted owner it is rejected, and it never hides another account's right.
+    const std::wstring owner_rights_dacl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)";
+    apply_protected_sddl(ca_path, owner_rights_dacl);
+    apply_protected_sddl(key_path, owner_rights_dacl);
+    check(rc::detail::inspect_windows_file_acl(ca_path, false).empty(),
+          "OWNER RIGHTS with a trusted owner must produce 0 findings");
+    check(rc::detail::inspect_windows_key_acl(key_path).empty(),
+          "OWNER RIGHTS on a key with a trusted owner must produce 0 findings");
+    check(rc::load_tls_credentials(ca_path, leaf_path, key_path, rc::KeyFilePolicy::owner_only).key_pem
+              == key_pem,
+          "Key and CA with OWNER RIGHTS and a trusted owner rejected");
+    rc::detail::arm_next_windows_acl_fault_for_tests(rc::detail::WindowsAclFault::untrusted_owner_sid);
+    {
+        const auto findings = rc::detail::inspect_windows_file_acl(ca_path, false);
+        check(findings.size() == 2 && findings[0].kind == Kind::untrusted_owner
+                  && findings[1].kind == Kind::accessible_by_other && findings[1].detail == "S-1-3-4",
+              "OWNER RIGHTS with an untrusted owner must be reported");
+    }
+    rc::detail::arm_next_windows_acl_fault_for_tests(rc::detail::WindowsAclFault::untrusted_owner_sid);
+    expect_rejection(
+        [&] { return rc::load_tls_credentials(ca_path, leaf_path, key_path, rc::KeyFilePolicy::owner_only); },
+        "owner must be the current user, SYSTEM, or Administrators",
+        "Key with OWNER RIGHTS and an untrusted owner accepted");
+    apply_protected_sddl(ca_path, owner_rights_dacl + L"(A;;GW;;;BU)");
+    expect_rejection(load_all, "CA certificate PEM file is writable by other accounts (S-1-5-32-545)",
+                     "OWNER RIGHTS hid another account's write right");
+    apply_protected_sddl(ca_path, L"D:P" + base_aces);
+    apply_protected_sddl(key_path, L"D:P" + base_aces);
+}
+
+void test_windows_share_mode_and_rotation(const TempDir& dir)
+{
+    const auto [cert_pem, key_pem] = make_self_signed_cert_and_key();
+    const auto [new_cert_pem, new_key_pem] = make_self_signed_cert_and_key();
+    static_cast<void>(new_key_pem);
+    const auto live = dir.write("rotate-ca.pem", cert_pem);
+    const auto leaf_path = dir.write("rotate-leaf.pem", cert_pem);
+    const auto key_path = dir.write("rotate-leaf.key", key_pem);
+    const auto staged = dir.write("rotate-ca.pem.tmp", new_cert_pem);
+    const auto read_text = [](const std::filesystem::path& file) {
+        std::ifstream in(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+
+    // 1. A process holding the file open for writing makes the read fail plainly, without a
+    //    retry that would allow concurrent writes.
+    {
+        const HANDLE writer = ::CreateFileW(live.c_str(), GENERIC_WRITE,
+                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(writer != INVALID_HANDLE_VALUE, "Failed to open test writer");
+        expect_rejection([&] { return rc::load_tls_credentials(live, leaf_path, key_path); },
+                         "CA certificate PEM file is open for writing or locked by another process",
+                         "Read proceeded while another process held the file open for writing");
+        ::CloseHandle(writer);
+    }
+
+    // 2. While the product holds its read handle, an in-place writer is refused and a rename
+    //    over the file (MoveFileExW REPLACE_EXISTING, as pylorosctl pki does) fails without
+    //    damaging either file. After the handle closes, the rotation succeeds and a fresh read
+    //    sees the new content.
+    {
+        const auto handle = rc::detail::open_windows_file_for_read(live, "CA certificate PEM file",
+                                                                   "Could not open CA certificate PEM file");
+        const HANDLE writer = ::CreateFileW(live.c_str(), GENERIC_WRITE,
+                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const DWORD writer_error = ::GetLastError();
+        check(writer == INVALID_HANDLE_VALUE && writer_error == ERROR_SHARING_VIOLATION,
+              "In-place writer was not refused while the file was being read");
+        check(::MoveFileExW(staged.c_str(), live.c_str(), MOVEFILE_REPLACE_EXISTING) == 0,
+              "Rename over a file being read was expected to fail");
+        check(read_text(live) == cert_pem && read_text(staged) == new_cert_pem,
+              "A failed rotation changed the live or the staged file");
+    }
+    check(::MoveFileExW(staged.c_str(), live.c_str(), MOVEFILE_REPLACE_EXISTING) != 0,
+          "Rotation by rename failed after the read handle was closed");
+    check(rc::load_tls_credentials(live, leaf_path, key_path).ca_pem == new_cert_pem,
+          "A fresh read did not see the rotated file");
+    expect_rejection(
+        [&] { return rc::detail::open_windows_file_for_read(dir.path / "missing.pem", "CA certificate PEM file",
+                                                            "Could not open CA certificate PEM file"); },
+        "Could not open CA certificate PEM file", "Missing file opened");
+}
+#endif
 
 } // namespace
 
@@ -664,6 +1057,13 @@ int main()
         test_client_config(dir);
         test_proxy_config_and_allowlist(dir);
         test_load_tls_credentials(dir);
+        test_config_paths_are_ascii();
+        test_windows_path_shapes();
+#ifdef _WIN32
+        test_windows_credential_path_rules(dir);
+        test_windows_public_file_integrity(dir);
+        test_windows_share_mode_and_rotation(dir);
+#endif
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -5,6 +5,7 @@
 #include "pyloros/remote_transport.hpp"
 #include "pyloros/token.hpp"
 #include "remote_cli.hpp"
+#include "windows_acl_test_helper.hpp"
 
 #include <openssl/bio.h>
 #include <openssl/bn.h>
@@ -76,6 +77,9 @@ struct TempDir {
     TempDir()
     {
         check(std::filesystem::create_directory(path), "Failed to create temporary directory");
+#ifdef _WIN32
+        pyloros::test_support::restrict_windows_test_dir(path);
+#endif
     }
     TempDir(const TempDir&) = delete;
     TempDir& operator=(const TempDir&) = delete;
@@ -94,6 +98,10 @@ struct TempDir {
         out.close();
 #ifndef _WIN32
         check(::chmod(file.c_str(), 0600) == 0, "Failed to tighten temporary file permissions");
+#else
+        if (name.ends_with(".key")) {
+            pyloros::test_support::restrict_windows_key_file(file);
+        }
 #endif
         return file.string();
     }
@@ -494,6 +502,18 @@ int main()
                           "readable only by its owner", "Group-readable private key accepted");
             expect_throws([&] { return run({"verify", "--config", group_conf_path, "--key", piv_spec}); },
                           "readable only by its owner", "Group-readable private key accepted in verify");
+#else
+            const auto permissive_key_path = dir.write("permissive-client.key", client_cert.key_pem);
+            const std::wstring me = pyloros::test_support::current_user_sid_string();
+            pyloros::test_support::apply_protected_sddl(
+                permissive_key_path, L"D:P(A;;GA;;;" + me + L")(A;;GA;;;SY)(A;;GR;;;BU)");
+            const auto permissive_conf_path = write_client_conf("permissive.conf", cli_cert_path, permissive_key_path);
+            expect_throws([&] { return run({"check-config", "--config", permissive_conf_path}); },
+                          "accessible by other accounts (S-1-5-32-545)",
+                          "Permissive Windows client key accepted in check-config");
+            expect_throws([&] { return run({"verify", "--config", permissive_conf_path, "--key", piv_spec}); },
+                          "accessible by other accounts (S-1-5-32-545)",
+                          "Permissive Windows client key accepted in verify");
 #endif
         }
 

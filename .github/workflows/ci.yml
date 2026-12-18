@@ -179,6 +179,61 @@ jobs:
           ctest --test-dir "$LLVM_BUILD" --output-on-failure --no-tests=error
           python3 .github/scripts/check_coverage.py --llvm "$LLVM_BUILD"
 
+  asan-ubsan:
+    name: asan-ubsan (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Install Linux dependencies
+        run: |
+          bash .github/scripts/install_ubuntu_dependencies.sh \
+            libpcsclite-dev libpam0g-dev libpam-modules libssl-dev ninja-build clang llvm libclang-rt-dev
+
+      - name: Build and test with ASan and UBSan
+        env:
+          ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer
+          ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1:check_initialization_order=1:strict_init_order=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++ \
+            "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -g -O1" \
+            "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined" \
+            "-DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=address,undefined"
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure --no-tests=error
+
+  tsan:
+    name: tsan (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Install Linux dependencies
+        run: |
+          bash .github/scripts/install_ubuntu_dependencies.sh \
+            libpcsclite-dev libpam0g-dev libpam-modules libssl-dev ninja-build clang llvm libclang-rt-dev
+
+      - name: Build and test with TSan
+        env:
+          TSAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++ \
+            "-DCMAKE_CXX_FLAGS=-fsanitize=thread -fno-omit-frame-pointer -g -O1" \
+            "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread" \
+            "-DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread"
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure --no-tests=error
+
   sonar:
     name: sonar
     needs: coverage

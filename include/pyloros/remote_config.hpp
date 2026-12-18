@@ -55,8 +55,12 @@ struct ProxyConfig {
     std::chrono::milliseconds handshake_timeout{default_handshake_timeout};
     std::chrono::milliseconds request_timeout{default_request_timeout};
     std::chrono::milliseconds poll_slice{default_poll_slice};
+    remote_reader::TokenKindMask allowed_token_kinds{remote_reader::token_kind_mask_all};
 };
 
+// On POSIX, owner_or_group_read allows 0640 (proxy server keys) and owner_only requires 0600
+// (client keys). On Windows there is no POSIX group-read bit, so both policies enforce the same
+// NTFS ACL restriction (current user, SYSTEM, and Administrators only).
 enum class KeyFilePolicy {
     standard,
     owner_or_group_read,
@@ -68,6 +72,8 @@ enum class KeyFilePolicy {
 [[nodiscard]] ClientConfig load_client_config(const std::filesystem::path& path);
 
 // Require ca_cert, client_cert and client_key paths in a client config to be absolute.
+// On Windows they must start with a drive letter (C:\ or C:/); UNC paths (\\server\share)
+// and the device namespaces (\\?\, \\.\) are rejected. Mapped drive letters are accepted.
 void require_absolute_client_paths(const ClientConfig& config);
 
 // Parse and strictly validate a stateless HTTPS mTLS proxy server configuration.
@@ -75,8 +81,13 @@ void require_absolute_client_paths(const ClientConfig& config);
 [[nodiscard]] ProxyConfig load_proxy_config(const std::filesystem::path& path);
 
 // Read bounded PEM files for CA anchor, leaf certificate and private key, rejecting
-// symlinks, non-regular or group/world-writable files on POSIX, missing, empty,
-// oversized (> max_pem_size), malformed, or mismatched certificate/key PEMs.
+// symlinks, non-regular or group/world-writable files on POSIX; on Windows rejecting
+// reparse points (final path component), non-regular files, untrusted owners, null DACLs,
+// unsupported ACE types, foreign write/delete/ACL-modify rights on every file, and foreign
+// read rights on the private key; and rejecting missing, empty, oversized (> max_pem_size),
+// malformed, or mismatched certificate/key PEMs. Configuration files are checked the same
+// way as the CA anchor and certificate. Configuration text is ASCII-only, so paths taken
+// from it convert to the same path in every Windows ANSI code page.
 [[nodiscard]] remote_reader::TlsCredentials load_tls_credentials(
     const std::filesystem::path& ca_cert_path,
     const std::filesystem::path& cert_path,

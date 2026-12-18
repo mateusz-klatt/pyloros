@@ -1,6 +1,8 @@
 """Unit tests for Pyloros prerelease/release archive staging, bundling and verification."""
 
+from contextlib import redirect_stdout
 import hashlib
+import io
 from pathlib import Path
 import struct
 import subprocess
@@ -11,21 +13,43 @@ from unittest import mock
 import zipfile
 
 from stage_prerelease import (
+    IMAGE_FILE_DLL,
     bundle_release,
     check_linux_ldd_output,
+    check_linux_sdk_ldd_output,
+    check_macos_sdk_otool_output,
     check_pe_import_policy,
+    check_sdk_no_test_hooks,
+    check_windows_dll_pe,
+    find_msvc_tool_dir,
+    main,
     parse_pe_imports,
     read_cmake_version,
     resolve_release_version,
     run_extracted_binary,
     sha256_file,
     stage_archive,
+    stage_sdk_archive,
     verify_archive,
     verify_bundle,
+    verify_sdk_archive,
+    verify_windows_dll,
+    verify_windows_static_mt_cmake_cache,
 )
 
 
-def make_synthetic_pe64(dll_names: list[str]) -> bytes:
+KERNEL32_DLL = "KERNEL32.dll"
+DYNAMIC_WINDOWS_ERROR = "Disallowed dynamic Windows"
+NON_MT_DIR_ERROR = "non-/MT runtime directory"
+
+
+def make_synthetic_pe64(
+    dll_names: list[str],
+    *,
+    characteristics: int = 0x22,
+    machine: int = 0x8664,
+    delay_import: tuple[int, int] = (0, 0),
+) -> bytes:
     """Build a minimal valid PE32+ image with one .rdata import section."""
     e_lfanew = 0x80
     opt_size = 240  # Standard PE32+ optional header with 16 data directories
@@ -49,11 +73,12 @@ def make_synthetic_pe64(dll_names: list[str]) -> bytes:
     struct.pack_into("<I", image, 0x3C, e_lfanew)
     image[e_lfanew : e_lfanew + 4] = b"PE\x00\x00"
     coff = e_lfanew + 4
-    struct.pack_into("<HHIIIHH", image, coff, 0x8664, 1, 0, 0, 0, opt_size, 0x22)
+    struct.pack_into("<HHIIIHH", image, coff, machine, 1, 0, 0, 0, opt_size, characteristics)
     opt = coff + 20
     struct.pack_into("<H", image, opt, 0x20B)  # PE32+
     struct.pack_into("<I", image, opt + 108, 16)  # NumberOfRvaAndSizes
     struct.pack_into("<II", image, opt + 112 + 8, section_rva, desc_bytes_len)  # Import table
+    struct.pack_into("<II", image, opt + 112 + 13 * 8, *delay_import)  # Delay-load directory
     sec = opt + opt_size
     image[sec : sec + 8] = b".rdata\x00\x00"
     struct.pack_into("<IIII", image, sec + 8, len(rdata), section_rva, len(rdata), section_raw)
@@ -311,6 +336,357 @@ class StagePrereleaseTest(unittest.TestCase):
             run_extracted_binary(Path("/fake/pylorosctl"), "linux", expected_version="0.2.0-rc.1")
             with self.assertRaisesRegex(ValueError, "--version failed"):
                 run_extracted_binary(Path("/fake/pylorosctl"), "linux", expected_version="1.0.0")
+
+    def test_verify_rejects_pyloros_dll_inside_windows_cli_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "pyloros_0.2.0_windows_amd64.zip"
+            with zipfile.ZipFile(archive, "w") as zf:
+                for rel in (
+                    "pylorosctl.exe",
+                    "pyloros.dll",
+                    "LICENSE",
+                    "NOTICE",
+                    "THIRD_PARTY_NOTICES.md",
+                ):
+                    zf.writestr(f"pyloros_0.2.0_windows_amd64/{rel}", b"x")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            checksums = Path(tmp) / "checksums.txt"
+            checksums.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "members mismatch"):
+                verify_archive(archive, checksums, "0.2.0", "windows", "amd64")
+
+    def _make_fake_windows_build(
+        self,
+        base: Path,
+        *,
+        runtime: str = "MultiThreaded",
+        openssl_static: str = "ON",
+        openssl_static_rt: str = "ON",
+        crypto_lib: str = "C:/Program Files/OpenSSL/lib/VC/x64/MT/libcrypto_static.lib",
+        ssl_lib: str = "C:/Program Files/OpenSSL/lib/VC/x64/MT/libssl_static.lib",
+        create_dumpbin: bool = True,
+    ) -> tuple[Path, Path]:
+        build_dir = base / "build"
+        cmake_meta = build_dir / "CMakeFiles" / "3.31.6"
+        cmake_meta.mkdir(parents=True)
+        tool_dir = base / "msvc-bin"
+        tool_dir.mkdir()
+        compiler = tool_dir / "cl.exe"
+        compiler.write_bytes(b"MZ")
+        if create_dumpbin:
+            (tool_dir / "dumpbin.exe").write_bytes(b"MZ")
+        (cmake_meta / "CMakeCXXCompiler.cmake").write_text(
+            f'set(CMAKE_CXX_COMPILER "{compiler.as_posix()}")\n',
+            encoding="utf-8",
+        )
+        (build_dir / "CMakeCache.txt").write_text(
+            "\n".join(
+                [
+                    "// Minimal Windows Release CMake cache",
+                    f"CMAKE_MSVC_RUNTIME_LIBRARY:UNINITIALIZED={runtime}",
+                    f"OPENSSL_USE_STATIC_LIBS:UNINITIALIZED={openssl_static}",
+                    f"OPENSSL_MSVC_STATIC_RT:UNINITIALIZED={openssl_static_rt}",
+                    f"LIB_EAY_RELEASE:FILEPATH={crypto_lib}",
+                    f"SSL_EAY_RELEASE:FILEPATH={ssl_lib}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return build_dir, tool_dir
+
+    def test_verify_windows_dll_accepts_static_mt_system_dlls_and_cli_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            make_fake_repo(repo, "1.0.1")
+            header = repo / "include" / "pyloros" / "pyloros.h"
+            header.parent.mkdir(parents=True)
+            header.write_text("#pragma once\n", encoding="utf-8")
+            build_dir, tool_dir = self._make_fake_windows_build(base)
+            dll_path = build_dir / "Release" / "pyloros.dll"
+            dll_path.parent.mkdir(parents=True)
+            dll_path.write_bytes(
+                make_synthetic_pe64(
+                    [KERNEL32_DLL, "CRYPT32.dll", "WS2_32.dll", "ADVAPI32.dll"],
+                    characteristics=0x22 | IMAGE_FILE_DLL,
+                )
+            )
+
+            imports, resolved_tool_dir = verify_windows_dll(
+                repo, build_dir, dll_path, expected_version="1.0.1-rc.1"
+            )
+            self.assertEqual(imports, [KERNEL32_DLL, "CRYPT32.dll", "WS2_32.dll", "ADVAPI32.dll"])
+            self.assertEqual(resolved_tool_dir, tool_dir)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main(
+                    [
+                        "verify-windows-dll",
+                        "--repo",
+                        str(repo),
+                        "--build-dir",
+                        str(build_dir),
+                        "--dll",
+                        str(dll_path),
+                        "--expected-version",
+                        "1.0.1",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            lines = buf.getvalue().splitlines()
+            self.assertIn("linked: WS2_32.dll", lines)
+            self.assertEqual(lines[-1], f"compiler_dir={tool_dir.as_posix()}")
+
+    def test_check_windows_dll_pe_rejects_md_openssl_pcsc_nonsystem_and_non_dll(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dll_path = base / "pyloros.dll"
+
+            for forbidden, pattern in (
+                ("VCRUNTIME140.dll", DYNAMIC_WINDOWS_ERROR),
+                ("MSVCP140.dll", DYNAMIC_WINDOWS_ERROR),
+                ("ucrtbase.dll", DYNAMIC_WINDOWS_ERROR),
+                ("api-ms-win-crt-runtime-l1-1-0.dll", DYNAMIC_WINDOWS_ERROR),
+                ("libcrypto-3-x64.dll", DYNAMIC_WINDOWS_ERROR),
+                ("libssl-3-x64.dll", DYNAMIC_WINDOWS_ERROR),
+                ("WinSCard.dll", "Forbidden PC/SC or PAM"),
+                ("custom_third_party.dll", "Non-system DLL import"),
+            ):
+                with self.subTest(dll=forbidden):
+                    dll_path.write_bytes(
+                        make_synthetic_pe64(
+                            [KERNEL32_DLL, forbidden],
+                            characteristics=0x22 | IMAGE_FILE_DLL,
+                        )
+                    )
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        check_windows_dll_pe(dll_path)
+
+            # Reject EXE image without IMAGE_FILE_DLL.
+            dll_path.write_bytes(make_synthetic_pe64([KERNEL32_DLL], characteristics=0x22))
+            with self.assertRaisesRegex(ValueError, "not a PE DLL"):
+                check_windows_dll_pe(dll_path)
+
+            # Reject non-x64 PE image.
+            dll_path.write_bytes(
+                make_synthetic_pe64(
+                    [KERNEL32_DLL],
+                    characteristics=0x22 | IMAGE_FILE_DLL,
+                    machine=0x14C,
+                )
+            )
+            with self.assertRaisesRegex(ValueError, "Expected PE32\\+ x64"):
+                check_windows_dll_pe(dll_path)
+
+            # Reject wrong filename and missing file.
+            wrong_name = base / "other.dll"
+            wrong_name.write_bytes(
+                make_synthetic_pe64([KERNEL32_DLL], characteristics=0x22 | IMAGE_FILE_DLL)
+            )
+            with self.assertRaisesRegex(ValueError, "Expected Windows DLL named pyloros.dll"):
+                check_windows_dll_pe(wrong_name)
+            with self.assertRaisesRegex(ValueError, "Windows DLL not found"):
+                check_windows_dll_pe(base / "missing" / "pyloros.dll")
+
+    def test_pe_import_parser_and_dll_check_reject_non_empty_delay_load_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dll_path = Path(tmp) / "pyloros.dll"
+            for delay_entry in ((0x2000, 32), (0x2000, 0), (0, 32)):
+                with self.subTest(delay_entry=delay_entry):
+                    bad_exe = make_synthetic_pe64([KERNEL32_DLL], delay_import=delay_entry)
+                    with self.assertRaisesRegex(ValueError, "delay-load import directory"):
+                        parse_pe_imports(bad_exe)
+                    dll_path.write_bytes(
+                        make_synthetic_pe64(
+                            [KERNEL32_DLL],
+                            characteristics=0x22 | IMAGE_FILE_DLL,
+                            delay_import=delay_entry,
+                        )
+                    )
+                    with self.assertRaisesRegex(ValueError, "delay-load import directory"):
+                        check_windows_dll_pe(dll_path)
+
+    def test_verify_windows_cmake_cache_and_tool_dir_reject_invalid_configs(self):
+        cases = (
+            ({"runtime": "MultiThreadedDLL"}, "MultiThreaded"),
+            ({"runtime": ""}, "MultiThreaded"),
+            ({"openssl_static": "OFF"}, "OPENSSL_USE_STATIC_LIBS"),
+            ({"openssl_static_rt": "OFF"}, "OPENSSL_MSVC_STATIC_RT"),
+            (
+                {"crypto_lib": "C:/Program Files/OpenSSL/lib/VC/x64/MD/libcrypto_static.lib"},
+                NON_MT_DIR_ERROR,
+            ),
+            (
+                {"ssl_lib": "C:/Program Files/OpenSSL/lib/VC/x64/MTd/libssl_static.lib"},
+                NON_MT_DIR_ERROR,
+            ),
+            ({"crypto_lib": "C:/Program Files/OpenSSL/bin/libcrypto-3-x64.dll"}, "static .lib"),
+            ({"ssl_lib": "SSL_EAY_RELEASE-NOTFOUND"}, "Missing static Release OpenSSL"),
+        )
+        for overrides, pattern in cases:
+            with self.subTest(overrides=overrides), tempfile.TemporaryDirectory() as tmp:
+                build_dir, _ = self._make_fake_windows_build(Path(tmp), **overrides)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    verify_windows_static_mt_cmake_cache(build_dir)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            build_dir, _ = self._make_fake_windows_build(Path(tmp), create_dumpbin=False)
+            with self.assertRaisesRegex(ValueError, "dumpbin.exe not found"):
+                find_msvc_tool_dir(build_dir)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_build = Path(tmp) / "empty"
+            empty_build.mkdir()
+            with self.assertRaisesRegex(ValueError, "CMakeFiles directory not found"):
+                find_msvc_tool_dir(empty_build)
+
+    def test_stage_and_verify_sdk_archives_across_unix_and_windows(self):
+        sdk_version = "1.1.0"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            make_fake_repo(repo, sdk_version)
+            header = repo / "include" / "pyloros" / "pyloros.h"
+            header.parent.mkdir(parents=True)
+            header.write_text("#ifndef PYLOROS_H\n#define PYLOROS_H\n#endif\n", encoding="utf-8")
+
+            # Deterministic macOS tar.gz SDK archive + CLI subcommands.
+            dylib = base / "libpyloros.dylib"
+            dylib.write_bytes(b"\xcf\xfa\xed\xfefake-dylib")
+            a1, c1 = stage_sdk_archive(repo, dylib, "darwin", "arm64", base / "mac1", sdk_version)
+            a2, c2 = stage_sdk_archive(repo, dylib, "darwin", "arm64", base / "mac2", sdk_version)
+            self.assertEqual(a1.name, f"libpyloros_{sdk_version}_darwin_arm64.tar.gz")
+            self.assertEqual(a1.read_bytes(), a2.read_bytes())
+            self.assertEqual(c1.read_text(encoding="utf-8"), c2.read_text(encoding="utf-8"))
+            lib_sha = verify_sdk_archive(
+                a1,
+                c1,
+                sdk_version,
+                "darwin",
+                "arm64",
+                expected_library_sha256=sha256_file(dylib),
+                expected_header_path=header,
+            )
+            self.assertEqual(lib_sha, sha256_file(dylib))
+
+            # Windows zip SDK archive with synthetic System32-only PE64 DLL + CLI flow.
+            dll = base / "pyloros.dll"
+            dll.write_bytes(
+                make_synthetic_pe64(
+                    [KERNEL32_DLL, "CRYPT32.dll", "WS2_32.dll"],
+                    characteristics=0x22 | IMAGE_FILE_DLL,
+                )
+            )
+            win_out = base / "win-sdk"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(
+                    main(
+                        [
+                            "stage-sdk",
+                            "--repo",
+                            str(repo),
+                            "--library",
+                            str(dll),
+                            "--os",
+                            "windows",
+                            "--arch",
+                            "amd64",
+                            "--out-dir",
+                            str(win_out),
+                        ]
+                    ),
+                    0,
+                )
+                win_archive = win_out / f"libpyloros_{sdk_version}_windows_amd64.zip"
+                self.assertEqual(
+                    main(
+                        [
+                            "verify-sdk",
+                            "--repo",
+                            str(repo),
+                            "--archive",
+                            str(win_archive),
+                            "--checksums",
+                            str(win_out / "checksums.txt"),
+                            "--os",
+                            "windows",
+                            "--arch",
+                            "amd64",
+                            "--check-links",
+                        ]
+                    ),
+                    0,
+                )
+            self.assertIn("sdk-linked: WS2_32.dll", buf.getvalue())
+
+            # Reject test-hook symbols and unexpected CLI members inside SDK archive.
+            tainted = base / "libpyloros.so"
+            tainted.write_bytes(b"\x7fELFset_runtime_overrides_for_tests")
+            with self.assertRaisesRegex(ValueError, "test-hook marker"):
+                check_sdk_no_test_hooks(tainted)
+            bad_tar = base / f"libpyloros_{sdk_version}_linux_amd64.tar.gz"
+            with tarfile.open(bad_tar, "w:gz") as tf:
+                for rel in (
+                    "libpyloros.so",
+                    "pylorosctl",
+                    "include/pyloros/pyloros.h",
+                    "LICENSE",
+                    "NOTICE",
+                    "THIRD_PARTY_NOTICES.md",
+                ):
+                    src = base / Path(rel).name
+                    src.write_bytes(b"ok")
+                    tf.add(src, arcname=f"libpyloros_{sdk_version}_linux_amd64/{rel}")
+            bad_sum = base / "bad-sdk-sum.txt"
+            bad_sum.write_text(f"{sha256_file(bad_tar)}  {bad_tar.name}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "members mismatch"):
+                verify_sdk_archive(bad_tar, bad_sum, sdk_version, "linux", "amd64")
+
+    def test_sdk_linux_and_macos_link_policies_enforce_static_openssl_and_no_pcsc(self):
+        good_linux = (
+            "\tlinux-vdso.so.1 (0x00007fff)\n"
+            "\tlibstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x00007f00)\n"
+            "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f01)\n"
+        )
+        self.assertEqual(len(check_linux_sdk_ldd_output(good_linux)), 3)
+        for bad_dep in (
+            "\tlibpcsclite.so.1 => /lib/x86_64-linux-gnu/libpcsclite.so.1 (0x00007f02)\n",
+            "\tlibpam.so.0 => /lib/x86_64-linux-gnu/libpam.so.0 (0x00007f03)\n",
+            "\tlibcrypto.so.3 => /lib/x86_64-linux-gnu/libcrypto.so.3 (0x00007f04)\n",
+        ):
+            with self.subTest(dep=bad_dep.strip()), self.assertRaises(ValueError):
+                check_linux_sdk_ldd_output(good_linux + bad_dep)
+
+        good_macos = (
+            "libpyloros.dylib:\n"
+            "\t@rpath/libpyloros.dylib (compatibility version 0.0.0, current version 0.0.0)\n"
+            "\t/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 1700.0.0)\n"
+            "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1345.0.0)\n"
+        )
+        self.assertEqual(
+            check_macos_sdk_otool_output(good_macos),
+            ["/usr/lib/libc++.1.dylib", "/usr/lib/libSystem.B.dylib"],
+        )
+        for bad_macos_dep in (
+            "\t/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib (compatibility version 3.0.0)\n",
+            "\t/System/Library/Frameworks/PCSC.framework/Versions/A/PCSC (compatibility version 1.0.0)\n",
+            "\t/usr/local/lib/libcustom.dylib (compatibility version 1.0.0)\n",
+        ):
+            with self.subTest(dep=bad_macos_dep.strip()), self.assertRaises(ValueError):
+                check_macos_sdk_otool_output(good_macos + bad_macos_dep)
+
+        missing_id = (
+            "libpyloros.dylib:\n"
+            "\t/usr/lib/libc++.1.dylib (compatibility version 1.0.0)\n"
+            "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n"
+        )
+        with self.assertRaisesRegex(ValueError, "install_name"):
+            check_macos_sdk_otool_output(missing_id)
 
 
 if __name__ == "__main__":

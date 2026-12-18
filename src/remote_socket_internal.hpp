@@ -1,0 +1,109 @@
+#pragma once
+
+#include "pyloros/remote_reader.hpp"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <netdb.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#endif
+
+#include <openssl/bio.h>
+#include <openssl/ssl.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace pyloros::remote_transport::detail {
+
+using TimePoint = std::chrono::steady_clock::time_point;
+using View = std::span<const std::uint8_t>;
+
+inline constexpr std::int64_t io_poll_slice_ms = 50;
+
+template<typename T, auto Free>
+using OpenSslPtr = std::unique_ptr<T, decltype(Free)>;
+
+#ifdef _WIN32
+using NativeSocket = SOCKET;
+inline constexpr NativeSocket invalid_socket = INVALID_SOCKET;
+using SockLen = int;
+using PollFd = WSAPOLLFD;
+#else
+using NativeSocket = int;
+inline constexpr NativeSocket invalid_socket = -1;
+using SockLen = socklen_t;
+using PollFd = struct pollfd;
+#endif
+
+using AddrInfoPtr = std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)>;
+
+class SocketHandle {
+public:
+    explicit SocketHandle(NativeSocket fd = invalid_socket) noexcept;
+    ~SocketHandle();
+    SocketHandle(const SocketHandle&) = delete;
+    SocketHandle& operator=(const SocketHandle&) = delete;
+    SocketHandle(SocketHandle&& other) noexcept;
+    SocketHandle& operator=(SocketHandle&&) = delete;
+
+    void reset() noexcept;
+    [[nodiscard]] NativeSocket get() const noexcept;
+
+private:
+    NativeSocket fd_{invalid_socket};
+};
+
+struct BioContext {
+    NativeSocket fd{invalid_socket};
+    TimePoint deadline{};
+    const std::atomic<bool>* running_flag{nullptr};
+};
+
+class TlsHttpStream {
+public:
+    explicit TlsHttpStream(SSL* ssl) noexcept;
+
+    [[nodiscard]] piv::Bytes read_message();
+    [[nodiscard]] bool empty() const noexcept;
+
+private:
+    [[nodiscard]] piv::Bytes take_prefix(std::size_t count);
+    void discard_prefix(std::size_t count) noexcept;
+
+    SSL* ssl_;
+    std::vector<std::uint8_t> buffer_;
+};
+
+void require_condition(bool condition, const char* message);
+void ensure_socket_runtime();
+int poll_native_socket(PollFd* fds, std::size_t count, int timeout_ms) noexcept;
+void set_socket_nonblocking(NativeSocket fd);
+void configure_socket_cloexec(NativeSocket fd);
+void disable_socket_sigpipe(NativeSocket fd);
+NativeSocket create_stream_socket(int family, int socktype, int protocol) noexcept;
+AddrInfoPtr resolve_tcp_addresses(const std::string& host, std::uint16_t port, bool passive);
+bool wait_socket_ready(const BioContext& ctx, short events) noexcept;
+void init_socket_bio_method(OpenSslPtr<BIO_METHOD, BIO_meth_free>& target);
+void attach_socket_bio(SSL* ssl, const BIO_METHOD* method, BioContext& bio_ctx);
+void write_tls_message(SSL* ssl, View outbound);
+std::string derive_comparison_code(SSL* ssl, const token::Challenge& challenge);
+std::chrono::milliseconds remaining_until(TimePoint deadline) noexcept;
+
+} // namespace pyloros::remote_transport::detail

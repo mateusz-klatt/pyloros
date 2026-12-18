@@ -55,7 +55,12 @@ proxy console.
 Expected, in this order:
 
 1. Proxy console:
-   `Approval requested: [<host-alias>] code <XXXX-XXXX> (<N>s) - tap token to approve, or type 'r' + Enter to reject.`
+   `Approval requested: [<host-alias>] code <XXXX-XXXX> (<N>s) [protocol v2, profiles <allowed-token-kinds>] - tap token to approve, or type 'r' + Enter to reject.`
+
+   With the default proxy policy, `<allowed-token-kinds>` is
+   `piv-p256,emv-mastercard-cda,emv-visa-fdda`. If you configured
+   `allowed_token_kinds`, expect that subset in the prompt and after the
+   code on the proxy's terminal result lines.
 2. Linux client:
    `Pyloros: request code <XXXX-XXXX> via reader <server_dns_name> (<N>s). Tap your token only if the reader shows the same code.`
 
