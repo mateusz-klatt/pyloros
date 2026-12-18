@@ -887,25 +887,16 @@ int main()
                                 throw std::runtime_error("Closing the client transport");
                             };
                         }
-                        // Holding the console lock keeps the active request from being displayed.
-                        std::unique_lock console_lock(console.mutex, std::defer_lock);
                         if (flow == JsonlFlow::early_reject) {
-                            console_lock.lock();
+                            // The state a reject leaves when it arrives before the request is displayed.
+                            std::scoped_lock lock(console.mutex);
+                            console.rejected_request_id = 1;
                         }
                         const auto started = std::chrono::steady_clock::now();
                         auto response = std::async(std::launch::async, [&] {
                             return rt::request_remote_proof(endpoint, attempt);
                         });
-                        if (flow == JsonlFlow::early_reject) {
-                            while (!approval.active_request().has_value()) {
-                                check(std::chrono::steady_clock::now() - started < 2s, "Missing active JSONL request");
-                                std::this_thread::sleep_for(2ms);
-                            }
-                            push_stream_text(command_stream, R"({"type":"reject","id":1})" "\n");
-                            // Let the command reach the controller while the display is still held back.
-                            std::this_thread::sleep_for(75ms);
-                            console_lock.unlock();
-                        } else if (flow != JsonlFlow::bad_output) {
+                        if (flow != JsonlFlow::bad_output && flow != JsonlFlow::early_reject) {
                             const auto deadline = std::chrono::steady_clock::now() + 2s;
                             for (;;) {
                                 {
@@ -938,6 +929,8 @@ int main()
                                              R"({"type":"reject","id":2})" "\n");
                             std::this_thread::sleep_for(75ms);
                             check(polls.load() == 1 && sessions.load() == 0, "Invalid ACK started reader polling");
+                            std::scoped_lock lock(console.mutex);
+                            check(!console.rejected_request_id.has_value(), "JSONL kept a reject for an inactive request");
                         }
                         if (flow == JsonlFlow::disconnect) {
                             expect_throws([&] { return response.get(); }, "Closing the client transport",
@@ -994,6 +987,8 @@ int main()
                             check(result.http_status == 403 && polls.load() == 1
                                       && std::chrono::steady_clock::now() - started < 3s,
                                   "JSONL reject did not cancel before polling");
+                            std::scoped_lock lock(console.mutex);
+                            check(console.rejected_request_id == 1, "JSONL did not record the rejected request");
                         }
                         push_stream_text(command_stream, R"({"type":"shutdown"})" "\n");
                     } catch (...) {

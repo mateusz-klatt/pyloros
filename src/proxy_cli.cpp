@@ -471,6 +471,7 @@ bool handle_jsonl_command(std::string_view line,
     std::scoped_lock lock(console.mutex);
     if (rejected) {
         console.rejected_request_id = id;
+        console.displayed_request_id.reset(); // A later `displayed` must not acknowledge it.
     } else if (type == "displayed" && console.displayed_request_id == id) {
         console.acknowledged_request_id = id;
     }
@@ -749,11 +750,12 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event,
         lock.lock();
     }
     const bool acknowledged = console.acknowledged_request_id == event.request_id;
+    const bool rejected = console.rejected_request_id == event.request_id;
     console.displayed_request_id.reset();
     console.acknowledged_request_id.reset();
     // Only the real deadline or a lost client can resume the reader without an
     // acknowledgement. The reader checks both and ends the attempt before it can poll.
-    return !console.commands_closed
+    return !console.commands_closed && !rejected
         && (acknowledged || disconnected || std::chrono::steady_clock::now() >= event.deadline);
 }
 
