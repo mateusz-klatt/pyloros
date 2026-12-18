@@ -685,9 +685,10 @@ class StagePrereleaseTest(unittest.TestCase):
 
             # Reject test-hook symbols and unexpected CLI members inside SDK archive.
             tainted = base / "libpyloros.so"
-            tainted.write_bytes(b"\x7fELFset_runtime_overrides_for_tests")
-            with self.assertRaisesRegex(ValueError, "test-hook marker"):
-                check_sdk_no_test_hooks(tainted)
+            for hook in (b"set_runtime_overrides_for_tests", b"set_resolver_for_tests"):
+                tainted.write_bytes(b"\x7fELF" + hook)
+                with self.assertRaisesRegex(ValueError, "test-hook marker"):
+                    check_sdk_no_test_hooks(tainted)
             bad_tar = base / f"libpyloros_{sdk_version}_linux_amd64.tar.gz"
             with tarfile.open(bad_tar, "w:gz") as tf:
                 for rel in (

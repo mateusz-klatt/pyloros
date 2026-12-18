@@ -2579,6 +2579,7 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
 
         // The name never reaches a real DNS server, whose delay could end the attempt as a timeout.
         static std::atomic<int> refused_names{0};
+        refused_names = 0;
         c_api::set_resolver_for_tests([](const char* host, const char* service, const addrinfo* hints,
                                          addrinfo** result) {
             if (std::string_view(host) == "nonexistent.pyloros.invalid") {
