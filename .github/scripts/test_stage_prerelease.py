@@ -148,6 +148,8 @@ class StagePrereleaseTest(unittest.TestCase):
 
             out = Path(tmp) / "out"
             archive, checksums = stage_archive(root, binary, "windows", "amd64", out, "0.2.0")
+            # sha256sum and shasum do not accept CRLF line endings.
+            self.assertEqual(checksums.read_bytes(), f"{sha256_file(archive)}  {archive.name}\n".encode())
             verify_archive(
                 archive, checksums, "0.2.0", "windows", "amd64", expected_binary_sha256=sha256_file(binary)
             )

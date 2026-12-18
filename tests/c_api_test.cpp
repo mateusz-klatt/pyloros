@@ -2577,6 +2577,16 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         const std::uint16_t closed_port = ntohs(addr.sin_port);
         close_sock(tmp);
 
+        // The name never reaches a real DNS server, whose delay could end the attempt as a timeout.
+        static std::atomic<int> refused_names{0};
+        c_api::set_resolver_for_tests([](const char* host, const char* service, const addrinfo* hints,
+                                         addrinfo** result) {
+            if (std::string_view(host) == "nonexistent.pyloros.invalid") {
+                ++refused_names;
+                return static_cast<int>(EAI_NONAME);
+            }
+            return static_cast<int>(::getaddrinfo(host, service, hints, result));
+        });
         for (const std::string& host : {std::string("127.0.0.1"), std::string("nonexistent.pyloros.invalid")}) {
             const auto client = open_loopback_client(host, closed_port, 5000ms);
             pyloros_attempt_t attempt = 0;
@@ -2587,6 +2597,8 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
             check(pyloros_client_close(client, 2000) == PYLOROS_OK, "unreachable close");
             check(pyloros_client_release(client) == PYLOROS_OK, "unreachable client release");
         }
+        c_api::set_resolver_for_tests(nullptr);
+        check(refused_names.load() == 1, "the unresolvable name did not reach the resolver");
     }
 
     // 8b. Direct transport cancellation & TCP RST coverage (cancel after resolve, cancel after connect,

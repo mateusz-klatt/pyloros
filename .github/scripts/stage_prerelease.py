@@ -276,7 +276,7 @@ def _finalize_staged_archive(
     checksums_path = out_dir / "checksums.txt"
     if write_checksums:
         digest = sha256_file(archive_path)
-        checksums_path.write_text(f"{digest}  {archive_path.name}\n", encoding="utf-8")
+        checksums_path.write_bytes(f"{digest}  {archive_path.name}\n".encode())
     return archive_path, checksums_path
 
 

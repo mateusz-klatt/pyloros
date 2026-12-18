@@ -202,7 +202,7 @@ endforeach()
 
 # 5. Verify no C API test-hook symbols or strings were compiled into the shipped DLL
 set(c_api_test_hooks_regex
-    "set_runtime_overrides_for_tests|reset_runtime_overrides_for_tests|active_worker_count_for_tests|open_test_client_for_tests|set_transport_faults_for_tests|configure_pin_for_tests|configure_openssl_init_for_tests|configure_for_tests|apply_overrides_for_tests")
+    "set_runtime_overrides_for_tests|reset_runtime_overrides_for_tests|active_worker_count_for_tests|open_test_client_for_tests|set_transport_faults_for_tests|set_resolver_for_tests|configure_pin_for_tests|configure_openssl_init_for_tests|configure_for_tests|apply_overrides_for_tests")
 find_program(NM_EXECUTABLE NAMES llvm-nm nm HINTS ${tool_hints})
 if(NM_EXECUTABLE)
     execute_process(
