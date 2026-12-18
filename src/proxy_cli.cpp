@@ -749,14 +749,12 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event,
         disconnected = event.check_disconnected();
         lock.lock();
     }
-    const bool acknowledged = console.acknowledged_request_id == event.request_id;
     const bool was_rejected = console.rejected_request_id == event.request_id;
     console.displayed_request_id.reset();
     console.acknowledged_request_id.reset();
-    // Only the real deadline or a lost client can resume the reader without an
-    // acknowledgement. The reader checks both and ends the attempt before it can poll.
-    return !console.commands_closed && !was_rejected
-        && (acknowledged || disconnected || std::chrono::steady_clock::now() >= event.deadline);
+    // Otherwise the loop ended with an acknowledgement, the real deadline or a lost client.
+    // The reader checks the last two itself and ends the attempt before it can poll.
+    return !console.commands_closed && !was_rejected;
 }
 
 struct ConsoleApprovalObserver {
