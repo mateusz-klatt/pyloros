@@ -465,22 +465,16 @@ bool handle_jsonl_command(std::string_view line,
         return false;
     }
 
-    if (type == "reject") {
-        // Reject first, then wake the reservation callback. Do not hold the
-        // console mutex while calling into the reader.
-        static_cast<void>(approval.reject_request(id));
+    // Reject first, then wake the reservation callback. Do not hold the
+    // console mutex while calling into the reader.
+    const bool rejected = type == "reject" && approval.reject_request(id);
+    std::scoped_lock lock(console.mutex);
+    if (rejected) {
+        console.rejected_request_id = id;
+    } else if (type == "displayed" && console.displayed_request_id == id) {
+        console.acknowledged_request_id = id;
     }
-    {
-        std::scoped_lock lock(console.mutex);
-        if (console.displayed_request_id == id) {
-            if (type == "reject") {
-                console.displayed_request_id.reset();
-            } else {
-                console.acknowledged_request_id = id;
-            }
-            console.approval_ready.notify_all();
-        }
-    }
+    console.approval_ready.notify_all();
     return false;
 }
 
@@ -740,7 +734,7 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event,
     console.output->post(std::move(out).str());
     const auto answered = [&] {
         return console.commands_closed
-            || console.displayed_request_id != event.request_id
+            || console.rejected_request_id == event.request_id
             || console.acknowledged_request_id == event.request_id;
     };
     bool disconnected = false;
