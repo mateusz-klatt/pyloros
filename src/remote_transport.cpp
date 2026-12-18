@@ -625,6 +625,22 @@ struct RemoteReaderServer::Impl {
         workers.clear();
     }
 
+    // Closing a socket while request data is still arriving resets the connection, and the client
+    // can lose an answer it has not read yet. Read and drop that data for a short time first.
+    static void drain_rejected_client(SSL* ssl, BioContext& bio_ctx, std::chrono::milliseconds limit)
+    {
+        bio_ctx.deadline = std::chrono::steady_clock::now() + limit;
+        std::array<std::uint8_t, 1024> dropped{};
+        std::size_t total = 0;
+        while (total < remote_reader::max_http_message_size) {
+            const int rd = SSL_read(ssl, dropped.data(), static_cast<int>(dropped.size()));
+            if (rd <= 0) {
+                return;
+            }
+            total += static_cast<std::size_t>(rd);
+        }
+    }
+
     void handle_connection(SocketHandle client_socket, PreauthSlotGuard preauth_guard) const
     {
         try {
@@ -644,6 +660,7 @@ struct RemoteReaderServer::Impl {
             preauth_guard.release();
 
             const auto request_deadline = std::chrono::steady_clock::now() + config.request_timeout;
+            const auto short_grace = (std::min)(config.handshake_timeout, std::chrono::milliseconds(1000));
             const auto client_fp = remote_reader::detail::peer_certificate_sha256(ssl.get());
             const auto authorized_host = allowlist.lookup(client_fp);
             if (!authorized_host.has_value()) {
@@ -651,6 +668,7 @@ struct RemoteReaderServer::Impl {
                 write_tls_message(ssl.get(), remote_reader::format_error_response(403, "Forbidden"));
                 static_cast<void>(SSL_shutdown(ssl.get()));
                 shutdown_socket_write(client_socket.get());
+                drain_rejected_client(ssl.get(), bio_ctx, short_grace);
                 return;
             }
 
@@ -661,8 +679,7 @@ struct RemoteReaderServer::Impl {
             const auto response_bytes = dispatch_authorized_request(
                 ssl.get(), bio_ctx, client_socket.get(), raw_request, *authorized_host, request_deadline);
 
-            const auto write_grace = (std::min)(config.handshake_timeout, std::chrono::milliseconds(1000));
-            const auto min_write_deadline = std::chrono::steady_clock::now() + write_grace;
+            const auto min_write_deadline = std::chrono::steady_clock::now() + short_grace;
             bio_ctx.deadline = (std::max)(request_deadline, min_write_deadline);
             write_tls_message(ssl.get(), response_bytes);
             static_cast<void>(SSL_shutdown(ssl.get()));

@@ -376,7 +376,9 @@ private:
 // Raw TLS 1.3 helper client for exercising TCP fragmentation, whitespace OWS, and malformed HTTP requests.
 std::string raw_mtls_exchange(std::uint16_t port,
                               const TlsCredentials& creds,
-                              const std::vector<std::string>& chunks)
+                              const std::vector<std::string>& chunks,
+                              const std::atomic<bool>* hold_open = nullptr,
+                              bool trickle = false)
 {
     OpenSslPtr<SSL_CTX, SSL_CTX_free> ctx(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
     check(ctx != nullptr && SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION) == 1,
@@ -423,6 +425,13 @@ std::string raw_mtls_exchange(std::uint16_t port,
         if (i + 1 < chunks.size()) {
             std::this_thread::sleep_for(15ms);
         }
+    }
+
+    while (hold_open != nullptr && hold_open->load()) {
+        if (trickle && SSL_write(ssl.get(), "A", 1) <= 0) {
+            break;
+        }
+        std::this_thread::sleep_for(5ms);
     }
 
     std::string response;
@@ -1221,6 +1230,74 @@ void test_security_framing_validation_and_connection_cap()
         const auto stranger_res = pyloros::remote_transport::request_remote_proof(stranger_ep, stranger_attempt);
         check(!stranger_res.verified && !stranger_res.reserved && stranger_res.http_status == 403,
               "Unenrolled client must return 403");
+
+        // The answer is sent before the request arrives. Closing the socket at once would
+        // reset the connection: on Windows the client can lose the answer, and everywhere
+        // the second part of the request can no longer be sent.
+        for (int round = 0; round < 5; ++round) {
+            const auto late = raw_mtls_exchange(server.bound_port(), stranger_creds,
+                                                {"", "", "", body.substr(0, 16), "", body.substr(16)});
+            check(late.starts_with("HTTP/1.1 403 Forbidden\r\n"), "Unenrolled client lost the 403 answer");
+        }
+        // More data than the proxy reads: the answer may be lost, but nothing else breaks.
+        static_cast<void>(raw_mtls_exchange(server.bound_port(), stranger_creds,
+                                            {std::string(4 * rr::max_http_message_size, 'A')}));
+
+        const auto count_403 = [&] {
+            std::scoped_lock lock(rejection_mutex);
+            return std::ranges::count_if(rejections, [](const auto& r) { return r.http_status == 403; });
+        };
+        const auto wait_for_403 = [&](auto before, auto give_up) {
+            while (count_403() == before && std::chrono::steady_clock::now() < give_up) {
+                std::this_thread::sleep_for(5ms);
+            }
+        };
+        ServerConfig single_cfg = cfg;
+        single_cfg.max_connections = 1;
+
+        // An unenrolled client that stays connected holds the only connection slot for a limited
+        // time. The limit covers the whole wait: one byte every 5 ms does not extend it, and
+        // in 15 s it stays below the size limit.
+        for (const bool trickle : {false, true}) {
+            RemoteReaderServer single(single_cfg, allowlist, dummy_handler);
+            single.start();
+            const auto before = count_403();
+            const auto give_up = std::chrono::steady_clock::now() + 15s;
+            std::atomic<bool> hold_open{true};
+            std::thread stranger([&] {
+                static_cast<void>(raw_mtls_exchange(single.bound_port(), stranger_creds, {}, &hold_open, trickle));
+            });
+            wait_for_403(before, give_up);
+            bool served = false;
+            while (!served && std::chrono::steady_clock::now() < give_up) {
+                const auto answer = raw_mtls_exchange(single.bound_port(), client_creds,
+                                                      {"POST /v1/pyloros/challenge HTTP/1.1\r\n\r\n"});
+                served = answer.starts_with("HTTP/1.1 400 Bad Request\r\n");
+            }
+            hold_open.store(false);
+            stranger.join();
+            check(served, trickle ? "Trickling unenrolled client kept the connection slot"
+                                  : "Silent unenrolled client kept the connection slot");
+        }
+
+        // stop() ends the wait early. The best of five rounds is compared, so one slow round is no failure.
+        auto fastest_stop = std::chrono::steady_clock::duration::max();
+        for (int round = 0; round < 5; ++round) {
+            RemoteReaderServer stopped(single_cfg, allowlist, dummy_handler);
+            stopped.start();
+            const auto before = count_403();
+            std::atomic<bool> hold_open{true};
+            std::thread stranger([&] {
+                static_cast<void>(raw_mtls_exchange(stopped.bound_port(), stranger_creds, {}, &hold_open));
+            });
+            wait_for_403(before, std::chrono::steady_clock::now() + 15s);
+            const auto stop_started = std::chrono::steady_clock::now();
+            stopped.stop();
+            fastest_stop = (std::min)(fastest_stop, std::chrono::steady_clock::now() - stop_started);
+            hold_open.store(false);
+            stranger.join();
+        }
+        check(fastest_stop < 500ms, "stop() waited for an unenrolled client");
         {
             std::scoped_lock lock(rejection_mutex);
             check(std::ranges::any_of(rejections, [](const PreReservationRejection& r) {
