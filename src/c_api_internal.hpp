@@ -92,6 +92,7 @@ enum class PollFault {
 };
 
 using VerifyHookFn = std::function<void()>;
+using ResolveFn = int (*)(const char* host, const char* service, const addrinfo* hints, addrinfo** result);
 
 struct RuntimeOverrides {
     ClockFn clock;
@@ -117,6 +118,8 @@ void reset_runtime_overrides_for_tests();
                                                       remote_reader::detail::SslCtxPtr ssl_ctx,
                                                       pyloros_client_t* out_client) noexcept;
 void set_transport_faults_for_tests(bool fail_socket, PollFault poll_fault) noexcept;
+// Replaces getaddrinfo. Pass nullptr to restore it.
+void set_resolver_for_tests(ResolveFn resolver) noexcept;
 void configure_pin_for_tests(bool fail_pin, const void* probe_address, bool reset_pinned) noexcept;
 void configure_openssl_init_for_tests(bool fail_init, bool reset_initialized) noexcept;
 #endif

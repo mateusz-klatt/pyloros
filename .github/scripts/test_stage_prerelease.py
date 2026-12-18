@@ -148,6 +148,8 @@ class StagePrereleaseTest(unittest.TestCase):
 
             out = Path(tmp) / "out"
             archive, checksums = stage_archive(root, binary, "windows", "amd64", out, "0.2.0")
+            # sha256sum and shasum do not accept CRLF line endings.
+            self.assertEqual(checksums.read_bytes(), f"{sha256_file(archive)}  {archive.name}\n".encode())
             verify_archive(
                 archive, checksums, "0.2.0", "windows", "amd64", expected_binary_sha256=sha256_file(binary)
             )
@@ -683,9 +685,10 @@ class StagePrereleaseTest(unittest.TestCase):
 
             # Reject test-hook symbols and unexpected CLI members inside SDK archive.
             tainted = base / "libpyloros.so"
-            tainted.write_bytes(b"\x7fELFset_runtime_overrides_for_tests")
-            with self.assertRaisesRegex(ValueError, "test-hook marker"):
-                check_sdk_no_test_hooks(tainted)
+            for hook in (b"set_runtime_overrides_for_tests", b"set_resolver_for_tests"):
+                tainted.write_bytes(b"\x7fELF" + hook)
+                with self.assertRaisesRegex(ValueError, "test-hook marker"):
+                    check_sdk_no_test_hooks(tainted)
             bad_tar = base / f"libpyloros_{sdk_version}_linux_amd64.tar.gz"
             with tarfile.open(bad_tar, "w:gz") as tf:
                 for rel in (

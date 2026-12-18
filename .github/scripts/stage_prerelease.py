@@ -17,17 +17,8 @@ import zipfile
 
 NOTICE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md")
 SDK_HEADER_RELPATH = "include/pyloros/pyloros.h"
-SDK_TEST_HOOK_MARKERS = (
-    b"set_runtime_overrides_for_tests",
-    b"reset_runtime_overrides_for_tests",
-    b"active_worker_count_for_tests",
-    b"open_test_client_for_tests",
-    b"set_transport_faults_for_tests",
-    b"configure_pin_for_tests",
-    b"configure_openssl_init_for_tests",
-    b"configure_for_tests",
-    b"apply_overrides_for_tests",
-)
+# Every test hook has this suffix, so a new one needs no entry here.
+SDK_TEST_HOOK_MARKER = b"_for_tests"
 VALID_OS = ("linux", "darwin", "windows")
 VALID_ARCH = ("amd64", "arm64")
 RELEASE_TARGETS: tuple[tuple[str, str], ...] = (
@@ -276,7 +267,7 @@ def _finalize_staged_archive(
     checksums_path = out_dir / "checksums.txt"
     if write_checksums:
         digest = sha256_file(archive_path)
-        checksums_path.write_text(f"{digest}  {archive_path.name}\n", encoding="utf-8")
+        checksums_path.write_bytes(f"{digest}  {archive_path.name}\n".encode())
     return archive_path, checksums_path
 
 
@@ -694,12 +685,10 @@ def check_macos_sdk_otool_output(
 
 
 def check_sdk_no_test_hooks(library_path: Path) -> None:
-    data = library_path.read_bytes()
-    for marker in SDK_TEST_HOOK_MARKERS:
-        if marker in data:
-            raise ValueError(
-                f"Shipped SDK library contains C API test-hook marker: {marker.decode('ascii')}"
-            )
+    if SDK_TEST_HOOK_MARKER in library_path.read_bytes():
+        raise ValueError(
+            f"Shipped SDK library contains test-hook marker: {SDK_TEST_HOOK_MARKER.decode('ascii')}"
+        )
 
 
 def check_sdk_dynamic_links(library: Path, target_os: str) -> list[str]:
