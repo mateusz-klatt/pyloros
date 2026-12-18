@@ -36,7 +36,7 @@ struct ProxyConsole {
     // JSONL mode only. Lines are written on the writer's own thread under output_mutex,
     // so a supervisor that stops reading never holds `mutex`.
     LineWriter* output{nullptr};
-    std::shared_ptr<std::mutex> output_mutex{std::make_shared<std::mutex>()};
+    std::shared_ptr<std::mutex> output_mutex{};
 };
 
 // Wait until SIGINT/SIGTERM or an interactive 'q'/'quit' command stops the proxy,

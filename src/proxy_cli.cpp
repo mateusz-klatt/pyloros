@@ -39,12 +39,9 @@ namespace pyloros {
 // caller nor shutdown: after the timeout the writer counts as failed.
 class LineWriter {
 public:
-    LineWriter(std::ostream& out,
-               std::shared_ptr<std::mutex> output_mutex,
-               std::chrono::milliseconds timeout,
-               bool& stalled)
+    LineWriter(std::ostream& out, std::chrono::milliseconds timeout, bool& stalled)
         : state_(std::make_shared<State>()), timeout_(timeout), stalled_(stalled),
-          thread_(&LineWriter::run, state_, std::move(output_mutex), &out, timeout)
+          thread_(&LineWriter::run, state_, &out, timeout)
     {
     }
     LineWriter(const LineWriter&) = delete;
@@ -85,6 +82,10 @@ public:
         return failed_unlocked();
     }
 
+    // Held during every write. It shares the writer's state, so it stays valid
+    // while a detached writer thread is still blocked.
+    [[nodiscard]] std::shared_ptr<std::mutex> output_mutex() const { return {state_, &state_->output_mutex}; }
+
     // Wait until every posted line is written. False when the stream failed or stalled.
     [[nodiscard]] bool flush()
     {
@@ -102,6 +103,7 @@ private:
     };
     struct State {
         std::mutex mutex;
+        std::mutex output_mutex;
         std::condition_variable changed;
         // The line being written stays at the front until the write returns.
         std::deque<Line> lines;
@@ -129,7 +131,6 @@ private:
     }
 
     static void run(std::shared_ptr<State> state,
-                    std::shared_ptr<std::mutex> output_mutex,
                     std::ostream* out,
                     std::chrono::milliseconds timeout)
     {
@@ -141,7 +142,7 @@ private:
             }
             const std::string text = state->lines.front().text;
             lock.unlock();
-            const bool written = write(*output_mutex, *out, text);
+            const bool written = write(state->output_mutex, *out, text);
             lock.lock();
             const bool late = std::chrono::steady_clock::now() >= state->lines.front().posted_at + timeout;
             state->lines.pop_front();
@@ -912,9 +913,10 @@ static int serve_proxy(std::span<const std::string_view> args,
     std::optional<LineWriter> events;
     std::optional<LineWriter> diagnostics;
     if (console.jsonl) {
-        events.emplace(out, console.output_mutex, runtime.jsonl_write_timeout, stalled);
-        diagnostics.emplace(err, std::make_shared<std::mutex>(), runtime.jsonl_write_timeout, stalled);
+        events.emplace(out, runtime.jsonl_write_timeout, stalled);
+        diagnostics.emplace(err, runtime.jsonl_write_timeout, stalled);
         console.output = &*events;
+        console.output_mutex = events->output_mutex();
     }
     RejectionLog rejections{runtime.rejection_log_clock};
     const remote_transport::ApprovalControllerOptions approval_options{.refresh_baseline_after_prompt = console.jsonl};
