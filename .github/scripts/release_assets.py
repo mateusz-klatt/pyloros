@@ -13,7 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from stage_prerelease import RELEASE_TARGETS, SEMVER_PATTERN, archive_name, sha256_file
+from stage_prerelease import SEMVER_PATTERN, release_archive_names, sha256_file
 
 
 REPOSITORY = "mateusz-klatt/pyloros"
@@ -55,8 +55,7 @@ class Asset:
 
 
 def load_assets(bundle: Path, version: str) -> dict[str, Asset]:
-    expected_names = {archive_name(version, platform, arch) for platform, arch in RELEASE_TARGETS}
-    expected_names.update({"checksums.txt", "checksums.txt.sigstore.json"})
+    expected_names = {*release_archive_names(version), "checksums.txt", "checksums.txt.sigstore.json"}
     entries = {path.name: path for path in bundle.iterdir()}
     if entries.keys() != expected_names or any(path.is_symlink() or not path.is_file() for path in entries.values()):
         raise ValueError(f"Unexpected release bundle contents: {sorted(entries)}")

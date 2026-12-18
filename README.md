@@ -248,6 +248,8 @@ Exit status `0` = success, `1` = operational/verification error, `2` = invalid a
 
 ## Official signed releases
 
+Starting with 1.1.0, each release has two archives per platform: `pyloros_<version>_<os>_<arch>` with the CLI, and `libpyloros_<version>_<os>_<arch>` with the C library and its header.
+
 Official release archives are published for `linux_amd64`, `linux_arm64`, `darwin_arm64` (Apple Developer ID signed & notarized), and `windows_amd64` (Certum Authenticode signed with embedded `Π`+NFC icon and `VS_VERSION_INFO`), accompanied by `checksums.txt` and a Sigstore Cosign bundle (`checksums.txt.sigstore.json`).
 
 Verify the manifest signature with Cosign v3.1.4 or newer before extracting any archive:

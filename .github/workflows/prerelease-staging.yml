@@ -4,6 +4,7 @@ on:
   pull_request:
     branches: [master]
     paths:
+      - .gitattributes
       - CMakeLists.txt
       - LICENSE
       - NOTICE
@@ -121,13 +122,17 @@ jobs:
           set -euo pipefail
           build_dir="$RUNNER_TEMP/pyloros-release"
           cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_TESTING=ON -DOPENSSL_USE_STATIC_LIBS=ON
+            -DBUILD_TESTING=ON -DOPENSSL_USE_STATIC_LIBS=ON \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
           cmake --build "$build_dir" --target pylorosctl pyloros c_api_test --parallel
           bin="$build_dir/pylorosctl"
           lib="$build_dir/libpyloros.dylib"
           test -f "$bin"
           test -f "$lib"
           lipo -archs "$lib" | grep -Fx 'arm64'
+          for macho in "$bin" "$lib"; do
+            vtool -show-build "$macho" | grep -Eq '^ *minos 15\.0$'
+          done
           cmake \
             "-DMODULE=$lib" \
             "-DHEADER=include/pyloros/pyloros.h" \
@@ -226,7 +231,8 @@ jobs:
             --checksums "$sdk_stage_dir/checksums.txt" \
             --os "${{ matrix.target_os }}" \
             --arch "${{ matrix.target_arch }}" \
-            --check-links
+            --check-links \
+            --load-library
           cat "$sdk_stage_dir/checksums.txt" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify pinned Cosign release tool digest from release.yml

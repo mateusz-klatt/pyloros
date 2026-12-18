@@ -3,3 +3,8 @@
 examples/pam.d/* text eol=lf
 examples/systemd/* text eol=lf
 *.sh text eol=lf
+# Release archives ship these files; keep the same bytes on every platform.
+include/pyloros/pyloros.h text eol=lf
+LICENSE text eol=lf
+NOTICE text eol=lf
+THIRD_PARTY_NOTICES.md text eol=lf
