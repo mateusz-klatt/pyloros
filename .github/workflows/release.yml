@@ -1383,7 +1383,7 @@ jobs:
           artifact-ids: ${{ needs.publish.outputs.artifact-id }}
           path: ${{ runner.temp }}/verified-release
 
-      - name: Create or resume the draft and verify all ten uploaded assets
+      - name: Create or resume the draft and verify all twelve uploaded assets
         id: draft
         shell: bash
         env:
