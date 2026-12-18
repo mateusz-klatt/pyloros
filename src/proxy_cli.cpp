@@ -8,7 +8,9 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
+#include <cstdlib>
 #include <deque>
 #include <iomanip>
 #include <iostream>
@@ -18,6 +20,7 @@
 #include <mutex>
 #include <ostream>
 #include <regex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -31,6 +34,131 @@
 #endif
 
 namespace pyloros {
+
+// Writes lines in order on its own thread. A blocked stream delays neither the
+// caller nor shutdown: after the timeout the writer counts as failed.
+class LineWriter {
+public:
+    LineWriter(std::ostream& out,
+               std::shared_ptr<std::mutex> output_mutex,
+               std::chrono::milliseconds timeout,
+               bool& stalled)
+        : state_(std::make_shared<State>()), timeout_(timeout), stalled_(stalled),
+          thread_(&LineWriter::run, state_, std::move(output_mutex), &out, timeout)
+    {
+    }
+    LineWriter(const LineWriter&) = delete;
+    LineWriter& operator=(const LineWriter&) = delete;
+    LineWriter(LineWriter&&) = delete;
+    LineWriter& operator=(LineWriter&&) = delete;
+
+    ~LineWriter() noexcept
+    {
+        static_cast<void>(flush());
+        bool blocked = false;
+        {
+            std::scoped_lock lock(state_->mutex);
+            state_->stopping = true;
+            blocked = !state_->lines.empty();
+            state_->changed.notify_all();
+        }
+        if (blocked) {
+            stalled_ = true;
+            thread_.detach();
+        } else {
+            thread_.join();
+        }
+    }
+
+    void post(std::string line)
+    {
+        std::scoped_lock lock(state_->mutex);
+        if (!failed_unlocked()) {
+            state_->lines.push_back({std::move(line), std::chrono::steady_clock::now()});
+            state_->changed.notify_all();
+        }
+    }
+
+    [[nodiscard]] bool failed() const
+    {
+        std::scoped_lock lock(state_->mutex);
+        return failed_unlocked();
+    }
+
+    // Wait until every posted line is written. False when the stream failed or stalled.
+    [[nodiscard]] bool flush()
+    {
+        std::unique_lock lock(state_->mutex);
+        while (!state_->lines.empty() && !failed_unlocked()) {
+            state_->changed.wait_until(lock, state_->lines.front().posted_at + timeout_);
+        }
+        return !failed_unlocked();
+    }
+
+private:
+    struct Line {
+        std::string text;
+        std::chrono::steady_clock::time_point posted_at;
+    };
+    struct State {
+        std::mutex mutex;
+        std::condition_variable changed;
+        // The line being written stays at the front until the write returns.
+        std::deque<Line> lines;
+        bool stopping{false};
+        bool write_failed{false};
+    };
+
+    bool failed_unlocked() const
+    {
+        return state_->write_failed
+            || (!state_->lines.empty()
+                && std::chrono::steady_clock::now() >= state_->lines.front().posted_at + timeout_);
+    }
+
+    static bool write(std::mutex& output_mutex, std::ostream& out, const std::string& text) noexcept
+    {
+        try {
+            std::scoped_lock lock(output_mutex);
+            out << text;
+            out.flush();
+            return static_cast<bool>(out);
+        } catch (...) {
+            return false;
+        }
+    }
+
+    static void run(std::shared_ptr<State> state,
+                    std::shared_ptr<std::mutex> output_mutex,
+                    std::ostream* out,
+                    std::chrono::milliseconds timeout)
+    {
+        std::unique_lock lock(state->mutex);
+        for (;;) {
+            state->changed.wait(lock, [&state] { return state->stopping || !state->lines.empty(); });
+            if (state->stopping) {
+                return;
+            }
+            const std::string text = state->lines.front().text;
+            lock.unlock();
+            const bool written = write(*output_mutex, *out, text);
+            lock.lock();
+            const bool late = std::chrono::steady_clock::now() >= state->lines.front().posted_at + timeout;
+            state->lines.pop_front();
+            if (!written || late) {
+                state->write_failed = true;
+                state->lines.clear();
+            }
+            state->changed.notify_all();
+        }
+    }
+
+    std::shared_ptr<State> state_;
+    std::chrono::milliseconds timeout_;
+    bool& stalled_;
+    std::thread thread_;
+};
+
 namespace {
 
 static_assert(std::atomic<std::sig_atomic_t>::is_always_lock_free);
@@ -400,7 +528,7 @@ void wait_for_console_commands(remote_transport::ApprovalController& approval,
     while (g_shutdown_requested.load() == 0) {
         std::string line;
         const bool got_line = pop_line(line);
-        if (console.jsonl && closed()) {
+        if (console.jsonl && (closed() || console.output->failed())) {
             break;
         }
         if (got_line) {
@@ -436,13 +564,24 @@ struct RejectionLog {
     std::map<std::pair<std::string, int>, Entry> entries{};
 
     // Called with the console locked. Each host and status has its own reporting window.
-    void write(std::ostream& out, const std::string& authorized_host, int status, std::string_view reason,
-               bool protocol_v3, remote_reader::TokenKindMask allowed_token_kinds)
+    // Returns the number of entries suppressed since the last report, or nothing when
+    // this one must be suppressed as well.
+    std::optional<std::size_t> report(const std::string& authorized_host, int status)
     {
         auto& entry = entries[{authorized_host, status}];
         const auto now = clock();
         if (now < entry.next_log_at) {
             ++entry.suppressed;
+            return std::nullopt;
+        }
+        return std::exchange(entry, {now + std::chrono::seconds(5), 0}).suppressed;
+    }
+
+    void write(std::ostream& out, const std::string& authorized_host, int status, std::string_view reason,
+               bool protocol_v3, remote_reader::TokenKindMask allowed_token_kinds)
+    {
+        const auto suppressed = report(authorized_host, status);
+        if (!suppressed.has_value()) {
             return;
         }
         const std::string_view host = authorized_host.empty() ? "unidentified client" : std::string_view(authorized_host);
@@ -455,12 +594,11 @@ struct RejectionLog {
         if (protocol_v3 || (allowed_token_kinds != 0 && allowed_token_kinds != remote_reader::token_kind_mask_all)) {
             write_profile_context(out, protocol_v3, allowed_token_kinds);
         }
-        if (entry.suppressed > 0) {
-            out << " (" << entry.suppressed << " suppressed)";
+        if (*suppressed > 0) {
+            out << " (" << *suppressed << " suppressed)";
         }
         out << ".\n";
         out.flush();
-        entry = {now + std::chrono::seconds(5), 0};
     }
 };
 
@@ -565,7 +703,9 @@ std::string_view event_name(remote_transport::ApprovalEventKind kind)
     }
 }
 
-bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event, ProxyConsole& console)
+bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event,
+                                ProxyConsole& console,
+                                RejectionLog& rejections)
 {
     using enum remote_transport::ApprovalEventKind;
     std::unique_lock lock(console.mutex);
@@ -573,7 +713,11 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event, Pr
         return false;
     }
 
-    auto& out = console.out;
+    if (event.kind == busy && !rejections.report(event.authorized_client_host, 409).has_value()) {
+        return true;
+    }
+
+    std::ostringstream out;
     out << "{\"type\":" << std::quoted(event_name(event.kind))
         << ",\"client\":" << std::quoted(event.authorized_client_host);
     if (event.kind != busy) {
@@ -586,24 +730,36 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event, Pr
         out << ",\"reason\":" << std::quoted(failure_category_label(event.failure_category));
     }
     out << "}\n";
-    out.flush();
-    if (event.kind != requested || !out) {
-        return static_cast<bool>(out);
+    if (event.kind != requested) {
+        console.output->post(std::move(out).str());
+        return true;
     }
 
     console.displayed_request_id = event.request_id;
-    console.approval_ready.wait_until(lock, event.deadline, [&] {
+    console.output->post(std::move(out).str());
+    const auto answered = [&] {
         return console.commands_closed
             || console.displayed_request_id != event.request_id
             || console.acknowledged_request_id == event.request_id;
-    });
+    };
+    bool disconnected = false;
+    while (!disconnected) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto slice = std::min(event.deadline, now + std::chrono::milliseconds(100));
+        if (now >= event.deadline || console.approval_ready.wait_until(lock, slice, answered)) {
+            break;
+        }
+        lock.unlock();
+        disconnected = event.check_disconnected();
+        lock.lock();
+    }
     const bool acknowledged = console.acknowledged_request_id == event.request_id;
     console.displayed_request_id.reset();
     console.acknowledged_request_id.reset();
-    // Only the real deadline can resume the reader without an acknowledgement.
-    // The reader's deadline handling expires the attempt before it can poll.
+    // Only the real deadline or a lost client can resume the reader without an
+    // acknowledgement. The reader checks both and ends the attempt before it can poll.
     return !console.commands_closed
-        && (acknowledged || std::chrono::steady_clock::now() >= event.deadline);
+        && (acknowledged || disconnected || std::chrono::steady_clock::now() >= event.deadline);
 }
 
 struct ConsoleApprovalObserver {
@@ -615,7 +771,7 @@ struct ConsoleApprovalObserver {
     {
         bool reported = false;
         try {
-            reported = console.jsonl ? write_jsonl_approval_event(event, console)
+            reported = console.jsonl ? write_jsonl_approval_event(event, console, rejections)
                                      : write_approval_event(event, console, rejections);
         } catch (...) {
             // Console I/O errors must not replace the authentication response.
@@ -752,6 +908,14 @@ int run_proxy_cli(std::span<const std::string_view> args,
 
     ProxyConsole console{out};
     console.jsonl = options.jsonl.value_or(false);
+    bool stalled = false;
+    std::optional<LineWriter> events;
+    std::optional<LineWriter> diagnostics;
+    if (console.jsonl) {
+        events.emplace(out, console.output_mutex, runtime.jsonl_write_timeout, stalled);
+        diagnostics.emplace(err, std::make_shared<std::mutex>(), runtime.jsonl_write_timeout, stalled);
+        console.output = &*events;
+    }
     RejectionLog rejections{runtime.rejection_log_clock};
     const remote_transport::ApprovalControllerOptions approval_options{.refresh_baseline_after_prompt = console.jsonl};
     using remote_transport::ApprovalController;
@@ -759,11 +923,16 @@ int run_proxy_cli(std::span<const std::string_view> args,
 
     remote_transport::ServerConfig server_config;
     populate_server_config(config, runtime.override_listen_port, server_config);
-    const auto log_rejection = [&console, &rejections, &err](const remote_transport::PreReservationRejection& rejection) {
+    const auto log_rejection = [&console, &rejections, &diagnostics](
+                                   const remote_transport::PreReservationRejection& rejection) {
         std::scoped_lock lock(console.mutex);
-        rejections.write(console.jsonl ? err : console.out, rejection.authorized_client_host,
+        std::ostringstream line;
+        rejections.write(console.jsonl ? line : console.out, rejection.authorized_client_host,
                          rejection.http_status, rejection.reason, rejection.protocol_v3,
                          rejection.allowed_token_kinds);
+        if (console.jsonl && line.tellp() > 0) {
+            diagnostics->post(std::move(line).str());
+        }
     };
     server_config.on_pre_reservation_rejection = log_rejection;
     auto handler = remote_transport::make_approval_handler(approval);
@@ -771,6 +940,7 @@ int run_proxy_cli(std::span<const std::string_view> args,
     remote_transport::RemoteReaderServer server(
         std::move(server_config), allowlist, remote_transport::with_approval, std::move(handler));
 
+    int status = 0;
     g_shutdown_requested.store(0);
     const SignalGuard signal_guard;
     {
@@ -780,28 +950,36 @@ int run_proxy_cli(std::span<const std::string_view> args,
             server.start();
             if (console.jsonl) {
                 const auto listen = config.listen_host + ':' + std::to_string(server.bound_port());
-                out << "{\"type\":\"ready\",\"listen\":" << std::quoted(listen) << "}\n";
+                std::ostringstream ready;
+                ready << "{\"type\":\"ready\",\"listen\":" << std::quoted(listen) << "}\n";
+                events->post(std::move(ready).str());
             } else {
                 out << "Listening on " << config.listen_host << ':' << server.bound_port()
                     << " for reader '" << selected_reader << "' (" << config.allowed_clients.size()
                     << " allowed client(s)).\n";
-            }
-            out.flush();
-            if (console.jsonl && !out) {
-                return 1;
+                out.flush();
             }
         }
-        if (runtime.wait_until_stop) {
+        if (console.jsonl && !events->flush()) {
+            status = 1;
+        } else if (runtime.wait_until_stop) {
             runtime.wait_until_stop(server, approval, console);
         } else {
             wait_for_proxy_shutdown(server, approval, console, std::move(runtime.command_in));
         }
     }
-    if (!console.jsonl) {
+    if (console.jsonl) {
+        status = events->flush() ? 0 : 1;
+        events.reset();
+        diagnostics.reset();
+        if (runtime.output_stalled != nullptr) {
+            *runtime.output_stalled = stalled;
+        }
+    } else {
         std::scoped_lock lock(console.mutex);
         out << "Proxy stopped.\n";
     }
-    return 0;
+    return status;
 }
 
 int run_proxy_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
@@ -816,7 +994,14 @@ int run_proxy_cli(std::span<const std::string_view> args, std::ostream& out, std
         runtime.wait_until_stop = wait_for_posix_proxy_console;
     }
 #endif
-    return run_proxy_cli(args, out, err, std::move(runtime));
+    bool output_stalled = false;
+    runtime.output_stalled = &output_stalled;
+    const int status = run_proxy_cli(args, out, err, std::move(runtime));
+    if (output_stalled) {
+        // A normal exit flushes the standard streams and would block on the same pipe.
+        std::_Exit(status);
+    }
+    return status;
 }
 
 } // namespace pyloros
