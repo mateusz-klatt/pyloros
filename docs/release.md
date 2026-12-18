@@ -85,16 +85,27 @@ follows the same isolated draft-release model used by Proxenos and Iris:
   - Windows Certum Authenticode: `CERTUM_EMAIL`, `CERTUM_OTP` (pinned
     thumbprint `9C837C68415187A72D88612BDF14FCB0D6623D67`, renew before
     `2027-11-10`).
+- **Two archives per platform:** `pyloros_<version>_<os>_<arch>` holds the CLI and
+  `libpyloros_<version>_<os>_<arch>` holds the C library, `include/pyloros/pyloros.h`
+  and the notices. All eight archives share one `checksums.txt`, so the Cosign
+  signature and the provenance attestation cover each of them. The packaged header
+  must match the frozen C ABI 1.0 SHA-256
+  `3658113f89737a6a729fed95d00d111c83b8eeab5e18026baea500ad1dc61c4e`.
+- **Library signatures:** `libpyloros.dylib` is signed with the Developer ID and
+  notarized, and `pyloros.dll` carries a timestamped Certum Authenticode signature.
+  Linux has no equivalent check at load time: verify `libpyloros.so` through
+  `checksums.txt` and the attestation.
 - **Zero-secret compilation & transit integrity:** `build-linux`,
   `build-linux-arm64`, `build-macos`, `build-windows`, and the pinned
   `Le-Syl21/ssign` builder run without signing credentials and pass SHA-256
-  digests between jobs. Signing jobs verify every incoming binary digest before
-  signing. `verify-macos` checks the signed macOS binary before `sign-windows`
+  digests between jobs. Signing jobs verify every incoming binary and library digest
+  before signing. `verify-macos` checks the signed macOS files before `sign-windows`
   runs.
 - **Native verification on final archives:** `verify-linux-archive`,
   `verify-linux-arm64-archive`, `verify-macos-archive`, and
   `verify-windows-archive` independently check the packaged release bundle
-  inventory, `checksums.txt`, embedded binary digests, dynamic link policy,
+  inventory, `checksums.txt`, embedded binary and library digests, dynamic link policy,
+  loading of the C library and its ABI version,
   execution (`--help`, `--version`, and `emv challenge`), `codesign` + `spctl`
   (`source=Notarized Developer ID`), Windows SDK `signtool` +
   `Get-AuthenticodeSignature`, and Windows PE icon + `VS_VERSION_INFO` resources
@@ -167,12 +178,14 @@ run.
 3. **Verify native platform signatures after extracting:**
    - **macOS (`darwin_arm64`):**
      ```sh
+     # Use libpyloros.dylib instead of pylorosctl for the library archive.
      codesign --verify --strict --verbose=2 pylorosctl
      codesign -dv pylorosctl 2>&1 | grep -Fx 'TeamIdentifier=26MP7QQP95'
      spctl -a -vvv -t install pylorosctl
      ```
    - **Windows (`windows_amd64`):**
      ```powershell
+     # Use .\pyloros.dll for the library archive.
      $sig = Get-AuthenticodeSignature .\pylorosctl.exe
      $sig.Status                       # Valid
      $sig.SignerCertificate.Thumbprint # 9C837C68415187A72D88612BDF14FCB0D6623D67

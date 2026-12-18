@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from release_assets import API_ROOT, REPOSITORY, UPLOAD_ROOT, DraftIntent, bundle_digest, load_assets, main, upload_draft
-from stage_prerelease import RELEASE_TARGETS, archive_name
+from stage_prerelease import release_archive_names
 
 
 VERSION = "1.0.0-rc.1"
@@ -90,10 +90,10 @@ class ReleaseAssetsTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.bundle = Path(temporary.name)
-        names = [archive_name(VERSION, platform, arch) for platform, arch in RELEASE_TARGETS]
-        for name in [*names, "checksums.txt", "checksums.txt.sigstore.json"]:
+        for name in [*release_archive_names(VERSION), "checksums.txt", "checksums.txt.sigstore.json"]:
             (self.bundle / name).write_bytes(name.encode())
         self.assets = load_assets(self.bundle, VERSION)
+        self.assertEqual(len(self.assets), 10)
         self.intent = DraftIntent(f"v{VERSION}", COMMIT, True, "123", bundle_digest(self.assets))
         self.api = FakeGitHub()
 

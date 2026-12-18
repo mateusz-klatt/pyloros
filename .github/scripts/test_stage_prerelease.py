@@ -3,6 +3,7 @@
 from contextlib import redirect_stdout
 import hashlib
 import io
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -14,6 +15,8 @@ import zipfile
 
 from stage_prerelease import (
     IMAGE_FILE_DLL,
+    RELEASE_TARGETS,
+    binary_name,
     bundle_release,
     check_linux_ldd_output,
     check_linux_sdk_ldd_output,
@@ -22,9 +25,12 @@ from stage_prerelease import (
     check_sdk_no_test_hooks,
     check_windows_dll_pe,
     find_msvc_tool_dir,
+    library_name,
+    load_extracted_library,
     main,
     parse_pe_imports,
     read_cmake_version,
+    release_archive_names,
     resolve_release_version,
     run_extracted_binary,
     sha256_file,
@@ -38,6 +44,7 @@ from stage_prerelease import (
 )
 
 
+FROZEN_HEADER = Path(__file__).resolve().parents[2] / "include" / "pyloros" / "pyloros.h"
 KERNEL32_DLL = "KERNEL32.dll"
 DYNAMIC_WINDOWS_ERROR = "Disallowed dynamic Windows"
 NON_MT_DIR_ERROR = "non-/MT runtime directory"
@@ -145,95 +152,145 @@ class StagePrereleaseTest(unittest.TestCase):
                 archive, checksums, "0.2.0", "windows", "amd64", expected_binary_sha256=sha256_file(binary)
             )
 
+    def _make_release_inputs(self, base: Path):
+        root = base / "repo"
+        root.mkdir()
+        make_fake_repo(root, "0.2.0")
+        header = root / "include" / "pyloros" / "pyloros.h"
+        header.parent.mkdir(parents=True)
+        header.write_bytes(FROZEN_HEADER.read_bytes())
+        binaries, libraries = {}, {}
+        for target in RELEASE_TARGETS:
+            directory = base / "_".join(target)
+            directory.mkdir()
+            for name, files in ((binary_name, binaries), (library_name, libraries)):
+                files[target] = directory / name(target[0])
+                files[target].write_bytes(f"{'_'.join(target)} {name(target[0])}".encode())
+        digests = [{k: sha256_file(v) for k, v in files.items()} for files in (binaries, libraries)]
+        return root, binaries, digests[0], libraries, digests[1]
+
     def test_bundle_and_verify_bundle_full_matrix(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            root = base / "repo"
-            root.mkdir()
-            make_fake_repo(root, "0.2.0")
-
-            lin_dir = base / "in-linux"
-            arm_dir = base / "in-linux-arm64"
-            mac_dir = base / "in-macos"
-            win_dir = base / "in-windows"
-            for d in (lin_dir, arm_dir, mac_dir, win_dir):
-                d.mkdir()
-            lin_bin = lin_dir / "pylorosctl"
-            arm_bin = arm_dir / "pylorosctl"
-            mac_bin = mac_dir / "pylorosctl"
-            win_bin = win_dir / "pylorosctl.exe"
-            lin_bin.write_bytes(b"\x7fELFlinux-amd64")
-            arm_bin.write_bytes(b"\x7fELFlinux-arm64")
-            mac_bin.write_bytes(b"\xcf\xfa\xed\xfemacos")
-            win_bin.write_bytes(b"MZwindows")
-
-            binaries = {
-                ("linux", "amd64"): lin_bin,
-                ("linux", "arm64"): arm_bin,
-                ("darwin", "arm64"): mac_bin,
-                ("windows", "amd64"): win_bin,
-            }
-            digests = {k: sha256_file(v) for k, v in binaries.items()}
-
+            root, binaries, digests, libraries, lib_digests = self._make_release_inputs(base)
+            version = "0.2.0-rc.1"
             bundle_dir = base / "bundle"
             checksums_path, manifest_sha = bundle_release(
-                root, "0.2.0-rc.1", binaries, digests, bundle_dir
+                root, version, binaries, digests, libraries, lib_digests, bundle_dir
             )
-            self.assertTrue(checksums_path.is_file())
-            self.assertEqual(len(list(bundle_dir.iterdir())), 5)
+            self.assertEqual(
+                {p.name for p in bundle_dir.iterdir()},
+                {"checksums.txt", *release_archive_names(version)},
+            )
+            self.assertEqual(len(checksums_path.read_text(encoding="utf-8").splitlines()), 8)
 
             extract_dir = base / "extracted"
             verified_sha = verify_bundle(
                 bundle_dir,
-                "0.2.0-rc.1",
+                version,
                 manifest_sha,
                 digests,
+                lib_digests,
                 extract_target=("windows", "amd64"),
                 extract_out=extract_dir,
             )
             self.assertEqual(verified_sha, manifest_sha)
-            self.assertEqual((extract_dir / "pylorosctl.exe").read_bytes(), b"MZwindows")
+            self.assertEqual({p.name for p in extract_dir.iterdir()}, {"pylorosctl.exe", "pyloros.dll"})
+            for files in (binaries, libraries):
+                source = files[("windows", "amd64")]
+                self.assertEqual((extract_dir / source.name).read_bytes(), source.read_bytes())
 
-            with self.assertRaisesRegex(ValueError, "require --extract-target"):
-                verify_bundle(bundle_dir, "0.2.0-rc.1", manifest_sha, digests, check_links=True)
-            with self.assertRaisesRegex(ValueError, "require --extract-target"):
-                verify_bundle(bundle_dir, "0.2.0-rc.1", manifest_sha, digests, run_binary=True)
+            for flag in ("check_links", "run_binary"):
+                with self.assertRaisesRegex(ValueError, "require --extract-target"):
+                    verify_bundle(bundle_dir, version, manifest_sha, digests, lib_digests, **{flag: True})
 
-            # Tampered embedded binary digest must be rejected.
-            bad_digests = dict(digests)
-            bad_digests[("linux", "arm64")] = "0" * 64
+            # Tampered embedded digests and missing digests must be rejected.
+            bad = {("linux", "arm64"): "0" * 64}
             with self.assertRaisesRegex(ValueError, "Embedded binary SHA-256 mismatch"):
-                verify_bundle(bundle_dir, "0.2.0-rc.1", manifest_sha, bad_digests)
+                verify_bundle(bundle_dir, version, manifest_sha, digests | bad, lib_digests)
+            with self.assertRaisesRegex(ValueError, "Embedded SDK library SHA-256 mismatch"):
+                verify_bundle(bundle_dir, version, manifest_sha, digests, lib_digests | bad)
+            with self.assertRaisesRegex(ValueError, "SDK library SHA-256 digests for all targets"):
+                verify_bundle(bundle_dir, version, manifest_sha, digests, bad)
 
-            # Extra unexpected file in bundle directory must be rejected.
-            (bundle_dir / "stray.txt").write_text("oops", encoding="utf-8")
+            # An extra file and a missing SDK archive must both be rejected.
+            stray = bundle_dir / "stray.txt"
+            stray.write_text("oops", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Unexpected release bundle inventory"):
-                verify_bundle(bundle_dir, "0.2.0-rc.1", manifest_sha, digests)
+                verify_bundle(bundle_dir, version, manifest_sha, digests, lib_digests)
+            stray.unlink()
+            (bundle_dir / f"libpyloros_{version}_linux_amd64.tar.gz").unlink()
+            with self.assertRaisesRegex(ValueError, "Unexpected release bundle inventory"):
+                verify_bundle(bundle_dir, version, manifest_sha, digests, lib_digests)
 
-    def test_bundle_rejects_transit_digest_mismatch(self):
+    def test_bundle_cli_round_trip_covers_cli_and_sdk_archives(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            root = base / "repo"
-            root.mkdir()
-            make_fake_repo(root, "0.2.0")
-            lin_bin = base / "pylorosctl"
-            lin_bin.write_bytes(b"lin")
-            win_bin = base / "pylorosctl.exe"
-            win_bin.write_bytes(b"win")
-            binaries = {
-                ("linux", "amd64"): lin_bin,
-                ("linux", "arm64"): lin_bin,
-                ("darwin", "arm64"): lin_bin,
-                ("windows", "amd64"): win_bin,
-            }
-            digests = {
-                ("linux", "amd64"): "a" * 64,
-                ("linux", "arm64"): sha256_file(lin_bin),
-                ("darwin", "arm64"): sha256_file(lin_bin),
-                ("windows", "amd64"): sha256_file(win_bin),
-            }
-            with self.assertRaisesRegex(ValueError, "Transit digest mismatch"):
-                bundle_release(root, "0.2.0", binaries, digests, base / "out")
+            root, binaries, digests, libraries, lib_digests = self._make_release_inputs(base)
+            paths, shas = [], []
+            for target in RELEASE_TARGETS:
+                flag = f"--{target[0]}-{target[1]}"
+                paths += [f"{flag}-binary", str(binaries[target]), f"{flag}-library", str(libraries[target])]
+                shas += [f"{flag}-sha256", digests[target], f"{flag}-library-sha256", lib_digests[target]]
+            common = ["--version", "0.2.0"]
+            bundle_dir = str(base / "bundle")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(main(["bundle", "--repo", str(root), *common, "--out-dir", bundle_dir, *paths, *shas]), 0)
+            manifest_sha = out.getvalue().strip().removeprefix("checksums_sha256=")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(
+                    main(["verify-bundle", *common, "--bundle-dir", bundle_dir,
+                          "--expected-checksums-sha256", manifest_sha, *shas]),
+                    0,
+                )
+            self.assertEqual(out.getvalue().strip(), f"checksums_sha256={manifest_sha}")
+
+    def test_sdk_archives_ship_only_the_frozen_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root, _, _, libraries, _ = self._make_release_inputs(base)
+            dll = libraries[("windows", "amd64")]
+            header = root / "include" / "pyloros" / "pyloros.h"
+            crlf = header.read_bytes().replace(b"\n", b"\r\n")
+            header.write_bytes(crlf)
+            with self.assertRaisesRegex(ValueError, "does not match the frozen 1.0 header"):
+                stage_sdk_archive(root, dll, "windows", "amd64", base / "out", "0.2.0")
+            # An archive that was packed elsewhere with a CRLF header is rejected too.
+            with mock.patch("stage_prerelease.check_sdk_header"):
+                archive, checksums = stage_sdk_archive(root, dll, "windows", "amd64", base / "out", "0.2.0")
+            with self.assertRaisesRegex(ValueError, "does not match the frozen 1.0 header"):
+                verify_sdk_archive(archive, checksums, "0.2.0", "windows", "amd64")
+
+    def test_bundle_rejects_transit_digest_mismatch_and_missing_library(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root, binaries, digests, libraries, lib_digests = self._make_release_inputs(base)
+            out = base / "out"
+            bad = {("linux", "amd64"): "a" * 64}
+            with self.assertRaisesRegex(ValueError, "Transit digest mismatch for linux_amd64 binary"):
+                bundle_release(root, "0.2.0", binaries, digests | bad, libraries, lib_digests, out)
+            with self.assertRaisesRegex(ValueError, "Transit digest mismatch for linux_amd64 SDK library"):
+                bundle_release(root, "0.2.0", binaries, digests, libraries, lib_digests | bad, out)
+            del libraries[("darwin", "arm64")]
+            with self.assertRaisesRegex(ValueError, "requires a SDK library for exact targets"):
+                bundle_release(root, "0.2.0", binaries, digests, libraries, lib_digests, out)
+            self.assertFalse(out.exists())
+
+    def test_load_extracted_library_checks_the_reported_abi(self):
+        library = Path("libpyloros.so")
+        for returncode, stdout, accepted in ((0, "65536\n", True), (0, "65537\n", False), (1, "", False)):
+            result = subprocess.CompletedProcess([], returncode, stdout, "")
+            with mock.patch("stage_prerelease.subprocess.run", return_value=result):
+                if accepted:
+                    load_extracted_library(library, "linux")
+                else:
+                    with self.assertRaisesRegex(ValueError, "failed to load or reported the wrong ABI"):
+                        load_extracted_library(library, "linux")
+        # A file that is not a library fails in the real child process.
+        with self.assertRaisesRegex(ValueError, "failed to load"):
+            load_extracted_library(Path(__file__), "windows" if os.name == "nt" else "linux")
 
     def test_verify_rejects_checksum_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -552,7 +609,7 @@ class StagePrereleaseTest(unittest.TestCase):
             make_fake_repo(repo, sdk_version)
             header = repo / "include" / "pyloros" / "pyloros.h"
             header.parent.mkdir(parents=True)
-            header.write_text("#ifndef PYLOROS_H\n#define PYLOROS_H\n#endif\n", encoding="utf-8")
+            header.write_bytes(FROZEN_HEADER.read_bytes())
 
             # Deterministic macOS tar.gz SDK archive + CLI subcommands.
             dylib = base / "libpyloros.dylib"
