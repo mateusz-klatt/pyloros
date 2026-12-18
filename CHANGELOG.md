@@ -27,7 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     dependencies, and stage 4-RID SDK archives
     (`libpyloros_<version>_<os>_<arch>.{tar.gz,zip}`) verified for exact symbol
     exports, hidden C++/OpenSSL symbols, absence of test hooks, and system-only
-    dynamic imports.
+    dynamic imports. Releases now include these archives: `libpyloros.dylib` is
+    Developer ID signed and notarized, and `pyloros.dll` is Authenticode signed.
+    Every archive ships the frozen header with identical bytes.
 - Add `pylorosctl serve-proxy --approval-mode jsonl` for the Windows tray.
   The proxy waits for the matching display acknowledgment before accepting
   a fresh tap. The tray can reject the matching request or shut down the

@@ -71,6 +71,9 @@ DISALLOWED_SDK_LIBRARY_SUBSTRINGS = (
     "libcrypto",
 )
 MACOS_SDK_INSTALL_NAME = "@rpath/libpyloros.dylib"
+SDK_ABI_VERSION = 0x00010000  # PYLOROS_ABI_V1_0
+# The C ABI 1.0 header is frozen; every SDK archive ships these exact bytes.
+SDK_HEADER_SHA256 = "3658113f89737a6a729fed95d00d111c83b8eeab5e18026baea500ad1dc61c4e"
 WINDOWS_DLL_NAME = "pyloros.dll"
 IMAGE_FILE_MACHINE_AMD64 = 0x8664
 IMAGE_FILE_DLL = 0x2000
@@ -164,6 +167,14 @@ def expected_sdk_members(version: str, target_os: str, target_arch: str) -> list
     stem = sdk_archive_stem(version, target_os, target_arch)
     names = [library_name(target_os), SDK_HEADER_RELPATH, *NOTICE_FILES]
     return sorted(f"{stem}/{name}" for name in names)
+
+
+def release_archive_names(version: str) -> list[str]:
+    return sorted(
+        name(version, target_os, target_arch)
+        for name in (archive_name, sdk_archive_name)
+        for target_os, target_arch in RELEASE_TARGETS
+    )
 
 
 def sha256_file(path: Path) -> str:
@@ -297,6 +308,15 @@ def stage_archive(
     )
 
 
+def check_sdk_header(header: Path) -> None:
+    actual_sha = sha256_file(header)
+    if actual_sha != SDK_HEADER_SHA256:
+        raise ValueError(
+            f"C ABI header does not match the frozen 1.0 header: "
+            f"expected {SDK_HEADER_SHA256}, got {actual_sha} ({header})"
+        )
+
+
 def stage_sdk_archive(
     repo_root: Path,
     library_path: Path,
@@ -314,8 +334,7 @@ def stage_sdk_archive(
         raise ValueError(f"Expected SDK library named {expected_lib}, got {library_path.name}")
     header_path = repo_root / SDK_HEADER_RELPATH
     _validate_regular_file(header_path, "C ABI header")
-    if header_path.stat().st_size == 0:
-        raise ValueError(f"C ABI header is empty: {header_path}")
+    check_sdk_header(header_path)
 
     stem = sdk_archive_stem(version, target_os, target_arch)
     return _finalize_staged_archive(
@@ -811,6 +830,28 @@ def run_extracted_binary(
             )
 
 
+def load_extracted_library(library: Path, target_os: str) -> None:
+    """Load the library in a child process and call its ABI version entry point."""
+    probe = (
+        "import ctypes, sys\n"
+        "version = ctypes.CDLL(sys.argv[1]).pyloros_abi_version\n"
+        "version.argtypes, version.restype = [], ctypes.c_uint32\n"
+        "print(version())\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(library.resolve())],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=sanitized_env(target_os),
+    )
+    if result.returncode != 0 or result.stdout.strip() != str(SDK_ABI_VERSION):
+        raise ValueError(
+            f"Extracted SDK library failed to load or reported the wrong ABI "
+            f"(rc={result.returncode}): stdout={result.stdout!r} stderr={result.stderr!r}"
+        )
+
+
 def _verify_archive_manifest(archive: Path, checksums: Path, expected_name: str, label: str) -> None:
     if archive.name != expected_name:
         raise ValueError(f"Expected {label} named {expected_name}, got {archive.name}")
@@ -892,11 +933,7 @@ def verify_archive(
         if run_binary:
             run_extracted_binary(extracted_bin, target_os, expected_version=version)
         if extract_binary_to is not None:
-            extract_binary_to.mkdir(parents=True, mode=0o700, exist_ok=True)
-            out_bin = extract_binary_to / binary_name(target_os)
-            out_bin.write_bytes(extracted_bin.read_bytes())
-            if target_os != "windows":
-                os.chmod(out_bin, 0o755)
+            _copy_payload(extracted_bin, extract_binary_to, target_os)
         return actual_bin_sha
 
 
@@ -909,7 +946,9 @@ def verify_sdk_archive(
     *,
     expected_library_sha256: str | None = None,
     expected_header_path: Path | None = None,
+    extract_library_to: Path | None = None,
     check_links: bool = False,
+    load_library: bool = False,
 ) -> str:
     _verify_archive_manifest(
         archive, checksums, sdk_archive_name(version, target_os, target_arch), "SDK archive"
@@ -922,8 +961,7 @@ def verify_sdk_archive(
         stem = sdk_archive_stem(version, target_os, target_arch)
         root_dir = dest / stem
         extracted_header = root_dir / SDK_HEADER_RELPATH
-        if not extracted_header.is_file() or extracted_header.stat().st_size == 0:
-            raise ValueError(f"Extracted C ABI header missing or empty: {extracted_header}")
+        check_sdk_header(extracted_header)
         if expected_header_path is not None:
             _validate_regular_file(expected_header_path, "Expected C ABI header")
             if extracted_header.read_bytes() != expected_header_path.read_bytes():
@@ -943,7 +981,38 @@ def verify_sdk_archive(
         if check_links:
             for lib in check_sdk_dynamic_links(extracted_lib, target_os):
                 print(f"sdk-linked: {lib}")
+        if load_library:
+            load_extracted_library(extracted_lib, target_os)
+        if extract_library_to is not None:
+            _copy_payload(extracted_lib, extract_library_to, target_os)
         return actual_lib_sha
+
+
+def _copy_payload(payload: Path, out_dir: Path, target_os: str) -> None:
+    out_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    out_path = out_dir / payload.name
+    out_path.write_bytes(payload.read_bytes())
+    if target_os != "windows":
+        os.chmod(out_path, 0o755)
+
+
+def _verify_transit_digests(
+    files: dict[tuple[str, str], Path],
+    expected_sha256: dict[tuple[str, str], str],
+    label: str,
+) -> None:
+    required = set(RELEASE_TARGETS)
+    if set(files.keys()) != required or set(expected_sha256.keys()) != required:
+        raise ValueError(f"Release bundle requires a {label} for exact targets {sorted(required)}")
+    for target in RELEASE_TARGETS:
+        name = f"{target[0]}_{target[1]} {label}"
+        _validate_regular_file(files[target], name)
+        want_sha = _validate_sha256(expected_sha256[target], name)
+        actual_sha = sha256_file(files[target])
+        if actual_sha != want_sha:
+            raise ValueError(
+                f"Transit digest mismatch for {name}: expected {want_sha}, got {actual_sha}"
+            )
 
 
 def bundle_release(
@@ -951,38 +1020,31 @@ def bundle_release(
     version: str,
     binaries: dict[tuple[str, str], Path],
     expected_binary_sha256: dict[tuple[str, str], str],
+    libraries: dict[tuple[str, str], Path],
+    expected_library_sha256: dict[tuple[str, str], str],
     out_dir: Path,
 ) -> tuple[Path, str]:
     resolved_version = resolve_release_version(repo_root, version)
-    required = set(RELEASE_TARGETS)
-    if set(binaries.keys()) != required or set(expected_binary_sha256.keys()) != required:
-        raise ValueError(f"Release bundle requires exact targets {sorted(required)}")
+    _verify_transit_digests(binaries, expected_binary_sha256, "binary")
+    _verify_transit_digests(libraries, expected_library_sha256, "SDK library")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     archives: list[Path] = []
     for target_os, target_arch in RELEASE_TARGETS:
-        bin_path = binaries[(target_os, target_arch)]
-        _validate_regular_file(bin_path, f"{target_os}_{target_arch} binary")
-        want_sha = _validate_sha256(
-            expected_binary_sha256[(target_os, target_arch)],
-            f"{target_os}_{target_arch} binary",
-        )
-        actual_sha = sha256_file(bin_path)
-        if actual_sha != want_sha:
-            raise ValueError(
-                f"Transit digest mismatch for {target_os}_{target_arch} binary: "
-                f"expected {want_sha}, got {actual_sha}"
+        for stage, payload in (
+            (stage_archive, binaries[(target_os, target_arch)]),
+            (stage_sdk_archive, libraries[(target_os, target_arch)]),
+        ):
+            archive_path, _ = stage(
+                repo_root,
+                payload,
+                target_os,
+                target_arch,
+                out_dir,
+                resolved_version,
+                write_checksums=False,
             )
-        archive_path, _ = stage_archive(
-            repo_root,
-            bin_path,
-            target_os,
-            target_arch,
-            out_dir,
-            resolved_version,
-            write_checksums=False,
-        )
-        archives.append(archive_path)
+            archives.append(archive_path)
 
     archives.sort(key=lambda item: item.name)
     lines = [f"{sha256_file(item)}  {item.name}" for item in archives]
@@ -997,6 +1059,7 @@ def verify_bundle(
     version: str,
     expected_checksums_sha256: str,
     expected_binary_sha256: dict[tuple[str, str], str],
+    expected_library_sha256: dict[tuple[str, str], str],
     *,
     extract_target: tuple[str, str] | None = None,
     extract_out: Path | None = None,
@@ -1009,10 +1072,12 @@ def verify_bundle(
         raise ValueError("--check-links and --run-binary require --extract-target")
     if set(expected_binary_sha256.keys()) != set(RELEASE_TARGETS):
         raise ValueError(f"Expected binary SHA-256 digests for all targets {sorted(RELEASE_TARGETS)}")
+    if set(expected_library_sha256.keys()) != set(RELEASE_TARGETS):
+        raise ValueError(
+            f"Expected SDK library SHA-256 digests for all targets {sorted(RELEASE_TARGETS)}"
+        )
 
-    expected_archives = sorted(
-        archive_name(version, target_os, target_arch) for target_os, target_arch in RELEASE_TARGETS
-    )
+    expected_archives = release_archive_names(version)
     expected_files = {"checksums.txt", *expected_archives}
 
     entries = list(bundle_dir.iterdir())
@@ -1054,6 +1119,17 @@ def verify_bundle(
             check_links=check_links and is_extract_target,
             run_binary=run_binary and is_extract_target,
         )
+        verify_sdk_archive(
+            bundle_dir / sdk_archive_name(version, target_os, target_arch),
+            checksums_path,
+            version,
+            target_os,
+            target_arch,
+            expected_library_sha256=expected_library_sha256[target],
+            extract_library_to=extract_out if is_extract_target else None,
+            check_links=check_links and is_extract_target,
+            load_library=run_binary and is_extract_target,
+        )
     return actual_manifest_sha
 
 
@@ -1062,6 +1138,23 @@ def _parse_target(text: str) -> tuple[str, str]:
     if len(parts) != 2 or (parts[0], parts[1]) not in RELEASE_TARGETS:
         raise ValueError(f"Unsupported release target: {text!r}")
     return parts[0], parts[1]
+
+
+def _add_target_arguments(parser: argparse.ArgumentParser, *, with_paths: bool) -> None:
+    for target_os, target_arch in RELEASE_TARGETS:
+        for kind in ("binary", "library"):
+            if with_paths:
+                parser.add_argument(f"--{target_os}-{target_arch}-{kind}", type=Path, required=True)
+            # The CLI digest keeps its original short name.
+            infix = "" if kind == "binary" else "library-"
+            parser.add_argument(f"--{target_os}-{target_arch}-{infix}sha256", required=True)
+
+
+def _target_values(args: argparse.Namespace, suffix: str) -> dict[tuple[str, str], object]:
+    return {
+        (target_os, target_arch): getattr(args, f"{target_os}_{target_arch}_{suffix}")
+        for target_os, target_arch in RELEASE_TARGETS
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1097,6 +1190,7 @@ def main(argv: list[str] | None = None) -> int:
     verify_sdk_p.add_argument("--expected-version", default=None)
     verify_sdk_p.add_argument("--expected-library-sha256", default=None)
     verify_sdk_p.add_argument("--check-links", action="store_true")
+    verify_sdk_p.add_argument("--load-library", action="store_true")
 
     verify_p = subparsers.add_parser("verify", help="Verify archive hash, contents, links and execution")
     verify_p.add_argument("--repo", type=Path, default=Path.cwd())
@@ -1123,27 +1217,21 @@ def main(argv: list[str] | None = None) -> int:
     dll_p.add_argument("--dll", type=Path, required=True)
     dll_p.add_argument("--expected-version", default=None)
 
+    library_p = subparsers.add_parser("verify-library", help="Verify links and ABI of a built SDK library")
+    library_p.add_argument("--library", type=Path, required=True)
+    library_p.add_argument("--os", dest="target_os", choices=VALID_OS, required=True)
+
     bundle_p = subparsers.add_parser("bundle", help="Package all release targets and unified checksums.txt")
     bundle_p.add_argument("--repo", type=Path, default=Path.cwd())
     bundle_p.add_argument("--version", required=True)
     bundle_p.add_argument("--out-dir", type=Path, required=True)
-    bundle_p.add_argument("--linux-amd64-binary", type=Path, required=True)
-    bundle_p.add_argument("--linux-amd64-sha256", required=True)
-    bundle_p.add_argument("--linux-arm64-binary", type=Path, required=True)
-    bundle_p.add_argument("--linux-arm64-sha256", required=True)
-    bundle_p.add_argument("--darwin-arm64-binary", type=Path, required=True)
-    bundle_p.add_argument("--darwin-arm64-sha256", required=True)
-    bundle_p.add_argument("--windows-amd64-binary", type=Path, required=True)
-    bundle_p.add_argument("--windows-amd64-sha256", required=True)
+    _add_target_arguments(bundle_p, with_paths=True)
 
     vbundle_p = subparsers.add_parser("verify-bundle", help="Verify full release bundle inventory and hashes")
     vbundle_p.add_argument("--bundle-dir", type=Path, required=True)
     vbundle_p.add_argument("--version", required=True)
     vbundle_p.add_argument("--expected-checksums-sha256", required=True)
-    vbundle_p.add_argument("--linux-amd64-sha256", required=True)
-    vbundle_p.add_argument("--linux-arm64-sha256", required=True)
-    vbundle_p.add_argument("--darwin-arm64-sha256", required=True)
-    vbundle_p.add_argument("--windows-amd64-sha256", required=True)
+    _add_target_arguments(vbundle_p, with_paths=False)
     vbundle_p.add_argument("--extract-target", default=None)
     vbundle_p.add_argument("--extract-out", type=Path, default=None)
     vbundle_p.add_argument("--check-links", action="store_true")
@@ -1185,6 +1273,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_library_sha256=args.expected_library_sha256,
             expected_header_path=args.repo / SDK_HEADER_RELPATH,
             check_links=args.check_links,
+            load_library=args.load_library,
         )
         print(f"Verified SDK {args.archive.name}")
         return 0
@@ -1195,6 +1284,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"linked: {lib}")
         run_extracted_binary(args.binary, args.target_os, expected_version=args.expected_version)
         print(f"sha256={sha256_file(args.binary)}")
+        return 0
+
+    if args.command == "verify-library":
+        _validate_regular_file(args.library, "SDK shared library")
+        check_sdk_no_test_hooks(args.library)
+        for lib in check_sdk_dynamic_links(args.library, args.target_os):
+            print(f"sdk-linked: {lib}")
+        load_extracted_library(args.library, args.target_os)
+        print(f"sha256={sha256_file(args.library)}")
         return 0
 
     if args.command == "verify-windows-dll":
@@ -1213,18 +1311,10 @@ def main(argv: list[str] | None = None) -> int:
         _, manifest_sha = bundle_release(
             args.repo,
             args.version,
-            {
-                ("linux", "amd64"): args.linux_amd64_binary,
-                ("linux", "arm64"): args.linux_arm64_binary,
-                ("darwin", "arm64"): args.darwin_arm64_binary,
-                ("windows", "amd64"): args.windows_amd64_binary,
-            },
-            {
-                ("linux", "amd64"): args.linux_amd64_sha256,
-                ("linux", "arm64"): args.linux_arm64_sha256,
-                ("darwin", "arm64"): args.darwin_arm64_sha256,
-                ("windows", "amd64"): args.windows_amd64_sha256,
-            },
+            _target_values(args, "binary"),
+            _target_values(args, "sha256"),
+            _target_values(args, "library"),
+            _target_values(args, "library_sha256"),
             args.out_dir,
         )
         print(f"checksums_sha256={manifest_sha}")
@@ -1236,12 +1326,8 @@ def main(argv: list[str] | None = None) -> int:
             args.bundle_dir,
             args.version,
             args.expected_checksums_sha256,
-            {
-                ("linux", "amd64"): args.linux_amd64_sha256,
-                ("linux", "arm64"): args.linux_arm64_sha256,
-                ("darwin", "arm64"): args.darwin_arm64_sha256,
-                ("windows", "amd64"): args.windows_amd64_sha256,
-            },
+            _target_values(args, "sha256"),
+            _target_values(args, "library_sha256"),
             extract_target=target,
             extract_out=args.extract_out,
             check_links=args.check_links,
