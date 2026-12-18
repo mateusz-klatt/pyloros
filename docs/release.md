@@ -97,6 +97,12 @@ follows the same isolated draft-release model used by Proxenos and Iris:
   notarized, and `pyloros.dll` carries a timestamped Certum Authenticode signature.
   Linux has no equivalent check at load time: verify `libpyloros.so` through
   `checksums.txt` and the attestation.
+- **Loading the signed library on macOS:** a host process that enforces library
+  validation refuses `libpyloros.dylib` unless it has the same Team ID or the
+  `com.apple.security.cs.disable-library-validation` entitlement. Check the host with
+  `codesign -d --entitlements - <executable>`.
+- **Pin released digests:** signing changes the file. Pin the SHA-256 of files from a
+  published release, never from the unsigned staging artifacts.
 - **Zero-secret compilation & transit integrity:** `build-linux`,
   `build-linux-arm64`, `build-macos`, `build-windows`, and the pinned
   `Le-Syl21/ssign` builder run without signing credentials and pass SHA-256
