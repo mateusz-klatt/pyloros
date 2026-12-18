@@ -22,7 +22,7 @@ from stage_prerelease import (
     check_linux_sdk_ldd_output,
     check_macos_sdk_otool_output,
     check_pe_import_policy,
-    check_sdk_no_test_hooks,
+    check_no_test_hooks,
     check_windows_dll_pe,
     find_msvc_tool_dir,
     library_name,
@@ -145,6 +145,13 @@ class StagePrereleaseTest(unittest.TestCase):
             make_fake_repo(root)
             binary = Path(tmp) / "pylorosctl.exe"
             binary.write_bytes(b"MZfake-pe")
+
+            clean = binary.read_bytes()
+            binary.write_bytes(clean + b"arm_next_accept_fault_for_tests")
+            hooked, hooked_sums = stage_archive(root, binary, "windows", "amd64", Path(tmp) / "hooked", "0.2.0")
+            with self.assertRaisesRegex(ValueError, "test-hook marker"):
+                verify_archive(hooked, hooked_sums, "0.2.0", "windows", "amd64")
+            binary.write_bytes(clean)
 
             out = Path(tmp) / "out"
             archive, checksums = stage_archive(root, binary, "windows", "amd64", out, "0.2.0")
@@ -688,7 +695,7 @@ class StagePrereleaseTest(unittest.TestCase):
             for hook in (b"set_runtime_overrides_for_tests", b"set_resolver_for_tests"):
                 tainted.write_bytes(b"\x7fELF" + hook)
                 with self.assertRaisesRegex(ValueError, "test-hook marker"):
-                    check_sdk_no_test_hooks(tainted)
+                    check_no_test_hooks(tainted)
             bad_tar = base / f"libpyloros_{sdk_version}_linux_amd64.tar.gz"
             with tarfile.open(bad_tar, "w:gz") as tf:
                 for rel in (

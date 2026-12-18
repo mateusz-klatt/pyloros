@@ -230,6 +230,7 @@ jobs:
               echo "::error::Linux $(basename "$elf") unexpectedly contains RPATH/RUNPATH"
               exit 1
             fi
+            readelf -d "$elf" | grep -E '\(FLAGS(_1)?\).*NOW' > /dev/null
           done
           cmake "-DMODULE=$library" -DHEADER=include/pyloros/pyloros.h -P tests/c_api_exports.cmake
           python3 -B .github/scripts/stage_prerelease.py verify-binary \
@@ -294,6 +295,7 @@ jobs:
               echo "::error::Linux ARM64 $(basename "$elf") unexpectedly contains RPATH/RUNPATH"
               exit 1
             fi
+            readelf -d "$elf" | grep -E '\(FLAGS(_1)?\).*NOW' > /dev/null
           done
           cmake "-DMODULE=$library" -DHEADER=include/pyloros/pyloros.h -P tests/c_api_exports.cmake
           python3 -B .github/scripts/stage_prerelease.py verify-binary \

@@ -88,7 +88,7 @@ jobs:
           set -euo pipefail
           build_dir="$RUNNER_TEMP/pyloros-release"
           cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_SKIP_RPATH=ON -DPYLOROS_BUILD_PAM=OFF -DBUILD_TESTING=ON \
+            -DCMAKE_SKIP_RPATH=ON -DPYLOROS_BUILD_PAM=OFF -DBUILD_TESTING=ON -DPYLOROS_TEST_HOOKS=OFF \
             -DOPENSSL_USE_STATIC_LIBS=ON
           cmake --build "$build_dir" --target pylorosctl pyloros c_api_test --parallel
           bin="$build_dir/pylorosctl"
@@ -106,6 +106,7 @@ jobs:
               echo "::error::Linux $(basename "$elf") unexpectedly contains RPATH/RUNPATH"
               exit 1
             fi
+            readelf -d "$elf" | grep -E '\(FLAGS(_1)?\).*NOW' > /dev/null
           done
           cmake \
             "-DMODULE=$lib" \
@@ -122,7 +123,7 @@ jobs:
           set -euo pipefail
           build_dir="$RUNNER_TEMP/pyloros-release"
           cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_TESTING=ON -DOPENSSL_USE_STATIC_LIBS=ON \
+            -DBUILD_TESTING=ON -DPYLOROS_TEST_HOOKS=OFF -DOPENSSL_USE_STATIC_LIBS=ON \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
           cmake --build "$build_dir" --target pylorosctl pyloros c_api_test --parallel
           bin="$build_dir/pylorosctl"
@@ -150,7 +151,7 @@ jobs:
           set -euo pipefail
           build_dir="$RUNNER_TEMP/pyloros-release"
           cmake -S . -B "$build_dir" -G "Visual Studio 17 2022" -A x64 \
-            -DBUILD_TESTING=ON -DOPENSSL_USE_STATIC_LIBS=ON \
+            -DBUILD_TESTING=ON -DPYLOROS_TEST_HOOKS=OFF -DOPENSSL_USE_STATIC_LIBS=ON \
             -DOPENSSL_MSVC_STATIC_RT=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
           cmake --build "$build_dir" --config Release --target pylorosctl pyloros c_api_test --parallel
           bin="$build_dir/Release/pylorosctl.exe"

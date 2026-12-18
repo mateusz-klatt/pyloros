@@ -217,7 +217,9 @@ enum class AcceptFault {
     throw_in_spawn,
 };
 
+#ifdef PYLOROS_ENABLE_TEST_HOOKS
 void arm_next_accept_fault_for_tests(AcceptFault fault) noexcept;
+#endif
 [[nodiscard]] std::optional<std::string> peer_preauth_bucket_from_sockaddr(const void* addr,
                                                                            std::size_t addr_len);
 
