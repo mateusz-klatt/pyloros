@@ -201,7 +201,8 @@ reader again after this acknowledgement. A token already present at that
 point must be lifted and tapped again.
 
 Send `{"type":"reject","id":1}` to cancel the matching request, or
-`{"type":"shutdown"}` to stop the proxy. Use one object per line, up to 4096
+`{"type":"shutdown"}` to stop the proxy. A request cancelled before it is
+displayed still produces `requested`, followed by `rejected`. Use one object per line, up to 4096
 bytes. A closed command pipe cancels the outstanding reservation and stops
 the proxy. Without a display acknowledgement, the existing request
 deadline still applies. The reservation also ends when the client disconnects.

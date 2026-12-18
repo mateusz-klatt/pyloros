@@ -32,6 +32,8 @@ struct ProxyConsole {
     bool jsonl{false};
     bool commands_closed{false};
     std::optional<std::uint64_t> acknowledged_request_id{};
+    // Set only for a request that was active. The rejection can arrive before the request is displayed.
+    std::optional<std::uint64_t> rejected_request_id{};
     std::condition_variable approval_ready{};
     // JSONL mode only. Lines are written on the writer's own thread under output_mutex,
     // so a supervisor that stops reading never holds `mutex`.
