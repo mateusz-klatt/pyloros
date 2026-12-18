@@ -263,6 +263,12 @@ request_timeout_ms = 15000
 poll_slice_ms = 250
 ```
 
+`max_connections` limits how many connections the proxy handles at the same
+time. It closes any further connection without an answer. A client with a
+certificate from your CA but without an `allow_client` entry gets HTTP 403, and
+can then hold one of these connections for up to one second. To stop a client
+from connecting at all, do not issue it a certificate from this CA.
+
 Validate configuration offline before starting the service, then run the proxy:
 
 ```sh
