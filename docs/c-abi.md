@@ -338,4 +338,4 @@ Keep the ASP.NET Core DI integration in a separate package in the .NET repo.
 Both languages start with a console sample. Follow with an ASP.NET Core
 panel and a Spring Boot service demonstrating one authorized operation
 over a managed network. A Windows tray interface for the reader server
-is outside 1.1.0.
+is in pyloros-dotnet, not in this repository.
