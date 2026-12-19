@@ -99,11 +99,18 @@ void configure_socket_cloexec(NativeSocket fd);
 void disable_socket_sigpipe(NativeSocket fd);
 NativeSocket create_stream_socket(int family, int socktype, int protocol) noexcept;
 AddrInfoPtr resolve_tcp_addresses(const std::string& host, std::uint16_t port, bool passive);
+AddrInfoPtr resolve_tcp_addresses(const std::string& host, std::uint16_t port, TimePoint deadline);
 bool wait_socket_ready(const BioContext& ctx, short events) noexcept;
 void init_socket_bio_method(OpenSslPtr<BIO_METHOD, BIO_meth_free>& target);
 void attach_socket_bio(SSL* ssl, const BIO_METHOD* method, BioContext& bio_ctx);
 void write_tls_message(SSL* ssl, View outbound);
 std::string derive_comparison_code(SSL* ssl, const token::Challenge& challenge);
 std::chrono::milliseconds remaining_until(TimePoint deadline) noexcept;
+
+#ifdef PYLOROS_ENABLE_TEST_HOOKS
+using TcpResolveFn = int (*)(const char* host, const char* service, const addrinfo* hints, addrinfo** result);
+void set_tcp_resolver_for_tests(TcpResolveFn resolver) noexcept;
+[[nodiscard]] std::size_t active_dns_workers_for_tests() noexcept;
+#endif
 
 } // namespace pyloros::remote_transport::detail

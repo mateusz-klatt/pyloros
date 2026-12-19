@@ -80,9 +80,7 @@ std::size_t count_addresses(const addrinfo* head) noexcept
 
 SocketHandle connect_tcp(const std::string& host, std::uint16_t port, TimePoint deadline)
 {
-    ensure_socket_runtime();
-    require_condition(std::chrono::steady_clock::now() < deadline, "Remote reader operation timed out");
-    const auto addresses = resolve_tcp_addresses(host, port, false);
+    const auto addresses = resolve_tcp_addresses(host, port, deadline);
     std::size_t remaining_addrs = count_addresses(addresses.get());
     for (const addrinfo* p = addresses.get(); p != nullptr; p = p->ai_next, --remaining_addrs) {
         const auto now = std::chrono::steady_clock::now();
