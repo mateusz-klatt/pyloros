@@ -3,6 +3,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import sys
 import threading
 import unittest
@@ -14,6 +15,9 @@ import check_release_ci as crc
 
 SHA256_COMMIT = "612d1e8a1b460b96ca60e62596b7fcdfa5efbbfa16490d456a7b09df1867870c"
 REPO = "mateusz-klatt/pyloros"
+ATTEMPT_JOBS_RE = re.compile(
+    rf"^/repos/{re.escape(REPO)}/actions/runs/(\d+)/attempts/(\d+)/jobs$"
+)
 
 
 def _green_jobs() -> list[dict]:
@@ -27,6 +31,7 @@ def _make_run(
     run_id: int,
     run_number: int,
     *,
+    run_attempt: int = 1,
     head_sha: str = SHA256_COMMIT,
     head_branch: str = "master",
     event: str = "push",
@@ -37,6 +42,7 @@ def _make_run(
     return {
         "id": run_id,
         "run_number": run_number,
+        "run_attempt": run_attempt,
         "head_sha": head_sha,
         "head_branch": head_branch,
         "event": event,
@@ -82,7 +88,14 @@ class CheckReleaseCiTest(unittest.TestCase):
                 per_page = int(params.get("per_page", ["100"])[0])
 
                 if parsed.path == f"/repos/{REPO}/actions/workflows/ci.yml/runs":
-                    runs = state["runs"]
+                    if page == 1:
+                        state["runs_calls"] = state.get("runs_calls", 0) + 1
+                    runs_seq = state.get("runs_sequence")
+                    if runs_seq is not None:
+                        idx = min(state["runs_calls"] - 1, len(runs_seq) - 1)
+                        runs = runs_seq[idx]
+                    else:
+                        runs = state["runs"]
                     start = (page - 1) * per_page
                     payload = {
                         "total_count": len(runs),
@@ -93,10 +106,11 @@ class CheckReleaseCiTest(unittest.TestCase):
                     self.wfile.write(json.dumps(payload).encode("utf-8"))
                     return
 
-                prefix = f"/repos/{REPO}/actions/runs/"
-                if parsed.path.startswith(prefix) and parsed.path.endswith("/jobs"):
-                    run_id = int(parsed.path[len(prefix) : -len("/jobs")])
-                    jobs = state["jobs"].get(run_id, [])
+                match = ATTEMPT_JOBS_RE.fullmatch(parsed.path)
+                if match:
+                    run_id = int(match.group(1))
+                    attempt = int(match.group(2))
+                    jobs = state["jobs"].get((run_id, attempt), [])
                     start = (page - 1) * per_page
                     payload = {
                         "total_count": len(jobs),
@@ -114,23 +128,40 @@ class CheckReleaseCiTest(unittest.TestCase):
         self.addCleanup(stub.close)
         return stub
 
-    def test_accepts_green_master_push_ci_run_and_all_required_jobs(self):
+    def test_accepts_green_master_push_ci_run_including_ref_qualified_path(self):
         state = {
             "runs": [
                 _make_run(100, 10, conclusion="failure"),
-                _make_run(101, 11, conclusion="success"),
-                # Unrelated PR or branch runs are ignored.
+                _make_run(
+                    101,
+                    11,
+                    run_attempt=2,
+                    path=".github/workflows/ci.yml@master",
+                    conclusion="success",
+                ),
+                # Unrelated PR, branch, or other workflow path runs are ignored.
                 _make_run(102, 12, event="pull_request", conclusion="failure"),
                 _make_run(103, 13, head_branch="other", conclusion="failure"),
+                _make_run(
+                    104,
+                    14,
+                    path=".github/workflows/ci.yml.bak",
+                    conclusion="failure",
+                ),
             ],
-            "jobs": {101: _green_jobs()},
+            "jobs": {(101, 2): _green_jobs()},
         }
         stub = self._start_stub(state)
         result = crc.verify_release_ci(
-            REPO, SHA256_COMMIT, api_base=stub.base_url, token="test-tok"
+            REPO,
+            SHA256_COMMIT,
+            api_base=stub.base_url,
+            allow_custom_api_base=True,
+            token="test-tok",
         )
         self.assertEqual(result["run_id"], 101)
         self.assertEqual(result["run_number"], 11)
+        self.assertEqual(result["run_attempt"], 2)
         self.assertEqual(set(result["verified_jobs"]), crc.REQUIRED_CI_JOBS)
         self.assertTrue(all(a == "Bearer test-tok" for a in state["auth"]))
         self.assertTrue(all(ua == crc.USER_AGENT for ua in state["ua"]))
@@ -140,58 +171,109 @@ class CheckReleaseCiTest(unittest.TestCase):
         stub = self._start_stub(state)
 
         with self.assertRaisesRegex(ValueError, "No push CI workflow run"):
-            crc.verify_release_ci(REPO, SHA256_COMMIT, api_base=stub.base_url)
+            crc.verify_release_ci(
+                REPO, SHA256_COMMIT, api_base=stub.base_url, allow_custom_api_base=True
+            )
 
         state["runs"] = [_make_run(200, 20, status="in_progress", conclusion=None)]
         with self.assertRaisesRegex(ValueError, "is still 'in_progress'"):
-            crc.verify_release_ci(REPO, SHA256_COMMIT, api_base=stub.base_url)
+            crc.verify_release_ci(
+                REPO, SHA256_COMMIT, api_base=stub.base_url, allow_custom_api_base=True
+            )
 
         # Even if an earlier run passed, a newer failed run on the same commit must block release.
         state["runs"] = [
             _make_run(201, 21, conclusion="success"),
             _make_run(202, 22, conclusion="failure"),
         ]
-        state["jobs"] = {201: _green_jobs(), 202: _green_jobs()}
+        state["jobs"] = {(201, 1): _green_jobs(), (202, 1): _green_jobs()}
         with self.assertRaisesRegex(ValueError, "concluded with 'failure'"):
-            crc.verify_release_ci(REPO, SHA256_COMMIT, api_base=stub.base_url)
+            crc.verify_release_ci(
+                REPO, SHA256_COMMIT, api_base=stub.base_url, allow_custom_api_base=True
+            )
+
+    def test_rejects_rerun_starting_between_run_and_job_reads(self):
+        state = {
+            "runs_sequence": [
+                [_make_run(250, 25, run_attempt=1, status="completed", conclusion="success")],
+                [_make_run(250, 25, run_attempt=2, status="in_progress", conclusion=None)],
+            ],
+            "jobs": {(250, 1): _green_jobs()},
+        }
+        stub = self._start_stub(state)
+        with self.assertRaisesRegex(ValueError, "attempt 2.*is still 'in_progress'"):
+            crc.verify_release_ci(
+                REPO, SHA256_COMMIT, api_base=stub.base_url, allow_custom_api_base=True
+            )
+
+        state2 = {
+            "runs_sequence": [
+                [_make_run(251, 26, run_attempt=1, status="completed", conclusion="success")],
+                [_make_run(251, 26, run_attempt=2, status="completed", conclusion="success")],
+            ],
+            "jobs": {(251, 1): _green_jobs()},
+        }
+        stub2 = self._start_stub(state2)
+        with self.assertRaisesRegex(ValueError, "CI run changed during verification"):
+            crc.verify_release_ci(
+                REPO, SHA256_COMMIT, api_base=stub2.base_url, allow_custom_api_base=True
+            )
 
     def test_rejects_missing_or_unsuccessful_jobs_and_redirects(self):
         jobs = [j for j in _green_jobs() if j["name"] != "sonar"]
-        state = {"runs": [_make_run(301, 31)], "jobs": {301: jobs}}
+        state = {"runs": [_make_run(301, 31)], "jobs": {(301, 1): jobs}}
         stub = self._start_stub(state)
 
         with self.assertRaisesRegex(ValueError, "missing required job\\(s\\): sonar"):
-            crc.verify_release_ci(REPO, SHA256_COMMIT, api_base=stub.base_url)
+            crc.verify_release_ci(
+                REPO, SHA256_COMMIT, api_base=stub.base_url, allow_custom_api_base=True
+            )
 
         jobs_with_skipped = _green_jobs() + [
             {"name": "extra-check", "status": "completed", "conclusion": "skipped"}
         ]
-        state["jobs"][301] = jobs_with_skipped
+        state["jobs"][(301, 1)] = jobs_with_skipped
         with self.assertRaisesRegex(ValueError, "extra-check"):
-            crc.verify_release_ci(REPO, SHA256_COMMIT, api_base=stub.base_url)
+            crc.verify_release_ci(
+                REPO, SHA256_COMMIT, api_base=stub.base_url, allow_custom_api_base=True
+            )
 
         state["redirect"] = True
         with self.assertRaisesRegex(ValueError, "Unexpected HTTP 302 redirect"):
             crc.verify_release_ci(
-                REPO, SHA256_COMMIT, api_base=stub.base_url, token="secret-tok"
+                REPO,
+                SHA256_COMMIT,
+                api_base=stub.base_url,
+                allow_custom_api_base=True,
+                token="secret-tok",
             )
 
-    def test_rejects_invalid_inputs(self):
+    def test_rejects_invalid_inputs_and_untrusted_api_origin(self):
         with self.assertRaisesRegex(ValueError, "Invalid commit SHA"):
             crc.verify_release_ci(REPO, "612d1e8a")
         with self.assertRaisesRegex(ValueError, "Invalid repository name"):
             crc.verify_release_ci("not-a-repo", SHA256_COMMIT)
         with self.assertRaisesRegex(ValueError, "Invalid workflow filename"):
             crc.verify_release_ci(REPO, SHA256_COMMIT, workflow_file="../evil.yml")
+        with self.assertRaisesRegex(ValueError, "Refusing non-GitHub API origin"):
+            crc.verify_release_ci(
+                REPO, SHA256_COMMIT, api_base="https://evil.example", token="secret-tok"
+            )
+        with self.assertRaisesRegex(ValueError, "Refusing non-GitHub API origin"):
+            crc.verify_release_ci(
+                REPO, SHA256_COMMIT, api_base="http://api.github.com", token="secret-tok"
+            )
 
     def test_paginates_workflow_runs(self):
         other_sha = "0" * 64
         runs = [_make_run(i, i, head_sha=other_sha) for i in range(1, 106)]
         runs.append(_make_run(500, 500, head_sha=SHA256_COMMIT))
-        state = {"runs": runs, "jobs": {500: _green_jobs()}}
+        state = {"runs": runs, "jobs": {(500, 1): _green_jobs()}}
         stub = self._start_stub(state)
 
-        result = crc.verify_release_ci(REPO, SHA256_COMMIT, api_base=stub.base_url)
+        result = crc.verify_release_ci(
+            REPO, SHA256_COMMIT, api_base=stub.base_url, allow_custom_api_base=True
+        )
         self.assertEqual(result["run_id"], 500)
 
 

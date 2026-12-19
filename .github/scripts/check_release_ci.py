@@ -38,6 +38,31 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise ValueError(f"Unexpected HTTP {code} redirect from {req.full_url}")
 
 
+def _validate_api_base(api_base: str, *, allow_custom_api_base: bool = False) -> str:
+    parsed = urllib.parse.urlsplit(api_base)
+    if parsed.query or parsed.fragment or parsed.username or parsed.password:
+        raise ValueError(f"Invalid GitHub API base URL: {api_base!r}")
+    if not allow_custom_api_base:
+        if (
+            parsed.scheme != "https"
+            or parsed.netloc != "api.github.com"
+            or parsed.path not in ("", "/")
+        ):
+            raise ValueError(
+                f"Refusing non-GitHub API origin (expected {DEFAULT_API_BASE}): {api_base!r}"
+            )
+        return DEFAULT_API_BASE
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid API base URL: {api_base!r}")
+    return api_base.rstrip("/")
+
+
+def _matches_workflow_path(actual_path: object, expected_path: str) -> bool:
+    if not isinstance(actual_path, str):
+        return False
+    return actual_path == expected_path or actual_path.startswith(f"{expected_path}@")
+
+
 def _github_get_json(url: str, token: str, *, timeout: int = HTTP_TIMEOUT_SECONDS) -> dict:
     headers = {
         "Accept": "application/vnd.github+json",
@@ -132,19 +157,15 @@ def _verify_run_jobs(
     return sorted(seen)
 
 
-def verify_release_ci(
+def _fetch_latest_green_run(
+    api_base: str,
     repo: str,
     commit_sha: str,
-    *,
-    branch: str = DEFAULT_BRANCH,
-    workflow_file: str = DEFAULT_WORKFLOW_FILE,
-    workflow_path: str = DEFAULT_WORKFLOW_PATH,
-    required_jobs: frozenset[str] = REQUIRED_CI_JOBS,
-    api_base: str = DEFAULT_API_BASE,
-    token: str = "",
-) -> dict[str, object]:
-    _validate_inputs(repo, commit_sha, branch, workflow_file)
-
+    branch: str,
+    workflow_file: str,
+    workflow_path: str,
+    token: str,
+) -> tuple[int, int, int, str]:
     runs = _paginate(
         api_base,
         f"/repos/{repo}/actions/workflows/{urllib.parse.quote(workflow_file, safe='')}/runs",
@@ -158,7 +179,7 @@ def verify_release_ci(
         if run.get("head_sha") == commit_sha
         and run.get("head_branch") == branch
         and run.get("event") == "push"
-        and run.get("path") == workflow_path
+        and _matches_workflow_path(run.get("path"), workflow_path)
     ]
     if not matching:
         raise ValueError(
@@ -168,33 +189,74 @@ def verify_release_ci(
 
     latest = max(
         matching,
-        key=lambda run: (int(run.get("run_number", 0)), int(run.get("id", 0))),
+        key=lambda run: (
+            int(run.get("run_number", 0)),
+            int(run.get("id", 0)),
+            int(run.get("run_attempt", 1)),
+        ),
     )
     run_id = int(latest["id"])
     run_number = int(latest.get("run_number", 0))
+    run_attempt = int(latest.get("run_attempt", 1))
+    if run_id <= 0 or run_attempt <= 0:
+        raise ValueError(f"Invalid CI run metadata (id={run_id}, attempt={run_attempt})")
+
     status = str(latest.get("status", ""))
     conclusion = str(latest.get("conclusion", ""))
     if status != "completed":
         raise ValueError(
-            f"Latest CI run {run_id} (#{run_number}) for commit {commit_sha} is still {status!r}. "
-            "Wait for CI to finish before releasing."
+            f"Latest CI run {run_id} (#{run_number}, attempt {run_attempt}) for commit {commit_sha} "
+            f"is still {status!r}. Wait for CI to finish before releasing."
         )
     if conclusion != "success":
         raise ValueError(
-            f"Latest CI run {run_id} (#{run_number}) for commit {commit_sha} concluded with {conclusion!r}."
+            f"Latest CI run {run_id} (#{run_number}, attempt {run_attempt}) for commit {commit_sha} "
+            f"concluded with {conclusion!r}."
         )
+    return run_id, run_number, run_attempt, str(latest.get("html_url", ""))
+
+
+def verify_release_ci(
+    repo: str,
+    commit_sha: str,
+    *,
+    branch: str = DEFAULT_BRANCH,
+    workflow_file: str = DEFAULT_WORKFLOW_FILE,
+    workflow_path: str = DEFAULT_WORKFLOW_PATH,
+    required_jobs: frozenset[str] = REQUIRED_CI_JOBS,
+    api_base: str = DEFAULT_API_BASE,
+    allow_custom_api_base: bool = False,
+    token: str = "",
+) -> dict[str, object]:
+    _validate_inputs(repo, commit_sha, branch, workflow_file)
+    validated_base = _validate_api_base(api_base, allow_custom_api_base=allow_custom_api_base)
+
+    run_id, run_number, run_attempt, html_url = _fetch_latest_green_run(
+        validated_base, repo, commit_sha, branch, workflow_file, workflow_path, token
+    )
 
     jobs = _paginate(
-        api_base,
-        f"/repos/{repo}/actions/runs/{run_id}/jobs",
+        validated_base,
+        f"/repos/{repo}/actions/runs/{run_id}/attempts/{run_attempt}/jobs",
         "jobs",
         token,
     )
     verified_jobs = _verify_run_jobs(jobs, required_jobs, run_id)
+
+    recheck_id, _, recheck_attempt, _ = _fetch_latest_green_run(
+        validated_base, repo, commit_sha, branch, workflow_file, workflow_path, token
+    )
+    if recheck_id != run_id or recheck_attempt != run_attempt:
+        raise ValueError(
+            f"CI run changed during verification (checked run {run_id} attempt {run_attempt}, "
+            f"latest is now run {recheck_id} attempt {recheck_attempt})."
+        )
+
     return {
         "run_id": run_id,
         "run_number": run_number,
-        "html_url": str(latest.get("html_url", "")),
+        "run_attempt": run_attempt,
+        "html_url": html_url,
         "verified_jobs": verified_jobs,
     }
 
@@ -206,7 +268,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--branch", default=DEFAULT_BRANCH)
     parser.add_argument("--workflow-file", default=DEFAULT_WORKFLOW_FILE)
     parser.add_argument("--workflow-path", default=DEFAULT_WORKFLOW_PATH)
-    parser.add_argument("--api-base", default=DEFAULT_API_BASE)
     args = parser.parse_args(argv)
 
     token = os.environ.get("GITHUB_TOKEN", "")
@@ -217,15 +278,16 @@ def main(argv: list[str] | None = None) -> int:
             branch=args.branch,
             workflow_file=args.workflow_file,
             workflow_path=args.workflow_path,
-            api_base=args.api_base,
+            api_base=DEFAULT_API_BASE,
             token=token,
         )
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as err:
         sys.exit(f"release CI check: {err}")
 
     print(
-        f"Verified green CI run {result['run_id']} (#{result['run_number']}) for "
-        f"{args.commit}: {', '.join(result['verified_jobs'])}"
+        f"Verified green CI run {result['run_id']} (#{result['run_number']}, "
+        f"attempt {result['run_attempt']}) for {args.commit}: "
+        f"{', '.join(result['verified_jobs'])}"
     )
     return 0
 
