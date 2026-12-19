@@ -3,12 +3,18 @@
 #include "pyloros/piv.hpp"
 #include "pyloros/remote_reader.hpp"
 
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#endif
+
 #include <openssl/bio.h>
 #include <openssl/ec.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -103,6 +109,40 @@ int fake_delayed_loopback_resolver(const char*, const char* service, const addri
     return ::getaddrinfo("127.0.0.1", service, &numeric_hints, result);
 }
 
+std::atomic<int> g_tls_exit_finished{0};
+
+struct SlowThreadLocalExit {
+    bool armed{false};
+    ~SlowThreadLocalExit()
+    {
+        if (armed) {
+            std::this_thread::sleep_for(350ms);
+            g_tls_exit_finished.fetch_add(1);
+        }
+    }
+};
+
+int fake_slow_thread_exit_resolver(const char*, const char* service, const addrinfo*, addrinfo** result)
+{
+    thread_local SlowThreadLocalExit slow_exit;
+    slow_exit.armed = true;
+    addrinfo numeric_hints{};
+    numeric_hints.ai_family = AF_UNSPEC;
+    numeric_hints.ai_socktype = SOCK_STREAM;
+    numeric_hints.ai_flags = AI_NUMERICHOST;
+    return ::getaddrinfo("127.0.0.1", service, &numeric_hints, result);
+}
+
+int fake_near_expiry_resolver(const char*, const char* service, const addrinfo*, addrinfo** result)
+{
+    std::this_thread::sleep_for(70ms);
+    addrinfo numeric_hints{};
+    numeric_hints.ai_family = AF_UNSPEC;
+    numeric_hints.ai_socktype = SOCK_STREAM;
+    numeric_hints.ai_flags = AI_NUMERICHOST;
+    return ::getaddrinfo("127.0.0.1", service, &numeric_hints, result);
+}
+
 int fake_failing_resolver(const char*, const char*, const addrinfo*, addrinfo** result)
 {
     *result = nullptr;
@@ -158,10 +198,39 @@ void wait_dns_workers_zero()
     std::this_thread::sleep_for(10ms);
 }
 
+class SlowDnsGateGuard {
+public:
+    SlowDnsGateGuard() noexcept
+    {
+        auto& gate = slow_dns_gate();
+        std::lock_guard<std::mutex> lock(gate.mutex);
+        gate.entered = false;
+        gate.release = false;
+    }
+
+    ~SlowDnsGateGuard() noexcept
+    {
+        try {
+            {
+                auto& gate = slow_dns_gate();
+                std::lock_guard<std::mutex> lock(gate.mutex);
+                gate.release = true;
+            }
+            slow_dns_gate().cv.notify_all();
+            wait_dns_workers_zero();
+        } catch (...) {
+        }
+    }
+
+    SlowDnsGateGuard(const SlowDnsGateGuard&) = delete;
+    SlowDnsGateGuard& operator=(const SlowDnsGateGuard&) = delete;
+};
+
 pyloros::remote_reader::TlsCredentials make_test_tls_credentials()
 {
     using KeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
     using CertPtr = std::unique_ptr<X509, decltype(&X509_free)>;
+    using NamePtr = std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)>;
     using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
 
     const KeyPtr key(EVP_EC_gen("prime256v1"), &EVP_PKEY_free);
@@ -173,14 +242,15 @@ pyloros::remote_reader::TlsCredentials make_test_tls_credentials()
     require(X509_gmtime_adj(X509_getm_notBefore(cert.get()), -60) != nullptr, "Could not set notBefore");
     require(X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600) != nullptr, "Could not set notAfter");
     require(X509_set_pubkey(cert.get(), key.get()) == 1, "Could not set X509 pubkey");
-    X509_NAME* name = X509_get_subject_name(cert.get());
-    require(name != nullptr, "Could not get X509 subject name");
+    const NamePtr name(X509_NAME_new(), &X509_NAME_free);
+    require(name != nullptr, "Could not allocate X509 subject name");
     require(X509_NAME_add_entry_by_txt(
-                name, "CN", MBSTRING_ASC,
+                name.get(), "CN", MBSTRING_ASC,
                 reinterpret_cast<const unsigned char*>("test-client"), -1, -1, 0)
                 == 1,
             "Could not set X509 CN");
-    require(X509_set_issuer_name(cert.get(), name) == 1, "Could not set X509 issuer");
+    require(X509_set_subject_name(cert.get(), name.get()) == 1, "Could not set X509 subject");
+    require(X509_set_issuer_name(cert.get(), name.get()) == 1, "Could not set X509 issuer");
     require(X509_sign(cert.get(), key.get(), EVP_sha256()) > 0, "Could not sign test X509 certificate");
 
     const BioPtr cert_bio(BIO_new(BIO_s_mem()), &BIO_free);
@@ -209,12 +279,8 @@ void test_bounded_dns_resolution(const pyloros::piv::P256PublicKey& pub,
 
     // 1. Artificially slow DNS lookup in request_remote_proof returns at attempt deadline without waiting.
     {
+        const SlowDnsGateGuard gate_guard;
         auto& gate = slow_dns_gate();
-        {
-            std::lock_guard<std::mutex> lock(gate.mutex);
-            gate.entered = false;
-            gate.release = false;
-        }
         const ScopedTcpResolver hook(&fake_stalled_resolver);
 
         pyloros::remote_transport::ClientEndpoint slow_endpoint;
@@ -252,22 +318,75 @@ void test_bounded_dns_resolution(const pyloros::piv::P256PublicKey& pub,
                 "Expected in-flight DNS worker cap to reject excess lookup");
             require(active_dns_workers_for_tests() == 1U, "Rejected excess DNS lookup leaked a worker slot");
         }
-
-        {
-            std::lock_guard<std::mutex> lock(gate.mutex);
-            gate.release = true;
-        }
-        gate.cv.notify_all();
-        wait_dns_workers_zero();
     }
 
-    // 2. Non-numeric hostname completing asynchronously within deadline joins cleanly.
+    // 2. Non-numeric hostname completing asynchronously within deadline does not wait for slow TLS exit.
     {
         const ScopedTcpResolver hook(&fake_delayed_loopback_resolver);
         const auto resolved = resolve_tcp_addresses(
             "delayed-reader.example.internal", 8443, std::chrono::steady_clock::now() + 5s);
         require(resolved != nullptr, "Expected non-null resolved addrinfo from delayed resolver");
-        require(active_dns_workers_for_tests() == 0U, "Completed DNS worker was not joined before return");
+        wait_dns_workers_zero();
+    }
+    {
+        g_tls_exit_finished.store(0);
+        const ScopedTcpResolver hook(&fake_slow_thread_exit_resolver);
+        const auto start = std::chrono::steady_clock::now();
+        const auto resolved = resolve_tcp_addresses(
+            "slow-tls-exit.example.internal", 8443, start + 2s);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        require(resolved != nullptr, "Expected non-null resolved addrinfo before worker TLS exit");
+        require(elapsed < 250ms && g_tls_exit_finished.load() == 0,
+                "resolve_tcp_addresses blocked on worker thread-local exit");
+        const auto exit_limit = std::chrono::steady_clock::now() + 5s;
+        while (g_tls_exit_finished.load() == 0) {
+            require(std::chrono::steady_clock::now() < exit_limit, "Slow TLS exit worker did not finish");
+            std::this_thread::sleep_for(5ms);
+        }
+        wait_dns_workers_zero();
+        std::this_thread::sleep_for(15ms);
+    }
+
+    // 2b. Late DNS completion after deadline expiry must never initiate a TCP connection.
+    {
+        pyloros::remote_transport::detail::ensure_socket_runtime();
+        const pyloros::remote_transport::detail::SocketHandle listener(
+            pyloros::remote_transport::detail::create_stream_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        require(listener.get() != pyloros::remote_transport::detail::invalid_socket,
+                "Could not create boundary test listener");
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        require(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1, "inet_pton failed");
+        require(::bind(listener.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0
+                    && ::listen(listener.get(), 1) == 0,
+                "Could not bind/listen boundary test socket");
+        sockaddr_in bound{};
+        pyloros::remote_transport::detail::SockLen bound_len = sizeof(bound);
+        require(::getsockname(listener.get(), reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0,
+                "getsockname failed");
+        const std::uint16_t bound_port = ntohs(bound.sin_port);
+
+        const ScopedTcpResolver hook(&fake_near_expiry_resolver);
+        pyloros::remote_transport::ClientEndpoint ep;
+        ep.connect_host = "late-dns.example.internal";
+        ep.port = bound_port;
+        ep.server_dns_name = "reader.example.internal";
+        ep.credentials = make_test_tls_credentials();
+
+        pyloros::remote_reader::PendingAttempt attempt(
+            "reader.example.internal", "alice", pub, challenge, 40ms);
+        expect_throws(
+            [&] { static_cast<void>(pyloros::remote_transport::request_remote_proof(ep, attempt)); },
+            "Remote reader operation timed out",
+            "Expected expired attempt after DNS lookup to abort before connect");
+        wait_dns_workers_zero();
+
+        pyloros::remote_transport::detail::PollFd pfd{};
+        pfd.fd = listener.get();
+        pfd.events = POLLIN;
+        require(pyloros::remote_transport::detail::poll_native_socket(&pfd, 1, 20) == 0,
+                "Expired DNS lookup initiated a TCP connection");
     }
 
     // 3. Non-numeric hostname failure (EAI_FAIL) and empty result (rc == 0, raw == nullptr).
@@ -280,6 +399,7 @@ void test_bounded_dns_resolution(const pyloros::piv::P256PublicKey& pub,
             },
             "Could not resolve remote reader network address",
             "Expected non-numeric DNS error");
+        wait_dns_workers_zero();
     }
     {
         const ScopedTcpResolver hook(&fake_empty_resolver);
@@ -290,6 +410,7 @@ void test_bounded_dns_resolution(const pyloros::piv::P256PublicKey& pub,
             },
             "No network address available for remote reader",
             "Expected non-numeric empty DNS error");
+        wait_dns_workers_zero();
     }
 
     // 4. Numeric IPv4 and IPv6 fast-paths (unhooked + hooked failure/empty) and expired deadline.

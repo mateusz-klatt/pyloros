@@ -84,7 +84,8 @@ SocketHandle connect_tcp(const std::string& host, std::uint16_t port, TimePoint 
     std::size_t remaining_addrs = count_addresses(addresses.get());
     for (const addrinfo* p = addresses.get(); p != nullptr; p = p->ai_next, --remaining_addrs) {
         const auto now = std::chrono::steady_clock::now();
-        const auto remaining = (std::max)(TimePoint::duration::zero(), deadline - now);
+        require_condition(now < deadline, "Remote reader operation timed out");
+        const auto remaining = deadline - now;
         const auto addr_deadline =
             now + (remaining / static_cast<TimePoint::duration::rep>(remaining_addrs));
 

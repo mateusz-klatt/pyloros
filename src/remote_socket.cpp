@@ -438,17 +438,22 @@ AddrInfoPtr resolve_tcp_addresses(const std::string& host, std::uint16_t port, T
 
     auto state = std::make_shared<DnsLookupState>(host, service, hints);
     std::thread worker(&run_dns_lookup_worker, state);
+    worker.detach();
+
+    int rc = EAI_FAIL;
+    AddrInfoPtr addresses(nullptr, &::freeaddrinfo);
     bool completed = false;
     {
         std::unique_lock<std::mutex> lock(state->mutex);
         completed = state->cv.wait_until(lock, deadline, [&state]() noexcept { return state->done; });
+        if (completed) {
+            rc = state->rc;
+            addresses.reset(std::exchange(state->raw, nullptr));
+        }
     }
-    if (!completed) {
-        worker.detach();
-        throw std::runtime_error(timeout_message);
-    }
-    worker.join();
-    return finish_resolved_addresses(state->rc, std::exchange(state->raw, nullptr));
+    require_condition(completed, timeout_message);
+    require_condition(std::chrono::steady_clock::now() < deadline, timeout_message);
+    return finish_resolved_addresses(rc, addresses.release());
 }
 
 bool wait_socket_ready(const BioContext& ctx, short events) noexcept
