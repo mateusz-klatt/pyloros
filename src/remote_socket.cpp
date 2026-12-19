@@ -176,20 +176,43 @@ std::string format_comparison_code(std::span<const std::uint8_t, 5> raw)
     return std::string(chars.data(), chars.size());
 }
 
-#ifdef PYLOROS_ENABLE_TEST_HOOKS
-std::atomic<TcpResolveFn> g_tcp_resolver{nullptr};
+constexpr std::size_t default_max_dns_workers = 16;
 std::atomic<std::size_t> g_active_dns_workers{0};
 
-class DnsWorkerCountGuard {
-public:
-    DnsWorkerCountGuard() noexcept { g_active_dns_workers.fetch_add(1); }
-    ~DnsWorkerCountGuard() noexcept { g_active_dns_workers.fetch_sub(1); }
-    DnsWorkerCountGuard(const DnsWorkerCountGuard&) = delete;
-    DnsWorkerCountGuard& operator=(const DnsWorkerCountGuard&) = delete;
-    DnsWorkerCountGuard(DnsWorkerCountGuard&&) = delete;
-    DnsWorkerCountGuard& operator=(DnsWorkerCountGuard&&) = delete;
-};
+#ifdef PYLOROS_ENABLE_TEST_HOOKS
+std::atomic<TcpResolveFn> g_tcp_resolver{nullptr};
+std::atomic<std::size_t> g_max_dns_workers{default_max_dns_workers};
 #endif
+
+std::size_t max_dns_workers() noexcept
+{
+#ifdef PYLOROS_ENABLE_TEST_HOOKS
+    return g_max_dns_workers.load();
+#else
+    return default_max_dns_workers;
+#endif
+}
+
+class DnsWorkerSlotGuard {
+public:
+    DnsWorkerSlotGuard()
+    {
+        if (g_active_dns_workers.fetch_add(1U) >= max_dns_workers()) {
+            g_active_dns_workers.fetch_sub(1U);
+            throw std::runtime_error("Too many remote reader DNS lookups in progress");
+        }
+    }
+
+    ~DnsWorkerSlotGuard() noexcept
+    {
+        g_active_dns_workers.fetch_sub(1U);
+    }
+
+    DnsWorkerSlotGuard(const DnsWorkerSlotGuard&) = delete;
+    DnsWorkerSlotGuard& operator=(const DnsWorkerSlotGuard&) = delete;
+    DnsWorkerSlotGuard(DnsWorkerSlotGuard&&) = delete;
+    DnsWorkerSlotGuard& operator=(DnsWorkerSlotGuard&&) = delete;
+};
 
 int lookup_tcp_addresses(const char* host, const char* service, const addrinfo* hints, addrinfo** result) noexcept
 {
@@ -212,6 +235,7 @@ bool is_numeric_tcp_host(const std::string& host) noexcept
 }
 
 struct DnsLookupState {
+    DnsWorkerSlotGuard slot{};
     std::string host;
     std::string service;
     addrinfo hints{};
@@ -241,9 +265,6 @@ struct DnsLookupState {
 
 void run_dns_lookup_worker(std::shared_ptr<DnsLookupState> state) noexcept
 {
-#ifdef PYLOROS_ENABLE_TEST_HOOKS
-    const DnsWorkerCountGuard count_guard;
-#endif
     addrinfo* resolved = nullptr;
     const int rc = lookup_tcp_addresses(
         state->host.c_str(), state->service.c_str(), &state->hints, &resolved);
@@ -545,6 +566,11 @@ std::chrono::milliseconds remaining_until(TimePoint deadline) noexcept
 void set_tcp_resolver_for_tests(TcpResolveFn resolver) noexcept
 {
     g_tcp_resolver.store(resolver);
+}
+
+void set_max_dns_workers_for_tests(std::size_t max_workers) noexcept
+{
+    g_max_dns_workers.store(max_workers > 0U ? max_workers : default_max_dns_workers);
 }
 
 std::size_t active_dns_workers_for_tests() noexcept

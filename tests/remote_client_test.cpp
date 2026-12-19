@@ -132,6 +132,22 @@ public:
     ScopedTcpResolver& operator=(const ScopedTcpResolver&) = delete;
 };
 
+class ScopedMaxDnsWorkers {
+public:
+    explicit ScopedMaxDnsWorkers(std::size_t max_workers) noexcept
+    {
+        pyloros::remote_transport::detail::set_max_dns_workers_for_tests(max_workers);
+    }
+
+    ~ScopedMaxDnsWorkers() noexcept
+    {
+        pyloros::remote_transport::detail::set_max_dns_workers_for_tests(0U);
+    }
+
+    ScopedMaxDnsWorkers(const ScopedMaxDnsWorkers&) = delete;
+    ScopedMaxDnsWorkers& operator=(const ScopedMaxDnsWorkers&) = delete;
+};
+
 void wait_dns_workers_zero()
 {
     const auto limit = std::chrono::steady_clock::now() + 5s;
@@ -221,6 +237,24 @@ void test_bounded_dns_resolution(const pyloros::piv::P256PublicKey& pub,
             require(gate.cv.wait_for(lock, 2s, [&gate] { return gate.entered; }),
                     "DNS worker did not enter fake stalled resolver");
             require(!gate.release, "Slow DNS gate released prematurely");
+        }
+        require(active_dns_workers_for_tests() == 1U, "Detached DNS worker slot was dropped before exit");
+
+        // While the detached lookup holds the single permitted slot, a new lookup fails closed immediately.
+        {
+            const ScopedMaxDnsWorkers cap(1U);
+            expect_throws(
+                [&] {
+                    static_cast<void>(resolve_tcp_addresses(
+                        "second-stalled.example.internal", 8443, std::chrono::steady_clock::now() + 5s));
+                },
+                "Too many remote reader DNS lookups in progress",
+                "Expected in-flight DNS worker cap to reject excess lookup");
+            require(active_dns_workers_for_tests() == 1U, "Rejected excess DNS lookup leaked a worker slot");
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(gate.mutex);
             gate.release = true;
         }
         gate.cv.notify_all();
@@ -294,9 +328,6 @@ void test_bounded_dns_resolution(const pyloros::piv::P256PublicKey& pub,
             "No network address available for remote reader",
             "Expected numeric empty propagation");
     }
-
-    static_cast<void>(pub);
-    static_cast<void>(challenge);
 }
 #endif
 

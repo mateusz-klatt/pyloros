@@ -110,6 +110,7 @@ std::chrono::milliseconds remaining_until(TimePoint deadline) noexcept;
 #ifdef PYLOROS_ENABLE_TEST_HOOKS
 using TcpResolveFn = int (*)(const char* host, const char* service, const addrinfo* hints, addrinfo** result);
 void set_tcp_resolver_for_tests(TcpResolveFn resolver) noexcept;
+void set_max_dns_workers_for_tests(std::size_t max_workers) noexcept;
 [[nodiscard]] std::size_t active_dns_workers_for_tests() noexcept;
 #endif
 
