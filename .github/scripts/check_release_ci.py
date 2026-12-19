@@ -30,6 +30,7 @@ WORKFLOW_FILE_RE = re.compile(r"^[A-Za-z0-9_.-]+\.ya?ml$")
 HTTP_TIMEOUT_SECONDS = 30
 PER_PAGE = 100
 MAX_PAGES = 20
+MAX_ATTEMPTS = 20
 USER_AGENT = "pyloros-release-ci-gate"
 
 
@@ -126,35 +127,40 @@ def _validate_inputs(repo: str, commit_sha: str, branch: str, workflow_file: str
         raise ValueError(f"Invalid workflow filename: {workflow_file!r}")
 
 
-def _verify_run_jobs(
-    jobs: list[dict],
+def _verify_attempt_jobs(
+    attempt_jobs_list: list[tuple[int, list[dict]]],
     required_jobs: frozenset[str],
     run_id: int,
 ) -> list[str]:
-    seen: dict[str, tuple[str, str]] = {}
+    latest: dict[str, tuple[str, str]] = {}
     problems: list[str] = []
-    for job in jobs:
-        name = str(job.get("name", ""))
-        status = str(job.get("status", ""))
-        conclusion = str(job.get("conclusion", ""))
-        if not name:
-            problems.append("unnamed job entry")
-            continue
-        if name in seen:
-            problems.append(f"duplicate job {name!r}")
-            continue
-        seen[name] = (status, conclusion)
+    for attempt, jobs in attempt_jobs_list:
+        seen_in_attempt: set[str] = set()
+        for job in jobs:
+            name = str(job.get("name", ""))
+            status = str(job.get("status", ""))
+            conclusion = str(job.get("conclusion", ""))
+            if not name:
+                problems.append(f"attempt {attempt}: unnamed job entry")
+                continue
+            if name in seen_in_attempt:
+                problems.append(f"attempt {attempt}: duplicate job {name!r}")
+                continue
+            seen_in_attempt.add(name)
+            latest[name] = (status, conclusion)
+
+    for name, (status, conclusion) in sorted(latest.items()):
         if status != "completed" or conclusion != "success":
             problems.append(f"{name!r} ({status}/{conclusion})")
 
-    missing = sorted(required_jobs - set(seen))
+    missing = sorted(required_jobs - set(latest))
     if missing:
         problems.append(f"missing required job(s): {', '.join(missing)}")
     if problems:
         raise ValueError(
             f"CI run {run_id} did not pass all required jobs: {'; '.join(problems)}"
         )
-    return sorted(seen)
+    return sorted(latest)
 
 
 def _fetch_latest_green_run(
@@ -234,14 +240,21 @@ def verify_release_ci(
     run_id, run_number, run_attempt, html_url = _fetch_latest_green_run(
         validated_base, repo, commit_sha, branch, workflow_file, workflow_path, token
     )
+    if run_attempt > MAX_ATTEMPTS:
+        raise ValueError(
+            f"CI run {run_id} has {run_attempt} attempts (exceeds limit {MAX_ATTEMPTS})"
+        )
 
-    jobs = _paginate(
-        validated_base,
-        f"/repos/{repo}/actions/runs/{run_id}/attempts/{run_attempt}/jobs",
-        "jobs",
-        token,
-    )
-    verified_jobs = _verify_run_jobs(jobs, required_jobs, run_id)
+    attempt_jobs_list: list[tuple[int, list[dict]]] = []
+    for attempt in range(1, run_attempt + 1):
+        jobs = _paginate(
+            validated_base,
+            f"/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs",
+            "jobs",
+            token,
+        )
+        attempt_jobs_list.append((attempt, jobs))
+    verified_jobs = _verify_attempt_jobs(attempt_jobs_list, required_jobs, run_id)
 
     recheck_id, _, recheck_attempt, _ = _fetch_latest_green_run(
         validated_base, repo, commit_sha, branch, workflow_file, workflow_path, token

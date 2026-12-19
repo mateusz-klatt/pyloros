@@ -149,7 +149,15 @@ class CheckReleaseCiTest(unittest.TestCase):
                     conclusion="failure",
                 ),
             ],
-            "jobs": {(101, 2): _green_jobs()},
+            "jobs": {
+                (101, 1): [
+                    {"name": name, "status": "completed", "conclusion": "failure" if name == "sonar" else "success"}
+                    for name in sorted(crc.REQUIRED_CI_JOBS)
+                ],
+                # Partial rerun ("Re-run failed jobs"): attempt 2 only re-executes sonar,
+                # reusing the earlier green jobs from attempt 1.
+                (101, 2): [{"name": "sonar", "status": "completed", "conclusion": "success"}],
+            },
         }
         stub = self._start_stub(state)
         result = crc.verify_release_ci(
@@ -165,6 +173,24 @@ class CheckReleaseCiTest(unittest.TestCase):
         self.assertEqual(set(result["verified_jobs"]), crc.REQUIRED_CI_JOBS)
         self.assertTrue(all(a == "Bearer test-tok" for a in state["auth"]))
         self.assertTrue(all(ua == crc.USER_AGENT for ua in state["ua"]))
+
+        # Partial rerun that leaves an earlier failed job un-rerun still fails closed.
+        state["jobs"][(101, 1)] = [
+            {
+                "name": name,
+                "status": "completed",
+                "conclusion": "failure" if name in ("sonar", "coverage (windows)") else "success",
+            }
+            for name in sorted(crc.REQUIRED_CI_JOBS)
+        ]
+        with self.assertRaisesRegex(ValueError, "coverage \\(windows\\).*failure"):
+            crc.verify_release_ci(
+                REPO,
+                SHA256_COMMIT,
+                api_base=stub.base_url,
+                allow_custom_api_base=True,
+                token="test-tok",
+            )
 
     def test_rejects_missing_in_progress_or_latest_failed_ci_run(self):
         state = {"runs": [], "jobs": {}}
