@@ -1152,8 +1152,16 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
                             if (hold_until_stop) {
                                 std::unique_lock lock(mutex_);
                                 cv_.wait_for(lock, 5s, [this] { return stop_; });
+                            } else {
+                                bool forced_stop = false;
+                                {
+                                    std::scoped_lock lock(mutex_);
+                                    forced_stop = stop_;
+                                }
+                                if (!forced_stop) {
+                                    static_cast<void>(SSL_shutdown(ssl.get()));
+                                }
                             }
-                            static_cast<void>(SSL_shutdown(ssl.get()));
                         }
                         {
                             std::scoped_lock lock(mutex_);
@@ -1165,16 +1173,14 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
 
                 void stop() noexcept
                 {
-                    int conn_to_shutdown = -1;
                     {
                         std::scoped_lock lock(mutex_);
                         stop_ = true;
-                        conn_to_shutdown = active_conn_;
+                        if (active_conn_ >= 0) {
+                            static_cast<void>(::shutdown(active_conn_, SHUT_RDWR));
+                        }
                     }
                     cv_.notify_all();
-                    if (conn_to_shutdown >= 0) {
-                        static_cast<void>(::shutdown(conn_to_shutdown, SHUT_RDWR));
-                    }
                     if (listener_ >= 0) {
                         static_cast<void>(::shutdown(listener_, SHUT_RDWR));
                     }
