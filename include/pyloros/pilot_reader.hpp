@@ -120,6 +120,7 @@ private:
     [[nodiscard]] SignResult handle_watch_exception(const std::string& request_id,
                                                     std::optional<std::uint32_t> pcsc_status = std::nullopt);
     [[nodiscard]] std::optional<SignResult> wait_for_fresh_presentation(const SignRequest& request);
+    [[nodiscard]] bool signing_aborted(const SignRequest& request);
     [[nodiscard]] SignResult execute_signing(const SignRequest& request);
 
     mutable std::mutex mutex_;

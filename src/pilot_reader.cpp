@@ -106,25 +106,48 @@ bool is_more_data_reply(std::span<const std::uint8_t> reply) noexcept
     return reply.size() >= 2 && reply[reply.size() - 2] == 0x61;
 }
 
+class ExchangeAborted final : public std::runtime_error {
+public:
+    ExchangeAborted() : std::runtime_error("Card exchange aborted") {}
+};
+
 struct ClassifiedProof {
     std::optional<token::Proof> proof;
     FailureCategory failure_category{FailureCategory::none};
     std::optional<std::uint32_t> pcsc_status{};
 };
 
+template<class ShouldAbort>
 ClassifiedProof collect_proof_classified(const CardSession& with_card_session,
                                          const std::string& reader_name,
-                                         const SignRequest& request)
+                                         const SignRequest& request,
+                                         const ShouldAbort& should_abort)
 {
     detail::ExchangeStageTracker tracker;
     try {
-        std::optional<token::Proof> proof;
-        with_card_session(reader_name, [&](const ApduExchange& exchange) {
-            proof = token::sign_challenge(
-                [&](std::span<const std::uint8_t> command) { return tracker.invoke(exchange, command); },
-                request.challenge, request.allowed_token_kinds);
+        struct SessionContext {
+            detail::ExchangeStageTracker& tracker;
+            const SignRequest& request;
+            const ShouldAbort& should_abort;
+            std::optional<token::Proof> proof;
+        } ctx{tracker, request, should_abort, std::nullopt};
+        with_card_session(reader_name, [&ctx](const ApduExchange& exchange) {
+            struct GuardedExchange {
+                SessionContext& ctx;
+                const ApduExchange& exchange;
+            } guarded{ctx, exchange};
+            ctx.proof = token::sign_challenge(
+                [&guarded](std::span<const std::uint8_t> command) {
+                    if (guarded.ctx.should_abort()) {
+                        throw ExchangeAborted{};
+                    }
+                    return guarded.ctx.tracker.invoke(guarded.exchange, command);
+                },
+                ctx.request.challenge, ctx.request.allowed_token_kinds);
         });
-        return {std::move(proof), FailureCategory::none, std::nullopt};
+        return {std::move(ctx.proof), FailureCategory::none, std::nullopt};
+    } catch (const ExchangeAborted&) {
+        return {std::nullopt, FailureCategory::none, std::nullopt};
     } catch (const token::ProfileDenied&) {
         return {std::nullopt, FailureCategory::profile_denied, std::nullopt};
     } catch (const PcscError& error) {
@@ -470,22 +493,32 @@ std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignReq
     return handle_watch_exception(request.request_id);
 }
 
-SignResult PilotReader::execute_signing(const SignRequest& request)
+bool PilotReader::signing_aborted(const SignRequest& request)
 {
     if (request.check_disconnected && request.check_disconnected()) {
         static_cast<void>(disconnect(request.request_id));
     }
-    {
+    std::scoped_lock lock(mutex_);
+    static_cast<void>(coordinator_.check_deadline());
+    return coordinator_.active_attempt().value().phase == presentation::Phase::cleaning_up;
+}
+
+SignResult PilotReader::execute_signing(const SignRequest& request)
+{
+    if (signing_aborted(request)) {
         std::unique_lock lock(mutex_);
-        static_cast<void>(coordinator_.check_deadline());
         const auto active = coordinator_.active_attempt().value();
-        if (active.phase == presentation::Phase::cleaning_up) {
-            finish_cleanup_unlocked(lock);
-            return make_failure(request.request_id, active.outcome, active.sign_calls);
-        }
+        finish_cleanup_unlocked(lock);
+        return make_failure(request.request_id, active.outcome, active.sign_calls);
     }
 
-    auto collected = collect_proof_classified(with_card_session_, coordinator_.reader_name(), request);
+    auto collected = collect_proof_classified(
+        with_card_session_, coordinator_.reader_name(), request,
+        [this, &request] { return signing_aborted(request); });
+
+    if (request.check_disconnected && request.check_disconnected()) {
+        static_cast<void>(disconnect(request.request_id));
+    }
 
     std::unique_lock lock(mutex_);
     std::optional<presentation::Bytes> signature_bytes;

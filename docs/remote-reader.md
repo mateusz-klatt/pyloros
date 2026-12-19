@@ -123,6 +123,37 @@ becomes available again. Treat the observed state transition as a reader
 event. Define any stronger user-presence requirement in
 [#17](https://github.com/mateusz-klatt/pyloros/issues/17).
 
+### Shutdown and card-exchange recovery
+
+Stopping `RemoteReaderServer` (or `pylorosctl serve-proxy`) joins active
+connection workers synchronously so borrowed allowlist, controller, and reader
+state stay valid for the full lifetime of each worker:
+
+- **Idle or TLS/HTTP I/O:** bounded by `accept_poll_interval` (default `50 ms`)
+  and the socket poll slice (`50 ms`).
+- **Waiting for a card tap:** bounded by `poll_slice` (default `250 ms`) plus
+  `accept_poll_interval`, because `PilotReader` checks the stop/disconnect flag
+  between status-poll slices.
+- **Multi-APDU card exchange in progress:** `PilotReader` checks the request
+  deadline, operator rejection, client disconnect, and server stop flag before
+  every APDU inside the card session, and again before committing the final
+  proof. A stopped or cancelled exchange aborts before the next APDU (avoiding
+  extra PC/SC delays and unnecessary EMV `GENERATE AC` transaction-counter
+  increments) and discards any signature returned by an in-flight final APDU.
+- **Single stalled PC/SC driver call (`SCardConnect` / `SCardTransmit`):**
+  PC/SC APIs (`WinSCard`, `pcsc-lite`, `PCSC.framework`) cannot interrupt an
+  in-flight `SCardTransmit` via `SCardCancel`, so an in-process stop waits for
+  that single call to return. Unlike local Linux-PAM (where `pam_pyloros.so`
+  runs inside `sudo` and uses [`pylorosctl serve-deadline`](pcsc-deadline.md)
+  to isolate PC/SC in a killable child process), `pylorosctl serve-proxy`
+  already runs as a separate, unprivileged daemon while remote PAM and SDK
+  clients enforce their own independent `timeout_ms`. External supervision
+  bounds recovery from a permanently hung PC/SC driver: `Pyloros.Tray` sends
+  `{"type":"shutdown"}` and closes the command pipe, then terminates the proxy
+  process after **3 seconds**; `examples/systemd/pyloros-proxy.service` sets
+  `TimeoutStopSec=10s`. After a forced termination, the OS PC/SC service may
+  still finish the driver call before accepting a new exclusive connection.
+
 ## Acceptance checks
 
 - Use two Linux hosts, a private CA, and a private PAM service with synthetic
