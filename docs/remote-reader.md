@@ -162,7 +162,8 @@ Before presenting a contactless token or hand implant, the operator must be able
   `pam_pyloros.so`, and `pylorosctl` on the client hosts together.
 - **Client terminal (`remote verify` and `pam_pyloros.so`):** Displays the reader's DNS
   name, the comparison code, and the remaining TTL only after the `102` response, so a
-  busy reader (`409`), a rejection (`403`), or a timeout shows no tap prompt. PAM shows
+  busy reader (`409`), a pre-reservation rejection (`403`), or a pre-reservation timeout
+  shows no tap prompt. PAM shows
   the prompt with `PAM_TEXT_INFO` even when the application sets `PAM_SILENT` (`sudo`
   does by default), and fails closed if there is no conversation function or it reports an error (it cannot detect an application that queues or drops the message). `pam_syslog`
   remains static and secret-free.

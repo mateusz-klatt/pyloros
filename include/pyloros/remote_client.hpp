@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
 #include <string>
 
 namespace pyloros::remote_transport {
@@ -27,6 +28,12 @@ struct ClientEndpoint {
     std::string host_header;
     remote_reader::TlsCredentials credentials;
     ApprovalPromptObserver on_approval_prompt{};
+};
+
+// Thrown when the client deadline expires while waiting for a response over mTLS.
+class RemoteTimeoutError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
 };
 
 // Execute one mTLS 1.3 /v1/pyloros/challenge exchange over a TCP socket within

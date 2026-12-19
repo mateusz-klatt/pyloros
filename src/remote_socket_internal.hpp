@@ -74,6 +74,7 @@ struct BioContext {
     NativeSocket fd{invalid_socket};
     TimePoint deadline{};
     const std::atomic<bool>* running_flag{nullptr};
+    bool timed_out{false};
 };
 
 class TlsHttpStream {
@@ -99,7 +100,7 @@ void configure_socket_cloexec(NativeSocket fd);
 void disable_socket_sigpipe(NativeSocket fd);
 NativeSocket create_stream_socket(int family, int socktype, int protocol) noexcept;
 AddrInfoPtr resolve_tcp_addresses(const std::string& host, std::uint16_t port, bool passive);
-bool wait_socket_ready(const BioContext& ctx, short events) noexcept;
+bool wait_socket_ready(BioContext& ctx, short events) noexcept;
 void init_socket_bio_method(OpenSslPtr<BIO_METHOD, BIO_meth_free>& target);
 void attach_socket_bio(SSL* ssl, const BIO_METHOD* method, BioContext& bio_ctx);
 void write_tls_message(SSL* ssl, View outbound);

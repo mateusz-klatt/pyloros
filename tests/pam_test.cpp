@@ -17,6 +17,7 @@
 #include <security/pam_modules.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <array>
@@ -1066,78 +1067,166 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
             hold_server.stop();
         }
 
-        // 6d. Connection drop after HTTP 102 reservation (before timeout_ms) still reports unreachable reader.
+        // 6d & 6e. Raw TLS stub with RAII ownership:
+        //   - 6d: connection drop after HTTP 102 (before timeout_ms) -> unreachable reader (not missing tap).
+        //   - 6e: local timeout_ms expiring BEFORE HTTP 102 -> unreachable reader (no prompt, not missing tap).
         {
-            const pyloros::remote_reader::TlsCredentials drop_creds{
-                pki.ca_pem, pki.server_cert_pem, pki.server_key_pem};
-            const auto drop_ctx = pyloros::remote_reader::detail::create_mtls_context(drop_creds, true);
-            const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
-            if (listener < 0) {
-                throw std::runtime_error("Cannot create raw TLS drop listener");
-            }
-            sockaddr_in addr{};
-            addr.sin_family = AF_INET;
-            addr.sin_port = 0;
-            if (::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1
-                || ::bind(listener, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0
-                || ::listen(listener, 1) != 0) {
-                ::close(listener);
-                throw std::runtime_error("Cannot bind raw TLS drop listener");
-            }
-            sockaddr_in bound{};
-            socklen_t bound_len = sizeof(bound);
-            if (::getsockname(listener, reinterpret_cast<sockaddr*>(&bound), &bound_len) != 0) {
-                ::close(listener);
-                throw std::runtime_error("Cannot read raw TLS drop listener port");
-            }
-            const std::uint16_t drop_port = ntohs(bound.sin_port);
-            std::thread drop_thread([listener, ctx = drop_ctx.get()] {
-                const int conn = ::accept(listener, nullptr, nullptr);
-                if (conn < 0) {
-                    return;
-                }
-                using SslPtr = std::unique_ptr<SSL, decltype(&SSL_free)>;
-                const SslPtr ssl(SSL_new(ctx), &SSL_free);
-                if (ssl != nullptr && SSL_set_fd(ssl.get(), conn) == 1 && SSL_accept(ssl.get()) == 1) {
-                    std::vector<std::uint8_t> req_buf;
-                    std::array<std::uint8_t, 512> tmp{};
-                    for (;;) {
-                        const int rd = SSL_read(ssl.get(), tmp.data(), static_cast<int>(tmp.size()));
-                        if (rd <= 0) {
-                            break;
-                        }
-                        req_buf.insert(req_buf.end(), tmp.begin(), tmp.begin() + rd);
-                        const std::string text(req_buf.begin(), req_buf.end());
-                        const auto hdr_end = text.find("\r\n\r\n");
-                        if (hdr_end != std::string::npos && req_buf.size() >= hdr_end + 4U + 32U) {
-                            break;
-                        }
+            class RawTlsStub {
+            public:
+                explicit RawTlsStub(SSL_CTX* ctx) : ctx_(ctx)
+                {
+                    listener_ = ::socket(AF_INET, SOCK_STREAM, 0);
+                    if (listener_ < 0) {
+                        throw std::runtime_error("Cannot create raw TLS stub listener");
                     }
-                    const auto processing = pyloros::remote_reader::format_processing_response(5s);
-                    static_cast<void>(
-                        SSL_write(ssl.get(), processing.data(), static_cast<int>(processing.size())));
-                    static_cast<void>(SSL_shutdown(ssl.get()));
+                    sockaddr_in addr{};
+                    addr.sin_family = AF_INET;
+                    addr.sin_port = 0;
+                    if (::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1
+                        || ::bind(listener_, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0
+                        || ::listen(listener_, 1) != 0) {
+                        ::close(listener_);
+                        listener_ = -1;
+                        throw std::runtime_error("Cannot bind raw TLS stub listener");
+                    }
+                    sockaddr_in bound{};
+                    socklen_t bound_len = sizeof(bound);
+                    if (::getsockname(listener_, reinterpret_cast<sockaddr*>(&bound), &bound_len) != 0) {
+                        ::close(listener_);
+                        listener_ = -1;
+                        throw std::runtime_error("Cannot read raw TLS stub listener port");
+                    }
+                    port_ = ntohs(bound.sin_port);
                 }
-                ::close(conn);
-            });
 
-            const auto drop_conf = directory / "remote-drop-after-102.conf";
-            write_remote_conf(drop_conf, drop_port, cli_cert_path, cli_key_path, 5000);
-            const std::string drop_stack = auth + " remote=" + drop_conf.string() + "\n";
-            try {
+                ~RawTlsStub()
+                {
+                    stop();
+                }
+
+                RawTlsStub(const RawTlsStub&) = delete;
+                RawTlsStub& operator=(const RawTlsStub&) = delete;
+
+                std::uint16_t port() const noexcept { return port_; }
+
+                void start(bool send_102, bool hold_until_stop)
+                {
+                    worker_ = std::thread([this, send_102, hold_until_stop] {
+                        const int conn = ::accept(listener_, nullptr, nullptr);
+                        if (conn < 0) {
+                            return;
+                        }
+                        const timeval io_timeout{2, 0};
+                        static_cast<void>(::setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout)));
+                        static_cast<void>(::setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout)));
+                        {
+                            std::scoped_lock lock(mutex_);
+                            if (stop_) {
+                                ::close(conn);
+                                return;
+                            }
+                            active_conn_ = conn;
+                        }
+                        using SslPtr = std::unique_ptr<SSL, decltype(&SSL_free)>;
+                        const SslPtr ssl(SSL_new(ctx_), &SSL_free);
+                        if (ssl != nullptr && SSL_set_fd(ssl.get(), conn) == 1 && SSL_accept(ssl.get()) == 1) {
+                            std::vector<std::uint8_t> req_buf;
+                            std::array<std::uint8_t, 512> tmp{};
+                            for (;;) {
+                                const int rd = SSL_read(ssl.get(), tmp.data(), static_cast<int>(tmp.size()));
+                                if (rd <= 0) {
+                                    break;
+                                }
+                                req_buf.insert(req_buf.end(), tmp.begin(), tmp.begin() + rd);
+                                const std::string text(req_buf.begin(), req_buf.end());
+                                const auto hdr_end = text.find("\r\n\r\n");
+                                if (hdr_end != std::string::npos && req_buf.size() >= hdr_end + 4U + 32U) {
+                                    break;
+                                }
+                            }
+                            if (send_102) {
+                                const auto processing = pyloros::remote_reader::format_processing_response(5s);
+                                static_cast<void>(SSL_write(
+                                    ssl.get(), processing.data(), static_cast<int>(processing.size())));
+                            }
+                            if (hold_until_stop) {
+                                std::unique_lock lock(mutex_);
+                                cv_.wait_for(lock, 5s, [this] { return stop_; });
+                            }
+                            static_cast<void>(SSL_shutdown(ssl.get()));
+                        }
+                        {
+                            std::scoped_lock lock(mutex_);
+                            active_conn_ = -1;
+                        }
+                        ::close(conn);
+                    });
+                }
+
+                void stop() noexcept
+                {
+                    int conn_to_shutdown = -1;
+                    {
+                        std::scoped_lock lock(mutex_);
+                        stop_ = true;
+                        conn_to_shutdown = active_conn_;
+                    }
+                    cv_.notify_all();
+                    if (conn_to_shutdown >= 0) {
+                        static_cast<void>(::shutdown(conn_to_shutdown, SHUT_RDWR));
+                    }
+                    if (listener_ >= 0) {
+                        static_cast<void>(::shutdown(listener_, SHUT_RDWR));
+                    }
+                    if (worker_.joinable()) {
+                        worker_.join();
+                    }
+                    if (listener_ >= 0) {
+                        ::close(listener_);
+                        listener_ = -1;
+                    }
+                }
+
+            private:
+                SSL_CTX* ctx_{nullptr};
+                int listener_{-1};
+                std::uint16_t port_{0};
+                std::mutex mutex_;
+                std::condition_variable cv_;
+                bool stop_{false};
+                int active_conn_{-1};
+                std::thread worker_;
+            };
+
+            const pyloros::remote_reader::TlsCredentials stub_creds{
+                pki.ca_pem, pki.server_cert_pem, pki.server_key_pem};
+            const auto stub_ctx = pyloros::remote_reader::detail::create_mtls_context(stub_creds, true);
+
+            {
+                RawTlsStub drop_stub(stub_ctx.get());
+                const auto drop_conf = directory / "remote-drop-after-102.conf";
+                write_remote_conf(drop_conf, drop_stub.port(), cli_cert_path, cli_key_path, 5000);
+                const std::string drop_stack = auth + " remote=" + drop_conf.string() + "\n";
+                drop_stub.start(true, false);
                 static_cast<void>(check_remote_info(
                     "Remote PAM connection drop after HTTP 102 before timeout",
                     multi_user, drop_stack, PAM_AUTH_ERR,
                     remote_contact_failure, true,
                     "Pyloros: cannot reach the reader. Check that the reader service is running."));
-            } catch (...) {
-                ::shutdown(listener, SHUT_RDWR);
-                ::close(listener);
-                drop_thread.join();
-                throw;
             }
-            ::close(listener);
-            drop_thread.join();
+
+            {
+                RawTlsStub stall_stub(stub_ctx.get());
+                const auto stall_conf = directory / "remote-stall-before-102.conf";
+                write_remote_conf(stall_conf, stall_stub.port(), cli_cert_path, cli_key_path, 250);
+                const std::string stall_stack = auth + " remote=" + stall_conf.string() + "\n";
+                stall_stub.start(false, true);
+                static_cast<void>(check_remote_info(
+                    "Remote PAM timeout before HTTP 102 reservation",
+                    multi_user, stall_stack, PAM_AUTH_ERR,
+                    remote_contact_failure, false,
+                    "Pyloros: cannot reach the reader. Check that the reader service is running."));
+            }
         }
 
         server.stop();
