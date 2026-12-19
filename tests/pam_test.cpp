@@ -1152,15 +1152,6 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
                             if (hold_until_stop) {
                                 std::unique_lock lock(mutex_);
                                 cv_.wait_for(lock, 5s, [this] { return stop_; });
-                            } else {
-                                bool forced_stop = false;
-                                {
-                                    std::scoped_lock lock(mutex_);
-                                    forced_stop = stop_;
-                                }
-                                if (!forced_stop) {
-                                    static_cast<void>(SSL_shutdown(ssl.get()));
-                                }
                             }
                         }
                         {
