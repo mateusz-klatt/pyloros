@@ -113,18 +113,25 @@ jobs:
           token = os.environ["GITHUB_TOKEN"]
           api_base = "https://api.github.com"
 
+          class _NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise SystemExit(f"Unexpected HTTP {code} redirect from {req.full_url}")
+
+          opener = urllib.request.build_opener(_NoRedirect())
+
           def api_get(url: str) -> tuple[int, dict | list | None]:
               req = urllib.request.Request(url, method="GET")
               req.add_header("Authorization", f"Bearer {token}")
               req.add_header("Accept", "application/vnd.github+json")
               req.add_header("X-GitHub-Api-Version", "2022-11-28")
               try:
-                  with urllib.request.urlopen(req) as resp:
+                  with opener.open(req, timeout=30) as resp:
                       return resp.status, json.loads(resp.read().decode("utf-8"))
               except urllib.error.HTTPError as err:
-                  if err.code == 404:
-                      return 404, None
-                  raise
+                  with err:
+                      if err.code == 404:
+                          return 404, None
+                      raise
 
           status, _ = api_get(f"{api_base}/repos/{repo}/git/ref/tags/{urllib.parse.quote(tag, safe='')}")
           if status != 404:
@@ -1289,18 +1296,25 @@ jobs:
           token = os.environ["GITHUB_TOKEN"]
           api_base = "https://api.github.com"
 
+          class _NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise SystemExit(f"Unexpected HTTP {code} redirect from {req.full_url}")
+
+          opener = urllib.request.build_opener(_NoRedirect())
+
           def api_get(url: str) -> tuple[int, dict | list | None]:
               req = urllib.request.Request(url, method="GET")
               req.add_header("Authorization", f"Bearer {token}")
               req.add_header("Accept", "application/vnd.github+json")
               req.add_header("X-GitHub-Api-Version", "2022-11-28")
               try:
-                  with urllib.request.urlopen(req) as resp:
+                  with opener.open(req, timeout=30) as resp:
                       return resp.status, json.loads(resp.read().decode("utf-8"))
               except urllib.error.HTTPError as err:
-                  if err.code == 404:
-                      return 404, None
-                  raise
+                  with err:
+                      if err.code == 404:
+                          return 404, None
+                      raise
 
           status, _ = api_get(f"{api_base}/repos/{repo}/git/ref/tags/{urllib.parse.quote(tag, safe='')}")
           if status != 404:
