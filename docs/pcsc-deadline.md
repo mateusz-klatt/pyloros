@@ -24,7 +24,8 @@ caller policy in [pam-binding-access.md](pam-binding-access.md):
 
 - Root (`uid == 0`) may request verification for any valid target account.
 - Configured dedicated service UIDs may request verification only for their
-  explicitly permitted target accounts.
+  explicitly permitted target accounts, or for any valid account when
+  explicitly configured with `<uid>:*`.
 - Any other unprivileged caller is restricted to self-authentication for the
   account resolved from its own peer UID.
 
@@ -73,8 +74,8 @@ the same bounded `SOCK_SEQPACKET` + `SO_PEERCRED` protocol in C++20:
 
 - Validates framed UTF-8 JSON requests (`<= 512` bytes), caller credentials
   (`struct ucred` with unsigned `uid_t`/`gid_t`, rejecting `pid <= 0` and
-  invalid IDs), and delegated caller policies (`--delegate-uid <uid>[:<users>]`)
-  before touching any reader state.
+  invalid IDs), and delegated caller policies (`--delegate-uid <uid>:<user1,user2,...>`
+  or `--delegate-uid <uid>:*`) before touching any reader state.
 - Runs a single-slot non-blocking `poll()` event loop with bounded pending
   handshakes and immediate `POLLRDHUP` client-disconnect detection.
 - Executes each cryptographic verification attempt in an isolated forked child

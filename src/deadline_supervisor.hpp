@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <sys/types.h>
+#include <utility>
 
 namespace pyloros::deadline {
 
@@ -50,10 +51,26 @@ struct Reply {
     Outcome outcome{Outcome::service_error};
 };
 
+// Delegated account scope for a non-root service UID.
+// Default-constructed scope is fail-closed and permits no accounts.
+struct DelegatedScope {
+    bool allow_any_account{false};
+    std::set<std::string> accounts;
+
+    [[nodiscard]] static DelegatedScope any_account()
+    {
+        return DelegatedScope{true, {}};
+    }
+
+    [[nodiscard]] static DelegatedScope only(std::set<std::string> allowed)
+    {
+        return DelegatedScope{false, std::move(allowed)};
+    }
+};
+
 // Map dedicated non-root service UIDs to allowed target accounts.
-// std::nullopt allows any valid account name; an explicit set limits access to those accounts.
 struct CallerPolicy {
-    std::map<uid_t, std::optional<std::set<std::string>>> delegated_callers;
+    std::map<uid_t, DelegatedScope> delegated_callers;
     std::function<std::optional<std::string>(uid_t)> resolve_uid;
 };
 

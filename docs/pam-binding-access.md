@@ -31,8 +31,10 @@ The supervisor identifies each connecting process by the kernel-supplied
 - A root caller (`sudo`, `login`, `su`) may request any account.
 - A non-root caller may request only its own account (self-authentication).
 - A login coordinator that authenticates other accounts runs under a
-  dedicated service UID passed as `--delegate-uid <uid>[:<user>,...]`; with an
-  account list it may request only those accounts.
+  dedicated service UID passed as `--delegate-uid <uid>:<user>,...` (permitting
+  only those accounts) or `--delegate-uid <uid>:*` (explicit full scope for any
+  valid local account). Omitting the account list (`--delegate-uid <uid>`) is
+  rejected at startup.
 
 The PAM module checks that the server is root (`SO_PEERCRED`) before sending a
 request. The hardened unit [`examples/systemd/pyloros-deadline.service`](../examples/systemd/pyloros-deadline.service)
