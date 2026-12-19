@@ -23,6 +23,8 @@ on:
       - .github/scripts/test_stage_prerelease.py
       - .github/scripts/release_assets.py
       - .github/scripts/test_release_assets.py
+      - .github/scripts/check_release_ci.py
+      - .github/scripts/test_check_release_ci.py
       - .github/scripts/install_ubuntu_dependencies.sh
       - .github/workflows/prerelease-staging.yml
       - .github/workflows/release.yml
@@ -70,6 +72,7 @@ jobs:
         run: |
           ${{ matrix.python }} -B .github/scripts/test_stage_prerelease.py -v
           ${{ matrix.python }} -B .github/scripts/test_release_assets.py -v
+          ${{ matrix.python }} -B .github/scripts/test_check_release_ci.py -v
 
       - name: Install Linux build dependencies
         if: matrix.target_os == 'linux'
