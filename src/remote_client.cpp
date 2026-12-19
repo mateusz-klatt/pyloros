@@ -130,9 +130,10 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
         : endpoint.host_header;
     require_condition(remote_reader::detail::is_clean_header_token(host_header),
                       "Invalid remote reader Host header");
-    const bool use_v3 = endpoint.allowed_token_kinds.has_value();
+    const auto allowed_token_kinds = endpoint.allowed_token_kinds;
+    const bool use_v3 = allowed_token_kinds.has_value();
     const auto request_bytes = use_v3
-        ? remote_reader::format_challenge_request_v3(host_header, attempt.challenge(), *endpoint.allowed_token_kinds)
+        ? remote_reader::format_challenge_request_v3(host_header, attempt.challenge(), *allowed_token_kinds)
         : remote_reader::format_challenge_request(host_header, attempt.challenge());
 
     const auto client_ctx = remote_reader::detail::create_mtls_context(endpoint.credentials, false);
@@ -191,7 +192,7 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
         ? remote_reader::parse_proof_response_v3(response_bytes)
         : remote_reader::parse_proof_response(response_bytes);
     require_condition(
-        !use_v3 || (*endpoint.allowed_token_kinds & remote_reader::token_kind_bit(proof.kind)) != 0U,
+        !use_v3 || (*allowed_token_kinds & remote_reader::token_kind_bit(proof.kind)) != 0U,
         "Remote reader returned a token kind not permitted by the request");
     abort_guard.release();
     return remote_reader::ExchangeResult{
