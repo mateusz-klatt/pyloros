@@ -26,6 +26,7 @@ TEST_HOOK_MARKER = b"_for_tests"
 WINDOWS_HOOK_INPUTS = (
     "pyloros.dir/Release/c_api.obj",
     "pyloros.dir/Release/c_api_transport.obj",
+    "Release/pyloros_remote_client.lib",
     "Release/pyloros_remote_config.lib",
     "Release/pyloros_remote_transport.lib",
 )
