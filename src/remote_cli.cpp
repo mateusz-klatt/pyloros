@@ -155,6 +155,10 @@ int run_remote_verify(std::span<const std::string_view> args, std::ostream& out,
     }
     std::vector<token::EnrolledKey> keys;
     load_enrolled_keys(options.keys, keys);
+    remote_reader::TokenKindMask allowed_token_kinds = 0;
+    for (const auto& key : keys) {
+        allowed_token_kinds |= remote_reader::token_kind_bit(key.kind);
+    }
 
     const auto config = remote_config::load_client_config(options.config_path);
     remote_transport::ClientEndpoint endpoint;
@@ -163,6 +167,7 @@ int run_remote_verify(std::span<const std::string_view> args, std::ostream& out,
     endpoint.server_dns_name = config.server_dns_name;
     endpoint.host_header = config.host_header;
     endpoint.credentials = load_client_credentials(config);
+    endpoint.allowed_token_kinds = allowed_token_kinds;
     const detail::TlsCredentialsGuard wipe_key{endpoint.credentials};
     endpoint.on_approval_prompt = [&out](const remote_transport::ApprovalPrompt& prompt) {
         const auto seconds = std::max<long long>(1, (prompt.remaining.count() + 999) / 1000);
@@ -175,6 +180,10 @@ int run_remote_verify(std::span<const std::string_view> args, std::ostream& out,
     const auto challenge = piv::generate_challenge();
     remote_reader::PendingAttempt attempt(config.server_dns_name, options.user, keys, challenge, config.timeout);
     const auto result = remote_transport::request_remote_proof(endpoint, attempt);
+    if (result.http_status == 422) {
+        err << "pylorosctl: Remote reader refused the requested token profile (HTTP 422).\n";
+        return 1;
+    }
     if (result.http_status != 200) {
         err << "pylorosctl: Remote reader returned HTTP " << result.http_status << ".\n";
         return 1;

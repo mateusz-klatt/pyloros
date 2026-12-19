@@ -130,6 +130,10 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
         : endpoint.host_header;
     require_condition(remote_reader::detail::is_clean_header_token(host_header),
                       "Invalid remote reader Host header");
+    const bool use_v3 = endpoint.allowed_token_kinds.has_value();
+    const auto request_bytes = use_v3
+        ? remote_reader::format_challenge_request_v3(host_header, attempt.challenge(), *endpoint.allowed_token_kinds)
+        : remote_reader::format_challenge_request(host_header, attempt.challenge());
 
     const auto client_ctx = remote_reader::detail::create_mtls_context(endpoint.credentials, false);
     OpenSslPtr<BIO_METHOD, BIO_meth_free> bio_method(nullptr, BIO_meth_free);
@@ -146,7 +150,6 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
     require_condition(SSL_connect(ssl.get()) == 1, "mTLS client handshake failed");
     require_condition(SSL_version(ssl.get()) == TLS1_3_VERSION, "Client did not negotiate TLS 1.3");
 
-    const auto request_bytes = remote_reader::format_challenge_request(host_header, attempt.challenge());
     write_tls_message(ssl.get(), request_bytes);
 
     TlsHttpStream stream(ssl.get());
@@ -158,7 +161,9 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
         if (status >= 100 && status <= 199) {
             require_condition(status == 102, "Unexpected HTTP 1xx informational response");
             require_condition(!saw_reserved_102, "Duplicate HTTP 102 Processing response");
-            const auto proxy_remaining = remote_reader::parse_processing_response(message);
+            const auto proxy_remaining = use_v3
+                ? remote_reader::parse_processing_response_v3(message)
+                : remote_reader::parse_processing_response(message);
             saw_reserved_102 = true;
             if (endpoint.on_approval_prompt) {
                 const auto prompt_remaining = (std::min)(remaining_until(deadline), proxy_remaining);
@@ -182,7 +187,12 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
     }
 
     require_condition(saw_reserved_102, "Remote reader returned HTTP 200 without reservation confirmation");
-    const auto proof = remote_reader::parse_proof_response(response_bytes);
+    const auto proof = use_v3
+        ? remote_reader::parse_proof_response_v3(response_bytes)
+        : remote_reader::parse_proof_response(response_bytes);
+    require_condition(
+        !use_v3 || (*endpoint.allowed_token_kinds & remote_reader::token_kind_bit(proof.kind)) != 0U,
+        "Remote reader returned a token kind not permitted by the request");
     abort_guard.release();
     return remote_reader::ExchangeResult{
         attempt.verify(proof, endpoint.server_dns_name),
