@@ -9,6 +9,41 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     option(PYLOROS_BUILD_PAM "Build the Linux-PAM module" ON)
 endif()
 
+# Deterministic Release outputs across checkout and build directory paths:
+# scoped strictly to Release so Debug coverage (gcovr / llvm-cov) and SonarCloud
+# source-path resolution remain unchanged.
+function(pyloros_escape_genex input out_var)
+    string(REPLACE "$" "$<1:$>" escaped "${input}")
+    string(REPLACE "," "$<COMMA>" escaped "${escaped}")
+    string(REPLACE ">" "$<ANGLE-R>" escaped "${escaped}")
+    string(REPLACE ";" "$<SEMICOLON>" escaped "${escaped}")
+    set("${out_var}" "${escaped}" PARENT_SCOPE)
+endfunction()
+file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}" PYLOROS_NORM_SOURCE_DIR)
+file(TO_CMAKE_PATH "${CMAKE_BINARY_DIR}" PYLOROS_NORM_BINARY_DIR)
+pyloros_escape_genex("${PYLOROS_NORM_SOURCE_DIR}" PYLOROS_ESC_SOURCE_DIR)
+pyloros_escape_genex("${PYLOROS_NORM_BINARY_DIR}" PYLOROS_ESC_BINARY_DIR)
+if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+    add_compile_options(
+        "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:-ffile-prefix-map=${PYLOROS_ESC_SOURCE_DIR}=.>"
+        "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:-ffile-prefix-map=${PYLOROS_ESC_BINARY_DIR}=build>"
+    )
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_link_options("$<$<CONFIG:Release>:LINKER:--build-id=sha1>")
+    elseif(APPLE)
+        add_link_options("$<$<CONFIG:Release>:LINKER:-oso_prefix$<COMMA>${PYLOROS_ESC_BINARY_DIR}/>")
+    endif()
+elseif(MSVC)
+    add_compile_options(
+        "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:/Brepro>"
+        "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:/experimental:deterministic>"
+        "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:/pathmap:${PYLOROS_ESC_SOURCE_DIR}=.>"
+        "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:/pathmap:${PYLOROS_ESC_BINARY_DIR}=build>"
+    )
+    add_link_options("$<$<CONFIG:Release>:LINKER:/BREPRO>")
+    string(APPEND CMAKE_STATIC_LINKER_FLAGS_RELEASE " /BREPRO")
+endif()
+
 # Fault injection for the tests. A release build has no tests and no hooks. Turn this off to
 # build release targets in a tree that has tests; the tests that need hooks then do not compile.
 option(BUILD_TESTING "Build the tests" ON)
@@ -144,6 +179,7 @@ if(PYLOROS_BUILD_PAM)
     set_property(TARGET pam_pyloros APPEND PROPERTY LINK_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/pam_pyloros.map")
     install(TARGETS pam_pyloros LIBRARY DESTINATION lib/pyloros)
+    target_link_options(pam_pyloros PRIVATE "LINKER:-z,relro,-z,now,-z,nodelete")
 endif()
 
 include(CTest)

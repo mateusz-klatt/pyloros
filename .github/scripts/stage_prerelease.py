@@ -17,6 +17,8 @@ import zipfile
 
 NOTICE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md")
 SDK_HEADER_RELPATH = "include/pyloros/pyloros.h"
+PAM_MODULE_NAME = "pam_pyloros.so"
+PAM_MODULE_RELPATH = f"lib/pyloros/{PAM_MODULE_NAME}"
 # Every test hook has this suffix, so a new one needs no entry here. The search works only while
 # a file keeps its symbol names: not after strip, and not in an MSVC EXE or DLL. Release builds
 # are safe because PYLOROS_TEST_HOOKS is off; this is a second check.
@@ -38,6 +40,37 @@ RELEASE_TARGETS: tuple[tuple[str, str], ...] = (
     ("darwin", "arm64"),
     ("windows", "amd64"),
 )
+LINUX_PAM_TARGETS: tuple[tuple[str, str], ...] = (
+    ("linux", "amd64"),
+    ("linux", "arm64"),
+)
+REQUIRED_LINUX_PAM_SONAMES = frozenset(
+    {
+        "libpam.so.0",
+        "libpcsclite.so.1",
+        "libssl.so.3",
+        "libcrypto.so.3",
+        "libc.so.6",
+    }
+)
+ALLOWED_LINUX_PAM_NEEDED = frozenset(
+    {
+        *REQUIRED_LINUX_PAM_SONAMES,
+        "libstdc++.so.6",
+        "libgcc_s.so.1",
+        "libm.so.6",
+        "libpthread.so.0",
+        "libdl.so.2",
+        "ld-linux-x86-64.so.2",
+        "ld-linux-aarch64.so.1",
+    }
+)
+EXPECTED_PAM_EXPORTS = ("pam_sm_authenticate", "pam_sm_setcred")
+MAX_LINUX_PAM_GLIBC = (2, 39)
+MAX_LINUX_PAM_GLIBCXX = (3, 4, 32)
+MAX_LINUX_PAM_OPENSSL = (3, 0, 99)
+NEEDED_TAG_PATTERN = re.compile(r"\(NEEDED\).*\[([^\]]+)\]")
+VERSION_NEED_NAME_PATTERN = re.compile(r"\bName:\s+([A-Z0-9_]+)_([0-9]+(?:\.[0-9]+)+)\b")
 FIXED_EPOCH = 1704067200  # 2024-01-01T00:00:00Z
 FIXED_ZIP_TIME = (2024, 1, 1, 0, 0, 0)
 MAX_MANIFEST_BYTES = 1024 * 1024
@@ -171,12 +204,33 @@ def expected_sdk_members(version: str, target_os: str, target_arch: str) -> list
     return sorted(f"{stem}/{name}" for name in names)
 
 
+def pam_archive_stem(version: str, target_os: str, target_arch: str) -> str:
+    if (target_os, target_arch) not in LINUX_PAM_TARGETS:
+        raise ValueError(f"Unsupported Linux PAM target: {target_os}_{target_arch}")
+    return f"pyloros-pam_{version}_{target_os}_{target_arch}"
+
+
+def pam_archive_name(version: str, target_os: str, target_arch: str) -> str:
+    return f"{pam_archive_stem(version, target_os, target_arch)}.tar.gz"
+
+
+def expected_pam_members(version: str, target_os: str, target_arch: str) -> list[str]:
+    stem = pam_archive_stem(version, target_os, target_arch)
+    names = [PAM_MODULE_RELPATH, *NOTICE_FILES]
+    return sorted(f"{stem}/{name}" for name in names)
+
+
 def release_archive_names(version: str) -> list[str]:
-    return sorted(
+    names = [
         name(version, target_os, target_arch)
         for name in (archive_name, sdk_archive_name)
         for target_os, target_arch in RELEASE_TARGETS
+    ]
+    names.extend(
+        pam_archive_name(version, target_os, target_arch)
+        for target_os, target_arch in LINUX_PAM_TARGETS
     )
+    return sorted(names)
 
 
 def sha256_file(path: Path) -> str:
@@ -347,6 +401,33 @@ def stage_sdk_archive(
             (f"{stem}/{SDK_HEADER_RELPATH}", header_path, 0o644),
         ],
         out_dir / sdk_archive_name(version, target_os, target_arch),
+        target_os,
+        out_dir,
+        write_checksums=write_checksums,
+    )
+
+
+def stage_pam_archive(
+    repo_root: Path,
+    pam_path: Path,
+    target_os: str,
+    target_arch: str,
+    out_dir: Path,
+    expected_version: str | None = None,
+    *,
+    write_checksums: bool = True,
+) -> tuple[Path, Path]:
+    version = resolve_release_version(repo_root, expected_version)
+    stem = pam_archive_stem(version, target_os, target_arch)
+    _validate_regular_file(pam_path, "Linux PAM module")
+    if pam_path.name != PAM_MODULE_NAME:
+        raise ValueError(f"Expected Linux PAM module named {PAM_MODULE_NAME}, got {pam_path.name}")
+
+    return _finalize_staged_archive(
+        repo_root,
+        stem,
+        [(f"{stem}/{PAM_MODULE_RELPATH}", pam_path, 0o755)],
+        out_dir / pam_archive_name(version, target_os, target_arch),
         target_os,
         out_dir,
         write_checksums=write_checksums,
@@ -668,6 +749,154 @@ def check_linux_sdk_ldd_output(output: str) -> list[str]:
     return libs
 
 
+def _parse_version_tuple(raw: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in raw.split("."))
+
+
+def check_linux_pam_ldd_output(output: str) -> list[str]:
+    libs = [line.strip() for line in output.splitlines() if line.strip()]
+    seen_sonames: set[str] = set()
+    for line in libs:
+        if "not found" in line:
+            raise ValueError(f"Unresolved Linux PAM shared library dependency: {line}")
+        soname = line.split("=>", maxsplit=1)[0].strip().split(" ", maxsplit=1)[0]
+        seen_sonames.add(Path(soname).name)
+        if "=>" in line:
+            resolved = line.split("=>", maxsplit=1)[1].strip().split(" ", maxsplit=1)[0]
+            if resolved and not (
+                resolved.startswith("/lib") or resolved.startswith("/usr/lib")
+            ):
+                raise ValueError(f"Unexpected Linux PAM library path: {line}")
+    missing = sorted(REQUIRED_LINUX_PAM_SONAMES - seen_sonames)
+    if missing:
+        raise ValueError(f"Linux PAM module missing required shared libraries: {missing}")
+    return libs
+
+
+def check_linux_pam_readelf_dynamic(output: str) -> list[str]:
+    needed: list[str] = []
+    saw_now = False
+    saw_nodelete = False
+    for raw in output.splitlines():
+        line = raw.strip()
+        if "(RPATH)" in line or "(RUNPATH)" in line:
+            raise ValueError(f"Linux PAM module unexpectedly contains RPATH/RUNPATH: {line}")
+        match = NEEDED_TAG_PATTERN.search(line)
+        if match:
+            soname = match.group(1).strip()
+            if soname not in ALLOWED_LINUX_PAM_NEEDED:
+                raise ValueError(f"Disallowed DT_NEEDED entry in Linux PAM module: {soname}")
+            needed.append(soname)
+        if ("(FLAGS)" in line or "(FLAGS_1)" in line) and re.search(r"\b(?:BIND_)?NOW\b", line):
+            saw_now = True
+        if "(FLAGS_1)" in line and re.search(r"\bNODELETE\b", line):
+            saw_nodelete = True
+    missing = sorted(REQUIRED_LINUX_PAM_SONAMES - set(needed))
+    if missing:
+        raise ValueError(f"Linux PAM module DT_NEEDED missing required libraries: {missing}")
+    if not saw_now:
+        raise ValueError("Linux PAM module is missing BIND_NOW / NOW dynamic relocation flag")
+    if not saw_nodelete:
+        raise ValueError("Linux PAM module is missing DF_1_NODELETE dynamic flag")
+    return needed
+
+
+def check_linux_pam_exports_output(output: str) -> list[str]:
+    exports = sorted(
+        line.strip().split()[0]
+        for line in output.splitlines()
+        if line.strip()
+    )
+    if exports != list(EXPECTED_PAM_EXPORTS):
+        raise ValueError(
+            f"Unexpected dynamic exports in Linux PAM module: {exports} "
+            f"(expected {list(EXPECTED_PAM_EXPORTS)})"
+        )
+    return exports
+
+
+def check_linux_pam_version_needs(output: str) -> None:
+    saw_libpam = False
+    saw_glibc = False
+    saw_openssl = False
+    for match in VERSION_NEED_NAME_PATTERN.finditer(output):
+        prefix, ver_text = match.group(1), match.group(2)
+        ver = _parse_version_tuple(ver_text)
+        if prefix == "GLIBC":
+            saw_glibc = True
+            if ver > MAX_LINUX_PAM_GLIBC:
+                raise ValueError(
+                    f"Linux PAM module requires GLIBC_{ver_text} above Ubuntu 24.04 baseline "
+                    f"GLIBC_{'.'.join(map(str, MAX_LINUX_PAM_GLIBC))}"
+                )
+        elif prefix == "GLIBCXX":
+            if ver > MAX_LINUX_PAM_GLIBCXX:
+                raise ValueError(
+                    f"Linux PAM module requires GLIBCXX_{ver_text} above Ubuntu 24.04 baseline "
+                    f"GLIBCXX_{'.'.join(map(str, MAX_LINUX_PAM_GLIBCXX))}"
+                )
+        elif prefix == "OPENSSL":
+            saw_openssl = True
+            if len(ver) < 2 or ver[:2] != (3, 0) or ver > MAX_LINUX_PAM_OPENSSL:
+                raise ValueError(
+                    f"Linux PAM module requires OPENSSL_{ver_text} outside OpenSSL 3.0 ABI baseline"
+                )
+        elif prefix in {"LIBPAM", "LIBPAM_EXTENSION"}:
+            if prefix == "LIBPAM" and ver == (1, 0):
+                saw_libpam = True
+            elif ver > (1, 0):
+                raise ValueError(f"Unexpected Linux-PAM symbol version {prefix}_{ver_text}")
+    if not (saw_libpam and saw_glibc and saw_openssl):
+        raise ValueError(
+            "Linux PAM module version-needs table missing expected LIBPAM_1.0, GLIBC, or OPENSSL_3.0 entries"
+        )
+
+
+def check_pam_elf_and_links(pam_module: Path, target_arch: str | None = None) -> list[str]:
+    if target_arch is not None:
+        if target_arch not in {"amd64", "arm64"}:
+            raise ValueError(f"Unsupported Linux PAM architecture: {target_arch!r}")
+        expected_machine = "AArch64" if target_arch == "arm64" else "X86-64"
+        hdr = subprocess.run(
+            ["readelf", "-h", str(pam_module)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        if expected_machine not in hdr.stdout:
+            raise ValueError(
+                f"Expected ELF machine {expected_machine} in {pam_module}, got:\n{hdr.stdout}"
+            )
+    dyn = subprocess.run(
+        ["readelf", "-d", str(pam_module)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    check_linux_pam_readelf_dynamic(dyn.stdout)
+    ver = subprocess.run(
+        ["readelf", "-V", str(pam_module)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    check_linux_pam_version_needs(ver.stdout)
+    nm_res = subprocess.run(
+        ["nm", "-D", "--defined-only", "--format=posix", str(pam_module)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    check_linux_pam_exports_output(nm_res.stdout)
+    ldd_res = subprocess.run(
+        ["ldd", str(pam_module)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return check_linux_pam_ldd_output(ldd_res.stdout)
+
+
 def check_macos_sdk_otool_output(
     output: str, expected_install_name: str = MACOS_SDK_INSTALL_NAME
 ) -> list[str]:
@@ -855,6 +1084,28 @@ def load_extracted_library(library: Path, target_os: str) -> None:
         )
 
 
+def load_extracted_pam_module(pam_module: Path) -> None:
+    """Load pam_pyloros.so with RTLD_NOW in an isolated child process and verify PAM entry points."""
+    probe = (
+        "import ctypes, os, sys\n"
+        "mod = ctypes.CDLL(sys.argv[1], mode=os.RTLD_NOW)\n"
+        "assert mod.pam_sm_authenticate and mod.pam_sm_setcred\n"
+        "print('pam_ok')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(pam_module.resolve())],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=sanitized_env("linux"),
+    )
+    if result.returncode != 0 or result.stdout.strip() != "pam_ok":
+        raise ValueError(
+            f"Extracted Linux PAM module failed RTLD_NOW load or missing entry points "
+            f"(rc={result.returncode}): stdout={result.stdout!r} stderr={result.stderr!r}"
+        )
+
+
 def _verify_archive_manifest(archive: Path, checksums: Path, expected_name: str, label: str) -> None:
     if archive.name != expected_name:
         raise ValueError(f"Expected {label} named {expected_name}, got {archive.name}")
@@ -992,6 +1243,47 @@ def verify_sdk_archive(
         return actual_lib_sha
 
 
+def verify_pam_archive(
+    archive: Path,
+    checksums: Path,
+    version: str,
+    target_os: str,
+    target_arch: str,
+    *,
+    expected_pam_sha256: str | None = None,
+    extract_pam_to: Path | None = None,
+    check_links: bool = False,
+    load_pam: bool = False,
+) -> str:
+    _verify_archive_manifest(
+        archive, checksums, pam_archive_name(version, target_os, target_arch), "Linux PAM archive"
+    )
+
+    expected = expected_pam_members(version, target_os, target_arch)
+    with tempfile.TemporaryDirectory(prefix="pyloros-pam-verify-") as tmp:
+        dest = Path(tmp)
+        _extract_verified(archive, expected, target_os, dest)
+        stem = pam_archive_stem(version, target_os, target_arch)
+        extracted_pam, actual_pam_sha = _verify_extracted_common(
+            dest / stem,
+            PAM_MODULE_RELPATH,
+            target_os,
+            target_arch,
+            archive.name,
+            "Linux PAM module",
+            expected_pam_sha256,
+        )
+        check_no_test_hooks(extracted_pam)
+        if check_links:
+            for lib in check_pam_elf_and_links(extracted_pam, target_arch):
+                print(f"pam-linked: {lib}")
+        if load_pam:
+            load_extracted_pam_module(extracted_pam)
+        if extract_pam_to is not None:
+            _copy_payload(extracted_pam, extract_pam_to, target_os)
+        return actual_pam_sha
+
+
 def _copy_payload(payload: Path, out_dir: Path, target_os: str) -> None:
     out_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
     out_path = out_dir / payload.name
@@ -1004,11 +1296,12 @@ def _verify_transit_digests(
     files: dict[tuple[str, str], Path],
     expected_sha256: dict[tuple[str, str], str],
     label: str,
+    required_targets: tuple[tuple[str, str], ...] = RELEASE_TARGETS,
 ) -> None:
-    required = set(RELEASE_TARGETS)
+    required = set(required_targets)
     if set(files.keys()) != required or set(expected_sha256.keys()) != required:
         raise ValueError(f"Release bundle requires a {label} for exact targets {sorted(required)}")
-    for target in RELEASE_TARGETS:
+    for target in required_targets:
         name = f"{target[0]}_{target[1]} {label}"
         _validate_regular_file(files[target], name)
         want_sha = _validate_sha256(expected_sha256[target], name)
@@ -1026,11 +1319,16 @@ def bundle_release(
     expected_binary_sha256: dict[tuple[str, str], str],
     libraries: dict[tuple[str, str], Path],
     expected_library_sha256: dict[tuple[str, str], str],
+    pam_modules: dict[tuple[str, str], Path],
+    expected_pam_sha256: dict[tuple[str, str], str],
     out_dir: Path,
 ) -> tuple[Path, str]:
     resolved_version = resolve_release_version(repo_root, version)
     _verify_transit_digests(binaries, expected_binary_sha256, "binary")
     _verify_transit_digests(libraries, expected_library_sha256, "SDK library")
+    _verify_transit_digests(
+        pam_modules, expected_pam_sha256, "Linux PAM module", required_targets=LINUX_PAM_TARGETS
+    )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     archives: list[Path] = []
@@ -1049,6 +1347,17 @@ def bundle_release(
                 write_checksums=False,
             )
             archives.append(archive_path)
+    for target_os, target_arch in LINUX_PAM_TARGETS:
+        pam_archive_path, _ = stage_pam_archive(
+            repo_root,
+            pam_modules[(target_os, target_arch)],
+            target_os,
+            target_arch,
+            out_dir,
+            resolved_version,
+            write_checksums=False,
+        )
+        archives.append(pam_archive_path)
 
     archives.sort(key=lambda item: item.name)
     lines = [f"{sha256_file(item)}  {item.name}" for item in archives]
@@ -1064,6 +1373,7 @@ def verify_bundle(
     expected_checksums_sha256: str,
     expected_binary_sha256: dict[tuple[str, str], str],
     expected_library_sha256: dict[tuple[str, str], str],
+    expected_pam_sha256: dict[tuple[str, str], str],
     *,
     extract_target: tuple[str, str] | None = None,
     extract_out: Path | None = None,
@@ -1079,6 +1389,10 @@ def verify_bundle(
     if set(expected_library_sha256.keys()) != set(RELEASE_TARGETS):
         raise ValueError(
             f"Expected SDK library SHA-256 digests for all targets {sorted(RELEASE_TARGETS)}"
+        )
+    if set(expected_pam_sha256.keys()) != set(LINUX_PAM_TARGETS):
+        raise ValueError(
+            f"Expected Linux PAM SHA-256 digests for all targets {sorted(LINUX_PAM_TARGETS)}"
         )
 
     expected_archives = release_archive_names(version)
@@ -1134,6 +1448,20 @@ def verify_bundle(
             check_links=check_links and is_extract_target,
             load_library=run_binary and is_extract_target,
         )
+    for target_os, target_arch in LINUX_PAM_TARGETS:
+        target = (target_os, target_arch)
+        is_extract_target = extract_target == target
+        verify_pam_archive(
+            bundle_dir / pam_archive_name(version, target_os, target_arch),
+            checksums_path,
+            version,
+            target_os,
+            target_arch,
+            expected_pam_sha256=expected_pam_sha256[target],
+            extract_pam_to=extract_out if is_extract_target else None,
+            check_links=check_links and is_extract_target,
+            load_pam=run_binary and is_extract_target,
+        )
     return actual_manifest_sha
 
 
@@ -1152,12 +1480,20 @@ def _add_target_arguments(parser: argparse.ArgumentParser, *, with_paths: bool) 
             # The CLI digest keeps its original short name.
             infix = "" if kind == "binary" else "library-"
             parser.add_argument(f"--{target_os}-{target_arch}-{infix}sha256", required=True)
+    for target_os, target_arch in LINUX_PAM_TARGETS:
+        if with_paths:
+            parser.add_argument(f"--{target_os}-{target_arch}-pam", type=Path, required=True)
+        parser.add_argument(f"--{target_os}-{target_arch}-pam-sha256", required=True)
 
 
-def _target_values(args: argparse.Namespace, suffix: str) -> dict[tuple[str, str], object]:
+def _target_values(
+    args: argparse.Namespace,
+    suffix: str,
+    targets: tuple[tuple[str, str], ...] = RELEASE_TARGETS,
+) -> dict[tuple[str, str], object]:
     return {
         (target_os, target_arch): getattr(args, f"{target_os}_{target_arch}_{suffix}")
-        for target_os, target_arch in RELEASE_TARGETS
+        for target_os, target_arch in targets
     }
 
 
@@ -1195,6 +1531,37 @@ def main(argv: list[str] | None = None) -> int:
     verify_sdk_p.add_argument("--expected-library-sha256", default=None)
     verify_sdk_p.add_argument("--check-links", action="store_true")
     verify_sdk_p.add_argument("--load-library", action="store_true")
+
+    stage_pam_p = subparsers.add_parser(
+        "stage-pam", help="Create a staged Linux pam_pyloros.so archive and checksums.txt"
+    )
+    stage_pam_p.add_argument("--repo", type=Path, default=Path.cwd())
+    stage_pam_p.add_argument("--pam", type=Path, required=True)
+    stage_pam_p.add_argument("--os", dest="target_os", choices=("linux",), required=True)
+    stage_pam_p.add_argument("--arch", dest="target_arch", choices=VALID_ARCH, required=True)
+    stage_pam_p.add_argument("--out-dir", type=Path, required=True)
+    stage_pam_p.add_argument("--expected-version", default=None)
+
+    verify_pam_p = subparsers.add_parser(
+        "verify-pam",
+        help="Verify staged Linux pam_pyloros.so archive hash, contents, ELF metadata and RTLD_NOW load",
+    )
+    verify_pam_p.add_argument("--repo", type=Path, default=Path.cwd())
+    verify_pam_p.add_argument("--archive", type=Path, required=True)
+    verify_pam_p.add_argument("--checksums", type=Path, required=True)
+    verify_pam_p.add_argument("--os", dest="target_os", choices=("linux",), required=True)
+    verify_pam_p.add_argument("--arch", dest="target_arch", choices=VALID_ARCH, required=True)
+    verify_pam_p.add_argument("--expected-version", default=None)
+    verify_pam_p.add_argument("--expected-pam-sha256", default=None)
+    verify_pam_p.add_argument("--check-links", action="store_true")
+    verify_pam_p.add_argument("--load-pam", action="store_true")
+
+    pam_mod_p = subparsers.add_parser(
+        "verify-pam-module",
+        help="Verify ELF dynamic policy, exports, symbol versions, and RTLD_NOW load of a built pam_pyloros.so",
+    )
+    pam_mod_p.add_argument("--pam", type=Path, required=True)
+    pam_mod_p.add_argument("--arch", dest="target_arch", choices=VALID_ARCH, required=True)
 
     verify_p = subparsers.add_parser("verify", help="Verify archive hash, contents, links and execution")
     verify_p.add_argument("--repo", type=Path, default=Path.cwd())
@@ -1282,6 +1649,46 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Verified SDK {args.archive.name}")
         return 0
 
+    if args.command == "stage-pam":
+        archive, checksums = stage_pam_archive(
+            args.repo,
+            args.pam,
+            args.target_os,
+            args.target_arch,
+            args.out_dir,
+            args.expected_version,
+        )
+        print(f"Staged PAM {archive.name} ({checksums.name})")
+        return 0
+
+    if args.command == "verify-pam":
+        version = resolve_release_version(args.repo, args.expected_version)
+        verify_pam_archive(
+            args.archive,
+            args.checksums,
+            version,
+            args.target_os,
+            args.target_arch,
+            expected_pam_sha256=args.expected_pam_sha256,
+            check_links=args.check_links,
+            load_pam=args.load_pam,
+        )
+        print(f"Verified PAM {args.archive.name}")
+        return 0
+
+    if args.command == "verify-pam-module":
+        _validate_regular_file(args.pam, "Linux PAM module")
+        if args.pam.name != PAM_MODULE_NAME:
+            raise ValueError(
+                f"Expected Linux PAM module named {PAM_MODULE_NAME}, got {args.pam.name}"
+            )
+        check_no_test_hooks(args.pam)
+        for lib in check_pam_elf_and_links(args.pam, args.target_arch):
+            print(f"pam-linked: {lib}")
+        load_extracted_pam_module(args.pam)
+        print(f"sha256={sha256_file(args.pam)}")
+        return 0
+
     if args.command == "verify-binary":
         _validate_regular_file(args.binary, "Binary")
         check_no_test_hooks(args.binary)
@@ -1320,6 +1727,8 @@ def main(argv: list[str] | None = None) -> int:
             _target_values(args, "sha256"),
             _target_values(args, "library"),
             _target_values(args, "library_sha256"),
+            _target_values(args, "pam", LINUX_PAM_TARGETS),
+            _target_values(args, "pam_sha256", LINUX_PAM_TARGETS),
             args.out_dir,
         )
         print(f"checksums_sha256={manifest_sha}")
@@ -1333,6 +1742,7 @@ def main(argv: list[str] | None = None) -> int:
             args.expected_checksums_sha256,
             _target_values(args, "sha256"),
             _target_values(args, "library_sha256"),
+            _target_values(args, "pam_sha256", LINUX_PAM_TARGETS),
             extract_target=target,
             extract_out=args.extract_out,
             check_links=args.check_links,

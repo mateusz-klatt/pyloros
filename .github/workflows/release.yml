@@ -190,7 +190,7 @@ jobs:
           retention-days: 1
 
   build-linux:
-    name: Build unsigned Linux CLI and library (linux_amd64)
+    name: Build unsigned Linux CLI, library and PAM module (linux_amd64)
     needs: check-release
     if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
@@ -201,6 +201,7 @@ jobs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       sha256: ${{ steps.build.outputs.sha256 }}
       library-sha256: ${{ steps.build.outputs.library-sha256 }}
+      pam-sha256: ${{ steps.build.outputs.pam-sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -209,9 +210,9 @@ jobs:
 
       - name: Install Linux build dependencies
         shell: bash
-        run: bash .github/scripts/install_ubuntu_dependencies.sh libpcsclite-dev libssl-dev ninja-build
+        run: bash .github/scripts/install_ubuntu_dependencies.sh libpam0g-dev libpcsclite-dev libssl-dev ninja-build
 
-      - name: Build and verify Linux CLI and library without credentials
+      - name: Build and verify Linux CLI, library and PAM module without credentials
         id: build
         shell: bash
         env:
@@ -236,25 +237,34 @@ jobs:
           python3 -B .github/scripts/stage_prerelease.py verify-binary \
             --binary "$build_dir/pylorosctl" --os linux --expected-version "$RELEASE_VERSION"
           python3 -B .github/scripts/stage_prerelease.py verify-library --library "$library" --os linux
+          pam_build_dir="$RUNNER_TEMP/pyloros-linux-pam-release"
+          cmake -S . -B "$pam_build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SKIP_RPATH=ON -DPYLOROS_BUILD_PAM=ON -DBUILD_TESTING=OFF
+          cmake --build "$pam_build_dir" --target pam_pyloros --parallel
+          pam_module="$pam_build_dir/pam_pyloros.so"
+          python3 -B .github/scripts/stage_prerelease.py verify-pam-module \
+            --pam "$pam_module" --arch amd64
+          # Copy all three verified payloads into one flat staging directory so upload-artifact preserves exact filenames.
+          out_dir="$RUNNER_TEMP/pyloros-linux-unsigned"
+          mkdir -p "$out_dir"
+          cp -f "$build_dir/pylorosctl" "$library" "$pam_module" "$out_dir/"
           {
-            echo "sha256=$(sha256sum "$build_dir/pylorosctl" | awk '{print $1}')"
-            echo "library-sha256=$(sha256sum "$library" | awk '{print $1}')"
-            echo "binary_path=$build_dir/pylorosctl"
-            echo "library_path=$library"
+            echo "sha256=$(sha256sum "$out_dir/pylorosctl" | awk '{print $1}')"
+            echo "library-sha256=$(sha256sum "$out_dir/libpyloros.so" | awk '{print $1}')"
+            echo "pam-sha256=$(sha256sum "$out_dir/pam_pyloros.so" | awk '{print $1}')"
+            echo "out_dir=$out_dir"
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
           name: unsigned-linux-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ steps.build.outputs.binary_path }}
-            ${{ steps.build.outputs.library_path }}
+          path: ${{ steps.build.outputs.out_dir }}/
           if-no-files-found: error
           retention-days: 1
 
   build-linux-arm64:
-    name: Build unsigned Linux ARM64 CLI and library (linux_arm64)
+    name: Build unsigned Linux ARM64 CLI, library and PAM module (linux_arm64)
     needs: check-release
     if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04-arm
@@ -265,6 +275,7 @@ jobs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       sha256: ${{ steps.build.outputs.sha256 }}
       library-sha256: ${{ steps.build.outputs.library-sha256 }}
+      pam-sha256: ${{ steps.build.outputs.pam-sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -273,9 +284,9 @@ jobs:
 
       - name: Install Linux ARM64 build dependencies
         shell: bash
-        run: bash .github/scripts/install_ubuntu_dependencies.sh libpcsclite-dev libssl-dev ninja-build
+        run: bash .github/scripts/install_ubuntu_dependencies.sh libpam0g-dev libpcsclite-dev libssl-dev ninja-build
 
-      - name: Build and verify Linux ARM64 CLI and library without credentials
+      - name: Build and verify Linux ARM64 CLI, library and PAM module without credentials
         id: build
         shell: bash
         env:
@@ -301,20 +312,28 @@ jobs:
           python3 -B .github/scripts/stage_prerelease.py verify-binary \
             --binary "$build_dir/pylorosctl" --os linux --expected-version "$RELEASE_VERSION"
           python3 -B .github/scripts/stage_prerelease.py verify-library --library "$library" --os linux
+          pam_build_dir="$RUNNER_TEMP/pyloros-linux-arm64-pam-release"
+          cmake -S . -B "$pam_build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SKIP_RPATH=ON -DPYLOROS_BUILD_PAM=ON -DBUILD_TESTING=OFF
+          cmake --build "$pam_build_dir" --target pam_pyloros --parallel
+          pam_module="$pam_build_dir/pam_pyloros.so"
+          python3 -B .github/scripts/stage_prerelease.py verify-pam-module \
+            --pam "$pam_module" --arch arm64
+          out_dir="$RUNNER_TEMP/pyloros-linux-arm64-unsigned"
+          mkdir -p "$out_dir"
+          cp -f "$build_dir/pylorosctl" "$library" "$pam_module" "$out_dir/"
           {
-            echo "sha256=$(sha256sum "$build_dir/pylorosctl" | awk '{print $1}')"
-            echo "library-sha256=$(sha256sum "$library" | awk '{print $1}')"
-            echo "binary_path=$build_dir/pylorosctl"
-            echo "library_path=$library"
+            echo "sha256=$(sha256sum "$out_dir/pylorosctl" | awk '{print $1}')"
+            echo "library-sha256=$(sha256sum "$out_dir/libpyloros.so" | awk '{print $1}')"
+            echo "pam-sha256=$(sha256sum "$out_dir/pam_pyloros.so" | awk '{print $1}')"
+            echo "out_dir=$out_dir"
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
           name: unsigned-linux-arm64-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ steps.build.outputs.binary_path }}
-            ${{ steps.build.outputs.library_path }}
+          path: ${{ steps.build.outputs.out_dir }}/
           if-no-files-found: error
           retention-days: 1
 
@@ -359,6 +378,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
           ARCH: ${{ matrix.arch }}
           MACHINE: ${{ matrix.machine }}
+          ZERO_AR_DATE: '1'
         run: |
           set -euo pipefail
           test "$(uname -m)" = "$MACHINE"
@@ -817,8 +837,10 @@ jobs:
           RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
           LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
           LINUX_LIBRARY_SHA: ${{ needs.build-linux.outputs.library-sha256 }}
+          LINUX_PAM_SHA: ${{ needs.build-linux.outputs.pam-sha256 }}
           LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
           LINUX_ARM64_LIBRARY_SHA: ${{ needs.build-linux-arm64.outputs.library-sha256 }}
+          LINUX_ARM64_PAM_SHA: ${{ needs.build-linux-arm64.outputs.pam-sha256 }}
           MACOS_ARM64_SHA: ${{ needs.sign-macos.outputs.arm64-sha256 }}
           MACOS_ARM64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.arm64-library-sha256 }}
           MACOS_AMD64_SHA: ${{ needs.sign-macos.outputs.amd64-sha256 }}
@@ -833,12 +855,16 @@ jobs:
             --out-dir "$RUNNER_TEMP/release-bundle" \
             --linux-amd64-binary "$RUNNER_TEMP/in-linux/pylorosctl" \
             --linux-amd64-library "$RUNNER_TEMP/in-linux/libpyloros.so" \
+            --linux-amd64-pam "$RUNNER_TEMP/in-linux/pam_pyloros.so" \
             --linux-amd64-sha256 "$LINUX_SHA" \
             --linux-amd64-library-sha256 "$LINUX_LIBRARY_SHA" \
+            --linux-amd64-pam-sha256 "$LINUX_PAM_SHA" \
             --linux-arm64-binary "$RUNNER_TEMP/in-linux-arm64/pylorosctl" \
             --linux-arm64-library "$RUNNER_TEMP/in-linux-arm64/libpyloros.so" \
+            --linux-arm64-pam "$RUNNER_TEMP/in-linux-arm64/pam_pyloros.so" \
             --linux-arm64-sha256 "$LINUX_ARM64_SHA" \
             --linux-arm64-library-sha256 "$LINUX_ARM64_LIBRARY_SHA" \
+            --linux-arm64-pam-sha256 "$LINUX_ARM64_PAM_SHA" \
             --darwin-arm64-binary "$RUNNER_TEMP/in-macos/arm64/pylorosctl" \
             --darwin-arm64-library "$RUNNER_TEMP/in-macos/arm64/libpyloros.dylib" \
             --darwin-amd64-binary "$RUNNER_TEMP/in-macos/amd64/pylorosctl" \
@@ -889,9 +915,9 @@ jobs:
           artifact-ids: ${{ needs.package.outputs.bundle-artifact-id }}
           path: ${{ runner.temp }}/release-bundle
 
-      - name: Install Linux PC/SC runtime library
+      - name: Install Linux runtime verification dependencies
         shell: bash
-        run: bash .github/scripts/install_ubuntu_dependencies.sh libpcsclite1
+        run: bash .github/scripts/install_ubuntu_dependencies.sh libpcsclite1 libpam0g libssl3t64 binutils
 
       - name: Verify bundle, Linux amd64 links and execution from final archive
         id: verify
@@ -901,8 +927,10 @@ jobs:
           EXPECTED_CHECKSUMS_SHA256: ${{ needs.package.outputs.checksums-sha256 }}
           LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
           LINUX_LIBRARY_SHA: ${{ needs.build-linux.outputs.library-sha256 }}
+          LINUX_PAM_SHA: ${{ needs.build-linux.outputs.pam-sha256 }}
           LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
           LINUX_ARM64_LIBRARY_SHA: ${{ needs.build-linux-arm64.outputs.library-sha256 }}
+          LINUX_ARM64_PAM_SHA: ${{ needs.build-linux-arm64.outputs.pam-sha256 }}
           MACOS_ARM64_SHA: ${{ needs.sign-macos.outputs.arm64-sha256 }}
           MACOS_ARM64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.arm64-library-sha256 }}
           MACOS_AMD64_SHA: ${{ needs.sign-macos.outputs.amd64-sha256 }}
@@ -917,8 +945,10 @@ jobs:
             --expected-checksums-sha256 "$EXPECTED_CHECKSUMS_SHA256" \
             --linux-amd64-sha256 "$LINUX_SHA" \
             --linux-amd64-library-sha256 "$LINUX_LIBRARY_SHA" \
+            --linux-amd64-pam-sha256 "$LINUX_PAM_SHA" \
             --linux-arm64-sha256 "$LINUX_ARM64_SHA" \
             --linux-arm64-library-sha256 "$LINUX_ARM64_LIBRARY_SHA" \
+            --linux-arm64-pam-sha256 "$LINUX_ARM64_PAM_SHA" \
             --darwin-arm64-sha256 "$MACOS_ARM64_SHA" \
             --darwin-arm64-library-sha256 "$MACOS_ARM64_LIBRARY_SHA" \
             --darwin-amd64-sha256 "$MACOS_AMD64_SHA" \
@@ -952,9 +982,9 @@ jobs:
           artifact-ids: ${{ needs.package.outputs.bundle-artifact-id }}
           path: ${{ runner.temp }}/release-bundle
 
-      - name: Install Linux PC/SC runtime library
+      - name: Install Linux runtime verification dependencies
         shell: bash
-        run: bash .github/scripts/install_ubuntu_dependencies.sh libpcsclite1
+        run: bash .github/scripts/install_ubuntu_dependencies.sh libpcsclite1 libpam0g libssl3t64 binutils
 
       - name: Verify bundle, Linux arm64 links and execution from final archive
         id: verify
@@ -964,8 +994,10 @@ jobs:
           EXPECTED_CHECKSUMS_SHA256: ${{ needs.package.outputs.checksums-sha256 }}
           LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
           LINUX_LIBRARY_SHA: ${{ needs.build-linux.outputs.library-sha256 }}
+          LINUX_PAM_SHA: ${{ needs.build-linux.outputs.pam-sha256 }}
           LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
           LINUX_ARM64_LIBRARY_SHA: ${{ needs.build-linux-arm64.outputs.library-sha256 }}
+          LINUX_ARM64_PAM_SHA: ${{ needs.build-linux-arm64.outputs.pam-sha256 }}
           MACOS_ARM64_SHA: ${{ needs.sign-macos.outputs.arm64-sha256 }}
           MACOS_ARM64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.arm64-library-sha256 }}
           MACOS_AMD64_SHA: ${{ needs.sign-macos.outputs.amd64-sha256 }}
@@ -981,8 +1013,10 @@ jobs:
             --expected-checksums-sha256 "$EXPECTED_CHECKSUMS_SHA256" \
             --linux-amd64-sha256 "$LINUX_SHA" \
             --linux-amd64-library-sha256 "$LINUX_LIBRARY_SHA" \
+            --linux-amd64-pam-sha256 "$LINUX_PAM_SHA" \
             --linux-arm64-sha256 "$LINUX_ARM64_SHA" \
             --linux-arm64-library-sha256 "$LINUX_ARM64_LIBRARY_SHA" \
+            --linux-arm64-pam-sha256 "$LINUX_ARM64_PAM_SHA" \
             --darwin-arm64-sha256 "$MACOS_ARM64_SHA" \
             --darwin-arm64-library-sha256 "$MACOS_ARM64_LIBRARY_SHA" \
             --darwin-amd64-sha256 "$MACOS_AMD64_SHA" \
@@ -1033,8 +1067,10 @@ jobs:
           EXPECTED_CHECKSUMS_SHA256: ${{ needs.package.outputs.checksums-sha256 }}
           LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
           LINUX_LIBRARY_SHA: ${{ needs.build-linux.outputs.library-sha256 }}
+          LINUX_PAM_SHA: ${{ needs.build-linux.outputs.pam-sha256 }}
           LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
           LINUX_ARM64_LIBRARY_SHA: ${{ needs.build-linux-arm64.outputs.library-sha256 }}
+          LINUX_ARM64_PAM_SHA: ${{ needs.build-linux-arm64.outputs.pam-sha256 }}
           MACOS_ARM64_SHA: ${{ needs.sign-macos.outputs.arm64-sha256 }}
           MACOS_ARM64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.arm64-library-sha256 }}
           MACOS_AMD64_SHA: ${{ needs.sign-macos.outputs.amd64-sha256 }}
@@ -1050,8 +1086,10 @@ jobs:
             --expected-checksums-sha256 "$EXPECTED_CHECKSUMS_SHA256" \
             --linux-amd64-sha256 "$LINUX_SHA" \
             --linux-amd64-library-sha256 "$LINUX_LIBRARY_SHA" \
+            --linux-amd64-pam-sha256 "$LINUX_PAM_SHA" \
             --linux-arm64-sha256 "$LINUX_ARM64_SHA" \
             --linux-arm64-library-sha256 "$LINUX_ARM64_LIBRARY_SHA" \
+            --linux-arm64-pam-sha256 "$LINUX_ARM64_PAM_SHA" \
             --darwin-arm64-sha256 "$MACOS_ARM64_SHA" \
             --darwin-arm64-library-sha256 "$MACOS_ARM64_LIBRARY_SHA" \
             --darwin-amd64-sha256 "$MACOS_AMD64_SHA" \
@@ -1108,8 +1146,10 @@ jobs:
           EXPECTED_CHECKSUMS_SHA256: ${{ needs.package.outputs.checksums-sha256 }}
           LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
           LINUX_LIBRARY_SHA: ${{ needs.build-linux.outputs.library-sha256 }}
+          LINUX_PAM_SHA: ${{ needs.build-linux.outputs.pam-sha256 }}
           LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
           LINUX_ARM64_LIBRARY_SHA: ${{ needs.build-linux-arm64.outputs.library-sha256 }}
+          LINUX_ARM64_PAM_SHA: ${{ needs.build-linux-arm64.outputs.pam-sha256 }}
           MACOS_ARM64_SHA: ${{ needs.sign-macos.outputs.arm64-sha256 }}
           MACOS_ARM64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.arm64-library-sha256 }}
           MACOS_AMD64_SHA: ${{ needs.sign-macos.outputs.amd64-sha256 }}
@@ -1127,8 +1167,10 @@ jobs:
             --expected-checksums-sha256 $env:EXPECTED_CHECKSUMS_SHA256 `
             --linux-amd64-sha256 $env:LINUX_SHA `
             --linux-amd64-library-sha256 $env:LINUX_LIBRARY_SHA `
+            --linux-amd64-pam-sha256 $env:LINUX_PAM_SHA `
             --linux-arm64-sha256 $env:LINUX_ARM64_SHA `
             --linux-arm64-library-sha256 $env:LINUX_ARM64_LIBRARY_SHA `
+            --linux-arm64-pam-sha256 $env:LINUX_ARM64_PAM_SHA `
             --darwin-arm64-sha256 $env:MACOS_ARM64_SHA `
             --darwin-arm64-library-sha256 $env:MACOS_ARM64_LIBRARY_SHA `
             --darwin-amd64-sha256 $env:MACOS_AMD64_SHA `
@@ -1228,8 +1270,10 @@ jobs:
           WINDOWS_VERIFIED_SHA: ${{ needs.verify-windows-archive.outputs.checksums-sha256 }}
           LINUX_SHA: ${{ needs.build-linux.outputs.sha256 }}
           LINUX_LIBRARY_SHA: ${{ needs.build-linux.outputs.library-sha256 }}
+          LINUX_PAM_SHA: ${{ needs.build-linux.outputs.pam-sha256 }}
           LINUX_ARM64_SHA: ${{ needs.build-linux-arm64.outputs.sha256 }}
           LINUX_ARM64_LIBRARY_SHA: ${{ needs.build-linux-arm64.outputs.library-sha256 }}
+          LINUX_ARM64_PAM_SHA: ${{ needs.build-linux-arm64.outputs.pam-sha256 }}
           MACOS_ARM64_SHA: ${{ needs.sign-macos.outputs.arm64-sha256 }}
           MACOS_ARM64_LIBRARY_SHA: ${{ needs.sign-macos.outputs.arm64-library-sha256 }}
           MACOS_AMD64_SHA: ${{ needs.sign-macos.outputs.amd64-sha256 }}
@@ -1249,8 +1293,10 @@ jobs:
             --expected-checksums-sha256 "$PACKAGE_SHA" \
             --linux-amd64-sha256 "$LINUX_SHA" \
             --linux-amd64-library-sha256 "$LINUX_LIBRARY_SHA" \
+            --linux-amd64-pam-sha256 "$LINUX_PAM_SHA" \
             --linux-arm64-sha256 "$LINUX_ARM64_SHA" \
             --linux-arm64-library-sha256 "$LINUX_ARM64_LIBRARY_SHA" \
+            --linux-arm64-pam-sha256 "$LINUX_ARM64_PAM_SHA" \
             --darwin-arm64-sha256 "$MACOS_ARM64_SHA" \
             --darwin-arm64-library-sha256 "$MACOS_ARM64_LIBRARY_SHA" \
             --darwin-amd64-sha256 "$MACOS_AMD64_SHA" \
@@ -1383,7 +1429,7 @@ jobs:
           artifact-ids: ${{ needs.publish.outputs.artifact-id }}
           path: ${{ runner.temp }}/verified-release
 
-      - name: Create or resume the draft and verify all twelve uploaded assets
+      - name: Create or resume the draft and verify all fourteen uploaded assets
         id: draft
         shell: bash
         env:
