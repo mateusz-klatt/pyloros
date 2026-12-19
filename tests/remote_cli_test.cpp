@@ -569,10 +569,13 @@ int main()
                       && server_protocol_v3() && server_allowed_kinds() == rr::token_kind_mask_piv_p256,
                   "Single-key remote verify must negotiate only its own token kind over v3");
 
-            // Server returning a token kind outside the v3 requested mask must be rejected.
-            expect_throws([&] { return run({"verify", "--config", conf_path, "--key", mc_spec}); },
-                          "token kind not permitted",
-                          "Unexpected token kind from server must be rejected under v3");
+            // Proxy handler producing a token kind outside the v3 requested mask must be denied with HTTP 422.
+            const auto res_mismatch = run({"verify", "--config", conf_path, "--key", mc_spec});
+            check(res_mismatch.status == 1
+                      && res_mismatch.out.find("Approval code " + server_code()) != std::string::npos
+                      && res_mismatch.err
+                             == "pylorosctl: Remote reader refused the requested token profile (HTTP 422).\n",
+                  "Mismatched handler token kind must be denied with HTTP 422 under v3");
 
             mode.store(1);
             const auto res_mc = run({"verify", "--config", conf_path, "--key", piv_spec,
