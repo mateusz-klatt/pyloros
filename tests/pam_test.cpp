@@ -1,4 +1,5 @@
 #include "deadline_supervisor.hpp"
+#include "remote_tls_internal.hpp"
 #include "pyloros/pcsc.hpp"
 #include "pyloros/pilot_reader.hpp"
 #include "pyloros/remote_reader.hpp"
@@ -10,9 +11,13 @@
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <security/pam_appl.h>
 #include <security/pam_modules.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <array>
 #include <atomic>
@@ -1059,6 +1064,80 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
             }
             hold_cv.notify_all();
             hold_server.stop();
+        }
+
+        // 6d. Connection drop after HTTP 102 reservation (before timeout_ms) still reports unreachable reader.
+        {
+            const pyloros::remote_reader::TlsCredentials drop_creds{
+                pki.ca_pem, pki.server_cert_pem, pki.server_key_pem};
+            const auto drop_ctx = pyloros::remote_reader::detail::create_mtls_context(drop_creds, true);
+            const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (listener < 0) {
+                throw std::runtime_error("Cannot create raw TLS drop listener");
+            }
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = 0;
+            if (::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1
+                || ::bind(listener, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0
+                || ::listen(listener, 1) != 0) {
+                ::close(listener);
+                throw std::runtime_error("Cannot bind raw TLS drop listener");
+            }
+            sockaddr_in bound{};
+            socklen_t bound_len = sizeof(bound);
+            if (::getsockname(listener, reinterpret_cast<sockaddr*>(&bound), &bound_len) != 0) {
+                ::close(listener);
+                throw std::runtime_error("Cannot read raw TLS drop listener port");
+            }
+            const std::uint16_t drop_port = ntohs(bound.sin_port);
+            std::thread drop_thread([listener, ctx = drop_ctx.get()] {
+                const int conn = ::accept(listener, nullptr, nullptr);
+                if (conn < 0) {
+                    return;
+                }
+                using SslPtr = std::unique_ptr<SSL, decltype(&SSL_free)>;
+                const SslPtr ssl(SSL_new(ctx), &SSL_free);
+                if (ssl != nullptr && SSL_set_fd(ssl.get(), conn) == 1 && SSL_accept(ssl.get()) == 1) {
+                    std::vector<std::uint8_t> req_buf;
+                    std::array<std::uint8_t, 512> tmp{};
+                    for (;;) {
+                        const int rd = SSL_read(ssl.get(), tmp.data(), static_cast<int>(tmp.size()));
+                        if (rd <= 0) {
+                            break;
+                        }
+                        req_buf.insert(req_buf.end(), tmp.begin(), tmp.begin() + rd);
+                        const std::string text(req_buf.begin(), req_buf.end());
+                        const auto hdr_end = text.find("\r\n\r\n");
+                        if (hdr_end != std::string::npos && req_buf.size() >= hdr_end + 4U + 32U) {
+                            break;
+                        }
+                    }
+                    const auto processing = pyloros::remote_reader::format_processing_response(5s);
+                    static_cast<void>(
+                        SSL_write(ssl.get(), processing.data(), static_cast<int>(processing.size())));
+                    static_cast<void>(SSL_shutdown(ssl.get()));
+                }
+                ::close(conn);
+            });
+
+            const auto drop_conf = directory / "remote-drop-after-102.conf";
+            write_remote_conf(drop_conf, drop_port, cli_cert_path, cli_key_path, 5000);
+            const std::string drop_stack = auth + " remote=" + drop_conf.string() + "\n";
+            try {
+                static_cast<void>(check_remote_info(
+                    "Remote PAM connection drop after HTTP 102 before timeout",
+                    multi_user, drop_stack, PAM_AUTH_ERR,
+                    remote_contact_failure, true,
+                    "Pyloros: cannot reach the reader. Check that the reader service is running."));
+            } catch (...) {
+                ::shutdown(listener, SHUT_RDWR);
+                ::close(listener);
+                drop_thread.join();
+                throw;
+            }
+            ::close(listener);
+            drop_thread.join();
         }
 
         server.stop();
