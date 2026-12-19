@@ -232,7 +232,9 @@ int authenticate_remote_keys(pam_handle_t* pamh,
     endpoint.credentials = std::move(credentials);
     const CredentialsGuard cleanse_credentials(endpoint.credentials);
     // The user must see the code before tapping, so a request whose code cannot be shown is abandoned.
-    endpoint.on_approval_prompt = [pamh, &failure_message](const pyloros::remote_transport::ApprovalPrompt& prompt) {
+    bool prompt_shown = false;
+    endpoint.on_approval_prompt = [pamh, &failure_message,
+                                   &prompt_shown](const pyloros::remote_transport::ApprovalPrompt& prompt) {
         const int shown = pam_info(
             pamh,
             "Pyloros: request code %s via reader %s (%llds). "
@@ -245,6 +247,7 @@ int authenticate_remote_keys(pam_handle_t* pamh,
             failure_message = "Cannot show the Pyloros approval code to the user";
             throw std::runtime_error("PAM conversation failed while showing the approval code");
         }
+        prompt_shown = true;
     };
 
     const auto challenge = pyloros::piv::generate_challenge();
@@ -259,10 +262,16 @@ int authenticate_remote_keys(pam_handle_t* pamh,
         try {
             return pyloros::remote_transport::request_remote_proof(endpoint, attempt);
         } catch (...) {
-            // A failed prompt already set its own message; anything else means the
-            // reader could not be reached (proxy down, TLS or certificate failure).
+            // A failed prompt already set its own message. A client deadline expiry
+            // after HTTP 102 Processing means the reader was reached and reserved, so
+            // report the missing tap rather than an unreachable reader.
             if (failure_message == contact_failure) {
-                show_result(pamh, "Pyloros: cannot reach the reader. Check that the reader service is running.");
+                if (prompt_shown && std::chrono::steady_clock::now() >= attempt.deadline()) {
+                    failure_message = "Pyloros remote reader timed out waiting for the token";
+                    show_result(pamh, "Pyloros: no token was presented in time.");
+                } else {
+                    show_result(pamh, "Pyloros: cannot reach the reader. Check that the reader service is running.");
+                }
             }
             throw;
         }

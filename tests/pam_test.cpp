@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
@@ -708,7 +709,8 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
     const std::string remote_both = remote_required + "auth required pam_permit.so\n";
 
     auto write_remote_conf = [&](const fs::path& dest, std::uint16_t port,
-                                 const fs::path& cert, const fs::path& key) {
+                                 const fs::path& cert, const fs::path& key,
+                                 int timeout_ms = 5000) {
         write_text_file(dest,
                         "connect_host = 127.0.0.1\n"
                         "port = " + std::to_string(port) + "\n"
@@ -717,7 +719,7 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
                         "ca_cert = " + ca_path.string() + "\n"
                         "client_cert = " + cert.string() + "\n"
                         "client_key = " + key.string() + "\n"
-                        "timeout_ms = 5000\n");
+                        "timeout_ms = " + std::to_string(timeout_ms) + "\n");
     };
 
     std::uint16_t stopped_port = 0;
@@ -1008,6 +1010,55 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
                                                     c.log, c.reserved, c.text));
             }
             status_server.stop();
+        }
+
+        // 6c. Client timeout_ms expiring after HTTP 102 reservation reports missing tap, not unreachable reader.
+        {
+            std::mutex hold_mutex;
+            std::condition_variable hold_cv;
+            bool release_hold = false;
+            pyloros::remote_transport::ServerConfig hold_cfg;
+            hold_cfg.listen_host = "127.0.0.1";
+            hold_cfg.listen_port = 0;
+            hold_cfg.expected_host_header = "reader.home.internal:8443";
+            hold_cfg.credentials = {pki.ca_pem, pki.server_cert_pem, pki.server_key_pem};
+            hold_cfg.request_timeout = 5000ms;
+            hold_cfg.accept_poll_interval = 20ms;
+            pyloros::remote_transport::RemoteReaderServer hold_server(
+                hold_cfg, allowlist, pyloros::remote_transport::with_approval,
+                [&](const pyloros::remote_transport::ApprovalRequest& request) {
+                    if (!request.on_reserved(5s)) {
+                        throw std::runtime_error("Could not confirm the held reader reservation");
+                    }
+                    std::unique_lock lock(hold_mutex);
+                    hold_cv.wait_for(lock, 5s, [&] { return release_hold; });
+                    return pyloros::remote_transport::ProxyResponse{504, "Gateway Timeout", std::nullopt};
+                });
+            hold_server.start();
+            const auto short_timeout_conf = directory / "remote-short-timeout.conf";
+            write_remote_conf(short_timeout_conf, hold_server.bound_port(), cli_cert_path, cli_key_path, 400);
+            const std::string short_timeout_stack = auth + " remote=" + short_timeout_conf.string() + "\n";
+            try {
+                static_cast<void>(check_remote_info(
+                    "Remote PAM local timeout after HTTP 102 reservation",
+                    multi_user, short_timeout_stack, PAM_AUTH_ERR,
+                    "Pyloros remote reader timed out waiting for the token",
+                    true, "Pyloros: no token was presented in time."));
+            } catch (...) {
+                {
+                    std::scoped_lock lock(hold_mutex);
+                    release_hold = true;
+                }
+                hold_cv.notify_all();
+                hold_server.stop();
+                throw;
+            }
+            {
+                std::scoped_lock lock(hold_mutex);
+                release_hold = true;
+            }
+            hold_cv.notify_all();
+            hold_server.stop();
         }
 
         server.stop();

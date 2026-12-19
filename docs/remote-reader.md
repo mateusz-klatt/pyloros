@@ -235,9 +235,13 @@ The C++20 stack provides:
   stateless proxy daemon, unprivileged live mTLS verification, and offline PKI/config/reader diagnostics.
 
 On the client, set `connect_host` in `remote.conf` to an IP address or to a name that
-resolves to a single address, and keep `timeout_ms` longer than the proxy's
-`handshake_timeout_ms + request_timeout_ms` (the example uses `22000` against
-`5000 + 15000`). To reach a loopback-only `serve-proxy` without exposing a
+resolves to a single address. Setting `timeout_ms` shorter than the proxy's
+`request_timeout_ms` (for example `22000` against a `60000` proxy timeout used
+for interactive tray or CI approvals) is supported: once the proxy confirms the
+reservation (`HTTP 102 Processing`), a client-side `timeout_ms` expiry is
+reported by PAM as `Pyloros: no token was presented in time.` rather than an
+unreachable reader, and closing the connection releases the reader on the proxy.
+To reach a loopback-only `serve-proxy` without exposing a
 public IP or opening inbound firewall ports, see
 [Remote transport over Cloudflare Tunnel (TCP passthrough)](cloudflare-tunnel.md)
 for the `cloudflared access tcp` configuration and its shared pre-auth limit,
