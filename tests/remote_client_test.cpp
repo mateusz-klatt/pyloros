@@ -330,6 +330,7 @@ void test_bounded_dns_resolution(const pyloros::piv::P256PublicKey& pub,
     }
     {
         g_tls_exit_finished.store(0);
+        const ScopedMaxDnsWorkers cap(1U);
         const ScopedTcpResolver hook(&fake_slow_thread_exit_resolver);
         const auto start = std::chrono::steady_clock::now();
         const auto resolved = resolve_tcp_addresses(
@@ -338,6 +339,15 @@ void test_bounded_dns_resolution(const pyloros::piv::P256PublicKey& pub,
         require(resolved != nullptr, "Expected non-null resolved addrinfo before worker TLS exit");
         require(elapsed < 250ms && g_tls_exit_finished.load() == 0,
                 "resolve_tcp_addresses blocked on worker thread-local exit");
+        require(active_dns_workers_for_tests() == 1U,
+                "DNS worker slot was released before thread-local destruction finished");
+        expect_throws(
+            [&] {
+                static_cast<void>(resolve_tcp_addresses(
+                    "during-tls-exit.example.internal", 8443, std::chrono::steady_clock::now() + 2s));
+            },
+            "Too many remote reader DNS lookups in progress",
+            "Expected one-worker cap to reject lookup while thread-local cleanup is still running");
         const auto exit_limit = std::chrono::steady_clock::now() + 5s;
         while (g_tls_exit_finished.load() == 0) {
             require(std::chrono::steady_clock::now() < exit_limit, "Slow TLS exit worker did not finish");
@@ -347,7 +357,7 @@ void test_bounded_dns_resolution(const pyloros::piv::P256PublicKey& pub,
         std::this_thread::sleep_for(15ms);
     }
 
-    // 2b. Late DNS completion after deadline expiry must never initiate a TCP connection.
+    // 2b. Late resolution or post-setup deadline expiry must never initiate a TCP connection.
     {
         pyloros::remote_transport::detail::ensure_socket_runtime();
         const pyloros::remote_transport::detail::SocketHandle listener(
@@ -368,25 +378,27 @@ void test_bounded_dns_resolution(const pyloros::piv::P256PublicKey& pub,
         const std::uint16_t bound_port = ntohs(bound.sin_port);
 
         const ScopedTcpResolver hook(&fake_near_expiry_resolver);
-        pyloros::remote_transport::ClientEndpoint ep;
-        ep.connect_host = "late-dns.example.internal";
-        ep.port = bound_port;
-        ep.server_dns_name = "reader.example.internal";
-        ep.credentials = make_test_tls_credentials();
+        for (const char* target_host : {"127.0.0.1", "late-dns.example.internal"}) {
+            pyloros::remote_transport::ClientEndpoint ep;
+            ep.connect_host = target_host;
+            ep.port = bound_port;
+            ep.server_dns_name = "reader.example.internal";
+            ep.credentials = make_test_tls_credentials();
 
-        pyloros::remote_reader::PendingAttempt attempt(
-            "reader.example.internal", "alice", pub, challenge, 40ms);
-        expect_throws(
-            [&] { static_cast<void>(pyloros::remote_transport::request_remote_proof(ep, attempt)); },
-            "Remote reader operation timed out",
-            "Expected expired attempt after DNS lookup to abort before connect");
-        wait_dns_workers_zero();
+            pyloros::remote_reader::PendingAttempt attempt(
+                "reader.example.internal", "alice", pub, challenge, 40ms);
+            expect_throws(
+                [&] { static_cast<void>(pyloros::remote_transport::request_remote_proof(ep, attempt)); },
+                "Remote reader operation timed out",
+                "Expected expired attempt after resolution/socket setup to abort before connect");
+            wait_dns_workers_zero();
 
-        pyloros::remote_transport::detail::PollFd pfd{};
-        pfd.fd = listener.get();
-        pfd.events = POLLIN;
-        require(pyloros::remote_transport::detail::poll_native_socket(&pfd, 1, 20) == 0,
-                "Expired DNS lookup initiated a TCP connection");
+            pyloros::remote_transport::detail::PollFd pfd{};
+            pfd.fd = listener.get();
+            pfd.events = POLLIN;
+            require(pyloros::remote_transport::detail::poll_native_socket(&pfd, 1, 20) == 0,
+                    "Expired attempt initiated a TCP connection");
+        }
     }
 
     // 3. Non-numeric hostname failure (EAI_FAIL) and empty result (rc == 0, raw == nullptr).

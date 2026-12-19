@@ -205,13 +205,29 @@ public:
 
     ~DnsWorkerSlotGuard() noexcept
     {
-        g_active_dns_workers.fetch_sub(1U);
+        g_active_dns_workers.fetch_sub(count_);
+    }
+
+    void disarm() noexcept
+    {
+        count_ = 0U;
     }
 
     DnsWorkerSlotGuard(const DnsWorkerSlotGuard&) = delete;
     DnsWorkerSlotGuard& operator=(const DnsWorkerSlotGuard&) = delete;
     DnsWorkerSlotGuard(DnsWorkerSlotGuard&&) = delete;
     DnsWorkerSlotGuard& operator=(DnsWorkerSlotGuard&&) = delete;
+
+private:
+    std::size_t count_{1U};
+};
+
+struct DnsThreadExitRelease {
+    int marker{0};
+    ~DnsThreadExitRelease() noexcept
+    {
+        g_active_dns_workers.fetch_sub(1U);
+    }
 };
 
 int lookup_tcp_addresses(const char* host, const char* service, const addrinfo* hints, addrinfo** result) noexcept
@@ -235,7 +251,6 @@ bool is_numeric_tcp_host(const std::string& host) noexcept
 }
 
 struct DnsLookupState {
-    DnsWorkerSlotGuard slot{};
     std::string host;
     std::string service;
     addrinfo hints{};
@@ -265,6 +280,8 @@ struct DnsLookupState {
 
 void run_dns_lookup_worker(std::shared_ptr<DnsLookupState> state) noexcept
 {
+    thread_local DnsThreadExitRelease release_on_thread_exit{};
+    release_on_thread_exit.marker = 1;
     addrinfo* resolved = nullptr;
     const int rc = lookup_tcp_addresses(
         state->host.c_str(), state->service.c_str(), &state->hints, &resolved);
@@ -436,8 +453,10 @@ AddrInfoPtr resolve_tcp_addresses(const std::string& host, std::uint16_t port, T
         return finish_resolved_addresses(rc, raw);
     }
 
+    DnsWorkerSlotGuard slot_guard;
     auto state = std::make_shared<DnsLookupState>(host, service, hints);
     std::thread worker(&run_dns_lookup_worker, state);
+    slot_guard.disarm();
     worker.detach();
 
     int rc = EAI_FAIL;

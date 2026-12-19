@@ -83,17 +83,17 @@ SocketHandle connect_tcp(const std::string& host, std::uint16_t port, TimePoint 
     const auto addresses = resolve_tcp_addresses(host, port, deadline);
     std::size_t remaining_addrs = count_addresses(addresses.get());
     for (const addrinfo* p = addresses.get(); p != nullptr; p = p->ai_next, --remaining_addrs) {
-        const auto now = std::chrono::steady_clock::now();
-        require_condition(now < deadline, "Remote reader operation timed out");
-        const auto remaining = deadline - now;
-        const auto addr_deadline =
-            now + (remaining / static_cast<TimePoint::duration::rep>(remaining_addrs));
-
         SocketHandle sock(create_stream_socket(p->ai_family, p->ai_socktype, p->ai_protocol));
         require_condition(sock.get() != invalid_socket, "Could not create TCP client socket");
         configure_socket_cloexec(sock.get());
         disable_socket_sigpipe(sock.get());
         set_socket_nonblocking(sock.get());
+
+        const auto now = std::chrono::steady_clock::now();
+        require_condition(now < deadline, "Remote reader operation timed out");
+        const auto remaining = deadline - now;
+        const auto addr_deadline =
+            now + (remaining / static_cast<TimePoint::duration::rep>(remaining_addrs));
 
         static_cast<void>(::connect(sock.get(), p->ai_addr, static_cast<SockLen>(p->ai_addrlen)));
         const BioContext connect_ctx{sock.get(), addr_deadline, nullptr};
