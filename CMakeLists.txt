@@ -13,10 +13,18 @@ endif()
 # scoped strictly to Release so Debug coverage (gcovr / llvm-cov) and SonarCloud
 # source-path resolution remain unchanged.
 function(pyloros_escape_genex input out_var)
-    string(REPLACE "$" "$<1:$>" escaped "${input}")
-    string(REPLACE "," "$<COMMA>" escaped "${escaped}")
-    string(REPLACE ">" "$<ANGLE-R>" escaped "${escaped}")
-    string(REPLACE ";" "$<SEMICOLON>" escaped "${escaped}")
+    set(t_dollar "__PYLOROS_GENEX_DOLLAR__")
+    set(t_gt     "__PYLOROS_GENEX_GT__")
+    set(t_comma  "__PYLOROS_GENEX_COMMA__")
+    set(t_semi   "__PYLOROS_GENEX_SEMI__")
+    string(REPLACE "$" "${t_dollar}" escaped "${input}")
+    string(REPLACE ">" "${t_gt}" escaped "${escaped}")
+    string(REPLACE "," "${t_comma}" escaped "${escaped}")
+    string(REPLACE ";" "${t_semi}" escaped "${escaped}")
+    string(REPLACE "${t_dollar}" "$<1:$>" escaped "${escaped}")
+    string(REPLACE "${t_gt}" "$<ANGLE-R>" escaped "${escaped}")
+    string(REPLACE "${t_comma}" "$<COMMA>" escaped "${escaped}")
+    string(REPLACE "${t_semi}" "$<SEMICOLON>" escaped "${escaped}")
     set("${out_var}" "${escaped}" PARENT_SCOPE)
 endfunction()
 file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}" PYLOROS_NORM_SOURCE_DIR)
@@ -31,12 +39,18 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_link_options("$<$<CONFIG:Release>:LINKER:--build-id=sha1>")
     elseif(APPLE)
-        add_link_options("$<$<CONFIG:Release>:LINKER:-oso_prefix$<COMMA>${PYLOROS_ESC_BINARY_DIR}/>")
+        add_link_options("$<$<CONFIG:Release>:LINKER:-oso_prefix$<COMMA>.>")
     endif()
 elseif(MSVC)
+    cmake_path(NATIVE_PATH PYLOROS_NORM_SOURCE_DIR NORMALIZE PYLOROS_NATIVE_SOURCE_DIR)
+    cmake_path(NATIVE_PATH PYLOROS_NORM_BINARY_DIR NORMALIZE PYLOROS_NATIVE_BINARY_DIR)
+    pyloros_escape_genex("${PYLOROS_NATIVE_SOURCE_DIR}" PYLOROS_ESC_NATIVE_SOURCE_DIR)
+    pyloros_escape_genex("${PYLOROS_NATIVE_BINARY_DIR}" PYLOROS_ESC_NATIVE_BINARY_DIR)
     add_compile_options(
         "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:/Brepro>"
         "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:/experimental:deterministic>"
+        "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:/pathmap:${PYLOROS_ESC_NATIVE_SOURCE_DIR}=.>"
+        "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:/pathmap:${PYLOROS_ESC_NATIVE_BINARY_DIR}=build>"
         "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:/pathmap:${PYLOROS_ESC_SOURCE_DIR}=.>"
         "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:/pathmap:${PYLOROS_ESC_BINARY_DIR}=build>"
     )

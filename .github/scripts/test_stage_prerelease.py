@@ -23,6 +23,7 @@ from stage_prerelease import (
     check_linux_ldd_output,
     check_linux_pam_exports_output,
     check_linux_pam_ldd_output,
+    check_linux_pam_program_headers,
     check_linux_pam_readelf_dynamic,
     check_linux_pam_version_needs,
     check_linux_sdk_ldd_output,
@@ -948,8 +949,24 @@ class StagePrereleaseTest(unittest.TestCase):
             check_linux_pam_ldd_output(good_ldd + "\tlibfoo.so.1 => not found\n")
         with self.assertRaisesRegex(ValueError, "Unexpected Linux PAM library path"):
             check_linux_pam_ldd_output(good_ldd + "\tlibssl.so.3 => /opt/openssl/libssl.so.3 (0x1)\n")
+        with self.assertRaisesRegex(ValueError, "Unexpected Linux PAM library path"):
+            check_linux_pam_ldd_output(good_ldd + "\tlibssl.so.3 => /lib-local/libssl.so.3 (0x1)\n")
+        with self.assertRaisesRegex(ValueError, "Unexpected Linux PAM library path"):
+            check_linux_pam_ldd_output(
+                good_ldd + "\tlibssl.so.3 => /usr/lib/../opt/libssl.so.3 (0x1)\n"
+            )
+        with self.assertRaisesRegex(ValueError, "Unexpected standalone Linux PAM library path"):
+            check_linux_pam_ldd_output(good_ldd + "\t/opt/custom-loader.so (0x1)\n")
+        self.assertEqual(
+            len(check_linux_pam_ldd_output(good_ldd + "\t/lib64/ld-linux-x86-64.so.2 (0x1)\n")),
+            7,
+        )
         with self.assertRaisesRegex(ValueError, "missing required shared libraries"):
             check_linux_pam_ldd_output("\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x1)\n")
+
+        check_linux_pam_program_headers("  GNU_RELRO      0x071110 0x071110 0x071110\n")
+        with self.assertRaisesRegex(ValueError, "PT_GNU_RELRO"):
+            check_linux_pam_program_headers("  LOAD           0x000000 0x000000 0x000000\n")
 
         self.assertEqual(
             check_linux_pam_exports_output("pam_sm_setcred T 100 d5\npam_sm_authenticate T 200 300\n"),
@@ -957,6 +974,8 @@ class StagePrereleaseTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "Unexpected dynamic exports"):
             check_linux_pam_exports_output("pam_sm_authenticate T 200 300\nextra_sym T 300 10\n")
+        with self.assertRaisesRegex(ValueError, "type T"):
+            check_linux_pam_exports_output("pam_sm_setcred D 100 8\npam_sm_authenticate T 200 300\n")
 
         good_ver = (
             "  0x0050:   Name: LIBPAM_EXTENSION_1.0  Flags: none  Version: 24\n"

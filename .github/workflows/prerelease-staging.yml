@@ -156,17 +156,8 @@ jobs:
             "-DHEADER=include/pyloros/pyloros.h" \
             -P tests/c_api_exports_macos.cmake
           "$build_dir/c_api_test" --only-subprocess-openssl
-          pam_build_dir="$RUNNER_TEMP/pyloros-pam-release"
-          cmake -S . -B "$pam_build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_SKIP_RPATH=ON -DPYLOROS_BUILD_PAM=ON -DBUILD_TESTING=OFF
-          cmake --build "$pam_build_dir" --target pam_pyloros --parallel
-          pam="$pam_build_dir/pam_pyloros.so"
-          test -f "$pam"
-          python3 -B .github/scripts/stage_prerelease.py verify-pam-module \
-            --pam "$pam" --arch "$TARGET_ARCH"
           echo "BINARY_PATH=$bin" >> "$GITHUB_ENV"
           echo "SDK_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
-          echo "PAM_MODULE_PATH=$pam" >> "$GITHUB_ENV"
 
       - name: Build unsigned Release CLI and verify Windows DLL (Windows)
         if: matrix.target_os == 'windows'
@@ -242,16 +233,10 @@ jobs:
                       if variant and variant.encode("utf-8") in blob:
                           raise SystemExit(f"Build path {variant!r} leaked into {target}")
           PY
-          if [[ "$TARGET_OS" == "darwin" && "$TARGET_ARCH" == "amd64" ]]; then
-            exit 0
-          fi
-          if [[ "$TARGET_OS" == "linux" && "$TARGET_ARCH" == "arm64" ]]; then
-            exit 0
-          fi
           alt_root="$RUNNER_TEMP/pyloros-repro-alt/nested-source-checkout"
           alt_build="$RUNNER_TEMP/pyloros-repro-alt/alt-build"
-          mkdir -p "$alt_root"
-          git archive HEAD | tar -xf - -C "$alt_root"
+          mkdir -p "$RUNNER_TEMP/pyloros-repro-alt"
+          git clone --quiet . "$alt_root"
           if [[ "$TARGET_OS" == "linux" ]]; then
             cmake -S "$alt_root" -B "$alt_build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_SKIP_RPATH=ON -DPYLOROS_BUILD_PAM=OFF -DBUILD_TESTING=OFF \

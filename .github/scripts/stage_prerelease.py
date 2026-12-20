@@ -66,6 +66,8 @@ ALLOWED_LINUX_PAM_NEEDED = frozenset(
     }
 )
 EXPECTED_PAM_EXPORTS = ("pam_sm_authenticate", "pam_sm_setcred")
+ALLOWED_LINUX_LIB_DIR_PREFIXES = ("/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/")
+ALLOWED_LINUX_VDSO_NAMES = frozenset({"linux-vdso.so.1", "linux-gate.so.1"})
 MAX_LINUX_PAM_GLIBC = (2, 39)
 MAX_LINUX_PAM_GLIBCXX = (3, 4, 32)
 MAX_LINUX_PAM_OPENSSL = (3, 0, 99)
@@ -753,20 +755,30 @@ def _parse_version_tuple(raw: str) -> tuple[int, ...]:
     return tuple(int(part) for part in raw.split("."))
 
 
+def _is_permitted_linux_lib_path(path_text: str) -> bool:
+    if not path_text.startswith(ALLOWED_LINUX_LIB_DIR_PREFIXES):
+        return False
+    return ".." not in Path(path_text).parts
+
+
 def check_linux_pam_ldd_output(output: str) -> list[str]:
     libs = [line.strip() for line in output.splitlines() if line.strip()]
     seen_sonames: set[str] = set()
     for line in libs:
         if "not found" in line:
             raise ValueError(f"Unresolved Linux PAM shared library dependency: {line}")
-        soname = line.split("=>", maxsplit=1)[0].strip().split(" ", maxsplit=1)[0]
-        seen_sonames.add(Path(soname).name)
         if "=>" in line:
-            resolved = line.split("=>", maxsplit=1)[1].strip().split(" ", maxsplit=1)[0]
-            if resolved and not (
-                resolved.startswith("/lib") or resolved.startswith("/usr/lib")
-            ):
+            lhs, rhs = line.split("=>", maxsplit=1)
+            soname = lhs.strip().split(" ", maxsplit=1)[0]
+            seen_sonames.add(Path(soname).name)
+            resolved = rhs.strip().split(" ", maxsplit=1)[0]
+            if not resolved or not _is_permitted_linux_lib_path(resolved):
                 raise ValueError(f"Unexpected Linux PAM library path: {line}")
+        else:
+            token = line.split(" ", maxsplit=1)[0]
+            seen_sonames.add(Path(token).name)
+            if token not in ALLOWED_LINUX_VDSO_NAMES and not _is_permitted_linux_lib_path(token):
+                raise ValueError(f"Unexpected standalone Linux PAM library path: {line}")
     missing = sorted(REQUIRED_LINUX_PAM_SONAMES - seen_sonames)
     if missing:
         raise ValueError(f"Linux PAM module missing required shared libraries: {missing}")
@@ -801,12 +813,24 @@ def check_linux_pam_readelf_dynamic(output: str) -> list[str]:
     return needed
 
 
+def check_linux_pam_program_headers(output: str) -> None:
+    if not any("GNU_RELRO" in line for line in output.splitlines()):
+        raise ValueError("Linux PAM module is missing PT_GNU_RELRO program header (Full RELRO)")
+
+
 def check_linux_pam_exports_output(output: str) -> list[str]:
-    exports = sorted(
-        line.strip().split()[0]
-        for line in output.splitlines()
-        if line.strip()
-    )
+    exports: list[str] = []
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 2 or parts[1] != "T":
+            raise ValueError(
+                f"Expected defined global function symbol (type T) in Linux PAM module, got: {line!r}"
+            )
+        exports.append(parts[0])
+    exports.sort()
     if exports != list(EXPECTED_PAM_EXPORTS):
         raise ValueError(
             f"Unexpected dynamic exports in Linux PAM module: {exports} "
@@ -853,6 +877,7 @@ def check_linux_pam_version_needs(output: str) -> None:
 
 
 def check_pam_elf_and_links(pam_module: Path, target_arch: str | None = None) -> list[str]:
+    clean_env = sanitized_env("linux")
     if target_arch is not None:
         if target_arch not in {"amd64", "arm64"}:
             raise ValueError(f"Unsupported Linux PAM architecture: {target_arch!r}")
@@ -862,16 +887,26 @@ def check_pam_elf_and_links(pam_module: Path, target_arch: str | None = None) ->
             check=True,
             capture_output=True,
             text=True,
+            env=clean_env,
         )
         if expected_machine not in hdr.stdout:
             raise ValueError(
                 f"Expected ELF machine {expected_machine} in {pam_module}, got:\n{hdr.stdout}"
             )
+    phdr = subprocess.run(
+        ["readelf", "-lW", str(pam_module)],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=clean_env,
+    )
+    check_linux_pam_program_headers(phdr.stdout)
     dyn = subprocess.run(
         ["readelf", "-d", str(pam_module)],
         check=True,
         capture_output=True,
         text=True,
+        env=clean_env,
     )
     check_linux_pam_readelf_dynamic(dyn.stdout)
     ver = subprocess.run(
@@ -879,6 +914,7 @@ def check_pam_elf_and_links(pam_module: Path, target_arch: str | None = None) ->
         check=True,
         capture_output=True,
         text=True,
+        env=clean_env,
     )
     check_linux_pam_version_needs(ver.stdout)
     nm_res = subprocess.run(
@@ -886,6 +922,7 @@ def check_pam_elf_and_links(pam_module: Path, target_arch: str | None = None) ->
         check=True,
         capture_output=True,
         text=True,
+        env=clean_env,
     )
     check_linux_pam_exports_output(nm_res.stdout)
     ldd_res = subprocess.run(
@@ -893,6 +930,7 @@ def check_pam_elf_and_links(pam_module: Path, target_arch: str | None = None) ->
         check=True,
         capture_output=True,
         text=True,
+        env=clean_env,
     )
     return check_linux_pam_ldd_output(ldd_res.stdout)
 
