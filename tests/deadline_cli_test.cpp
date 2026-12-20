@@ -205,10 +205,14 @@ void test_option_parsing_and_check_config()
         {"--socket", "/tmp/a.sock", "--delegate-uid", ":alice"},
         {"--socket", "/tmp/a.sock", "--delegate-uid", "0"},
         {"--socket", "/tmp/a.sock", "--delegate-uid", "4294967295"},
-        {"--socket", "/tmp/a.sock", "--delegate-uid", "1000", "--delegate-uid", "1000"},
+        {"--socket", "/tmp/a.sock", "--delegate-uid", "1000:alice", "--delegate-uid", "1000:bob"},
+        {"--socket", "/tmp/a.sock", "--delegate-uid", "1000:*", "--delegate-uid", "1000:alice"},
         {"--socket", "/tmp/a.sock", "--delegate-uid", "1000:"},
         {"--socket", "/tmp/a.sock", "--delegate-uid", "1000:../root"},
         {"--socket", "/tmp/a.sock", "--delegate-uid", "1000:alice,"},
+        {"--socket", "/tmp/a.sock", "--delegate-uid", "1000:*,alice"},
+        {"--socket", "/tmp/a.sock", "--delegate-uid", "1000:alice,*"},
+        {"--socket", "/tmp/a.sock", "--delegate-uid", "1000:**"},
         {"--check-config"},
     };
     for (const auto& args : bad_args) {
@@ -218,11 +222,25 @@ void test_option_parsing_and_check_config()
                 "Invalid serve-deadline arguments accepted");
     }
 
+    // Old --delegate-uid <uid> form without an account list or :* must fail startup with guidance.
+    for (const auto& legacy_args : std::vector<std::vector<std::string_view>>{
+             {"--socket", "/tmp/a.sock", "--delegate-uid", "1001"},
+             {"--socket", "/tmp/a.sock", "--delegate-uid", "1001", "--check-config"},
+         }) {
+        std::ostringstream legacy_out, legacy_err;
+        require(run_deadline_cli(legacy_args, legacy_out, legacy_err) == 2
+                    && legacy_out.str().empty()
+                    && legacy_err.str().find("<uid>:*") != std::string::npos
+                    && legacy_err.str().find("<uid>:<user1,user2,...>") != std::string::npos
+                    && legacy_err.str().find("Usage:\n") != std::string::npos,
+                "Legacy --delegate-uid <uid> without scope must fail with migration error");
+    }
+
     const std::vector<std::string_view> ok_args{
         "--socket", "/tmp/pyloros-check.sock",
         "--reader", "ACS ACR1252 Dual Reader PICC 00 00",
         "--timeout-ms", "5000",
-        "--delegate-uid", "1001",
+        "--delegate-uid", "1001:*",
         "--delegate-uid", "1002:alice,bob",
         "--check-config",
     };
@@ -765,12 +783,74 @@ void test_default_recovery_probe_and_sigint_shutdown()
             "Override recovery probe failed");
 }
 
+void test_delegated_scope_enforcement()
+{
+    const uid_t self_uid = ::geteuid();
+    if (self_uid == 0) {
+        return;
+    }
+
+    struct ImmediateOkWorker final : deadline::Worker {
+        deadline::WorkerStatus poll() override { return deadline::WorkerStatus::ok; }
+        void stop() override {}
+    };
+
+    const auto run_case = [&](std::string_view delegate_spec, std::string_view account,
+                              deadline::Outcome expected) {
+        TempDir dir;
+        const std::string sock_path = (dir.path / "scope.sock").string();
+        DeadlineServerRuntime rt;
+        rt.post_cancel_cooldown = 0ms;
+        rt.override_account_enrolled = [](std::string_view) { return true; };
+        rt.override_worker_factory = [](const deadline::Request&) {
+            return std::make_unique<ImmediateOkWorker>();
+        };
+        rt.override_recovery_probe = [] { return true; };
+        rt.resolve_uid = [](uid_t) -> std::optional<std::string> { return std::nullopt; };
+        bool saw_expected = false;
+        rt.run_loop = [&](deadline::Supervisor& sup) {
+            auto client = connect_raw(sock_path);
+            const auto frame = deadline::encode_request({"scope-1", std::string(account), 500});
+            require(::send(client.get(), frame.data(), frame.size(), MSG_NOSIGNAL)
+                        == static_cast<ssize_t>(frame.size()),
+                    "Could not send delegated scope test frame");
+            for (int i = 0; i < 10; ++i) {
+                sup.step(5ms);
+                char buf[512]{};
+                const auto n = ::recv(client.get(), buf, sizeof(buf), MSG_DONTWAIT);
+                if (n > 0) {
+                    const auto packet = deadline::decode_packet(
+                        std::string_view(buf, static_cast<std::size_t>(n)), "scope-1", account);
+                    if (packet.has_value()) {
+                        saw_expected = (*packet == expected);
+                        break;
+                    }
+                }
+            }
+        };
+        const std::vector<std::string_view> args{
+            "--socket", sock_path, "--timeout-ms", "1000", "--delegate-uid", delegate_spec};
+        std::ostringstream out, err;
+        require(run_deadline_cli(args, out, err, std::move(rt)) == 0 && err.str().empty(),
+                "serve-deadline delegated scope test failed to run");
+        require(saw_expected, "Unexpected delegated scope authorization outcome");
+    };
+
+    const std::string list_spec = std::to_string(self_uid) + ":alice,charlie";
+    const std::string wildcard_spec = std::to_string(self_uid) + ":*";
+    run_case(list_spec, "alice", deadline::Outcome::ok);
+    run_case(list_spec, "charlie", deadline::Outcome::ok);
+    run_case(list_spec, "bob", deadline::Outcome::unauthorized);
+    run_case(wildcard_spec, "bob", deadline::Outcome::ok);
+}
+
 } // namespace
 
 int main()
 {
     try {
         test_option_parsing_and_check_config();
+        test_delegated_scope_enforcement();
         test_worker_attempt_and_recovery_probe();
         test_single_threaded_forked_worker_and_recovery();
         test_default_recovery_probe_and_sigint_shutdown();
