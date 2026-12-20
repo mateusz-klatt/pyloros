@@ -71,6 +71,12 @@ follows the same isolated draft-release model used by Proxenos and Iris:
 - **No tag-push trigger:** Real signed releases start only via
   `workflow_dispatch` on protected `master` with an explicit SemVer `version`
   input whose base `X.Y.Z` matches `CMakeLists.txt`.
+- **Green CI required on the release commit:** `check-release` runs
+  `.github/scripts/check_release_ci.py` to require that the latest `push` run
+  of `.github/workflows/ci.yml` on `master` for the exact dispatched
+  `GITHUB_SHA` completed successfully across all required jobs (`coverage` on
+  Linux/Windows/macOS, `asan-ubsan`, `tsan`, and `sonar`) before building or
+  signing starts.
 - **Immutable release tag rulesets:**
   - `release tag creation` restricts creating `refs/tags/v*` to repository
     administrators.
