@@ -22,9 +22,12 @@ from source with `sudo cmake --install build` (see the
   under Rosetta.
 - `windows_amd64`: Windows 10 or newer on x64 (static OpenSSL and MSVC runtime).
 
-The CLI archives link OpenSSL statically. The `v1.0.0` archives embed OpenSSL 3.0.13
-on both Linux architectures, 3.5.10 on macOS, and 3.6.5 on Windows. Updating
-the embedded OpenSSL requires a rebuilt Pyloros archive.
+Both the CLI archives (`pylorosctl`) and the C library archives (`libpyloros`)
+link OpenSSL 3 statically on every release platform, and downstream packages
+(`pyloros-java`, `pyloros-dotnet`, and the `Pyloros.Tray` installer) redistribute
+those binaries. Updating the embedded OpenSSL requires a rebuilt Pyloros release
+(and corresponding downstream releases) according to the
+[Static OpenSSL Security Rebuild Policy](../SECURITY.md#static-openssl-security-rebuild-policy).
 
 ## Upgrading from a pilot installation
 
