@@ -135,14 +135,20 @@ state stay valid for the full lifetime of each worker:
 - **Waiting for a card tap:** `poll_slice` (default `250 ms`) acts as the
   cancellation-check interval inside `PilotReader`, which checks stop,
   disconnect, rejection, and deadline conditions between status-poll slices.
-- **Multi-APDU card exchange in progress:** `PilotReader` checks the request
-  deadline, operator rejection, client disconnect, and server stop flag before
-  every APDU inside the card session, and again before committing the final
-  proof (failing closed if the disconnect probe throws or `poll`/`WSAPoll`
-  returns a socket error). A stopped, timed-out, or operator-rejected exchange
-  aborts before the next APDU (avoiding extra PC/SC delays and unnecessary EMV
-  `GENERATE AC` transaction-counter increments), discards any signature returned
-  by an in-flight final APDU, and preserves `post_cancel_cooldown`.
+- **Multi-APDU card exchange in progress:** Before admitting each APDU inside
+  the card session, `PilotReader` runs its disconnect probe and checks the
+  request deadline and `cleaning_up` phase under `PilotReader`'s lock, and
+  checks again before committing the final proof (failing closed if the
+  disconnect probe throws or `poll`/`WSAPoll` returns a socket error). Once
+  that pre-APDU check observes `signing` and releases the lock, that single
+  APDU counts as in flight (no lock is held across PC/SC calls). Operator
+  rejection (`ApprovalController::reject_active` / `reject_request`) marks the
+  active slot rejected and transitions `PilotReader` to `cleaning_up` under a
+  single controller lock before returning, so no APDU whose admission check
+  runs afterward is dispatched (avoiding extra PC/SC delays and unnecessary EMV
+  `GENERATE AC` transaction-counter increments), any signature returned by an
+  already in-flight final APDU is discarded, and `post_cancel_cooldown` is
+  preserved.
 - **Single stalled PC/SC driver call (`SCardConnect` / `SCardTransmit`):**
   PC/SC APIs (`WinSCard`, `pcsc-lite`, `PCSC.framework`) cannot interrupt an
   in-flight `SCardTransmit` via `SCardCancel`, so an in-process stop waits for

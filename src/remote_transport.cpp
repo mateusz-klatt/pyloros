@@ -359,22 +359,16 @@ struct ApprovalController::AttemptProbeState {
 
 bool ApprovalController::reject_target(std::optional<std::uint64_t> expected_id)
 {
-    bool first = false;
-    const auto mark_rejected = [&]() -> std::optional<std::string> {
-        std::scoped_lock lock(mutex_);
-        if (!active_.has_value() || (expected_id.has_value() && active_->numeric_id != *expected_id)) {
-            return std::nullopt;
-        }
-        first = !active_->state->rejected.exchange(true);
-        return active_->request_id;
-    };
-    const auto target_id = mark_rejected();
-    if (!target_id.has_value()) {
+    std::scoped_lock lock(mutex_);
+    if (!active_.has_value() || (expected_id.has_value() && active_->numeric_id != *expected_id)) {
         return false;
     }
-    // Not under the lock. Also when another thread rejected it first: that thread may not have
-    // stopped the reader yet, and the caller may resume the reader as soon as this returns.
-    static_cast<void>(reader_.disconnect(*target_id));
+    const bool first = !active_->state->rejected.exchange(true);
+    // PilotReader::disconnect() acquires only PilotReader::mutex_ (a leaf lock with no callbacks),
+    // so calling it under ApprovalController::mutex_ eliminates the window between publishing
+    // rejection and transitioning PilotReader to cleaning_up, and guarantees any concurrent
+    // reject caller returns only after the reader has been disconnected.
+    static_cast<void>(reader_.disconnect(active_->request_id));
     return first;
 }
 
