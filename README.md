@@ -171,10 +171,27 @@ Only do this after step 5 works. A PAM mistake can lock you out of `sudo`.
    3. a wrong password produces no request on the proxy console.
 5. **To roll back,** remove the line from `/etc/pam.d/sudo` in the root shell.
 
-Plan for these cases before relying on it:
+#### Tap instead of the password (`auth sufficient`)
 
-- **Proxy down or unreachable:** `sudo` fails with `Pyloros: cannot reach the reader.`. Keep the root shell, the console, or `wsl -u root` available.
-- **Expired certificate:** the TLS handshake fails the same way; renew before the 365-day default runs out.
+If you want a token tap to satisfy `sudo` without entering the Unix password first (with the password kept as a fallback), place `pam_pyloros.so` as `sufficient` **before** `@include common-auth` in `/etc/pam.d/sudo` on Debian and Ubuntu:
+
+```text
+auth sufficient /usr/local/lib/pyloros/pam_pyloros.so remote=/etc/pyloros/remote/remote.conf
+@include common-auth
+```
+
+With this order:
+
+- **Tap (`sudo id`, `sudo -i`):** a verified tap completes `sudo` at once without a password prompt.
+- **Reject, timeout, or busy reader:** rejecting the request at the proxy console or in `Pyloros.Tray`, letting the client `timeout_ms` expire without a tap, or hitting a busy reader while another host holds the reservation (`Pyloros: the reader is busy with another request. Try again.`, with no second approval window in `Pyloros.Tray`) ends the Pyloros step and falls through to `@include common-auth`, so `sudo` asks for the Unix password after the PAM failure delay.
+- **Reader offline or unreachable:** when the proxy is offline or unreachable, `pam_pyloros.so` prints `Pyloros: cannot reach the reader. Check that the reader service is running.` and `sudo` falls back to the Unix password prompt instead of locking you out.
+- **Trade-offs before `common-auth`:** because no password is checked before contacting the reader, any local program running under your account can allocate a pseudoterminal (PTY), invoke `sudo`, start a request at the reader, and read its comparison code — approval still requires a physical tap, so never tap for a prompt you did not initiate. According to the module code, non-interactive `sudo -n` also reaches `pam_pyloros.so` before `common-auth` and can start a reader request. Before using `sufficient` with EMV tokens (`emv-mastercard-cda`, `emv-visa-fdda`), review the 4-byte challenge bound in [`SECURITY.md`](SECURITY.md).
+
+Plan for these cases before relying on `sudo` integration:
+
+- **Proxy down or unreachable:** with `auth required`, `sudo` fails with `Pyloros: cannot reach the reader. Check that the reader service is running.` (keep the root shell, the console, or `wsl -u root` available); with `auth sufficient`, `sudo` falls back to the Unix password prompt.
+- **Expired certificate:** an expired client or server certificate fails the mTLS handshake with the same message — `sudo` fails closed when the tap is `required`, or falls back to the Unix password prompt when the tap is `sufficient`. Renew before the 365-day default runs out (`pylorosctl doctor` warns ahead of time).
+- **`sudo-rs` (default `sudo` on Ubuntu 26.04):** tested with `sudo-rs` `0.2.13` locally on WSL and over SSH on Ubuntu 26.04 using `auth sufficient` before `@include common-auth`. Both PIV (`YubiKey`) and Mastercard CDA taps work, `sudo -i` works with a tap, the terminal shows the same request code as `Pyloros.Tray`, and a rejection, a busy reader on a second host, or a client timeout without a tap leads to the Unix password prompt and succeeds once the password is entered. Note one difference from traditional `sudo`: entering a **wrong** password after a rejected or timed-out tap causes `sudo-rs` to run the entire PAM stack again for the retry, opening a new request at the reader before asking for the password again (up to three attempts in total before `sudo-rs` refuses). Not yet tested with `sudo-rs`: `Pyloros.Tray` turned off, a DNS server that does not answer, and `sudo -n`.
 - **Lockout protection:** `pam_pyloros.so` does not count failed attempts. With EMV tokens you need a lockout that counts failed taps. A `pam_faillock` `authfail` line after a `required` module also runs after a successful tap and records a failure, so a naive placement locks the account after a few good logins; a tested recipe is planned after 1.0.
 - **`ssh`:** with password authentication, `sshd` shows PAM messages only after login. With keyboard-interactive authentication (`KbdInteractiveAuthentication yes`, `UsePAM yes`), OpenSSH before 10.3 holds them until the next prompt or the end of authentication, so the code is not shown before the tap; OpenSSH 10.3 and newer show it at once (check `sshd -V`). Where the code is not shown, do not use the remote reader for `sshd` logins.
 

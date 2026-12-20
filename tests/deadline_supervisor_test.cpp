@@ -275,8 +275,9 @@ void test_peer_credentials_and_policy()
     expect_throw([] { static_cast<void>(read_peer_credentials(-1)); }, "invalid fd peercred");
 
     CallerPolicy policy;
-    policy.delegated_callers[2000] = std::nullopt;
-    policy.delegated_callers[2001] = std::set<std::string>{"alice"};
+    policy.delegated_callers[2000] = DelegatedScope::any_account();
+    policy.delegated_callers[2001] = DelegatedScope::only({"alice"});
+    policy.delegated_callers[2002] = DelegatedScope{};
     policy.resolve_uid = [](uid_t uid) -> std::optional<std::string> {
         if (uid == 3000) {
             return std::string("bob");
@@ -298,6 +299,8 @@ void test_peer_credentials_and_policy()
             "scoped delegated caller allowed for alice");
     require(!authorize_caller(PeerCredentials{10, 2001, 2001}, "bob", policy),
             "scoped delegated caller rejected for bob");
+    require(!authorize_caller(PeerCredentials{10, 2002, 2002}, "alice", policy),
+            "default-constructed delegated scope must fail closed");
     require(authorize_caller(PeerCredentials{10, 3000, 3000}, "bob", policy),
             "self-auth allowed for bob");
     require(!authorize_caller(PeerCredentials{10, 3000, 3000}, "alice", policy),
