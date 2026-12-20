@@ -634,9 +634,10 @@ int main()
                     return {503, "Unexpected", std::nullopt};
                 });
             piv_only_server.start();
+            // Resolve a loopback hostname to exercise the production DNS worker.
             const std::string piv_only_conf = dir.write(
                 "piv_only.conf",
-                "connect_host = 127.0.0.1\n"
+                "connect_host = localhost\n"
                 "port = " + std::to_string(piv_only_server.bound_port()) + "\n"
                 "server_dns_name = reader.home.internal\n"
                 "host_header = reader.home.internal:8443\n"
