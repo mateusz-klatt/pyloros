@@ -2370,9 +2370,11 @@ void run_scripted_mtls_server(const TlsCredentials& server_creds,
                     break;
                 }
             }
-            const auto ch = pyloros::remote_reader::parse_challenge_request(
+            const auto parsed = pyloros::remote_reader::parse_versioned_challenge_request(
                 req_buf, "reader.home.internal:8443");
-            for (const auto& payload : build_writes(ch)) {
+            check(parsed.status == pyloros::remote_reader::RequestParseStatus::ok,
+                  "Scripted server received invalid challenge request");
+            for (const auto& payload : build_writes(parsed.challenge)) {
                 if (SSL_write(ssl.get(), payload.data(), static_cast<int>(payload.size())) <= 0) {
                     break;
                 }
@@ -2549,6 +2551,60 @@ void test_k1_protocol_framing_and_k6_preauth_cap()
                 check(res.verified && res.reserved && res.http_status == 200 && prompts == 1 && captured.has_value()
                           && captured->remaining == 750ms,
                       "Client prompt remaining time should take smaller proxy X-Pyloros-Remaining-Ms");
+            });
+
+        // 5b. Protocol v3 defense-in-depth: a rogue server sending a proof kind outside allowed_token_kinds
+        //     must be rejected by the client even after a valid v3 HTTP 102 reservation, and mutating or
+        //     clearing endpoint.allowed_token_kinds inside on_approval_prompt cannot alter the in-flight check.
+        const auto v3_102_bytes = pyloros::remote_reader::format_processing_response_v3(2000ms);
+        const std::string v3_102(v3_102_bytes.begin(), v3_102_bytes.end());
+        for (const int mutation_mode : {0, 1, 2}) {
+            prompts = 0;
+            captured.reset();
+            run_scripted_mtls_server(
+                server_creds,
+                [&](const Challenge& ch) {
+                    const auto ex = make_piv_exchange(yubikey_evp.get());
+                    const auto resp = pyloros::remote_reader::format_proof_response_v3(
+                        pyloros::token::sign_challenge(ex, ch));
+                    return std::vector<std::string>{v3_102, std::string(resp.begin(), resp.end())};
+                },
+                [&](std::uint16_t port) {
+                    auto ep = make_ep(port, prompts, captured);
+                    ep.allowed_token_kinds = pyloros::remote_reader::token_kind_mask_emv_mastercard_cda;
+                    ep.on_approval_prompt = [&](const ApprovalPrompt& prompt) {
+                        ++prompts;
+                        captured = prompt;
+                        if (mutation_mode == 1) {
+                            ep.allowed_token_kinds = pyloros::remote_reader::token_kind_mask_all;
+                        } else if (mutation_mode == 2) {
+                            ep.allowed_token_kinds.reset();
+                        }
+                    };
+                    PendingAttempt a("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5000ms);
+                    expect_throws(
+                        [&] { static_cast<void>(pyloros::remote_transport::request_remote_proof(ep, a)); },
+                        "token kind not permitted",
+                        "Client must reject v3 proof outside snapshotted allowed_token_kinds");
+                    check(prompts == 1, "Rogue v3 server should trigger 102 prompt before rejecting mismatched 200");
+                });
+        }
+
+        // 5c. Protocol v3 client must reject a v2 HTTP 102 downgrade response without invoking the prompt.
+        prompts = 0;
+        captured.reset();
+        run_scripted_mtls_server(
+            server_creds,
+            [&](const Challenge& ch) { return std::vector<std::string>{smaller_remaining_102, format_valid_200(ch)}; },
+            [&](std::uint16_t port) {
+                auto ep = make_ep(port, prompts, captured);
+                ep.allowed_token_kinds = pyloros::remote_reader::token_kind_mask_piv_p256;
+                PendingAttempt a("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5000ms);
+                expect_throws(
+                    [&] { static_cast<void>(pyloros::remote_transport::request_remote_proof(ep, a)); },
+                    "X-Pyloros-Protocol",
+                    "Protocol v3 client must reject v2 HTTP 102 downgrade");
+                check(prompts == 0, "Rejected v2 HTTP 102 downgrade must never invoke approval prompt");
             });
     }
 

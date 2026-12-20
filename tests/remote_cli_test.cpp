@@ -388,9 +388,19 @@ int main()
         std::atomic<int> mode{0}; // 0=PIV, 1=Mastercard, 2=Visa, 3=Rogue MC, 4=HTTP 503
         std::mutex server_code_mutex;
         std::string last_server_code;
+        bool last_protocol_v3 = false;
+        rr::TokenKindMask last_allowed_kinds = 0;
         const auto server_code = [&] {
             std::scoped_lock lock(server_code_mutex);
             return last_server_code;
+        };
+        const auto server_protocol_v3 = [&] {
+            std::scoped_lock lock(server_code_mutex);
+            return last_protocol_v3;
+        };
+        const auto server_allowed_kinds = [&] {
+            std::scoped_lock lock(server_code_mutex);
+            return last_allowed_kinds;
         };
         rr::ClientAllowlist allowlist;
         allowlist.enroll(client_cert.fingerprint, "workstation-1");
@@ -405,6 +415,11 @@ int main()
             std::move(srv_cfg), allowlist, rt::with_approval,
             [&](const rt::ApprovalRequest& request) -> rt::ProxyResponse {
                 const int m = mode.load();
+                {
+                    std::scoped_lock lock(server_code_mutex);
+                    last_protocol_v3 = request.protocol_v3;
+                    last_allowed_kinds = request.allowed_token_kinds;
+                }
                 if (m == 4) {
                     return {503, "Service Unavailable", std::nullopt};
                 }
@@ -544,8 +559,23 @@ int main()
                       && res_piv.out.find("Compare your host alias and this code at the proxy.")
                              != std::string::npos
                       && res_piv.out.find("tap token to approve") == std::string::npos
-                      && res_piv.out.ends_with("Remote proof verified (piv-p256).\n"),
+                      && res_piv.out.ends_with("Remote proof verified (piv-p256).\n")
+                      && server_protocol_v3() && server_allowed_kinds() == rr::token_kind_mask_all,
                   "Live remote verify failed for PIV P-256");
+
+            // Single-kind --key must advertise only that kind via Protocol v3.
+            const auto res_piv_only = run({"verify", "--config", conf_path, "--key", piv_spec});
+            check(res_piv_only.status == 0 && res_piv_only.err.empty()
+                      && server_protocol_v3() && server_allowed_kinds() == rr::token_kind_mask_piv_p256,
+                  "Single-key remote verify must negotiate only its own token kind over v3");
+
+            // Proxy handler producing a token kind outside the v3 requested mask must be denied with HTTP 422.
+            const auto res_mismatch = run({"verify", "--config", conf_path, "--key", mc_spec});
+            check(res_mismatch.status == 1
+                      && res_mismatch.out.find("Approval code " + server_code()) != std::string::npos
+                      && res_mismatch.err
+                             == "pylorosctl: Remote reader refused the requested token profile (HTTP 422).\n",
+                  "Mismatched handler token kind must be denied with HTTP 422 under v3");
 
             mode.store(1);
             const auto res_mc = run({"verify", "--config", conf_path, "--key", piv_spec,
@@ -587,6 +617,38 @@ int main()
             check(res_403.status == 1 && res_403.out.empty()
                       && res_403.err == "pylorosctl: Remote reader returned HTTP 403.\n",
                   "HTTP 403 should return exit 1");
+
+            // Proxy restricting allowed_token_kinds denies mismatched --key with HTTP 422 before reservation.
+            std::atomic<int> scoped_calls{0};
+            rt::ServerConfig piv_only_cfg;
+            piv_only_cfg.listen_host = "127.0.0.1";
+            piv_only_cfg.listen_port = 0;
+            piv_only_cfg.expected_host_header = "reader.home.internal:8443";
+            piv_only_cfg.allowed_token_kinds = rr::token_kind_mask_piv_p256;
+            piv_only_cfg.credentials = {ca.cert_pem, server_cert.cert_pem, server_cert.key_pem};
+            piv_only_cfg.accept_poll_interval = 20ms;
+            rt::RemoteReaderServer piv_only_server(
+                std::move(piv_only_cfg), allowlist, rt::with_approval,
+                [&](const rt::ApprovalRequest&) -> rt::ProxyResponse {
+                    ++scoped_calls;
+                    return {503, "Unexpected", std::nullopt};
+                });
+            piv_only_server.start();
+            const std::string piv_only_conf = dir.write(
+                "piv_only.conf",
+                "connect_host = 127.0.0.1\n"
+                "port = " + std::to_string(piv_only_server.bound_port()) + "\n"
+                "server_dns_name = reader.home.internal\n"
+                "host_header = reader.home.internal:8443\n"
+                "ca_cert = " + ca_path + "\n"
+                "client_cert = " + cli_cert_path + "\n"
+                "client_key = " + cli_key_path + "\n"
+                "timeout_ms = 5000\n");
+            const auto res_422 = run({"verify", "--config", piv_only_conf, "--key", mc_spec});
+            piv_only_server.stop();
+            check(res_422.status == 1 && res_422.out.empty() && scoped_calls.load() == 0
+                      && res_422.err == "pylorosctl: Remote reader refused the requested token profile (HTTP 422).\n",
+                  "HTTP 422 profile refusal should return clear error before reservation");
         }
 
         server.stop();
