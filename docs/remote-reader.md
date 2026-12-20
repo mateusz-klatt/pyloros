@@ -136,19 +136,21 @@ state stay valid for the full lifetime of each worker:
   cancellation-check interval inside `PilotReader`, which checks stop,
   disconnect, rejection, and deadline conditions between status-poll slices.
 - **Multi-APDU card exchange in progress:** Before admitting each APDU inside
-  the card session, `PilotReader` runs its disconnect probe and checks the
-  request deadline and `cleaning_up` phase under `PilotReader`'s lock, and
-  checks again before committing the final proof (failing closed if the
-  disconnect probe throws or `poll`/`WSAPoll` returns a socket error). Once
-  that pre-APDU check observes `signing` and releases the lock, that single
-  APDU counts as in flight (no lock is held across PC/SC calls). Operator
-  rejection (`ApprovalController::reject_active` / `reject_request`) marks the
-  active slot rejected and transitions `PilotReader` to `cleaning_up` under a
-  single controller lock before returning, so no APDU whose admission check
-  runs afterward is dispatched (avoiding extra PC/SC delays and unnecessary EMV
-  `GENERATE AC` transaction-counter increments), any signature returned by an
-  already in-flight final APDU is discarded, and `post_cancel_cooldown` is
-  preserved.
+  the card session, `PilotReader` checks the request deadline and `cleaning_up`
+  phase under its lock, then runs its disconnect and operator-rejection probe
+  (`rejected` atomic flag checked directly) immediately before dispatching the
+  APDU, and checks again before committing the final proof (failing closed if
+  the disconnect probe throws or `poll`/`WSAPoll` returns a socket error). Once
+  that pre-APDU probe observes no cancellation, that single APDU counts as in
+  flight (no lock is held across PC/SC calls). Operator rejection
+  (`ApprovalController::reject_active` / `reject_request`) sets the atomic
+  `rejected` flag under `ApprovalController`'s lock, releases that lock, and
+  disconnects `PilotReader`, so no APDU whose admission probe runs afterward is
+  dispatched (avoiding extra PC/SC delays and unnecessary EMV `GENERATE AC`
+  transaction-counter increments), any signature returned by an already
+  in-flight final APDU — or even a rejection accepted right after `PilotReader`
+  completes signing before controller finalization — suppresses the proof
+  (`403`) and preserves `post_cancel_cooldown`.
 - **Single stalled PC/SC driver call (`SCardConnect` / `SCardTransmit`):**
   PC/SC APIs (`WinSCard`, `pcsc-lite`, `PCSC.framework`) cannot interrupt an
   in-flight `SCardTransmit` via `SCardCancel`, so an in-process stop waits for

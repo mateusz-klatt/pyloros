@@ -524,12 +524,18 @@ std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignReq
 
 bool PilotReader::signing_aborted(const SignRequest& request)
 {
+    {
+        std::scoped_lock lock(mutex_);
+        static_cast<void>(coordinator_.check_deadline());
+        if (coordinator_.active_attempt().value().phase == presentation::Phase::cleaning_up) {
+            return true;
+        }
+    }
     if (poll_disconnected(request)) {
         static_cast<void>(disconnect(request.request_id));
+        return true;
     }
-    std::scoped_lock lock(mutex_);
-    static_cast<void>(coordinator_.check_deadline());
-    return coordinator_.active_attempt().value().phase == presentation::Phase::cleaning_up;
+    return false;
 }
 
 SignResult PilotReader::execute_signing(const SignRequest& request)

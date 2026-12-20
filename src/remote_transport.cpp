@@ -102,17 +102,33 @@ struct CredentialCleanser {
 
 #ifdef PYLOROS_ENABLE_TEST_HOOKS
 std::atomic<int> g_next_accept_fault{static_cast<int>(detail::AcceptFault::none)};
+std::mutex g_before_slot_finish_hook_mutex;
+std::function<void()> g_before_slot_finish_hook;
 
 detail::AcceptFault take_accept_fault() noexcept
 {
     return static_cast<detail::AcceptFault>(
         g_next_accept_fault.exchange(static_cast<int>(detail::AcceptFault::none)));
 }
+
+void run_before_slot_finish_hook_for_tests()
+{
+    std::function<void()> hook;
+    {
+        std::scoped_lock lock(g_before_slot_finish_hook_mutex);
+        hook = std::exchange(g_before_slot_finish_hook, {});
+    }
+    if (hook) {
+        hook();
+    }
+}
 #else
 constexpr detail::AcceptFault take_accept_fault() noexcept
 {
     return detail::AcceptFault::none;
 }
+
+void run_before_slot_finish_hook_for_tests() noexcept {}
 #endif
 
 bool is_ipv4_mapped_ipv6(const std::array<std::uint8_t, 16>& bytes) noexcept
@@ -332,7 +348,6 @@ std::optional<ApprovalPrompt> ApprovalController::active_request() const
 struct ApprovalController::AttemptProbeState {
     std::atomic<bool> rejected{false};
     std::mutex mutex{};
-    bool gone{false};
     const ApprovalRequest* request{nullptr};
 
     explicit AttemptProbeState(const ApprovalRequest& req) noexcept : request(&req) {}
@@ -340,35 +355,43 @@ struct ApprovalController::AttemptProbeState {
     [[nodiscard]] bool transport_gone()
     {
         std::scoped_lock lock(mutex);
-        if (gone || request == nullptr) {
+        if (request == nullptr) {
             return true;
         }
         if (request->check_disconnected && request->check_disconnected()) {
-            gone = true;
+            request = nullptr;
+            return true;
         }
-        return gone;
+        return false;
     }
 
     void close() noexcept
     {
         std::scoped_lock lock(mutex);
-        gone = true;
         request = nullptr;
     }
 };
 
 bool ApprovalController::reject_target(std::optional<std::uint64_t> expected_id)
 {
-    std::scoped_lock lock(mutex_);
-    if (!active_.has_value() || (expected_id.has_value() && active_->numeric_id != *expected_id)) {
+    bool first = false;
+    const auto mark_rejected = [&]() -> std::optional<std::string> {
+        std::scoped_lock lock(mutex_);
+        if (!active_.has_value() || (expected_id.has_value() && active_->numeric_id != *expected_id)) {
+            return std::nullopt;
+        }
+        first = !active_->state->rejected.exchange(true);
+        return active_->request_id;
+    };
+    const auto target_id = mark_rejected();
+    if (!target_id.has_value()) {
         return false;
     }
-    const bool first = !active_->state->rejected.exchange(true);
-    // PilotReader::disconnect() acquires only PilotReader::mutex_ (a leaf lock with no callbacks),
-    // so calling it under ApprovalController::mutex_ eliminates the window between publishing
-    // rejection and transitioning PilotReader to cleaning_up, and guarantees any concurrent
-    // reject caller returns only after the reader has been disconnected.
-    static_cast<void>(reader_.disconnect(active_->request_id));
+    // Release ApprovalController::mutex_ before calling reader_.disconnect() so an injected
+    // PilotReader clock querying active_request() can never invert the lock order.
+    // APDU admission observes state->rejected directly after PilotReader::mutex_, and calling
+    // reader_.disconnect() also wakes any waiting reader before reject returns.
+    static_cast<void>(reader_.disconnect(*target_id));
     return first;
 }
 
@@ -504,6 +527,7 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         };
         result = reader_.sign_fresh_presentation(sign_req);
         signed_ok = (result.outcome == presentation::Outcome::signed_ok);
+        run_before_slot_finish_hook_for_tests();
     }
 
     if (was_rejected) {
@@ -955,6 +979,12 @@ namespace detail {
 void arm_next_accept_fault_for_tests(AcceptFault fault) noexcept
 {
     g_next_accept_fault.store(static_cast<int>(fault));
+}
+
+void set_before_slot_finish_hook_for_tests(std::function<void()> hook)
+{
+    std::scoped_lock lock(g_before_slot_finish_hook_mutex);
+    g_before_slot_finish_hook = std::move(hook);
 }
 #endif
 

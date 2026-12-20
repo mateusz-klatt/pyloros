@@ -3536,6 +3536,87 @@ void test_late_reject_on_final_apdu_suppresses_proof_and_arms_cooldown(const Sto
           "Late reject on final APDU must arm post_cancel_cooldown");
 }
 
+void test_late_reject_after_reader_signed_ok_suppresses_proof_and_arms_cooldown(const StopBoundsFixture& fx)
+{
+    const auto piv_ex = make_piv_exchange(fx.yubikey_evp);
+    std::mutex clock_mu;
+    auto fake_now = pyloros::presentation::TimePoint{700'000ms};
+    ApprovalController* controller_ptr = nullptr;
+    const auto fake_clock = [&] {
+        // Querying active_request() from the reader clock while PilotReader::mutex_ is held
+        // must never invert locks with concurrent reject_active() (non-nested lock design).
+        if (controller_ptr != nullptr) {
+            static_cast<void>(controller_ptr->active_request());
+        }
+        std::scoped_lock lock(clock_mu);
+        return fake_now;
+    };
+
+    int approved_events = 0;
+    int rejected_events = 0;
+    Dependencies deps;
+    deps.clock = fake_clock;
+    deps.poll_slice = 20ms;
+    deps.watch_status = [](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+        int polls = 0;
+        observe([&polls](std::chrono::milliseconds) -> ReaderObservation {
+            ++polls;
+            return {polls == 1 ? ReaderCardState::empty : ReaderCardState::present_usable, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        use(piv_ex);
+    };
+    PilotReader pilot(std::string(kReader), std::move(deps));
+    ApprovalController controller(
+        pilot,
+        [&](const ApprovalEvent& ev) {
+            if (ev.kind == ApprovalEventKind::approved) {
+                ++approved_events;
+            } else if (ev.kind == ApprovalEventKind::rejected) {
+                ++rejected_events;
+            }
+        },
+        ApprovalControllerOptions{
+            [&] {
+                std::scoped_lock lock(clock_mu);
+                return fake_now;
+            },
+            500ms,
+        });
+    controller_ptr = &controller;
+
+    bool hook_ran = false;
+    pyloros::remote_transport::detail::set_before_slot_finish_hook_for_tests([&] {
+        hook_ran = true;
+        // PilotReader has already committed signed_ok and released ownership; reject arrives
+        // right before ApprovalController::finish_active_slot().
+        check(!pilot.owner().has_value() && pilot.discarded_result_count() == 0,
+              "Reader must have already committed signed_ok before before-slot-finish hook");
+        check(controller.reject_active(),
+              "Expected reject_active() after reader signed_ok and before controller finalization to succeed");
+    });
+
+    ApprovalRequest req;
+    req.challenge = pyloros::piv::generate_challenge();
+    req.authorized_client_host = "workstation-1";
+    req.comparison_code = "POST-SIGN";
+    req.deadline = fake_now + 5s;
+    req.check_disconnected = [] { return false; };
+    const auto resp = controller.handle_request(req);
+    check(hook_ran && resp.http_status == 403 && !resp.proof.has_value(),
+          "Reject accepted after reader signed_ok must still return 403 without a proof");
+    check(approved_events == 0 && rejected_events == 1,
+          "Reject accepted after reader signed_ok must emit rejected once and never approved");
+
+    // Immediate follow-up request under fake_clock must observe 409 post_cancel_cooldown.
+    ApprovalRequest follow_up = req;
+    follow_up.challenge = pyloros::piv::generate_challenge();
+    const auto cooldown_resp = controller.handle_request(follow_up);
+    check(cooldown_resp.http_status == 409 && !cooldown_resp.proof.has_value(),
+          "Reject accepted after reader signed_ok must arm post_cancel_cooldown");
+}
+
 // Measure RemoteReaderServer::stop() against a fake PC/SC reader delaying card exchanges (#145).
 void test_proxy_stop_bounds_with_delayed_pcsc()
 {
@@ -3561,6 +3642,7 @@ void test_proxy_stop_bounds_with_delayed_pcsc()
     test_proxy_operator_reject_aborts_delayed_emv_exchange(fx);
     test_retained_probe_after_request_destroyed(fx);
     test_late_reject_on_final_apdu_suppresses_proof_and_arms_cooldown(fx);
+    test_late_reject_after_reader_signed_ok_suppresses_proof_and_arms_cooldown(fx);
 }
 
 } // namespace
