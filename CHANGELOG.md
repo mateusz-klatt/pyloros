@@ -25,8 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Release CI gate and documentation:** `release.yml` verifies green `CI` on
   the exact release commit before building or signing (`check_release_ci.py`),
   `SECURITY.md` defines the static OpenSSL security rebuild policy,
-  `examples/pam.d/README.md` covers tap-only `sudo`, `sudo-rs`, and certificate
-  expiry recovery, and `docs/pyl6-approval-binding.md` records the PYL-6
+  `README.md` covers tap-only `sudo`, `sudo-rs`, and certificate expiry
+  behavior, and `docs/pyl6-approval-binding.md` records the PYL-6
   operation-bound approval design decisions.
 
 ### Changed
@@ -37,25 +37,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`--delegate-uid <uid>:<user1,user2,...>`) or opt in to full scope explicitly
   (`--delegate-uid <uid>:*`).
 - **`pylorosctl remote verify`:** negotiates Protocol v3 allowed-token profiles
-  with the reader proxy (`X-Pyloros-Protocol: 3` and `X-Pyloros-Allow-Kinds`)
-  derived from the target account's enrolled keys, matching `pam_pyloros.so`
-  and the C ABI client.
+  with the reader proxy (`X-Pyloros-Protocol: 3` and `X-Pyloros-Token-Kinds`)
+  derived from the target account's enrolled keys, matching the C ABI client
+  (`libpyloros`).
 
 ### Fixed
 
 - **Remote client DNS deadlines:** hostname resolution in the remote client
-  (`pam_pyloros.so`, `pylorosctl remote verify`, and `libpyloros`) now enforces
-  the attempt deadline via bounded detached lookup workers (capped at 16
-  concurrent workers) instead of blocking indefinitely in `getaddrinfo`.
+  (`pam_pyloros.so` and `pylorosctl remote verify`) now enforces the attempt
+  deadline via bounded detached lookup workers (capped at 16 concurrent
+  workers) instead of blocking indefinitely in `getaddrinfo`.
 - **Proxy stop and operator-rejection bounds during card exchanges:**
   `serve-proxy` checks stop, disconnect, deadline, and operator rejection
   (`cancel_flag`) before each APDU in multi-APDU EMV/PIV sessions without
-  nested locks, aborting remaining APDUs promptly and suppressing late proofs
-  with `403 Forbidden` and `post_cancel_cooldown`.
+  nested locks, aborting remaining APDUs promptly, suppressing late proofs with
+  `403 Forbidden` when rejected by the operator, and preserving
+  `post_cancel_cooldown` on non-approved attempts.
 - **Remote PAM tap-timeout diagnostic:** when an mTLS attempt times out after
   receiving `102 Processing` (reader reserved, no token tapped before
-  `timeout_ms`), `pam_pyloros.so` reports `token was not presented before
-  timeout` instead of `remote reader is unreachable`.
+  `timeout_ms`), `pam_pyloros.so` reports
+  `Pyloros: no token was presented in time.` instead of
+  `Pyloros: cannot reach the reader. Check that the reader service is running.`.
 - **`pylorosctl serve-proxy --help`:** prints usage to `stdout` and exits with
   status `0` instead of `2`.
 
