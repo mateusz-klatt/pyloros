@@ -967,6 +967,10 @@ class StagePrereleaseTest(unittest.TestCase):
         check_linux_pam_program_headers("  GNU_RELRO      0x071110 0x071110 0x071110\n")
         with self.assertRaisesRegex(ValueError, "PT_GNU_RELRO"):
             check_linux_pam_program_headers("  LOAD           0x000000 0x000000 0x000000\n")
+        with self.assertRaisesRegex(ValueError, "PT_GNU_RELRO"):
+            check_linux_pam_program_headers(
+                "  LOAD           0x000000 0x000000 0x000000\n   01     .GNU_RELRO .data\n"
+            )
 
         self.assertEqual(
             check_linux_pam_exports_output("pam_sm_setcred T 100 d5\npam_sm_authenticate T 200 300\n"),

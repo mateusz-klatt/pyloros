@@ -72,6 +72,7 @@ MAX_LINUX_PAM_GLIBC = (2, 39)
 MAX_LINUX_PAM_GLIBCXX = (3, 4, 32)
 MAX_LINUX_PAM_OPENSSL = (3, 0, 99)
 NEEDED_TAG_PATTERN = re.compile(r"\(NEEDED\).*\[([^\]]+)\]")
+GNU_RELRO_PHDR_PATTERN = re.compile(r"^\s*GNU_RELRO\s+0x[0-9a-fA-F]+")
 VERSION_NEED_NAME_PATTERN = re.compile(r"\bName:\s+([A-Z0-9_]+)_([0-9]+(?:\.[0-9]+)+)\b")
 FIXED_EPOCH = 1704067200  # 2024-01-01T00:00:00Z
 FIXED_ZIP_TIME = (2024, 1, 1, 0, 0, 0)
@@ -814,7 +815,7 @@ def check_linux_pam_readelf_dynamic(output: str) -> list[str]:
 
 
 def check_linux_pam_program_headers(output: str) -> None:
-    if not any("GNU_RELRO" in line for line in output.splitlines()):
+    if not any(GNU_RELRO_PHDR_PATTERN.match(line) for line in output.splitlines()):
         raise ValueError("Linux PAM module is missing PT_GNU_RELRO program header (Full RELRO)")
 
 
