@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `1.2.x` | Yes |
-| `< 1.2.0` | No |
+| `1.3.x` | Yes |
+| `< 1.3.0` | No |
 
 ## Reporting a Vulnerability
 
@@ -74,12 +74,12 @@ Before cutting `v1.0.0`, the C++20 production codebase went through internal rev
 
 ## Static OpenSSL Security Rebuild Policy
 
-All prebuilt Pyloros release binaries embed OpenSSL 3 statically (`-DOPENSSL_USE_STATIC_LIBS=ON`):
+All prebuilt CLI and C SDK release binaries embed OpenSSL 3 statically (`-DOPENSSL_USE_STATIC_LIBS=ON`):
 
-- **`mateusz-klatt/pyloros` release archives:** `pylorosctl` / `pylorosctl.exe` and `libpyloros.so` / `libpyloros.dylib` / `pyloros.dll` across `linux_amd64`, `linux_arm64`, `darwin_arm64`, `darwin_amd64`, and `windows_amd64`.
+- **`mateusz-klatt/pyloros` CLI and C SDK archives:** `pylorosctl` / `pylorosctl.exe` and `libpyloros.so` / `libpyloros.dylib` / `pyloros.dll` across `linux_amd64`, `linux_arm64`, `darwin_arm64`, `darwin_amd64`, and `windows_amd64`.
 - **Downstream packages redistributing those binaries:** `ie.klatt.pyloros:pyloros` native JARs on Maven Central (`mateusz-klatt/pyloros-java`), the `Pyloros` NuGet package, and the `Pyloros.Tray` Windows installer bundling `pylorosctl.exe` (`mateusz-klatt/pyloros-dotnet`).
 
-Because OpenSSL is linked statically into those artifacts, operating-system OpenSSL updates on end-user machines do **not** patch them. By contrast, `pam_pyloros.so` built from source against the host distribution's shared `libssl` and `libcrypto` receives distro OpenSSL updates automatically without rebuilding Pyloros.
+Because OpenSSL is linked statically into those artifacts, operating-system OpenSSL updates on end-user machines do **not** patch them. By contrast, `pam_pyloros.so` — both in the prebuilt `pyloros-pam_<version>_linux_amd64.tar.gz` / `pyloros-pam_<version>_linux_arm64.tar.gz` archives and when built from source — links dynamically against the host distribution's shared `libssl.so.3` and `libcrypto.so.3`, so it receives distro OpenSSL updates automatically without rebuilding Pyloros.
 
 Release builds take static OpenSSL 3 from Ubuntu 24.04 apt `libssl-dev` (`linux_amd64` and `linux_arm64`), Homebrew `openssl@3` (`darwin_arm64` and `darwin_amd64`), and the GitHub-hosted Windows runner's OpenSSL 3 static `/MT` libraries (`windows_amd64`), enforced by `.github/scripts/stage_prerelease.py` and attested in release provenance.
 
