@@ -102,17 +102,33 @@ struct CredentialCleanser {
 
 #ifdef PYLOROS_ENABLE_TEST_HOOKS
 std::atomic<int> g_next_accept_fault{static_cast<int>(detail::AcceptFault::none)};
+std::mutex g_before_slot_finish_hook_mutex;
+std::function<void()> g_before_slot_finish_hook;
 
 detail::AcceptFault take_accept_fault() noexcept
 {
     return static_cast<detail::AcceptFault>(
         g_next_accept_fault.exchange(static_cast<int>(detail::AcceptFault::none)));
 }
+
+void run_before_slot_finish_hook_for_tests()
+{
+    std::function<void()> hook;
+    {
+        std::scoped_lock lock(g_before_slot_finish_hook_mutex);
+        hook = std::exchange(g_before_slot_finish_hook, {});
+    }
+    if (hook) {
+        hook();
+    }
+}
 #else
 constexpr detail::AcceptFault take_accept_fault() noexcept
 {
     return detail::AcceptFault::none;
 }
+
+void run_before_slot_finish_hook_for_tests() noexcept {}
 #endif
 
 bool is_ipv4_mapped_ipv6(const std::array<std::uint8_t, 16>& bytes) noexcept
@@ -329,6 +345,33 @@ std::optional<ApprovalPrompt> ApprovalController::active_request() const
     };
 }
 
+struct ApprovalController::AttemptProbeState {
+    std::atomic<bool> rejected{false};
+    std::mutex mutex{};
+    const ApprovalRequest* request{nullptr};
+
+    explicit AttemptProbeState(const ApprovalRequest& req) noexcept : request(&req) {}
+
+    [[nodiscard]] bool transport_gone()
+    {
+        std::scoped_lock lock(mutex);
+        if (request == nullptr) {
+            return true;
+        }
+        if (request->check_disconnected && request->check_disconnected()) {
+            request = nullptr;
+            return true;
+        }
+        return false;
+    }
+
+    void close() noexcept
+    {
+        std::scoped_lock lock(mutex);
+        request = nullptr;
+    }
+};
+
 bool ApprovalController::reject_target(std::optional<std::uint64_t> expected_id)
 {
     bool first = false;
@@ -337,15 +380,17 @@ bool ApprovalController::reject_target(std::optional<std::uint64_t> expected_id)
         if (!active_.has_value() || (expected_id.has_value() && active_->numeric_id != *expected_id)) {
             return std::nullopt;
         }
-        first = !active_->rejected->exchange(true);
+        first = !active_->state->rejected.exchange(true);
         return active_->request_id;
     };
     const auto target_id = mark_rejected();
     if (!target_id.has_value()) {
         return false;
     }
-    // Not under the lock. Also when another thread rejected it first: that thread may not have
-    // stopped the reader yet, and the caller may resume the reader as soon as this returns.
+    // Release ApprovalController::mutex_ before calling reader_.disconnect() so an injected
+    // PilotReader clock querying active_request() can never invert the lock order.
+    // APDU admission observes state->rejected directly after PilotReader::mutex_, and calling
+    // reader_.disconnect() also wakes any waiting reader before reject returns.
     static_cast<void>(reader_.disconnect(*target_id));
     return first;
 }
@@ -360,14 +405,17 @@ bool ApprovalController::reject_request(std::uint64_t request_id)
     return reject_target(request_id);
 }
 
-void ApprovalController::clear_active_slot(bool arm_cooldown)
+bool ApprovalController::finish_active_slot(bool reserved, bool reader_signed_ok)
 {
     std::scoped_lock lock(mutex_);
+    const bool was_rejected = active_.has_value() && active_->state->rejected.load();
+    const bool approved = reader_signed_ok && !was_rejected;
     active_.reset();
-    if (arm_cooldown && post_cancel_cooldown_ > std::chrono::milliseconds::zero()) {
+    if (reserved && !approved && post_cancel_cooldown_ > std::chrono::milliseconds::zero()) {
         cooldown_until_ = clock_() + post_cancel_cooldown_;
     }
     in_flight_ = false;
+    return was_rejected;
 }
 
 void ApprovalController::notify(const ApprovalRequest& request, ApprovalEvent event) const
@@ -408,46 +456,50 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         ApprovalController* self;
         const bool& reserved;
         const bool& succeeded;
-        SlotGuard(ApprovalController* target, const bool& res, const bool& ok) noexcept
-            : self(target), reserved(res), succeeded(ok)
+        bool& was_rejected;
+        SlotGuard(ApprovalController* target, const bool& res, const bool& ok, bool& rej) noexcept
+            : self(target), reserved(res), succeeded(ok), was_rejected(rej)
         {
         }
         SlotGuard(const SlotGuard&) = delete;
         SlotGuard& operator=(const SlotGuard&) = delete;
         SlotGuard(SlotGuard&&) = delete;
         SlotGuard& operator=(SlotGuard&&) = delete;
-        ~SlotGuard() noexcept { self->clear_active_slot(reserved && !succeeded); }
+        ~SlotGuard() noexcept { was_rejected = self->finish_active_slot(reserved, succeeded); }
+    };
+
+    struct ProbeCloseGuard {
+        std::shared_ptr<AttemptProbeState> state;
+        ~ProbeCloseGuard() noexcept { state->close(); }
     };
 
     bool reserved_entered = false;
     bool signed_ok = false;
-    std::shared_ptr<std::atomic<bool>> rejected_flag;
+    bool was_rejected = false;
     pilot_reader::SignResult result;
     {
         // Created right after the gate, so a failure while preparing the request
         // still clears in_flight_ instead of leaving the reader busy.
-        const SlotGuard guard(this, reserved_entered, signed_ok);
+        const SlotGuard guard(this, reserved_entered, signed_ok, was_rejected);
         request_id = "proxy-" + std::to_string(numeric_id);
-        rejected_flag = std::make_shared<std::atomic<bool>>(false);
+        const auto probe_state = std::make_shared<AttemptProbeState>(request);
+        const ProbeCloseGuard probe_guard{probe_state};
         pilot_reader::SignRequest sign_req;
         sign_req.request_id = request_id;
         sign_req.challenge = request.challenge;
         sign_req.allowed_token_kinds = request.allowed_token_kinds;
         sign_req.deadline = request.deadline;
         sign_req.connected = true;
-        // Latch the result: an observer that stops waiting on a disconnect relies on
-        // the reader seeing the same disconnect before it polls for a tap.
-        const auto gone = std::make_shared<std::atomic<bool>>(false);
-        const auto check_disconnected = [&request, gone] {
-            if (!gone->load() && request.check_disconnected && request.check_disconnected()) {
-                gone->store(true);
-            }
-            return gone->load();
-        };
-        sign_req.check_disconnected = check_disconnected;
+        // Published probe owns probe_state so retained callbacks report disconnected
+        // once ProbeCloseGuard closes the attempt, without touching stack state.
+        // Operator rejection is wired separately via sign_req.cancel_flag so PilotReader
+        // checks it alongside deadline and phase right at APDU admission.
+        const auto check_transport_gone = [probe_state] { return probe_state->transport_gone(); };
+        sign_req.check_disconnected = check_transport_gone;
+        sign_req.cancel_flag = &probe_state->rejected;
         sign_req.refresh_baseline_after_prompt = refresh_baseline_after_prompt_;
-        sign_req.on_reserved = [this, &request, numeric_id, &request_id, &reserved_entered, rejected_flag,
-                                check_disconnected] {
+        sign_req.on_reserved = [this, &request, numeric_id, &request_id, &reserved_entered, probe_state,
+                                check_transport_gone] {
             reserved_entered = true;
             const auto remaining = remaining_until(request.deadline);
             if (request.on_reserved && !request.on_reserved(remaining)) {
@@ -461,7 +513,7 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
                     request_id,
                     ApprovalPrompt{request.authorized_client_host, request.comparison_code, remaining, numeric_id},
                     request.deadline,
-                    rejected_flag,
+                    probe_state,
                 };
             }
             ApprovalEvent requested{
@@ -471,14 +523,15 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
                 remaining,
                 numeric_id,
             };
-            requested.check_disconnected = check_disconnected;
+            requested.check_disconnected = check_transport_gone;
             notify(request, std::move(requested));
         };
         result = reader_.sign_fresh_presentation(sign_req);
         signed_ok = (result.outcome == presentation::Outcome::signed_ok);
+        run_before_slot_finish_hook_for_tests();
     }
 
-    if (rejected_flag->load()) {
+    if (was_rejected) {
         notify(request, ApprovalEvent{
             ApprovalEventKind::rejected,
             request.authorized_client_host,
@@ -739,7 +792,9 @@ struct RemoteReaderServer::Impl {
                 PollFd pfd{};
                 pfd.fd = client_fd;
                 pfd.events = POLLIN;
-                return poll_native_socket(&pfd, 1, 0) > 0;
+                // Non-zero covers both readable/EOF/HUP/ERR (> 0) and terminal poll/WSAPoll errors (< 0),
+                // failing closed instead of treating a broken descriptor as healthy.
+                return poll_native_socket(&pfd, 1, 0) != 0;
             };
             bool reserved = false;
             const auto confirm_reservation =
@@ -925,6 +980,12 @@ namespace detail {
 void arm_next_accept_fault_for_tests(AcceptFault fault) noexcept
 {
     g_next_accept_fault.store(static_cast<int>(fault));
+}
+
+void set_before_slot_finish_hook_for_tests(std::function<void()> hook)
+{
+    std::scoped_lock lock(g_before_slot_finish_hook_mutex);
+    g_before_slot_finish_hook = std::move(hook);
 }
 #endif
 

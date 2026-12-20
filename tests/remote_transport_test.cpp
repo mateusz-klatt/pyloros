@@ -3132,6 +3132,760 @@ void test_remote_client_timeout_vs_disconnect()
     }
 }
 
+struct StopBoundsFixture {
+    TlsCredentials server_creds;
+    TlsCredentials client_creds;
+    ClientAllowlist allowlist;
+    EVP_PKEY* yubikey_evp{nullptr};
+    SyntheticEmvCard mc;
+    std::vector<EnrolledKey> keys;
+};
+
+struct StopTestJoinThread {
+    std::thread thread;
+    ~StopTestJoinThread()
+    {
+        if (thread.joinable()) {
+            thread.join();
+        }
+    }
+};
+
+struct StopServerGuard {
+    RemoteReaderServer& server;
+    ~StopServerGuard() { server.stop(); }
+};
+
+struct StopGateRelease {
+    std::mutex& m;
+    std::condition_variable& c;
+    bool& flag;
+    ~StopGateRelease()
+    {
+        {
+            std::scoped_lock lock(m);
+            flag = true;
+        }
+        c.notify_all();
+    }
+};
+
+ServerConfig make_stop_bounds_server_config(const TlsCredentials& server_creds)
+{
+    ServerConfig cfg;
+    cfg.listen_host = kLoopback;
+    cfg.listen_port = 0;
+    cfg.expected_host_header = "reader.home.internal:8443";
+    cfg.credentials = server_creds;
+    cfg.request_timeout = 10s;
+    cfg.accept_poll_interval = 20ms;
+    return cfg;
+}
+
+std::thread start_stop_bounds_client(const StopBoundsFixture& fx,
+                                     std::uint16_t port,
+                                     const pyloros::piv::Challenge& challenge,
+                                     std::atomic<bool>& client_succeeded,
+                                     std::atomic<bool>& client_finished)
+{
+    return std::thread([&fx, port, challenge, &client_succeeded, &client_finished] {
+        ClientEndpoint ep;
+        ep.connect_host = kLoopback;
+        ep.port = port;
+        ep.server_dns_name = "reader.home.internal";
+        ep.host_header = "reader.home.internal:8443";
+        ep.credentials = fx.client_creds;
+        PendingAttempt attempt("reader.home.internal", "alice", fx.keys, challenge, 10s);
+        try {
+            const auto res = pyloros::remote_transport::request_remote_proof(ep, attempt);
+            client_succeeded.store(res.verified && res.http_status == 200);
+        } catch (const std::exception&) {
+            client_succeeded.store(false);
+        }
+        client_finished.store(true);
+    });
+}
+
+void wait_for_server_stop_flag(const RemoteReaderServer& server, const char* context)
+{
+    const auto limit = std::chrono::steady_clock::now() + 2s;
+    while (server.is_running() && std::chrono::steady_clock::now() < limit) {
+        std::this_thread::sleep_for(2ms);
+    }
+    check(!server.is_running(), context);
+}
+
+void test_proxy_stop_during_tap_wait(const StopBoundsFixture& fx)
+{
+    std::mutex ev_mu;
+    std::condition_variable ev_cv;
+    bool reserved = false;
+    int approved_events = 0;
+
+    Dependencies deps;
+    deps.poll_slice = 30ms;
+    deps.watch_status = [](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+        bool first = true;
+        observe([&first](std::chrono::milliseconds timeout) -> ReaderObservation {
+            if (first) {
+                first = false;
+                return {ReaderCardState::empty, false};
+            }
+            std::this_thread::sleep_for(timeout);
+            return {ReaderCardState::unchanged, true};
+        });
+    };
+    PilotReader pilot(std::string(kReader), std::move(deps));
+    ApprovalController controller(
+        pilot,
+        [&](const ApprovalEvent& ev) {
+            std::scoped_lock lock(ev_mu);
+            if (ev.kind == ApprovalEventKind::requested) {
+                reserved = true;
+                ev_cv.notify_all();
+            } else if (ev.kind == ApprovalEventKind::approved) {
+                ++approved_events;
+            }
+        },
+        ApprovalControllerOptions{{}, 0ms});
+
+    RemoteReaderServer server(make_stop_bounds_server_config(fx.server_creds), fx.allowlist,
+                              pyloros::remote_transport::with_approval,
+                              pyloros::remote_transport::make_approval_handler(controller));
+    server.start();
+
+    std::atomic<bool> client_succeeded{false};
+    std::atomic<bool> client_finished{false};
+    StopTestJoinThread client{start_stop_bounds_client(
+        fx, server.bound_port(), pyloros::piv::generate_challenge(), client_succeeded, client_finished)};
+    const StopServerGuard stop_guard{server};
+
+    {
+        std::unique_lock lock(ev_mu);
+        check(ev_cv.wait_for(lock, 5s, [&] { return reserved; }),
+              "Timed out waiting for tap-wait reservation");
+    }
+    const auto stop_start = std::chrono::steady_clock::now();
+    server.stop();
+    const auto stop_elapsed = std::chrono::steady_clock::now() - stop_start;
+    client.thread.join();
+
+    check(stop_elapsed < 1500ms, "Proxy stop during tap wait exceeded poll_slice budget");
+    check(client_finished.load() && !client_succeeded.load() && approved_events == 0,
+          "Stopped proxy during tap wait must never approve");
+}
+
+void test_proxy_stop_during_delayed_emv_apdu(const StopBoundsFixture& fx)
+{
+    std::mutex mu;
+    std::condition_variable cv;
+    bool in_first_apdu = false;
+    bool release_first_apdu = false;
+    std::atomic<int> apdu_calls{0};
+    std::atomic<int> approved_events{0};
+    const auto challenge = pyloros::piv::generate_challenge();
+    const auto emv_ex = fx.mc.make_mastercard_exchange(challenge);
+
+    Dependencies deps;
+    deps.poll_slice = 20ms;
+    deps.watch_status = [](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+        int polls = 0;
+        observe([&polls](std::chrono::milliseconds) -> ReaderObservation {
+            ++polls;
+            return {polls == 1 ? ReaderCardState::empty : ReaderCardState::present_usable, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+            const int call = apdu_calls.fetch_add(1) + 1;
+            if (call == 1) {
+                std::unique_lock lock(mu);
+                in_first_apdu = true;
+                cv.notify_all();
+                static_cast<void>(cv.wait_for(lock, 5s, [&] { return release_first_apdu; }));
+            } else {
+                std::this_thread::sleep_for(400ms);
+            }
+            return emv_ex(cmd);
+        });
+    };
+    PilotReader pilot(std::string(kReader), std::move(deps));
+    ApprovalController controller(
+        pilot,
+        [&](const ApprovalEvent& ev) {
+            if (ev.kind == ApprovalEventKind::approved) {
+                approved_events.fetch_add(1);
+            }
+        },
+        ApprovalControllerOptions{{}, 0ms});
+
+    RemoteReaderServer server(make_stop_bounds_server_config(fx.server_creds), fx.allowlist,
+                              pyloros::remote_transport::with_approval,
+                              pyloros::remote_transport::make_approval_handler(controller));
+    server.start();
+
+    std::atomic<bool> client_succeeded{false};
+    std::atomic<bool> client_finished{false};
+    StopTestJoinThread client{
+        start_stop_bounds_client(fx, server.bound_port(), challenge, client_succeeded, client_finished)};
+    const StopServerGuard stop_guard{server};
+    StopTestJoinThread stopper;
+    const StopGateRelease release_guard{mu, cv, release_first_apdu};
+
+    {
+        std::unique_lock lock(mu);
+        check(cv.wait_for(lock, 5s, [&] { return in_first_apdu; }),
+              "Timed out waiting for delayed EMV APDU #1 to start");
+    }
+    const auto stop_start = std::chrono::steady_clock::now();
+    stopper.thread = std::thread([&] { server.stop(); });
+    wait_for_server_stop_flag(server, "server.stop() did not flip running flag during EMV APDU #1");
+    // Simulate a 100 ms in-flight PC/SC transmit delay before releasing APDU #1.
+    std::this_thread::sleep_for(100ms);
+    {
+        std::scoped_lock lock(mu);
+        release_first_apdu = true;
+    }
+    cv.notify_all();
+    stopper.thread.join();
+    const auto stop_elapsed = std::chrono::steady_clock::now() - stop_start;
+    client.thread.join();
+
+    check(apdu_calls.load() == 1,
+          "Proxy stop during EMV APDU #1 must abort before APDU #2 without sending further APDUs");
+    check(stop_elapsed >= 80ms && stop_elapsed < 1500ms,
+          "Proxy stop must wait for the single in-flight APDU without running remaining delayed APDUs");
+    check(client_finished.load() && !client_succeeded.load()
+              && approved_events.load() == 0 && pilot.discarded_result_count() == 1,
+          "Aborted EMV exchange on stop must not approve and must record one discarded result");
+}
+
+void test_proxy_stop_during_final_piv_apdu(const StopBoundsFixture& fx)
+{
+    std::mutex mu;
+    std::condition_variable cv;
+    bool in_final_apdu = false;
+    bool release_final_apdu = false;
+    std::atomic<int> apdu_calls{0};
+    std::atomic<int> approved_events{0};
+    const auto piv_ex = make_piv_exchange(fx.yubikey_evp);
+
+    Dependencies deps;
+    deps.poll_slice = 20ms;
+    deps.watch_status = [](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+        int polls = 0;
+        observe([&polls](std::chrono::milliseconds) -> ReaderObservation {
+            ++polls;
+            return {polls == 1 ? ReaderCardState::empty : ReaderCardState::present_usable, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+            const int call = apdu_calls.fetch_add(1) + 1;
+            if (call == 2) {
+                std::unique_lock lock(mu);
+                in_final_apdu = true;
+                cv.notify_all();
+                static_cast<void>(cv.wait_for(lock, 5s, [&] { return release_final_apdu; }));
+            }
+            return piv_ex(cmd);
+        });
+    };
+    PilotReader pilot(std::string(kReader), std::move(deps));
+    ApprovalController controller(
+        pilot,
+        [&](const ApprovalEvent& ev) {
+            if (ev.kind == ApprovalEventKind::approved) {
+                approved_events.fetch_add(1);
+            }
+        },
+        ApprovalControllerOptions{{}, 0ms});
+
+    RemoteReaderServer server(make_stop_bounds_server_config(fx.server_creds), fx.allowlist,
+                              pyloros::remote_transport::with_approval,
+                              pyloros::remote_transport::make_approval_handler(controller));
+    server.start();
+
+    std::atomic<bool> client_succeeded{false};
+    std::atomic<bool> client_finished{false};
+    StopTestJoinThread client{start_stop_bounds_client(
+        fx, server.bound_port(), pyloros::piv::generate_challenge(), client_succeeded, client_finished)};
+    const StopServerGuard stop_guard{server};
+    StopTestJoinThread stopper;
+    const StopGateRelease release_guard{mu, cv, release_final_apdu};
+
+    {
+        std::unique_lock lock(mu);
+        check(cv.wait_for(lock, 5s, [&] { return in_final_apdu; }),
+              "Timed out waiting for final PIV APDU to start");
+    }
+    stopper.thread = std::thread([&] { server.stop(); });
+    wait_for_server_stop_flag(server, "server.stop() did not flip running flag promptly");
+    {
+        std::scoped_lock lock(mu);
+        release_final_apdu = true;
+    }
+    cv.notify_all();
+    stopper.thread.join();
+    client.thread.join();
+
+    check(apdu_calls.load() == 2 && client_finished.load() && !client_succeeded.load()
+              && approved_events.load() == 0 && pilot.discarded_result_count() == 1,
+          "Stop during final PIV APDU must discard the late signature and never emit approved");
+}
+
+void test_proxy_operator_reject_aborts_delayed_emv_exchange(const StopBoundsFixture& fx)
+{
+    std::mutex mu;
+    std::condition_variable cv;
+    bool in_first_apdu = false;
+    bool release_first_apdu = false;
+    std::atomic<int> apdu_calls{0};
+    std::atomic<int> approved_events{0};
+    std::atomic<int> rejected_events{0};
+    std::mutex observer_mu;
+    std::function<bool()> retained_probe;
+    bool probe_was_alive_on_request = false;
+    bool probe_was_closed_on_terminal = false;
+    const auto challenge = pyloros::piv::generate_challenge();
+    const auto emv_ex = fx.mc.make_mastercard_exchange(challenge);
+
+    std::mutex clock_mu;
+    auto fake_now = std::chrono::steady_clock::now();
+    const auto fake_clock = [&] {
+        std::scoped_lock lock(clock_mu);
+        return fake_now;
+    };
+
+    Dependencies deps;
+    deps.poll_slice = 20ms;
+    deps.watch_status = [](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+        int polls = 0;
+        observe([&polls](std::chrono::milliseconds) -> ReaderObservation {
+            ++polls;
+            return {polls == 1 ? ReaderCardState::empty : ReaderCardState::present_usable, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+            const int call = apdu_calls.fetch_add(1) + 1;
+            if (call == 1) {
+                std::unique_lock lock(mu);
+                in_first_apdu = true;
+                cv.notify_all();
+                static_cast<void>(cv.wait_for(lock, 5s, [&] { return release_first_apdu; }));
+            }
+            return emv_ex(cmd);
+        });
+    };
+    PilotReader pilot(std::string(kReader), std::move(deps));
+    ApprovalController controller(
+        pilot,
+        [&](const ApprovalEvent& ev) {
+            if (ev.kind == ApprovalEventKind::requested && ev.check_disconnected) {
+                const bool alive = !ev.check_disconnected();
+                std::scoped_lock lock(observer_mu);
+                retained_probe = ev.check_disconnected;
+                probe_was_alive_on_request = alive;
+            } else if (ev.kind == ApprovalEventKind::approved) {
+                approved_events.fetch_add(1);
+            } else if (ev.kind == ApprovalEventKind::rejected) {
+                std::function<bool()> probe_copy;
+                {
+                    std::scoped_lock lock(observer_mu);
+                    probe_copy = retained_probe;
+                }
+                const bool closed = probe_copy && probe_copy();
+                {
+                    std::scoped_lock lock(observer_mu);
+                    probe_was_closed_on_terminal = closed;
+                }
+                rejected_events.fetch_add(1);
+            }
+        },
+        ApprovalControllerOptions{fake_clock, 500ms});
+
+    RemoteReaderServer server(make_stop_bounds_server_config(fx.server_creds), fx.allowlist,
+                              pyloros::remote_transport::with_approval,
+                              pyloros::remote_transport::make_approval_handler(controller));
+    server.start();
+
+    std::atomic<bool> client_succeeded{false};
+    std::atomic<bool> client_finished{false};
+    StopTestJoinThread client{
+        start_stop_bounds_client(fx, server.bound_port(), challenge, client_succeeded, client_finished)};
+    const StopServerGuard stop_guard{server};
+    const StopGateRelease release_guard{mu, cv, release_first_apdu};
+
+    {
+        std::unique_lock lock(mu);
+        check(cv.wait_for(lock, 5s, [&] { return in_first_apdu; }),
+              "Timed out waiting for EMV APDU #1 before operator reject");
+    }
+    check(controller.reject_active(), "Expected reject_active() to succeed during APDU #1");
+    {
+        std::scoped_lock lock(mu);
+        release_first_apdu = true;
+    }
+    cv.notify_all();
+    client.thread.join();
+
+    // Verify deterministic post_cancel_cooldown using injectable fake clock (no wall-clock race).
+    ClientEndpoint ep;
+    ep.connect_host = kLoopback;
+    ep.port = server.bound_port();
+    ep.server_dns_name = "reader.home.internal";
+    ep.host_header = "reader.home.internal:8443";
+    ep.credentials = fx.client_creds;
+    PendingAttempt cooldown_attempt("reader.home.internal", "alice", fx.keys, pyloros::piv::generate_challenge(), 5s);
+    const auto cooldown_res = pyloros::remote_transport::request_remote_proof(ep, cooldown_attempt);
+    server.stop();
+
+    std::scoped_lock lock(observer_mu);
+    check(apdu_calls.load() == 1 && client_finished.load() && !client_succeeded.load(),
+          "Operator reject during EMV APDU #1 must abort before APDU #2");
+    check(approved_events.load() == 0 && rejected_events.load() == 1 && pilot.discarded_result_count() == 1,
+          "Operator reject during EMV exchange must emit rejected once and discard result");
+    check(probe_was_alive_on_request && probe_was_closed_on_terminal && retained_probe && retained_probe(),
+          "Retained requested.check_disconnected probe must report disconnected after attempt close");
+    check(cooldown_res.http_status == 409 && !cooldown_res.verified,
+          "Post-cancel cooldown must remain armed after operator reject during card exchange");
+}
+
+void test_retained_probe_after_request_destroyed(const StopBoundsFixture& fx)
+{
+    const auto piv_ex = make_piv_exchange(fx.yubikey_evp);
+    std::mutex clock_mu;
+    auto fake_now = pyloros::presentation::TimePoint{500'000ms};
+    const auto fake_clock = [&] {
+        std::scoped_lock lock(clock_mu);
+        return fake_now;
+    };
+
+    Dependencies deps;
+    deps.clock = fake_clock;
+    deps.poll_slice = 20ms;
+    deps.watch_status = [](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+        int polls = 0;
+        observe([&polls](std::chrono::milliseconds) -> ReaderObservation {
+            ++polls;
+            return {polls == 1 ? ReaderCardState::empty : ReaderCardState::present_usable, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        use(piv_ex);
+    };
+    PilotReader pilot(std::string(kReader), std::move(deps));
+
+    std::function<bool()> retained_probe;
+    bool probe_closed_on_approved = false;
+    ApprovalController controller(
+        pilot,
+        [&](const ApprovalEvent& ev) {
+            if (ev.kind == ApprovalEventKind::requested && ev.check_disconnected) {
+                retained_probe = ev.check_disconnected;
+                check(!retained_probe(), "Fresh probe should report connected while active");
+            } else if (ev.kind == ApprovalEventKind::approved) {
+                probe_closed_on_approved = retained_probe && retained_probe();
+            }
+        },
+        ApprovalControllerOptions{fake_clock, 500ms});
+
+    {
+        bool live_flag = false;
+        ApprovalRequest req;
+        req.challenge = pyloros::piv::generate_challenge();
+        req.authorized_client_host = "workstation-1";
+        req.comparison_code = "ABCD-EFGH";
+        req.deadline = fake_clock() + 5s;
+        req.check_disconnected = [&live_flag] { return live_flag; };
+        const auto resp = controller.handle_request(req);
+        check(resp.http_status == 200 && probe_closed_on_approved,
+              "Approved attempt must close retained probe before terminal callback");
+    }
+    // req and live_flag are now destroyed; invoking retained_probe must never touch them.
+    check(retained_probe && retained_probe(),
+          "Retained probe invoked after ApprovalRequest destruction must safely return true");
+}
+
+void test_late_reject_on_final_apdu_suppresses_proof_and_arms_cooldown(const StopBoundsFixture& fx)
+{
+    const auto piv_ex = make_piv_exchange(fx.yubikey_evp);
+    std::mutex clock_mu;
+    auto fake_now = pyloros::presentation::TimePoint{600'000ms};
+    const auto fake_clock = [&] {
+        std::scoped_lock lock(clock_mu);
+        return fake_now;
+    };
+
+    int apdu_calls = 0;
+    int approved_events = 0;
+    int rejected_events = 0;
+    ApprovalController* controller_ptr = nullptr;
+
+    Dependencies deps;
+    deps.clock = fake_clock;
+    deps.poll_slice = 20ms;
+    deps.watch_status = [](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+        int polls = 0;
+        observe([&polls](std::chrono::milliseconds) -> ReaderObservation {
+            ++polls;
+            return {polls == 1 ? ReaderCardState::empty : ReaderCardState::present_usable, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+            ++apdu_calls;
+            auto reply = piv_ex(cmd);
+            if (apdu_calls == 2) {
+                // Reject right after the final PIV APDU has signed on the card, before controller finalization.
+                check(controller_ptr->reject_active(), "Expected late reject_active() on final APDU to succeed");
+            }
+            return reply;
+        });
+    };
+    PilotReader pilot(std::string(kReader), std::move(deps));
+    ApprovalController controller(
+        pilot,
+        [&](const ApprovalEvent& ev) {
+            if (ev.kind == ApprovalEventKind::approved) {
+                ++approved_events;
+            } else if (ev.kind == ApprovalEventKind::rejected) {
+                ++rejected_events;
+            }
+        },
+        ApprovalControllerOptions{fake_clock, 500ms});
+    controller_ptr = &controller;
+
+    ApprovalRequest req;
+    req.challenge = pyloros::piv::generate_challenge();
+    req.authorized_client_host = "workstation-1";
+    req.comparison_code = "WXYZ-1234";
+    req.deadline = fake_clock() + 5s;
+    req.check_disconnected = [] { return false; };
+    const auto resp = controller.handle_request(req);
+    check(apdu_calls == 2 && resp.http_status == 403 && !resp.proof.has_value(),
+          "Late reject on final APDU must return 403 without a proof");
+    check(approved_events == 0 && rejected_events == 1 && pilot.discarded_result_count() == 1,
+          "Late reject on final APDU must emit rejected once and discard the late signature");
+
+    // Immediate follow-up request under fake_clock must observe 409 post_cancel_cooldown.
+    ApprovalRequest follow_up = req;
+    follow_up.challenge = pyloros::piv::generate_challenge();
+    const auto cooldown_resp = controller.handle_request(follow_up);
+    check(cooldown_resp.http_status == 409 && !cooldown_resp.proof.has_value(),
+          "Late reject on final APDU must arm post_cancel_cooldown");
+}
+
+void test_late_reject_after_reader_signed_ok_suppresses_proof_and_arms_cooldown(const StopBoundsFixture& fx)
+{
+    const auto piv_ex = make_piv_exchange(fx.yubikey_evp);
+    std::mutex clock_mu;
+    auto fake_now = pyloros::presentation::TimePoint{700'000ms};
+    ApprovalController* controller_ptr = nullptr;
+    const auto fake_clock = [&] {
+        // Querying active_request() from the reader clock while PilotReader::mutex_ is held
+        // must never invert locks with concurrent reject_active() (non-nested lock design).
+        if (controller_ptr != nullptr) {
+            static_cast<void>(controller_ptr->active_request());
+        }
+        std::scoped_lock lock(clock_mu);
+        return fake_now;
+    };
+
+    int approved_events = 0;
+    int rejected_events = 0;
+    Dependencies deps;
+    deps.clock = fake_clock;
+    deps.poll_slice = 20ms;
+    deps.watch_status = [](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+        int polls = 0;
+        observe([&polls](std::chrono::milliseconds) -> ReaderObservation {
+            ++polls;
+            return {polls == 1 ? ReaderCardState::empty : ReaderCardState::present_usable, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        use(piv_ex);
+    };
+    PilotReader pilot(std::string(kReader), std::move(deps));
+    ApprovalController controller(
+        pilot,
+        [&](const ApprovalEvent& ev) {
+            if (ev.kind == ApprovalEventKind::approved) {
+                ++approved_events;
+            } else if (ev.kind == ApprovalEventKind::rejected) {
+                ++rejected_events;
+            }
+        },
+        ApprovalControllerOptions{
+            [&] {
+                std::scoped_lock lock(clock_mu);
+                return fake_now;
+            },
+            500ms,
+        });
+    controller_ptr = &controller;
+
+    bool hook_ran = false;
+    pyloros::remote_transport::detail::set_before_slot_finish_hook_for_tests([&] {
+        hook_ran = true;
+        // PilotReader has already committed signed_ok and released ownership; reject arrives
+        // right before ApprovalController::finish_active_slot().
+        check(!pilot.owner().has_value() && pilot.discarded_result_count() == 0,
+              "Reader must have already committed signed_ok before before-slot-finish hook");
+        check(controller.reject_active(),
+              "Expected reject_active() after reader signed_ok and before controller finalization to succeed");
+    });
+
+    ApprovalRequest req;
+    req.challenge = pyloros::piv::generate_challenge();
+    req.authorized_client_host = "workstation-1";
+    req.comparison_code = "POST-SIGN";
+    req.deadline = fake_now + 5s;
+    req.check_disconnected = [] { return false; };
+    const auto resp = controller.handle_request(req);
+    check(hook_ran && resp.http_status == 403 && !resp.proof.has_value(),
+          "Reject accepted after reader signed_ok must still return 403 without a proof");
+    check(approved_events == 0 && rejected_events == 1,
+          "Reject accepted after reader signed_ok must emit rejected once and never approved");
+
+    // Immediate follow-up request under fake_clock must observe 409 post_cancel_cooldown.
+    ApprovalRequest follow_up = req;
+    follow_up.challenge = pyloros::piv::generate_challenge();
+    const auto cooldown_resp = controller.handle_request(follow_up);
+    check(cooldown_resp.http_status == 409 && !cooldown_resp.proof.has_value(),
+          "Reject accepted after reader signed_ok must arm post_cancel_cooldown");
+}
+
+void test_clock_active_request_overlaps_concurrent_reject_without_deadlock(const StopBoundsFixture& fx)
+{
+    const auto piv_ex = make_piv_exchange(fx.yubikey_evp);
+    std::mutex mu;
+    std::condition_variable cv;
+    bool in_signing_clock = false;
+    bool reject_thread_started = false;
+    bool reject_finished = false;
+    std::atomic<bool> entered_signing{false};
+    ApprovalController* controller_ptr = nullptr;
+    const StopGateRelease reject_done_guard{mu, cv, reject_finished};
+
+    std::mutex clock_mu;
+    auto fake_now = pyloros::presentation::TimePoint{800'000ms};
+    const auto reader_clock = [&] {
+        if (entered_signing.exchange(false)) {
+            {
+                std::scoped_lock lock(mu);
+                in_signing_clock = true;
+            }
+            cv.notify_all();
+            {
+                std::unique_lock lock(mu);
+                check(cv.wait_for(lock, 5s, [&] { return reject_thread_started; }),
+                      "Timed out waiting for concurrent reject thread");
+            }
+            // Give the reject thread time to enter reject_active() and block on PilotReader::mutex_
+            // inside reader_.disconnect() while this thread still holds PilotReader::mutex_.
+            // If reject_active() held ApprovalController::mutex_ across disconnect(), active_request()
+            // below would deterministically invert lock order (caught by TSan and CTest timeout).
+            std::this_thread::sleep_for(10ms);
+            static_cast<void>(controller_ptr->active_request());
+        }
+        std::scoped_lock lock(clock_mu);
+        return fake_now;
+    };
+
+    Dependencies deps;
+    deps.clock = reader_clock;
+    deps.poll_slice = 20ms;
+    deps.watch_status = [&](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+        int polls = 0;
+        observe([&](std::chrono::milliseconds) -> ReaderObservation {
+            ++polls;
+            if (polls == 2) {
+                entered_signing.store(true);
+                return {ReaderCardState::present_usable, false};
+            }
+            return {ReaderCardState::empty, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        {
+            std::unique_lock lock(mu);
+            static_cast<void>(cv.wait_for(lock, 5s, [&] { return reject_finished; }));
+        }
+        use(piv_ex);
+    };
+    PilotReader pilot(std::string(kReader), std::move(deps));
+    ApprovalController controller(
+        pilot,
+        {},
+        ApprovalControllerOptions{
+            [&] {
+                std::scoped_lock lock(clock_mu);
+                return fake_now;
+            },
+            0ms,
+        });
+    controller_ptr = &controller;
+
+    std::atomic<bool> reject_ok{false};
+    StopTestJoinThread rejecter{std::thread([&] {
+        {
+            std::unique_lock lock(mu);
+            check(cv.wait_for(lock, 5s, [&] { return in_signing_clock; }),
+                  "Timed out waiting for reader clock under PilotReader::mutex_");
+            reject_thread_started = true;
+        }
+        cv.notify_all();
+        reject_ok.store(controller.reject_active());
+        {
+            std::scoped_lock lock(mu);
+            reject_finished = true;
+        }
+        cv.notify_all();
+    })};
+
+    ApprovalRequest req;
+    req.challenge = pyloros::piv::generate_challenge();
+    req.authorized_client_host = "workstation-1";
+    req.comparison_code = "LOCK-FREE";
+    req.deadline = fake_now + 5s;
+    const auto resp = controller.handle_request(req);
+    rejecter.thread.join();
+    check(reject_ok.load() && resp.http_status == 403 && !resp.proof.has_value(),
+          "Overlapping clock active_request() and concurrent reject_active() must not deadlock");
+}
+
+// Measure RemoteReaderServer::stop() against a fake PC/SC reader delaying card exchanges (#145).
+void test_proxy_stop_bounds_with_delayed_pcsc()
+{
+    auto ca = make_test_ca("Pyloros Stop Bounds CA");
+    const auto server_cert = issue_leaf_cert(ca, "reader", "reader.home.internal", "serverAuth");
+    const auto client_cert = issue_leaf_cert(ca, "client-stop", "client-stop.home.internal", "clientAuth");
+
+    const auto yubikey_evp = generate_p256_key();
+    StopBoundsFixture fx;
+    fx.server_creds = TlsCredentials{ca.cert_pem, server_cert.cert_pem, server_cert.key_pem};
+    fx.client_creds = TlsCredentials{ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+    fx.allowlist.enroll(client_cert.fingerprint, "workstation-1");
+    fx.yubikey_evp = yubikey_evp.get();
+    fx.keys = {
+        pyloros::token::parse_public_key_pem(Kind::piv_p256, write_pubkey_pem(yubikey_evp.get())),
+        pyloros::token::parse_public_key_pem(Kind::emv_mastercard_cda,
+                                             pyloros::emv::write_public_key(fx.mc.public_key())),
+    };
+
+    test_proxy_stop_during_tap_wait(fx);
+    test_proxy_stop_during_delayed_emv_apdu(fx);
+    test_proxy_stop_during_final_piv_apdu(fx);
+    test_proxy_operator_reject_aborts_delayed_emv_exchange(fx);
+    test_retained_probe_after_request_destroyed(fx);
+    test_late_reject_on_final_apdu_suppresses_proof_and_arms_cooldown(fx);
+    test_late_reject_after_reader_signed_ok_suppresses_proof_and_arms_cooldown(fx);
+    test_clock_active_request_overlaps_concurrent_reject_without_deadlock(fx);
+}
+
 } // namespace
 
 int main()
@@ -3150,6 +3904,7 @@ int main()
     test_dos_hardening_and_client_disconnect();
     test_k1_protocol_framing_and_k6_preauth_cap();
     test_remote_client_timeout_vs_disconnect();
+    test_proxy_stop_bounds_with_delayed_pcsc();
     std::cout << "Remote transport mTLS tests passed.\n";
     return 0;
 }

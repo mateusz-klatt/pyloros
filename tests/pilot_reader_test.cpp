@@ -869,7 +869,7 @@ void test_on_reserved_hook_and_immediate_cancel()
                 "Reader must be released cleanly after on_reserved cancel");
     }
 
-    // 3a. check_disconnected returning false both during wait and before signing allows signing.
+    // 3a. check_disconnected returning false during wait, pre-sign, per-APDU, and post-exchange allows signing.
     {
         int check_calls = 0;
         poll_count = 0;
@@ -879,8 +879,8 @@ void test_on_reserved_hook_and_immediate_cancel()
             return false;
         };
         const auto res = pilot.sign_fresh_presentation(req);
-        require(res.outcome == Outcome::signed_ok && check_calls == 2 && card_sessions == 2,
-                "check_disconnected false should allow wait and pre-sign check");
+        require(res.outcome == Outcome::signed_ok && check_calls == 5 && card_sessions == 2,
+                "check_disconnected false should allow wait, pre-sign, per-APDU, and post-exchange checks");
     }
 
     // 3b. Finding #5: check_disconnected flipping true after tap detection (before with_card_session) skips card!
@@ -1251,6 +1251,360 @@ void test_failure_category_classification()
     }
 }
 
+void test_mid_exchange_abort_between_apdus()
+{
+    using pyloros::pilot_reader::FailureCategory;
+
+    const auto yubikey_evp = make_p256_key();
+    const SyntheticEmvCard mc;
+    FakeClock clock;
+
+    auto make_deps = [&](pyloros::pilot_reader::CardSession session) {
+        Dependencies deps;
+        deps.clock = clock.callable();
+        deps.poll_slice = 50ms;
+        deps.watch_status = [&](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+            int polls = 0;
+            observe([&](std::chrono::milliseconds) -> ReaderObservation {
+                ++polls;
+                return {polls == 1 ? ReaderCardState::empty : ReaderCardState::present_usable, false};
+            });
+        };
+        deps.with_card_session = std::move(session);
+        return deps;
+    };
+
+    // 1. Healthy PIV exchange with check_disconnected wired and staying false succeeds.
+    {
+        int apdu_calls = 0;
+        const auto piv_ex = make_piv_exchange(yubikey_evp.get());
+        PilotReader pilot(std::string(kReader), make_deps(
+            [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+                use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                    ++apdu_calls;
+                    return piv_ex(cmd);
+                });
+            }));
+        auto req = make_request("piv-connected", clock() + 1000ms);
+        req.check_disconnected = [] { return false; };
+        const auto res = pilot.sign_fresh_presentation(req);
+        require(res.outcome == Outcome::signed_ok && res.proof.has_value() && apdu_calls == 2,
+                "Connected PIV exchange should complete both APDUs");
+    }
+
+    // 2. Multi-APDU EMV exchange aborted between APDU #1 and APDU #2 by operator disconnect().
+    {
+        int apdu_calls = 0;
+        PilotReader* pilot_ptr = nullptr;
+        auto req = make_request("emv-abort-disconnect", clock() + 1000ms);
+        const auto emv_ex = make_emv_exchange(mc.mastercard_replies(pyloros::token::derive_emv_challenge(req.challenge)));
+        PilotReader pilot(std::string(kReader), make_deps(
+            [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+                use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                    ++apdu_calls;
+                    auto reply = emv_ex(cmd);
+                    if (apdu_calls == 1) {
+                        require(pilot_ptr->disconnect(req.request_id), "Expected active disconnect to succeed");
+                    }
+                    return reply;
+                });
+            }));
+        pilot_ptr = &pilot;
+        const auto res = pilot.sign_fresh_presentation(req);
+        require(apdu_calls == 1 && res.outcome == Outcome::disconnected && !res.proof.has_value()
+                    && res.failure_category == FailureCategory::none && !res.pcsc_status.has_value()
+                    && pilot.discarded_result_count() == 1,
+                "Disconnect during APDU #1 must abort before APDU #2 without sending further EMV commands");
+    }
+
+    // 3. Multi-APDU EMV exchange aborted between APDU #1 and APDU #2 by deadline expiry.
+    {
+        int apdu_calls = 0;
+        auto req = make_request("emv-abort-deadline", clock() + 1000ms);
+        const auto emv_ex = make_emv_exchange(mc.mastercard_replies(pyloros::token::derive_emv_challenge(req.challenge)));
+        PilotReader pilot(std::string(kReader), make_deps(
+            [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+                use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                    ++apdu_calls;
+                    auto reply = emv_ex(cmd);
+                    if (apdu_calls == 1) {
+                        clock.advance(1500ms);
+                    }
+                    return reply;
+                });
+            }));
+        const auto res = pilot.sign_fresh_presentation(req);
+        require(apdu_calls == 1 && res.outcome == Outcome::deadline && !res.proof.has_value()
+                    && res.failure_category == FailureCategory::none && !res.pcsc_status.has_value(),
+                "Deadline expiry during APDU #1 must abort before APDU #2");
+    }
+
+    // 4. Multi-APDU EMV exchange aborted between APDU #1 and APDU #2 by check_disconnected() flipping true.
+    {
+        int apdu_calls = 0;
+        bool stopped = false;
+        auto req = make_request("emv-abort-stop", clock() + 1000ms);
+        req.check_disconnected = [&stopped] { return stopped; };
+        const auto emv_ex = make_emv_exchange(mc.mastercard_replies(pyloros::token::derive_emv_challenge(req.challenge)));
+        PilotReader pilot(std::string(kReader), make_deps(
+            [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+                use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                    ++apdu_calls;
+                    auto reply = emv_ex(cmd);
+                    if (apdu_calls == 1) {
+                        stopped = true;
+                    }
+                    return reply;
+                });
+            }));
+        const auto res = pilot.sign_fresh_presentation(req);
+        require(apdu_calls == 1 && res.outcome == Outcome::disconnected && !res.proof.has_value()
+                    && res.failure_category == FailureCategory::none && !res.pcsc_status.has_value(),
+                "check_disconnected flipping true during APDU #1 must abort before APDU #2");
+    }
+
+    // 5. check_disconnected() flipping true during the final APDU discards the late signature cleanly.
+    {
+        int apdu_calls = 0;
+        bool stopped = false;
+        const auto piv_ex = make_piv_exchange(yubikey_evp.get());
+        PilotReader pilot(std::string(kReader), make_deps(
+            [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+                use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                    ++apdu_calls;
+                    auto reply = piv_ex(cmd);
+                    if (apdu_calls == 2) {
+                        stopped = true;
+                    }
+                    return reply;
+                });
+            }));
+        auto req = make_request("piv-late-disconnect", clock() + 1000ms);
+        req.check_disconnected = [&stopped] { return stopped; };
+        const auto res = pilot.sign_fresh_presentation(req);
+        require(apdu_calls == 2 && res.outcome == Outcome::disconnected && !res.proof.has_value()
+                    && res.failure_category == FailureCategory::none && !res.pcsc_status.has_value()
+                    && pilot.discarded_result_count() == 1,
+                "Disconnect during the final APDU must discard the late signature");
+    }
+
+    // 6. Direct disconnect() or deadline expiry occurring DURING a false check_disconnected() probe
+    //    must still prevent the next APDU from being admitted.
+    for (const bool expire_deadline : {false, true}) {
+        int apdu_calls = 0;
+        PilotReader* pilot_ptr = nullptr;
+        auto req = make_request(expire_deadline ? "emv-probe-deadline" : "emv-probe-disconnect",
+                                clock() + 1000ms);
+        req.check_disconnected = [&] {
+            if (apdu_calls == 1) {
+                if (expire_deadline) {
+                    clock.advance(1500ms);
+                } else {
+                    require(pilot_ptr->disconnect(req.request_id),
+                            "Expected disconnect during false probe to succeed");
+                }
+            }
+            return false;
+        };
+        const auto emv_ex = make_emv_exchange(mc.mastercard_replies(pyloros::token::derive_emv_challenge(req.challenge)));
+        PilotReader pilot(std::string(kReader), make_deps(
+            [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+                use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                    ++apdu_calls;
+                    return emv_ex(cmd);
+                });
+            }));
+        pilot_ptr = &pilot;
+        const auto res = pilot.sign_fresh_presentation(req);
+        const auto expected = expire_deadline ? Outcome::deadline : Outcome::disconnected;
+        require(apdu_calls == 1 && res.outcome == expected && !res.proof.has_value()
+                    && res.failure_category == FailureCategory::none,
+                "Cancellation during a false transport probe must still abort before APDU #2");
+    }
+
+    // 7. Flag-only cancellation set after the final transport probe returns false must still
+    //    discard the late proof atomically under PilotReader::mutex_.
+    {
+        int apdu_calls = 0;
+        std::atomic<bool> cancel_flag{false};
+        const auto piv_ex = make_piv_exchange(yubikey_evp.get());
+        PilotReader pilot(std::string(kReader), make_deps(
+            [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+                use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                    ++apdu_calls;
+                    return piv_ex(cmd);
+                });
+            }));
+        auto req = make_request("piv-post-probe-cancel-flag", clock() + 1000ms);
+        req.cancel_flag = &cancel_flag;
+        req.check_disconnected = [&] {
+            if (apdu_calls == 2) {
+                cancel_flag.store(true);
+            }
+            return false;
+        };
+        const auto res = pilot.sign_fresh_presentation(req);
+        require(apdu_calls == 2 && res.outcome == Outcome::disconnected && !res.proof.has_value()
+                    && res.failure_category == FailureCategory::none
+                    && pilot.discarded_result_count() == 1,
+                "cancel_flag set during final false transport probe must discard proof under reader lock");
+    }
+}
+
+void test_predicate_throw_after_final_apdu()
+{
+    using pyloros::pilot_reader::FailureCategory;
+
+    const auto yubikey_evp = make_p256_key();
+    FakeClock clock;
+
+    int apdu_calls = 0;
+    bool throw_now = false;
+    const auto piv_ex = make_piv_exchange(yubikey_evp.get());
+    Dependencies deps;
+    deps.clock = clock.callable();
+    deps.poll_slice = 50ms;
+    deps.watch_status = [](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+        int polls = 0;
+        observe([&polls](std::chrono::milliseconds) -> ReaderObservation {
+            ++polls;
+            return {polls == 1 ? ReaderCardState::empty : ReaderCardState::present_usable, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+            ++apdu_calls;
+            auto reply = piv_ex(cmd);
+            if (apdu_calls == 2) {
+                throw_now = true;
+            }
+            return reply;
+        });
+    };
+    PilotReader pilot(std::string(kReader), std::move(deps));
+
+    auto req1 = make_request("piv-throwing-predicate", clock() + 1000ms);
+    req1.check_disconnected = [&throw_now]() -> bool {
+        if (throw_now) {
+            throw std::runtime_error("socket poll error");
+        }
+        return false;
+    };
+    const auto res1 = pilot.sign_fresh_presentation(req1);
+    require(res1.outcome == Outcome::disconnected && !res1.proof.has_value()
+                && res1.failure_category == FailureCategory::none
+                && pilot.discarded_result_count() == 1 && !pilot.owner().has_value(),
+            "Throwing check_disconnected must fail closed and release reader ownership");
+
+    throw_now = false;
+    const auto res2 = pilot.sign_fresh_presentation(make_request("piv-after-throw", clock() + 1000ms));
+    require(res2.outcome == Outcome::signed_ok && res2.proof.has_value(),
+            "Reader must stay usable for subsequent requests after check_disconnected throws");
+}
+
+void run_cross_attempt_watcher_exception_case(bool let_b_commit_reservation, const std::string& id_b)
+{
+    const auto yubikey_evp = make_p256_key();
+    FakeClock clock;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    int watch_call = 0;
+    bool a_abandoned = false;
+    bool b_in_position = false;
+    bool release_b = false;
+    PilotReader* pilot_ptr = nullptr;
+    const auto piv_ex = make_piv_exchange(yubikey_evp.get());
+
+    auto pause_b = [&] {
+        std::unique_lock lock(mu);
+        b_in_position = true;
+        cv.notify_all();
+        require(cv.wait_for(lock, 5s, [&] { return release_b; }), "Timed out waiting to release B");
+    };
+
+    Dependencies deps;
+    deps.clock = clock.callable();
+    deps.poll_slice = 50ms;
+    deps.watch_status = [&](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+        int my_call = 0;
+        {
+            std::scoped_lock lock(mu);
+            my_call = ++watch_call;
+        }
+        if (my_call == 1) {
+            observe([&](std::chrono::milliseconds) -> ReaderObservation {
+                require(pilot_ptr->disconnect("attempt-a"), "Expected pre-commit disconnect of A");
+                return {ReaderCardState::empty, false};
+            });
+            {
+                std::unique_lock lock(mu);
+                a_abandoned = true;
+                cv.notify_all();
+                require(cv.wait_for(lock, 5s, [&] { return b_in_position; }),
+                        "Timed out waiting for attempt B");
+            }
+            throw std::runtime_error("late watcher teardown error on attempt A");
+        }
+
+        int polls = 0;
+        observe([&](std::chrono::milliseconds) -> ReaderObservation {
+            ++polls;
+            if (polls == 1) {
+                if (!let_b_commit_reservation) {
+                    pause_b();
+                }
+                return {ReaderCardState::empty, false};
+            }
+            if (let_b_commit_reservation && polls == 2) {
+                pause_b();
+            }
+            return {ReaderCardState::present_usable, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        use(piv_ex);
+    };
+    PilotReader pilot(std::string(kReader), std::move(deps));
+    pilot_ptr = &pilot;
+
+    pyloros::pilot_reader::SignResult res_a;
+    pyloros::pilot_reader::SignResult res_b;
+    std::thread thread_a([&] {
+        res_a = pilot.sign_fresh_presentation(make_request("attempt-a", clock() + 5000ms));
+    });
+    std::thread thread_b([&] {
+        {
+            std::unique_lock lock(mu);
+            require(cv.wait_for(lock, 5s, [&] { return a_abandoned; }),
+                    "Timed out waiting for attempt A to abandon");
+        }
+        res_b = pilot.sign_fresh_presentation(make_request(id_b, clock() + 5000ms));
+    });
+
+    thread_a.join();
+    require(res_a.outcome == Outcome::unavailable && pilot.owner() == std::optional<std::string>{id_b},
+            "Watcher exception from attempt A must not disturb attempt B ownership");
+    {
+        std::scoped_lock lock(mu);
+        release_b = true;
+    }
+    cv.notify_all();
+    thread_b.join();
+
+    require(res_b.outcome == Outcome::signed_ok && res_b.proof.has_value() && !pilot.owner().has_value(),
+            "Attempt B must complete signing unaffected by attempt A watcher failure");
+}
+
+void test_cross_attempt_watcher_exception()
+{
+    run_cross_attempt_watcher_exception_case(false, "attempt-b");
+    run_cross_attempt_watcher_exception_case(true, "attempt-b");
+    // Same caller-supplied request ID reused by a newer attempt must remain isolated too.
+    run_cross_attempt_watcher_exception_case(false, "attempt-a");
+    run_cross_attempt_watcher_exception_case(true, "attempt-a");
+}
+
 } // namespace
 
 int main()
@@ -1262,6 +1616,9 @@ int main()
     test_multithreaded_busy_rejection_and_owner_continuity();
     test_on_reserved_hook_and_immediate_cancel();
     test_failure_category_classification();
+    test_mid_exchange_abort_between_apdus();
+    test_predicate_throw_after_final_apdu();
+    test_cross_attempt_watcher_exception();
     std::cout << "Pilot reader tests passed.\n";
     return 0;
 }
