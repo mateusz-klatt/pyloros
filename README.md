@@ -265,7 +265,7 @@ Exit status `0` = success, `1` = operational/verification error, `2` = invalid a
 
 ## Official signed releases
 
-Starting with 1.1.0, each release has two archives per platform: `pyloros_<version>_<os>_<arch>` with the CLI, and `libpyloros_<version>_<os>_<arch>` with the C library and its header.
+Starting with 1.1.0, each release has two archives per platform: `pyloros_<version>_<os>_<arch>` with the CLI, and `libpyloros_<version>_<os>_<arch>` with the C library and its header. Starting with 1.3.0, Linux releases also include `pyloros-pam_<version>_linux_<arch>.tar.gz` (`linux_amd64` and `linux_arm64`) with `lib/pyloros/pam_pyloros.so` linked against the host distribution's shared `libpam.so.0`, `libpcsclite.so.1`, `libssl.so.3`, and `libcrypto.so.3` (Ubuntu 24.04 LTS / Debian 13+ ABI baseline).
 
 Official release archives are published for `linux_amd64`, `linux_arm64`, `darwin_arm64` and `darwin_amd64` (Apple Developer ID signed & notarized), and `windows_amd64` (Certum Authenticode signed with embedded `Π`+NFC icon and `VS_VERSION_INFO`), accompanied by `checksums.txt` and a Sigstore Cosign bundle (`checksums.txt.sigstore.json`).
 

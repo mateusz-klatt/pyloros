@@ -123,6 +123,52 @@ becomes available again. Treat the observed state transition as a reader
 event. Define any stronger user-presence requirement in
 [#17](https://github.com/mateusz-klatt/pyloros/issues/17).
 
+### Shutdown and card-exchange recovery
+
+Stopping `RemoteReaderServer` (or `pylorosctl serve-proxy`) joins active
+connection workers synchronously so borrowed allowlist, controller, and reader
+state stay valid for the full lifetime of each worker:
+
+- **Idle or TLS/HTTP I/O:** `accept_poll_interval` (default `50 ms`) and the
+  socket poll slice (`50 ms`) act as cancellation-check intervals for the accept
+  loop and socket I/O waits.
+- **Waiting for a card tap:** `poll_slice` (default `250 ms`) acts as the
+  cancellation-check interval inside `PilotReader`, which checks stop,
+  disconnect, rejection, and deadline conditions between status-poll slices.
+- **Multi-APDU card exchange in progress:** Before admitting each APDU inside
+  the card session, `PilotReader` probes the transport outside its lock, then
+  acquires `PilotReader`'s lock to check the request deadline, `cleaning_up`
+  phase, and the atomic operator-rejection flag (`cancel_flag`) together, and
+  checks again before committing the final proof (failing closed if the
+  disconnect probe throws or `poll`/`WSAPoll` returns a socket error). Once
+  that pre-APDU check observes `signing` and releases the lock, that single
+  APDU counts as in flight (no lock is held across PC/SC calls). Operator
+  rejection (`ApprovalController::reject_active` / `reject_request`) sets the
+  atomic `rejected` flag under `ApprovalController`'s lock, releases that lock,
+  and disconnects `PilotReader`, so no APDU whose admission check runs
+  afterward is dispatched (avoiding extra PC/SC delays and unnecessary EMV
+  `GENERATE AC` transaction-counter increments), any signature returned by an
+  already in-flight final APDU — or even a rejection accepted right after
+  `PilotReader` completes signing before controller finalization — suppresses
+  the proof (`403`) and preserves `post_cancel_cooldown`.
+- **Single stalled PC/SC driver call (`SCardConnect` / `SCardTransmit`):**
+  PC/SC APIs (`WinSCard`, `pcsc-lite`, `PCSC.framework`) cannot interrupt an
+  in-flight `SCardTransmit` via `SCardCancel`, so an in-process stop waits for
+  that single call and synchronous PC/SC teardown (`SCardDisconnect` and
+  `SCardReleaseContext`) to return. Unlike local Linux-PAM (where
+  `pam_pyloros.so` runs inside `sudo` and uses
+  [`pylorosctl serve-deadline`](pcsc-deadline.md) to isolate PC/SC in a killable
+  child process), `pylorosctl serve-proxy` already runs as a separate,
+  unprivileged daemon while remote PAM and SDK clients enforce their own
+  independent `timeout_ms`. External supervision bounds recovery from a
+  permanently hung PC/SC driver: `Pyloros.Tray` sends `{"type":"shutdown"}` and
+  closes the command pipe, waits a grace period of **3 seconds** in `StopAsync`
+  (or **2 seconds** during supervisor disposal) before attempting
+  `Kill(entireProcessTree: true)`, and then waits for process exit;
+  `examples/systemd/pyloros-proxy.service` sets `TimeoutStopSec=10s`. After a
+  forced termination, the OS PC/SC service may still finish the driver call
+  before accepting a new exclusive connection.
+
 ## Acceptance checks
 
 - Use two Linux hosts, a private CA, and a private PAM service with synthetic
@@ -162,7 +208,8 @@ Before presenting a contactless token or hand implant, the operator must be able
   `pam_pyloros.so`, and `pylorosctl` on the client hosts together.
 - **Client terminal (`remote verify` and `pam_pyloros.so`):** Displays the reader's DNS
   name, the comparison code, and the remaining TTL only after the `102` response, so a
-  busy reader (`409`), a rejection (`403`), or a timeout shows no tap prompt. PAM shows
+  busy reader (`409`), a pre-reservation rejection (`403`), or a pre-reservation timeout
+  shows no tap prompt. PAM shows
   the prompt with `PAM_TEXT_INFO` even when the application sets `PAM_SILENT` (`sudo`
   does by default), and fails closed if there is no conversation function or it reports an error (it cannot detect an application that queues or drops the message). `pam_syslog`
   remains static and secret-free.
@@ -235,9 +282,13 @@ The C++20 stack provides:
   stateless proxy daemon, unprivileged live mTLS verification, and offline PKI/config/reader diagnostics.
 
 On the client, set `connect_host` in `remote.conf` to an IP address or to a name that
-resolves to a single address, and keep `timeout_ms` longer than the proxy's
-`handshake_timeout_ms + request_timeout_ms` (the example uses `22000` against
-`5000 + 15000`). To reach a loopback-only `serve-proxy` without exposing a
+resolves to a single address. Setting `timeout_ms` shorter than the proxy's
+`request_timeout_ms` (for example `22000` against a `60000` proxy timeout used
+for interactive tray or CI approvals) is supported: once the proxy confirms the
+reservation (`HTTP 102 Processing`), a client-side `timeout_ms` expiry is
+reported by PAM as `Pyloros: no token was presented in time.` rather than an
+unreachable reader, and closing the connection releases the reader on the proxy.
+To reach a loopback-only `serve-proxy` without exposing a
 public IP or opening inbound firewall ports, see
 [Remote transport over Cloudflare Tunnel (TCP passthrough)](cloudflare-tunnel.md)
 for the `cloudflared access tcp` configuration and its shared pre-auth limit,

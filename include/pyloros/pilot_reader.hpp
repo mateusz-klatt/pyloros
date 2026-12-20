@@ -4,6 +4,7 @@
 #include "pyloros/presentation.hpp"
 #include "pyloros/token.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +45,9 @@ struct SignRequest {
     // Optional predicate polled between wait slices; returning true cancels the
     // active reservation as disconnected (e.g. when a remote peer closes TCP).
     std::function<bool()> check_disconnected{};
+    // Optional lock-free cancellation flag (e.g. operator rejection) read alongside
+    // deadline and reader phase under PilotReader's lock right before each APDU.
+    const std::atomic<bool>* cancel_flag{nullptr};
     // Effective policy for this attempt, applied before signing or EMV processing.
     std::uint32_t allowed_token_kinds{token::mask_all};
     bool refresh_baseline_after_prompt{false};
@@ -108,8 +112,10 @@ private:
         presentation::Outcome outcome{presentation::Outcome::unavailable};
     };
 
-    [[nodiscard]] std::optional<SignResult> begin_reservation(const SignRequest& request);
+    [[nodiscard]] std::optional<SignResult> begin_reservation(const SignRequest& request,
+                                                              std::uint64_t& attempt_token);
     [[nodiscard]] presentation::AttemptSnapshot commit_reservation(const SignRequest& request,
+                                                                   std::uint64_t attempt_token,
                                                                    presentation::ReaderState initial_state);
     [[nodiscard]] std::chrono::milliseconds next_poll_timeout(presentation::TimePoint deadline) const;
     [[nodiscard]] std::optional<presentation::Outcome> check_cancelled_before_poll() const;
@@ -118,8 +124,11 @@ private:
     [[nodiscard]] bool probe_backend_recovery() const;
     void finish_cleanup_unlocked(std::unique_lock<std::mutex>& lock);
     [[nodiscard]] SignResult handle_watch_exception(const std::string& request_id,
+                                                    std::uint64_t attempt_token,
                                                     std::optional<std::uint32_t> pcsc_status = std::nullopt);
-    [[nodiscard]] std::optional<SignResult> wait_for_fresh_presentation(const SignRequest& request);
+    [[nodiscard]] std::optional<SignResult> wait_for_fresh_presentation(const SignRequest& request,
+                                                                        std::uint64_t attempt_token);
+    [[nodiscard]] bool signing_aborted(const SignRequest& request);
     [[nodiscard]] SignResult execute_signing(const SignRequest& request);
 
     mutable std::mutex mutex_;
@@ -129,6 +138,9 @@ private:
     presentation::Clock clock_;
     RecoveryProbe check_backend_recovery_;
     std::chrono::milliseconds poll_slice_;
+    std::uint64_t next_attempt_token_{0};
+    std::uint64_t reserving_token_{0};
+    std::uint64_t active_token_{0};
     std::optional<std::string> reserving_id_;
     bool reserving_disconnected_{false};
 };

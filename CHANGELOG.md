@@ -7,12 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-20
+
+### Added
+
+- **Linux PAM release archives:** releases now include signed and attested
+  `pyloros-pam_<version>_linux_amd64.tar.gz` and
+  `pyloros-pam_<version>_linux_arm64.tar.gz` archives containing
+  `lib/pyloros/pam_pyloros.so` linked with full `RELRO`, `BIND_NOW`, and
+  `NODELETE` against the host distribution's shared `libpam.so.0`,
+  `libpcsclite.so.1`, `libssl.so.3`, and `libcrypto.so.3` (`GLIBC <= 2.39` /
+  `GLIBCXX <= 3.4.32`, Ubuntu 24.04 LTS and Debian 13+ compatible).
+- **Reproducible `Release` builds:** `Release` builds apply compiler and linker
+  path-mapping / determinism flags across Linux, macOS, and Windows MSVC, and
+  prerelease staging verifies byte-for-byte identical outputs across two
+  independent checkout and build paths on all five target platforms.
+- **Release CI gate and documentation:** `release.yml` verifies green `CI` on
+  the exact release commit before building or signing (`check_release_ci.py`),
+  `SECURITY.md` defines the static OpenSSL security rebuild policy,
+  `README.md` covers tap-only `sudo`, `sudo-rs`, and certificate expiry
+  behavior, and `docs/pyl6-approval-binding.md` records the PYL-6
+  operation-bound approval design decisions.
+
 ### Changed
 
-- **`serve-deadline --delegate-uid` (breaking):** passing `--delegate-uid <uid>`
-  without an account list now stops startup with an error showing the required
-  syntax. Specify an explicit allowlist (`--delegate-uid <uid>:<user1,user2,...>`)
-  or opt in to full scope explicitly (`--delegate-uid <uid>:*`).
+- **`serve-deadline --delegate-uid` (breaking CLI syntax):** passing
+  `--delegate-uid <uid>` without an account scope now stops startup with an
+  error showing the required syntax. Specify an explicit allowlist
+  (`--delegate-uid <uid>:<user1,user2,...>`) or opt in to full scope explicitly
+  (`--delegate-uid <uid>:*`).
+- **`pylorosctl remote verify`:** negotiates Protocol v3 allowed-token profiles
+  with the reader proxy (`X-Pyloros-Protocol: 3` and `X-Pyloros-Token-Kinds`).
+  It derives the requested profiles from the keys passed on the command line.
+
+### Fixed
+
+- **Remote client DNS deadlines:** hostname resolution in the remote client
+  (`pam_pyloros.so` and `pylorosctl remote verify`) now enforces the attempt
+  deadline via bounded detached lookup workers (capped at 16 concurrent
+  workers) instead of blocking indefinitely in `getaddrinfo`.
+- **Proxy stop and operator-rejection bounds during card exchanges:**
+  `serve-proxy` checks stop, disconnect, deadline, and operator rejection
+  (`cancel_flag`) before each APDU in multi-APDU EMV/PIV sessions without
+  nested locks, aborting remaining APDUs promptly, suppressing late proofs with
+  `403 Forbidden` when rejected by the operator, and preserving
+  `post_cancel_cooldown` on non-approved attempts.
+- **Remote PAM tap-timeout diagnostic:** when an mTLS attempt times out after
+  receiving `102 Processing` (reader reserved, no token tapped before
+  `timeout_ms`), `pam_pyloros.so` reports
+  `Pyloros: no token was presented in time.` instead of
+  `Pyloros: cannot reach the reader. Check that the reader service is running.`.
+- **`pylorosctl serve-proxy --help`:** prints usage to `stdout` and exits with
+  status `0` instead of `2`.
 
 ## [1.2.0] - 2026-12-18
 

@@ -80,24 +80,23 @@ std::size_t count_addresses(const addrinfo* head) noexcept
 
 SocketHandle connect_tcp(const std::string& host, std::uint16_t port, TimePoint deadline)
 {
-    ensure_socket_runtime();
-    require_condition(std::chrono::steady_clock::now() < deadline, "Remote reader operation timed out");
-    const auto addresses = resolve_tcp_addresses(host, port, false);
+    const auto addresses = resolve_tcp_addresses(host, port, deadline);
     std::size_t remaining_addrs = count_addresses(addresses.get());
     for (const addrinfo* p = addresses.get(); p != nullptr; p = p->ai_next, --remaining_addrs) {
-        const auto now = std::chrono::steady_clock::now();
-        const auto remaining = (std::max)(TimePoint::duration::zero(), deadline - now);
-        const auto addr_deadline =
-            now + (remaining / static_cast<TimePoint::duration::rep>(remaining_addrs));
-
         SocketHandle sock(create_stream_socket(p->ai_family, p->ai_socktype, p->ai_protocol));
         require_condition(sock.get() != invalid_socket, "Could not create TCP client socket");
         configure_socket_cloexec(sock.get());
         disable_socket_sigpipe(sock.get());
         set_socket_nonblocking(sock.get());
 
+        const auto now = std::chrono::steady_clock::now();
+        require_condition(now < deadline, "Remote reader operation timed out");
+        const auto remaining = deadline - now;
+        const auto addr_deadline =
+            now + (remaining / static_cast<TimePoint::duration::rep>(remaining_addrs));
+
         static_cast<void>(::connect(sock.get(), p->ai_addr, static_cast<SockLen>(p->ai_addrlen)));
-        const BioContext connect_ctx{sock.get(), addr_deadline, nullptr};
+        BioContext connect_ctx{sock.get(), addr_deadline, nullptr};
         const bool ready = wait_socket_ready(connect_ctx, POLLOUT);
         int so_error = 0;
         SockLen so_len = static_cast<SockLen>(sizeof(so_error));
@@ -112,6 +111,18 @@ SocketHandle connect_tcp(const std::string& host, std::uint16_t port, TimePoint 
         }
     }
     throw std::runtime_error("Could not connect to remote reader");
+}
+
+piv::Bytes read_response_message(TlsHttpStream& stream, const BioContext& bio_ctx)
+{
+    try {
+        return stream.read_message();
+    } catch (...) {
+        if (bio_ctx.timed_out) {
+            throw RemoteTimeoutError("Remote reader operation timed out");
+        }
+        throw;
+    }
 }
 
 } // namespace
@@ -130,6 +141,11 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
         : endpoint.host_header;
     require_condition(remote_reader::detail::is_clean_header_token(host_header),
                       "Invalid remote reader Host header");
+    const auto allowed_token_kinds = endpoint.allowed_token_kinds;
+    const bool use_v3 = allowed_token_kinds.has_value();
+    const auto request_bytes = use_v3
+        ? remote_reader::format_challenge_request_v3(host_header, attempt.challenge(), *allowed_token_kinds)
+        : remote_reader::format_challenge_request(host_header, attempt.challenge());
 
     const auto client_ctx = remote_reader::detail::create_mtls_context(endpoint.credentials, false);
     OpenSslPtr<BIO_METHOD, BIO_meth_free> bio_method(nullptr, BIO_meth_free);
@@ -146,19 +162,20 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
     require_condition(SSL_connect(ssl.get()) == 1, "mTLS client handshake failed");
     require_condition(SSL_version(ssl.get()) == TLS1_3_VERSION, "Client did not negotiate TLS 1.3");
 
-    const auto request_bytes = remote_reader::format_challenge_request(host_header, attempt.challenge());
     write_tls_message(ssl.get(), request_bytes);
 
     TlsHttpStream stream(ssl.get());
     bool saw_reserved_102 = false;
     piv::Bytes response_bytes;
     for (;;) {
-        auto message = stream.read_message();
+        auto message = read_response_message(stream, bio_ctx);
         const int status = extract_http_status_code(message);
         if (status >= 100 && status <= 199) {
             require_condition(status == 102, "Unexpected HTTP 1xx informational response");
             require_condition(!saw_reserved_102, "Duplicate HTTP 102 Processing response");
-            const auto proxy_remaining = remote_reader::parse_processing_response(message);
+            const auto proxy_remaining = use_v3
+                ? remote_reader::parse_processing_response_v3(message)
+                : remote_reader::parse_processing_response(message);
             saw_reserved_102 = true;
             if (endpoint.on_approval_prompt) {
                 const auto prompt_remaining = (std::min)(remaining_until(deadline), proxy_remaining);
@@ -182,7 +199,12 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
     }
 
     require_condition(saw_reserved_102, "Remote reader returned HTTP 200 without reservation confirmation");
-    const auto proof = remote_reader::parse_proof_response(response_bytes);
+    const auto proof = use_v3
+        ? remote_reader::parse_proof_response_v3(response_bytes)
+        : remote_reader::parse_proof_response(response_bytes);
+    require_condition(
+        !use_v3 || (*allowed_token_kinds & remote_reader::token_kind_bit(proof.kind)) != 0U,
+        "Remote reader returned a token kind not permitted by the request");
     abort_guard.release();
     return remote_reader::ExchangeResult{
         attempt.verify(proof, endpoint.server_dns_name),

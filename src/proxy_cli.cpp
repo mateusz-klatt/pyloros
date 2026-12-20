@@ -877,6 +877,11 @@ static int serve_proxy(std::span<const std::string_view> args,
                        ProxyRuntime& runtime,
                        bool& stalled)
 {
+    if (args.size() == 1 && (args.front() == "--help" || args.front() == "-h")) {
+        out << "Usage:\n" << proxy_usage;
+        return 0;
+    }
+
     ProxyOptions options;
     if (!parse_proxy_options(args, options)) {
         return proxy_help(err);

@@ -550,7 +550,15 @@ int main()
             "poll_slice_ms = 20\n"
             "request_timeout_ms = 120\n");
 
-        // 1. CLI option parsing rejections (also covers default 3-arg overload + default ProxyRuntime).
+        // 1. CLI help and option parsing rejections (also covers default 3-arg overload + default ProxyRuntime).
+        for (const std::string_view help_flag : {"--help", "-h"}) {
+            const auto help_res = run_default({help_flag});
+            check(help_res.status == 0
+                      && help_res.out == "Usage:\n" + std::string(pyloros::proxy_usage)
+                      && help_res.err.empty(),
+                  "serve-proxy --help/-h must print usage on stdout and exit 0");
+        }
+        expect_usage({"--help", "extra"});
         expect_usage({});
         expect_usage({"--config"});
         expect_usage({"--config", ""});

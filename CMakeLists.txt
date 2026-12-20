@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(pyloros VERSION 1.2.0 LANGUAGES CXX)
+project(pyloros VERSION 1.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -7,6 +7,62 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
     option(PYLOROS_BUILD_PAM "Build the Linux-PAM module" ON)
+endif()
+
+# Deterministic Release outputs across checkout and build directory paths:
+# scoped strictly to Release so Debug coverage (gcovr / llvm-cov) and SonarCloud
+# source-path resolution remain unchanged.
+function(pyloros_escape_genex input out_var)
+    string(LENGTH "${input}" len)
+    set(escaped "")
+    if(len GREATER 0)
+        math(EXPR last "${len} - 1")
+        foreach(idx RANGE 0 ${last})
+            string(SUBSTRING "${input}" ${idx} 1 ch)
+            if(ch STREQUAL "$")
+                string(APPEND escaped "$<1:$>")
+            elseif(ch STREQUAL ">")
+                string(APPEND escaped "$<ANGLE-R>")
+            elseif(ch STREQUAL ",")
+                string(APPEND escaped "$<COMMA>")
+            elseif(ch STREQUAL ";")
+                string(APPEND escaped "$<SEMICOLON>")
+            else()
+                string(APPEND escaped "${ch}")
+            endif()
+        endforeach()
+    endif()
+    set("${out_var}" "${escaped}" PARENT_SCOPE)
+endfunction()
+file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}" PYLOROS_NORM_SOURCE_DIR)
+file(TO_CMAKE_PATH "${CMAKE_BINARY_DIR}" PYLOROS_NORM_BINARY_DIR)
+pyloros_escape_genex("${PYLOROS_NORM_SOURCE_DIR}" PYLOROS_ESC_SOURCE_DIR)
+pyloros_escape_genex("${PYLOROS_NORM_BINARY_DIR}" PYLOROS_ESC_BINARY_DIR)
+if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+    add_compile_options(
+        "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:-ffile-prefix-map=${PYLOROS_ESC_SOURCE_DIR}=.>"
+        "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:-ffile-prefix-map=${PYLOROS_ESC_BINARY_DIR}=build>"
+    )
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_link_options("$<$<CONFIG:Release>:LINKER:--build-id=sha1>")
+    elseif(APPLE)
+        add_link_options("$<$<CONFIG:Release>:LINKER:-oso_prefix$<COMMA>.>")
+    endif()
+elseif(MSVC)
+    cmake_path(NATIVE_PATH PYLOROS_NORM_SOURCE_DIR NORMALIZE PYLOROS_NATIVE_SOURCE_DIR)
+    cmake_path(NATIVE_PATH PYLOROS_NORM_BINARY_DIR NORMALIZE PYLOROS_NATIVE_BINARY_DIR)
+    pyloros_escape_genex("${PYLOROS_NATIVE_SOURCE_DIR}" PYLOROS_ESC_NATIVE_SOURCE_DIR)
+    pyloros_escape_genex("${PYLOROS_NATIVE_BINARY_DIR}" PYLOROS_ESC_NATIVE_BINARY_DIR)
+    add_compile_options(
+        "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:/Brepro>"
+        "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:/experimental:deterministic>"
+        "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:/pathmap:${PYLOROS_ESC_NATIVE_SOURCE_DIR}=.>"
+        "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:/pathmap:${PYLOROS_ESC_NATIVE_BINARY_DIR}=build>"
+        "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:/pathmap:${PYLOROS_ESC_SOURCE_DIR}=.>"
+        "$<$<AND:$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:C>>,$<CONFIG:Release>>:/pathmap:${PYLOROS_ESC_BINARY_DIR}=build>"
+    )
+    add_link_options("$<$<CONFIG:Release>:LINKER:/BREPRO>")
+    string(APPEND CMAKE_STATIC_LINKER_FLAGS_RELEASE " /BREPRO")
 endif()
 
 # Fault injection for the tests. A release build has no tests and no hooks. Turn this off to
@@ -67,13 +123,17 @@ add_library(pyloros_pilot_reader STATIC src/pilot_reader.cpp)
 target_include_directories(pyloros_pilot_reader PUBLIC include)
 target_link_libraries(pyloros_pilot_reader PUBLIC pyloros_presentation pyloros_pcsc pyloros_token)
 
-add_library(pyloros_remote_client STATIC src/remote_socket.cpp src/remote_client.cpp)
-target_include_directories(pyloros_remote_client PUBLIC include)
-target_link_libraries(pyloros_remote_client PUBLIC pyloros_remote_reader
-                                            PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-if(WIN32)
-    target_link_libraries(pyloros_remote_client PRIVATE ws2_32)
-endif()
+function(add_pyloros_remote_client target)
+    add_library(${target} STATIC src/remote_socket.cpp src/remote_client.cpp)
+    target_include_directories(${target} PUBLIC include)
+    target_link_libraries(${target} PUBLIC pyloros_remote_reader
+                                     PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+    if(WIN32)
+        target_link_libraries(${target} PRIVATE ws2_32)
+    endif()
+endfunction()
+
+add_pyloros_remote_client(pyloros_remote_client)
 
 add_library(pyloros_remote_transport STATIC src/remote_transport.cpp)
 target_include_directories(pyloros_remote_transport PUBLIC include)
@@ -140,10 +200,12 @@ if(PYLOROS_BUILD_PAM)
         pyloros_diagnostics pyloros_pcsc pyloros_pilot_reader pyloros_bindings pyloros_deadline pyloros_token
         pyloros_remote_config pyloros_remote_client "${PAM_LIBRARY}")
     target_link_options(pam_pyloros PRIVATE
+        "LINKER:-z,nodelete"
         "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/pam_pyloros.map")
     set_property(TARGET pam_pyloros APPEND PROPERTY LINK_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/pam_pyloros.map")
     install(TARGETS pam_pyloros LIBRARY DESTINATION lib/pyloros)
+    target_link_options(pam_pyloros PRIVATE "LINKER:-z,relro,-z,now,-z,nodelete")
 endif()
 
 include(CTest)
@@ -183,7 +245,15 @@ if(BUILD_TESTING)
     add_test(NAME pilot_reader COMMAND pilot_reader_test)
 
     add_executable(remote_client_test tests/remote_client_test.cpp)
-    target_link_libraries(remote_client_test PRIVATE pyloros_remote_client OpenSSL::SSL OpenSSL::Crypto)
+    target_link_libraries(remote_client_test PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+    if(PYLOROS_TEST_HOOKS)
+        # The production client is also linked by libpyloros and PAM in test builds.
+        add_pyloros_remote_client(pyloros_remote_client_test_support)
+        target_compile_definitions(pyloros_remote_client_test_support PUBLIC PYLOROS_ENABLE_TEST_HOOKS)
+        target_link_libraries(remote_client_test PRIVATE pyloros_remote_client_test_support)
+    else()
+        target_link_libraries(remote_client_test PRIVATE pyloros_remote_client)
+    endif()
     if(WIN32)
         target_link_libraries(remote_client_test PRIVATE ws2_32)
     endif()
@@ -301,7 +371,7 @@ if(BUILD_TESTING)
         target_link_libraries(pam_test_module PRIVATE
             pyloros_diagnostics pyloros_account_name pyloros_pilot_reader pyloros_deadline pyloros_token
             pyloros_remote_config pyloros_remote_client OpenSSL::Crypto "${PAM_LIBRARY}")
-        target_link_options(pam_test_module PRIVATE "LINKER:--wrap=pam_get_user" "LINKER:--wrap=pam_syslog")
+        target_link_options(pam_test_module PRIVATE "LINKER:-z,nodelete" "LINKER:--wrap=pam_get_user" "LINKER:--wrap=pam_syslog")
         add_executable(pam_test tests/pam_test.cpp)
         target_include_directories(pam_test PRIVATE src "${PAM_INCLUDE_DIR}")
         target_link_libraries(pam_test PRIVATE pam_test_module pyloros_deadline pyloros_remote_transport

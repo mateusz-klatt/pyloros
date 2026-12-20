@@ -6,10 +6,17 @@ Pyloros publishes signed CLI archives (`pylorosctl` / `pylorosctl.exe`) for
 (`checksums.txt` + `checksums.txt.sigstore.json`), and GitHub build provenance
 attestations.
 
-The Linux PAM module (`pam_pyloros.so`) is intentionally excluded from the CLI
-release archives because PAM modules couple to the host distribution's
-`libpam0g` ABI and root-owned `/etc/pam.d/` configuration. Build and install it
-from source with `sudo cmake --install build` (see the
+On Linux (`linux_amd64` and `linux_arm64`), releases also publish separate PAM
+module archives (`pyloros-pam_<version>_linux_amd64.tar.gz` and
+`pyloros-pam_<version>_linux_arm64.tar.gz`) containing `lib/pyloros/pam_pyloros.so`
+with `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`, covered by the same
+Cosign-signed `checksums.txt` and GitHub build provenance attestation. Unlike the
+static-OpenSSL CLI and SDK archives, `pam_pyloros.so` links dynamically against the
+host distribution's `libpam.so.0` (`LIBPAM_1.0`), `libpcsclite.so.1`,
+`libssl.so.3`, and `libcrypto.so.3` (`OPENSSL_3.0.0`) so it shares the host PAM
+process's OpenSSL runtime and receives distro OpenSSL security updates
+automatically. Build and install from source on distributions older than the
+Ubuntu 24.04 baseline (see the
 [README](../README.md#build-and-install-from-source)).
 
 ## Runtime requirements
@@ -22,9 +29,12 @@ from source with `sudo cmake --install build` (see the
   under Rosetta.
 - `windows_amd64`: Windows 10 or newer on x64 (static OpenSSL and MSVC runtime).
 
-The CLI archives link OpenSSL statically. The `v1.0.0` archives embed OpenSSL 3.0.13
-on both Linux architectures, 3.5.10 on macOS, and 3.6.5 on Windows. Updating
-the embedded OpenSSL requires a rebuilt Pyloros archive.
+Both the CLI archives (`pylorosctl`) and the C library archives (`libpyloros`)
+link OpenSSL 3 statically on every release platform, and downstream packages
+(`pyloros-java`, `pyloros-dotnet`, and the `Pyloros.Tray` installer) redistribute
+those binaries. Updating the embedded OpenSSL requires a rebuilt Pyloros release
+(and corresponding downstream releases) according to the
+[Static OpenSSL Security Rebuild Policy](../SECURITY.md#static-openssl-security-rebuild-policy).
 
 ## Upgrading from a pilot installation
 
@@ -93,16 +103,17 @@ follows the same isolated draft-release model used by Proxenos and Iris:
   - Windows Certum Authenticode: `CERTUM_EMAIL`, `CERTUM_OTP` (pinned
     thumbprint `9C837C68415187A72D88612BDF14FCB0D6623D67`, renew before
     `2027-11-10`).
-- **Two archives per platform:** `pyloros_<version>_<os>_<arch>` holds the CLI and
-  `libpyloros_<version>_<os>_<arch>` holds the C library, `include/pyloros/pyloros.h`
-  and the notices. All ten archives share one `checksums.txt`, so the Cosign
-  signature and the provenance attestation cover each of them. The packaged header
-  must match the frozen C ABI 1.0 SHA-256
+- **Release archives per platform:** `pyloros_<version>_<os>_<arch>` holds the CLI,
+  `libpyloros_<version>_<os>_<arch>` holds the C library, `include/pyloros/pyloros.h`,
+  and the notices, and on Linux `pyloros-pam_<version>_linux_<arch>.tar.gz` holds
+  `lib/pyloros/pam_pyloros.so` and the notices. All twelve archives share one
+  `checksums.txt`, so the Cosign signature and the provenance attestation cover each
+  of them. The packaged header must match the frozen C ABI 1.0 SHA-256
   `3658113f89737a6a729fed95d00d111c83b8eeab5e18026baea500ad1dc61c4e`.
 - **Library signatures:** `libpyloros.dylib` is signed with the Developer ID and
   notarized, and `pyloros.dll` carries a timestamped Certum Authenticode signature.
-  Linux has no equivalent check at load time: verify `libpyloros.so` through
-  `checksums.txt` and the attestation.
+  Linux has no equivalent check at load time: verify `libpyloros.so` and
+  `pam_pyloros.so` through `checksums.txt` and the attestation.
 - **Loading the signed library on macOS:** a host process that enforces library
   validation refuses `libpyloros.dylib` unless it has the same Team ID or the
   `com.apple.security.cs.disable-library-validation` entitlement. Check the host with
@@ -130,7 +141,7 @@ follows the same isolated draft-release model used by Proxenos and Iris:
   the approved signing jobs and all verification jobs succeed. It verifies its
   own Cosign signature and attestations before handing over the bundle.
 - **Draft-first publication:** no job pushes a git tag. `Upload the verified
-  GitHub release draft` uploads all 12 verified assets to a draft GitHub release
+  GitHub release draft` uploads all 14 verified assets to a draft GitHub release
   targeting the exact dispatched `master` commit SHA, checks every uploaded
   digest, and prints the verification and publish commands in the workflow
   summary.
@@ -138,6 +149,26 @@ follows the same isolated draft-release model used by Proxenos and Iris:
 Until a draft is published, the workflow artifacts (unsigned and signed
 binaries, the verified bundle) can be downloaded by anyone who can see the
 repository's Actions runs. They are kept for 1 day.
+
+## Reproducible builds
+
+Release builds apply compiler and linker determinism flags exclusively in the
+`Release` configuration so debug coverage and static-analysis paths remain
+unchanged:
+
+- **GCC and Clang (Linux and macOS):** `-ffile-prefix-map` normalizes the source
+  and build directories to `.` and `build`, Linux ELF outputs pin
+  `--build-id=sha1` (with `pam_pyloros.so` linked with `-z,relro,-z,now,-z,nodelete`),
+  and macOS builds normalize `N_OSO` debug-map prefixes with `-oso_prefix` and
+  `ZERO_AR_DATE=1`.
+- **MSVC (Windows):** `/Brepro`, `/experimental:deterministic`, and `/pathmap`
+  normalize compiler outputs, and `/BREPRO` normalizes static archives and linked
+  PE images before Authenticode timestamped signing.
+- **Archive packaging:** `.github/scripts/stage_prerelease.py` writes deterministic
+  PAX tarballs (`mtime=1704067200`, `uid=0`, `gid=0`, gzip `mtime=0`) and ZIP
+  archives (fixed timestamp and sorted member order), and `.github/workflows/prerelease-staging.yml`
+  verifies that unsigned `Release` binaries built from distinct source and build
+  directory paths match byte for byte and embed no build-host paths.
 
 ## Triggering a signed draft release
 
@@ -185,6 +216,9 @@ run.
    ```sh
    sha256sum --check --strict --ignore-missing checksums.txt
    gh attestation verify pyloros_<version>_linux_amd64.tar.gz --repo mateusz-klatt/pyloros \
+     --signer-workflow mateusz-klatt/pyloros/.github/workflows/release.yml \
+     --source-ref refs/heads/master
+   gh attestation verify pyloros-pam_<version>_linux_amd64.tar.gz --repo mateusz-klatt/pyloros \
      --signer-workflow mateusz-klatt/pyloros/.github/workflows/release.yml \
      --source-ref refs/heads/master
    ```
