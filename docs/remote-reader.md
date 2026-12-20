@@ -137,9 +137,11 @@ state stay valid for the full lifetime of each worker:
 - **Multi-APDU card exchange in progress:** `PilotReader` checks the request
   deadline, operator rejection, client disconnect, and server stop flag before
   every APDU inside the card session, and again before committing the final
-  proof. A stopped or cancelled exchange aborts before the next APDU (avoiding
-  extra PC/SC delays and unnecessary EMV `GENERATE AC` transaction-counter
-  increments) and discards any signature returned by an in-flight final APDU.
+  proof (failing closed if the disconnect probe throws). A stopped, timed-out,
+  or operator-rejected exchange aborts before the next APDU (avoiding extra
+  PC/SC delays and unnecessary EMV `GENERATE AC` transaction-counter increments),
+  discards any signature returned by an in-flight final APDU, and preserves
+  `post_cancel_cooldown`.
 - **Single stalled PC/SC driver call (`SCardConnect` / `SCardTransmit`):**
   PC/SC APIs (`WinSCard`, `pcsc-lite`, `PCSC.framework`) cannot interrupt an
   in-flight `SCardTransmit` via `SCardCancel`, so an in-process stop waits for
@@ -150,9 +152,10 @@ state stay valid for the full lifetime of each worker:
   clients enforce their own independent `timeout_ms`. External supervision
   bounds recovery from a permanently hung PC/SC driver: `Pyloros.Tray` sends
   `{"type":"shutdown"}` and closes the command pipe, then terminates the proxy
-  process after **3 seconds**; `examples/systemd/pyloros-proxy.service` sets
-  `TimeoutStopSec=10s`. After a forced termination, the OS PC/SC service may
-  still finish the driver call before accepting a new exclusive connection.
+  process after **3 seconds** (or **2 seconds** during supervisor disposal);
+  `examples/systemd/pyloros-proxy.service` sets `TimeoutStopSec=10s`. After a
+  forced termination, the OS PC/SC service may still finish the driver call
+  before accepting a new exclusive connection.
 
 ## Acceptance checks
 

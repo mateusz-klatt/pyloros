@@ -1389,6 +1389,157 @@ void test_mid_exchange_abort_between_apdus()
     }
 }
 
+void test_predicate_throw_after_final_apdu()
+{
+    using pyloros::pilot_reader::FailureCategory;
+
+    const auto yubikey_evp = make_p256_key();
+    FakeClock clock;
+
+    int apdu_calls = 0;
+    bool throw_now = false;
+    const auto piv_ex = make_piv_exchange(yubikey_evp.get());
+    Dependencies deps;
+    deps.clock = clock.callable();
+    deps.poll_slice = 50ms;
+    deps.watch_status = [](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+        int polls = 0;
+        observe([&polls](std::chrono::milliseconds) -> ReaderObservation {
+            ++polls;
+            return {polls == 1 ? ReaderCardState::empty : ReaderCardState::present_usable, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+            ++apdu_calls;
+            auto reply = piv_ex(cmd);
+            if (apdu_calls == 2) {
+                throw_now = true;
+            }
+            return reply;
+        });
+    };
+    PilotReader pilot(std::string(kReader), std::move(deps));
+
+    auto req1 = make_request("piv-throwing-predicate", clock() + 1000ms);
+    req1.check_disconnected = [&throw_now]() -> bool {
+        if (throw_now) {
+            throw std::runtime_error("socket poll error");
+        }
+        return false;
+    };
+    const auto res1 = pilot.sign_fresh_presentation(req1);
+    require(res1.outcome == Outcome::disconnected && !res1.proof.has_value()
+                && res1.failure_category == FailureCategory::none
+                && pilot.discarded_result_count() == 1 && !pilot.owner().has_value(),
+            "Throwing check_disconnected must fail closed and release reader ownership");
+
+    throw_now = false;
+    const auto res2 = pilot.sign_fresh_presentation(make_request("piv-after-throw", clock() + 1000ms));
+    require(res2.outcome == Outcome::signed_ok && res2.proof.has_value(),
+            "Reader must stay usable for subsequent requests after check_disconnected throws");
+}
+
+void run_cross_attempt_watcher_exception_case(bool let_b_commit_reservation)
+{
+    const auto yubikey_evp = make_p256_key();
+    FakeClock clock;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    int watch_call = 0;
+    bool a_abandoned = false;
+    bool b_in_position = false;
+    bool release_b = false;
+    PilotReader* pilot_ptr = nullptr;
+    const auto piv_ex = make_piv_exchange(yubikey_evp.get());
+
+    auto pause_b = [&] {
+        std::unique_lock lock(mu);
+        b_in_position = true;
+        cv.notify_all();
+        require(cv.wait_for(lock, 5s, [&] { return release_b; }), "Timed out waiting to release B");
+    };
+
+    Dependencies deps;
+    deps.clock = clock.callable();
+    deps.poll_slice = 50ms;
+    deps.watch_status = [&](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+        int my_call = 0;
+        {
+            std::scoped_lock lock(mu);
+            my_call = ++watch_call;
+        }
+        if (my_call == 1) {
+            observe([&](std::chrono::milliseconds) -> ReaderObservation {
+                require(pilot_ptr->disconnect("attempt-a"), "Expected pre-commit disconnect of A");
+                return {ReaderCardState::empty, false};
+            });
+            {
+                std::unique_lock lock(mu);
+                a_abandoned = true;
+                cv.notify_all();
+                require(cv.wait_for(lock, 5s, [&] { return b_in_position; }),
+                        "Timed out waiting for attempt B");
+            }
+            throw std::runtime_error("late watcher teardown error on attempt A");
+        }
+
+        int polls = 0;
+        observe([&](std::chrono::milliseconds) -> ReaderObservation {
+            ++polls;
+            if (polls == 1) {
+                if (!let_b_commit_reservation) {
+                    pause_b();
+                }
+                return {ReaderCardState::empty, false};
+            }
+            if (let_b_commit_reservation && polls == 2) {
+                pause_b();
+            }
+            return {ReaderCardState::present_usable, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        use(piv_ex);
+    };
+    PilotReader pilot(std::string(kReader), std::move(deps));
+    pilot_ptr = &pilot;
+
+    pyloros::pilot_reader::SignResult res_a;
+    pyloros::pilot_reader::SignResult res_b;
+    std::thread thread_a([&] {
+        res_a = pilot.sign_fresh_presentation(make_request("attempt-a", clock() + 5000ms));
+    });
+    std::thread thread_b([&] {
+        {
+            std::unique_lock lock(mu);
+            require(cv.wait_for(lock, 5s, [&] { return a_abandoned; }),
+                    "Timed out waiting for attempt A to abandon");
+        }
+        res_b = pilot.sign_fresh_presentation(make_request("attempt-b", clock() + 5000ms));
+    });
+
+    thread_a.join();
+    require(res_a.outcome == Outcome::unavailable && pilot.owner() == std::optional<std::string>{"attempt-b"},
+            "Watcher exception from attempt A must not disturb attempt B ownership");
+    {
+        std::scoped_lock lock(mu);
+        release_b = true;
+    }
+    cv.notify_all();
+    thread_b.join();
+
+    require(res_b.outcome == Outcome::signed_ok && res_b.proof.has_value() && !pilot.owner().has_value(),
+            "Attempt B must complete signing unaffected by attempt A watcher failure");
+}
+
+void test_cross_attempt_watcher_exception()
+{
+    run_cross_attempt_watcher_exception_case(false);
+    run_cross_attempt_watcher_exception_case(true);
+}
+
 } // namespace
 
 int main()
@@ -1401,6 +1552,8 @@ int main()
     test_on_reserved_hook_and_immediate_cancel();
     test_failure_category_classification();
     test_mid_exchange_abort_between_apdus();
+    test_predicate_throw_after_final_apdu();
+    test_cross_attempt_watcher_exception();
     std::cout << "Pilot reader tests passed.\n";
     return 0;
 }

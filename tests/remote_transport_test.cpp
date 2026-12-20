@@ -3293,6 +3293,95 @@ void test_proxy_stop_during_final_piv_apdu(const StopBoundsFixture& fx)
           "Stop during final PIV APDU must discard the late signature and never emit approved");
 }
 
+void test_proxy_operator_reject_aborts_delayed_emv_exchange(const StopBoundsFixture& fx)
+{
+    std::mutex mu;
+    std::condition_variable cv;
+    bool in_first_apdu = false;
+    bool release_first_apdu = false;
+    std::atomic<int> apdu_calls{0};
+    std::atomic<int> approved_events{0};
+    std::atomic<int> rejected_events{0};
+    const auto challenge = pyloros::piv::generate_challenge();
+    const auto emv_ex = fx.mc.make_mastercard_exchange(challenge);
+
+    Dependencies deps;
+    deps.poll_slice = 20ms;
+    deps.watch_status = [](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+        int polls = 0;
+        observe([&polls](std::chrono::milliseconds) -> ReaderObservation {
+            ++polls;
+            return {polls == 1 ? ReaderCardState::empty : ReaderCardState::present_usable, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+            const int call = apdu_calls.fetch_add(1) + 1;
+            if (call == 1) {
+                std::unique_lock lock(mu);
+                in_first_apdu = true;
+                cv.notify_all();
+                static_cast<void>(cv.wait_for(lock, 5s, [&] { return release_first_apdu; }));
+            }
+            return emv_ex(cmd);
+        });
+    };
+    PilotReader pilot(std::string(kReader), std::move(deps));
+    ApprovalController controller(
+        pilot,
+        [&](const ApprovalEvent& ev) {
+            if (ev.kind == ApprovalEventKind::approved) {
+                approved_events.fetch_add(1);
+            } else if (ev.kind == ApprovalEventKind::rejected) {
+                rejected_events.fetch_add(1);
+            }
+        },
+        ApprovalControllerOptions{{}, 500ms});
+
+    RemoteReaderServer server(make_stop_bounds_server_config(fx.server_creds), fx.allowlist,
+                              pyloros::remote_transport::with_approval,
+                              pyloros::remote_transport::make_approval_handler(controller));
+    server.start();
+
+    std::atomic<bool> client_succeeded{false};
+    std::atomic<bool> client_finished{false};
+    StopTestJoinThread client{
+        start_stop_bounds_client(fx, server.bound_port(), challenge, client_succeeded, client_finished)};
+    const StopServerGuard stop_guard{server};
+    const StopGateRelease release_guard{mu, cv, release_first_apdu};
+
+    {
+        std::unique_lock lock(mu);
+        check(cv.wait_for(lock, 5s, [&] { return in_first_apdu; }),
+              "Timed out waiting for EMV APDU #1 before operator reject");
+    }
+    check(controller.reject_active(), "Expected reject_active() to succeed during APDU #1");
+    {
+        std::scoped_lock lock(mu);
+        release_first_apdu = true;
+    }
+    cv.notify_all();
+    client.thread.join();
+
+    check(apdu_calls.load() == 1 && client_finished.load() && !client_succeeded.load(),
+          "Operator reject during EMV APDU #1 must abort before APDU #2");
+    check(approved_events.load() == 0 && rejected_events.load() == 1 && pilot.discarded_result_count() == 1,
+          "Operator reject during EMV exchange must emit rejected once and discard result");
+
+    // Verify post_cancel_cooldown was armed (signed_ok remained false).
+    ClientEndpoint ep;
+    ep.connect_host = kLoopback;
+    ep.port = server.bound_port();
+    ep.server_dns_name = "reader.home.internal";
+    ep.host_header = "reader.home.internal:8443";
+    ep.credentials = fx.client_creds;
+    PendingAttempt cooldown_attempt("reader.home.internal", "alice", fx.keys, pyloros::piv::generate_challenge(), 5s);
+    const auto cooldown_res = pyloros::remote_transport::request_remote_proof(ep, cooldown_attempt);
+    check(cooldown_res.http_status == 409 && !cooldown_res.verified,
+          "Post-cancel cooldown must remain armed after operator reject during card exchange");
+    server.stop();
+}
+
 // Measure RemoteReaderServer::stop() against a fake PC/SC reader delaying card exchanges (#145).
 void test_proxy_stop_bounds_with_delayed_pcsc()
 {
@@ -3315,6 +3404,7 @@ void test_proxy_stop_bounds_with_delayed_pcsc()
     test_proxy_stop_during_tap_wait(fx);
     test_proxy_stop_during_delayed_emv_apdu(fx);
     test_proxy_stop_during_final_piv_apdu(fx);
+    test_proxy_operator_reject_aborts_delayed_emv_exchange(fx);
 }
 
 } // namespace

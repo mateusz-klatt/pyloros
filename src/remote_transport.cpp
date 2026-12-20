@@ -435,19 +435,29 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         sign_req.allowed_token_kinds = request.allowed_token_kinds;
         sign_req.deadline = request.deadline;
         sign_req.connected = true;
-        // Latch the result: an observer that stops waiting on a disconnect relies on
-        // the reader seeing the same disconnect before it polls for a tap.
-        const auto gone = std::make_shared<std::atomic<bool>>(false);
-        const auto check_disconnected = [&request, gone] {
-            if (!gone->load() && request.check_disconnected && request.check_disconnected()) {
-                gone->store(true);
+        // Latch the transport disconnect result and observe operator rejection
+        // directly so a reject_request() cannot race ahead of reader_.disconnect().
+        struct DisconnectCheckState {
+            const ApprovalRequest& request;
+            mutable std::atomic<bool> gone;
+            const std::atomic<bool>& rejected;
+
+            [[nodiscard]] bool transport_gone() const
+            {
+                if (!gone.load() && request.check_disconnected && request.check_disconnected()) {
+                    gone.store(true);
+                }
+                return gone.load();
             }
-            return gone->load();
         };
-        sign_req.check_disconnected = check_disconnected;
+        const DisconnectCheckState check_state{request, false, *rejected_flag};
+        const auto check_transport_gone = [&check_state] { return check_state.transport_gone(); };
+        sign_req.check_disconnected = [&check_state] {
+            return check_state.rejected.load() || check_state.transport_gone();
+        };
         sign_req.refresh_baseline_after_prompt = refresh_baseline_after_prompt_;
         sign_req.on_reserved = [this, &request, numeric_id, &request_id, &reserved_entered, rejected_flag,
-                                check_disconnected] {
+                                check_transport_gone] {
             reserved_entered = true;
             const auto remaining = remaining_until(request.deadline);
             if (request.on_reserved && !request.on_reserved(remaining)) {
@@ -471,7 +481,7 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
                 remaining,
                 numeric_id,
             };
-            requested.check_disconnected = check_disconnected;
+            requested.check_disconnected = check_transport_gone;
             notify(request, std::move(requested));
         };
         result = reader_.sign_fresh_presentation(sign_req);

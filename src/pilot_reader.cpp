@@ -111,6 +111,18 @@ public:
     ExchangeAborted() : std::runtime_error("Card exchange aborted") {}
 };
 
+bool poll_disconnected(const SignRequest& request) noexcept
+{
+    if (!request.check_disconnected) {
+        return false;
+    }
+    try {
+        return request.check_disconnected();
+    } catch (...) {
+        return true;
+    }
+}
+
 struct ClassifiedProof {
     std::optional<token::Proof> proof;
     FailureCategory failure_category{FailureCategory::none};
@@ -393,14 +405,16 @@ SignResult PilotReader::handle_watch_exception(const std::string& request_id,
 {
     std::unique_lock lock(mutex_);
     if (reserving_id_.has_value()) {
-        reserving_id_.reset();
-        reserving_disconnected_ = false;
+        if (*reserving_id_ == request_id) {
+            reserving_id_.reset();
+            reserving_disconnected_ = false;
+        }
         return make_failure(request_id, presentation::Outcome::unavailable, 0,
                             FailureCategory::reader_unavailable, pcsc_status);
     }
 
     const auto active_before = coordinator_.active_attempt();
-    if (!active_before.has_value()) {
+    if (!active_before.has_value() || active_before->request_id != request_id) {
         return make_failure(request_id, presentation::Outcome::unavailable, 0,
                             FailureCategory::reader_unavailable, pcsc_status);
     }
@@ -442,7 +456,7 @@ std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignReq
 
             bool refresh_baseline = request.refresh_baseline_after_prompt;
             for (;;) {
-                if (request.check_disconnected && request.check_disconnected()) {
+                if (poll_disconnected(request)) {
                     static_cast<void>(disconnect(request.request_id));
                 }
                 if (const auto cancelled = check_cancelled_before_poll(); cancelled.has_value()) {
@@ -495,7 +509,7 @@ std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignReq
 
 bool PilotReader::signing_aborted(const SignRequest& request)
 {
-    if (request.check_disconnected && request.check_disconnected()) {
+    if (poll_disconnected(request)) {
         static_cast<void>(disconnect(request.request_id));
     }
     std::scoped_lock lock(mutex_);
@@ -516,7 +530,7 @@ SignResult PilotReader::execute_signing(const SignRequest& request)
         with_card_session_, coordinator_.reader_name(), request,
         [this, &request] { return signing_aborted(request); });
 
-    if (request.check_disconnected && request.check_disconnected()) {
+    if (poll_disconnected(request)) {
         static_cast<void>(disconnect(request.request_id));
     }
 
