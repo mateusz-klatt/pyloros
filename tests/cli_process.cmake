@@ -19,6 +19,22 @@ if(NOT help_stderr STREQUAL "")
 endif()
 
 execute_process(
+    COMMAND "${EXECUTABLE}" serve-proxy --help
+    RESULT_VARIABLE proxy_help_status
+    OUTPUT_VARIABLE proxy_help_stdout
+    ERROR_VARIABLE proxy_help_stderr
+)
+if(NOT proxy_help_status EQUAL 0)
+    message(FATAL_ERROR "Expected serve-proxy --help exit status 0, got ${proxy_help_status}")
+endif()
+if(NOT proxy_help_stdout MATCHES "^Usage:" OR NOT proxy_help_stdout MATCHES "serve-proxy")
+    message(FATAL_ERROR "Expected serve-proxy --help usage text on stdout, got: ${proxy_help_stdout}")
+endif()
+if(NOT proxy_help_stderr STREQUAL "")
+    message(FATAL_ERROR "Expected empty stderr for serve-proxy --help, got: ${proxy_help_stderr}")
+endif()
+
+execute_process(
     COMMAND "${EXECUTABLE}" --invalid
     RESULT_VARIABLE invalid_status
     OUTPUT_VARIABLE invalid_stdout
