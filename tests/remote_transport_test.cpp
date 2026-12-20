@@ -3302,8 +3302,18 @@ void test_proxy_operator_reject_aborts_delayed_emv_exchange(const StopBoundsFixt
     std::atomic<int> apdu_calls{0};
     std::atomic<int> approved_events{0};
     std::atomic<int> rejected_events{0};
+    std::function<bool()> retained_probe;
+    bool probe_was_alive_on_request = false;
+    bool probe_was_closed_on_terminal = false;
     const auto challenge = pyloros::piv::generate_challenge();
     const auto emv_ex = fx.mc.make_mastercard_exchange(challenge);
+
+    std::mutex clock_mu;
+    auto fake_now = std::chrono::steady_clock::now();
+    const auto fake_clock = [&] {
+        std::scoped_lock lock(clock_mu);
+        return fake_now;
+    };
 
     Dependencies deps;
     deps.poll_slice = 20ms;
@@ -3330,13 +3340,17 @@ void test_proxy_operator_reject_aborts_delayed_emv_exchange(const StopBoundsFixt
     ApprovalController controller(
         pilot,
         [&](const ApprovalEvent& ev) {
-            if (ev.kind == ApprovalEventKind::approved) {
+            if (ev.kind == ApprovalEventKind::requested && ev.check_disconnected) {
+                retained_probe = ev.check_disconnected;
+                probe_was_alive_on_request = !retained_probe();
+            } else if (ev.kind == ApprovalEventKind::approved) {
                 approved_events.fetch_add(1);
             } else if (ev.kind == ApprovalEventKind::rejected) {
                 rejected_events.fetch_add(1);
+                probe_was_closed_on_terminal = retained_probe && retained_probe();
             }
         },
-        ApprovalControllerOptions{{}, 500ms});
+        ApprovalControllerOptions{fake_clock, 500ms});
 
     RemoteReaderServer server(make_stop_bounds_server_config(fx.server_creds), fx.allowlist,
                               pyloros::remote_transport::with_approval,
@@ -3367,8 +3381,10 @@ void test_proxy_operator_reject_aborts_delayed_emv_exchange(const StopBoundsFixt
           "Operator reject during EMV APDU #1 must abort before APDU #2");
     check(approved_events.load() == 0 && rejected_events.load() == 1 && pilot.discarded_result_count() == 1,
           "Operator reject during EMV exchange must emit rejected once and discard result");
+    check(probe_was_alive_on_request && probe_was_closed_on_terminal && retained_probe && retained_probe(),
+          "Retained requested.check_disconnected probe must report disconnected after attempt close");
 
-    // Verify post_cancel_cooldown was armed (signed_ok remained false).
+    // Verify deterministic post_cancel_cooldown using injectable fake clock (no wall-clock race).
     ClientEndpoint ep;
     ep.connect_host = kLoopback;
     ep.port = server.bound_port();
@@ -3380,6 +3396,62 @@ void test_proxy_operator_reject_aborts_delayed_emv_exchange(const StopBoundsFixt
     check(cooldown_res.http_status == 409 && !cooldown_res.verified,
           "Post-cancel cooldown must remain armed after operator reject during card exchange");
     server.stop();
+}
+
+void test_retained_probe_after_request_destroyed_and_late_reject_cooldown(const StopBoundsFixture& fx)
+{
+    const auto piv_ex = make_piv_exchange(fx.yubikey_evp);
+    std::mutex clock_mu;
+    auto fake_now = pyloros::presentation::TimePoint{500'000ms};
+    const auto fake_clock = [&] {
+        std::scoped_lock lock(clock_mu);
+        return fake_now;
+    };
+
+    Dependencies deps;
+    deps.clock = fake_clock;
+    deps.poll_slice = 20ms;
+    deps.watch_status = [](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+        int polls = 0;
+        observe([&polls](std::chrono::milliseconds) -> ReaderObservation {
+            ++polls;
+            return {polls == 1 ? ReaderCardState::empty : ReaderCardState::present_usable, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        use(piv_ex);
+    };
+    PilotReader pilot(std::string(kReader), std::move(deps));
+
+    std::function<bool()> retained_probe;
+    bool probe_closed_on_approved = false;
+    ApprovalController controller(
+        pilot,
+        [&](const ApprovalEvent& ev) {
+            if (ev.kind == ApprovalEventKind::requested && ev.check_disconnected) {
+                retained_probe = ev.check_disconnected;
+                check(!retained_probe(), "Fresh probe should report connected while active");
+            } else if (ev.kind == ApprovalEventKind::approved) {
+                probe_closed_on_approved = retained_probe && retained_probe();
+            }
+        },
+        ApprovalControllerOptions{fake_clock, 500ms});
+
+    {
+        bool live_flag = false;
+        ApprovalRequest req;
+        req.challenge = pyloros::piv::generate_challenge();
+        req.authorized_client_host = "workstation-1";
+        req.comparison_code = "ABCD-EFGH";
+        req.deadline = fake_clock() + 5s;
+        req.check_disconnected = [&live_flag] { return live_flag; };
+        const auto resp = controller.handle_request(req);
+        check(resp.http_status == 200 && probe_closed_on_approved,
+              "Approved attempt must close retained probe before terminal callback");
+    }
+    // req and live_flag are now destroyed; invoking retained_probe must never touch them.
+    check(retained_probe && retained_probe(),
+          "Retained probe invoked after ApprovalRequest destruction must safely return true");
 }
 
 // Measure RemoteReaderServer::stop() against a fake PC/SC reader delaying card exchanges (#145).
@@ -3405,6 +3477,7 @@ void test_proxy_stop_bounds_with_delayed_pcsc()
     test_proxy_stop_during_delayed_emv_apdu(fx);
     test_proxy_stop_during_final_piv_apdu(fx);
     test_proxy_operator_reject_aborts_delayed_emv_exchange(fx);
+    test_retained_probe_after_request_destroyed_and_late_reject_cooldown(fx);
 }
 
 } // namespace

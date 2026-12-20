@@ -1440,7 +1440,7 @@ void test_predicate_throw_after_final_apdu()
             "Reader must stay usable for subsequent requests after check_disconnected throws");
 }
 
-void run_cross_attempt_watcher_exception_case(bool let_b_commit_reservation)
+void run_cross_attempt_watcher_exception_case(bool let_b_commit_reservation, const std::string& id_b)
 {
     const auto yubikey_evp = make_p256_key();
     FakeClock clock;
@@ -1517,11 +1517,11 @@ void run_cross_attempt_watcher_exception_case(bool let_b_commit_reservation)
             require(cv.wait_for(lock, 5s, [&] { return a_abandoned; }),
                     "Timed out waiting for attempt A to abandon");
         }
-        res_b = pilot.sign_fresh_presentation(make_request("attempt-b", clock() + 5000ms));
+        res_b = pilot.sign_fresh_presentation(make_request(id_b, clock() + 5000ms));
     });
 
     thread_a.join();
-    require(res_a.outcome == Outcome::unavailable && pilot.owner() == std::optional<std::string>{"attempt-b"},
+    require(res_a.outcome == Outcome::unavailable && pilot.owner() == std::optional<std::string>{id_b},
             "Watcher exception from attempt A must not disturb attempt B ownership");
     {
         std::scoped_lock lock(mu);
@@ -1536,8 +1536,11 @@ void run_cross_attempt_watcher_exception_case(bool let_b_commit_reservation)
 
 void test_cross_attempt_watcher_exception()
 {
-    run_cross_attempt_watcher_exception_case(false);
-    run_cross_attempt_watcher_exception_case(true);
+    run_cross_attempt_watcher_exception_case(false, "attempt-b");
+    run_cross_attempt_watcher_exception_case(true, "attempt-b");
+    // Same caller-supplied request ID reused by a newer attempt must remain isolated too.
+    run_cross_attempt_watcher_exception_case(false, "attempt-a");
+    run_cross_attempt_watcher_exception_case(true, "attempt-a");
 }
 
 } // namespace

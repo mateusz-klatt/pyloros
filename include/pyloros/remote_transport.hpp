@@ -131,16 +131,18 @@ public:
     [[nodiscard]] ProxyResponse handle_request(const ApprovalRequest& request);
 
 private:
+    struct AttemptProbeState;
+
     struct ActiveSlot {
         std::uint64_t numeric_id{0};
         std::string request_id;
         ApprovalPrompt prompt;
         presentation::TimePoint deadline{};
-        std::shared_ptr<std::atomic<bool>> rejected;
+        std::shared_ptr<AttemptProbeState> state;
     };
 
     bool reject_target(std::optional<std::uint64_t> expected_id);
-    void clear_active_slot(bool arm_cooldown);
+    bool finish_active_slot(bool reserved, bool reader_signed_ok);
     void notify(const ApprovalRequest& request, ApprovalEvent event) const;
 
     pilot_reader::PilotReader& reader_;

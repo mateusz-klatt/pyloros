@@ -129,30 +129,34 @@ Stopping `RemoteReaderServer` (or `pylorosctl serve-proxy`) joins active
 connection workers synchronously so borrowed allowlist, controller, and reader
 state stay valid for the full lifetime of each worker:
 
-- **Idle or TLS/HTTP I/O:** bounded by `accept_poll_interval` (default `50 ms`)
-  and the socket poll slice (`50 ms`).
-- **Waiting for a card tap:** bounded by `poll_slice` (default `250 ms`) plus
-  `accept_poll_interval`, because `PilotReader` checks the stop/disconnect flag
-  between status-poll slices.
+- **Idle or TLS/HTTP I/O:** `accept_poll_interval` (default `50 ms`) and the
+  socket poll slice (`50 ms`) act as cancellation-check intervals for the accept
+  loop and socket I/O waits.
+- **Waiting for a card tap:** `poll_slice` (default `250 ms`) acts as the
+  cancellation-check interval inside `PilotReader`, which checks stop,
+  disconnect, rejection, and deadline conditions between status-poll slices.
 - **Multi-APDU card exchange in progress:** `PilotReader` checks the request
   deadline, operator rejection, client disconnect, and server stop flag before
   every APDU inside the card session, and again before committing the final
-  proof (failing closed if the disconnect probe throws). A stopped, timed-out,
-  or operator-rejected exchange aborts before the next APDU (avoiding extra
-  PC/SC delays and unnecessary EMV `GENERATE AC` transaction-counter increments),
-  discards any signature returned by an in-flight final APDU, and preserves
-  `post_cancel_cooldown`.
+  proof (failing closed if the disconnect probe throws or `poll`/`WSAPoll`
+  returns a socket error). A stopped, timed-out, or operator-rejected exchange
+  aborts before the next APDU (avoiding extra PC/SC delays and unnecessary EMV
+  `GENERATE AC` transaction-counter increments), discards any signature returned
+  by an in-flight final APDU, and preserves `post_cancel_cooldown`.
 - **Single stalled PC/SC driver call (`SCardConnect` / `SCardTransmit`):**
   PC/SC APIs (`WinSCard`, `pcsc-lite`, `PCSC.framework`) cannot interrupt an
   in-flight `SCardTransmit` via `SCardCancel`, so an in-process stop waits for
-  that single call to return. Unlike local Linux-PAM (where `pam_pyloros.so`
-  runs inside `sudo` and uses [`pylorosctl serve-deadline`](pcsc-deadline.md)
-  to isolate PC/SC in a killable child process), `pylorosctl serve-proxy`
-  already runs as a separate, unprivileged daemon while remote PAM and SDK
-  clients enforce their own independent `timeout_ms`. External supervision
-  bounds recovery from a permanently hung PC/SC driver: `Pyloros.Tray` sends
-  `{"type":"shutdown"}` and closes the command pipe, then terminates the proxy
-  process after **3 seconds** (or **2 seconds** during supervisor disposal);
+  that single call and synchronous PC/SC teardown (`SCardDisconnect` and
+  `SCardReleaseContext`) to return. Unlike local Linux-PAM (where
+  `pam_pyloros.so` runs inside `sudo` and uses
+  [`pylorosctl serve-deadline`](pcsc-deadline.md) to isolate PC/SC in a killable
+  child process), `pylorosctl serve-proxy` already runs as a separate,
+  unprivileged daemon while remote PAM and SDK clients enforce their own
+  independent `timeout_ms`. External supervision bounds recovery from a
+  permanently hung PC/SC driver: `Pyloros.Tray` sends `{"type":"shutdown"}` and
+  closes the command pipe, waits a grace period of **3 seconds** in `StopAsync`
+  (or **2 seconds** during supervisor disposal) before attempting
+  `Kill(entireProcessTree: true)`, and then waits for process exit;
   `examples/systemd/pyloros-proxy.service` sets `TimeoutStopSec=10s`. After a
   forced termination, the OS PC/SC service may still finish the driver call
   before accepting a new exclusive connection.

@@ -282,7 +282,8 @@ bool PilotReader::confirm_backend_recovery()
     return coordinator_.confirm_backend_recovery();
 }
 
-std::optional<SignResult> PilotReader::begin_reservation(const SignRequest& request)
+std::optional<SignResult> PilotReader::begin_reservation(const SignRequest& request,
+                                                         std::uint64_t& attempt_token)
 {
     std::scoped_lock lock(mutex_);
     if (request.request_id.empty()) {
@@ -307,6 +308,8 @@ std::optional<SignResult> PilotReader::begin_reservation(const SignRequest& requ
         return make_failure(request.request_id, presentation::Outcome::unavailable);
     }
 
+    attempt_token = ++next_attempt_token_;
+    reserving_token_ = attempt_token;
     reserving_id_ = request.request_id;
     reserving_disconnected_ = false;
     return std::nullopt;
@@ -314,11 +317,13 @@ std::optional<SignResult> PilotReader::begin_reservation(const SignRequest& requ
 
 presentation::AttemptSnapshot PilotReader::commit_reservation(
     const SignRequest& request,
+    std::uint64_t attempt_token,
     presentation::ReaderState initial_state)
 {
     std::scoped_lock lock(mutex_);
     const bool still_connected = !reserving_disconnected_;
     reserving_id_.reset();
+    reserving_token_ = 0;
     reserving_disconnected_ = false;
 
     presentation::Request presentation_request;
@@ -327,7 +332,11 @@ presentation::AttemptSnapshot PilotReader::commit_reservation(
     presentation_request.challenge.assign(request.challenge.begin(), request.challenge.end());
     presentation_request.deadline = request.deadline;
     presentation_request.connected = still_connected;
-    return coordinator_.reserve(presentation_request, initial_state);
+    const auto reserved = coordinator_.reserve(presentation_request, initial_state);
+    if (reserved.outcome == presentation::Outcome::pending) {
+        active_token_ = attempt_token;
+    }
+    return reserved;
 }
 
 std::chrono::milliseconds PilotReader::next_poll_timeout(presentation::TimePoint deadline) const
@@ -362,6 +371,7 @@ PilotReader::WatchStep PilotReader::apply_observation(const ReaderObservation& o
 
     const auto active = coordinator_.active_attempt();
     if (!active.has_value()) {
+        active_token_ = 0;
         return {WatchAction::unavailable, presentation::Outcome::unavailable};
     }
     if (active->phase == presentation::Phase::signing) {
@@ -398,15 +408,18 @@ void PilotReader::finish_cleanup_unlocked(std::unique_lock<std::mutex>& lock)
     const bool recovered = probe_backend_recovery();
     lock.lock();
     static_cast<void>(coordinator_.finish_cleanup(recovered));
+    active_token_ = 0;
 }
 
 SignResult PilotReader::handle_watch_exception(const std::string& request_id,
+                                               std::uint64_t attempt_token,
                                                std::optional<std::uint32_t> pcsc_status)
 {
     std::unique_lock lock(mutex_);
     if (reserving_id_.has_value()) {
-        if (*reserving_id_ == request_id) {
+        if (reserving_token_ == attempt_token) {
             reserving_id_.reset();
+            reserving_token_ = 0;
             reserving_disconnected_ = false;
         }
         return make_failure(request_id, presentation::Outcome::unavailable, 0,
@@ -414,7 +427,7 @@ SignResult PilotReader::handle_watch_exception(const std::string& request_id,
     }
 
     const auto active_before = coordinator_.active_attempt();
-    if (!active_before.has_value() || active_before->request_id != request_id) {
+    if (!active_before.has_value() || active_token_ != attempt_token) {
         return make_failure(request_id, presentation::Outcome::unavailable, 0,
                             FailureCategory::reader_unavailable, pcsc_status);
     }
@@ -431,11 +444,13 @@ SignResult PilotReader::handle_watch_exception(const std::string& request_id,
     if (coordinator_.active_attempt().has_value()) {
         finish_cleanup_unlocked(lock);
     }
+    active_token_ = 0;
     return make_failure(request_id, outcome, active_before->sign_calls,
                         FailureCategory::none, pcsc_status);
 }
 
-std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignRequest& request)
+std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignRequest& request,
+                                                                   std::uint64_t attempt_token)
 {
     std::optional<SignResult> early_result;
     bool ready_to_sign = false;
@@ -445,7 +460,7 @@ std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignReq
     try {
         watch_status_(coordinator_.reader_name(), [&](const ReaderStatusPoll& poll) {
             const auto initial_state = baseline_to_presentation_state(poll(std::chrono::milliseconds::zero()));
-            const auto reserved = commit_reservation(request, initial_state);
+            const auto reserved = commit_reservation(request, attempt_token, initial_state);
             if (reserved.outcome != presentation::Outcome::pending) {
                 early_result = make_failure(request.request_id, reserved.outcome);
                 return;
@@ -488,9 +503,9 @@ std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignReq
             }
         });
     } catch (const PcscError& error) {
-        return handle_watch_exception(request.request_id, error.status_code());
+        return handle_watch_exception(request.request_id, attempt_token, error.status_code());
     } catch (const std::exception&) {
-        return handle_watch_exception(request.request_id);
+        return handle_watch_exception(request.request_id, attempt_token);
     }
 
     if (ready_to_sign) {
@@ -504,7 +519,7 @@ std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignReq
     if (early_result.has_value()) {
         return early_result;
     }
-    return handle_watch_exception(request.request_id);
+    return handle_watch_exception(request.request_id, attempt_token);
 }
 
 bool PilotReader::signing_aborted(const SignRequest& request)
@@ -541,6 +556,7 @@ SignResult PilotReader::execute_signing(const SignRequest& request)
     }
     const auto completed = coordinator_.complete_signing(request.request_id, std::move(signature_bytes)).value();
     if (completed.outcome == presentation::Outcome::signed_ok) {
+        active_token_ = 0;
         return SignResult{request.request_id, completed.outcome, std::move(collected.proof), completed.sign_calls};
     }
     if (completed.phase == presentation::Phase::cleaning_up) {
@@ -554,10 +570,11 @@ SignResult PilotReader::execute_signing(const SignRequest& request)
 
 SignResult PilotReader::sign_fresh_presentation(const SignRequest& request)
 {
-    if (const auto rejected = begin_reservation(request); rejected.has_value()) {
+    std::uint64_t attempt_token = 0;
+    if (const auto rejected = begin_reservation(request, attempt_token); rejected.has_value()) {
         return *rejected;
     }
-    if (const auto watch_result = wait_for_fresh_presentation(request); watch_result.has_value()) {
+    if (const auto watch_result = wait_for_fresh_presentation(request, attempt_token); watch_result.has_value()) {
         return *watch_result;
     }
     return execute_signing(request);
