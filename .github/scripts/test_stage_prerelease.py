@@ -15,10 +15,17 @@ import zipfile
 
 from stage_prerelease import (
     IMAGE_FILE_DLL,
+    LINUX_PAM_TARGETS,
+    PAM_MODULE_NAME,
     RELEASE_TARGETS,
     binary_name,
     bundle_release,
     check_linux_ldd_output,
+    check_linux_pam_exports_output,
+    check_linux_pam_ldd_output,
+    check_linux_pam_program_headers,
+    check_linux_pam_readelf_dynamic,
+    check_linux_pam_version_needs,
     check_linux_sdk_ldd_output,
     check_macos_sdk_otool_output,
     check_pe_import_policy,
@@ -27,7 +34,9 @@ from stage_prerelease import (
     find_msvc_tool_dir,
     library_name,
     load_extracted_library,
+    load_extracted_pam_module,
     main,
+    pam_archive_stem,
     parse_pe_imports,
     read_cmake_version,
     release_archive_names,
@@ -35,9 +44,11 @@ from stage_prerelease import (
     run_extracted_binary,
     sha256_file,
     stage_archive,
+    stage_pam_archive,
     stage_sdk_archive,
     verify_archive,
     verify_bundle,
+    verify_pam_archive,
     verify_sdk_archive,
     verify_windows_dll,
     WINDOWS_HOOK_INPUTS,
@@ -169,30 +180,48 @@ class StagePrereleaseTest(unittest.TestCase):
         header = root / "include" / "pyloros" / "pyloros.h"
         header.parent.mkdir(parents=True)
         header.write_bytes(FROZEN_HEADER.read_bytes())
-        binaries, libraries = {}, {}
+        binaries, libraries, pam_modules = {}, {}, {}
         for target in RELEASE_TARGETS:
             directory = base / "_".join(target)
             directory.mkdir()
             for name, files in ((binary_name, binaries), (library_name, libraries)):
                 files[target] = directory / name(target[0])
                 files[target].write_bytes(f"{'_'.join(target)} {name(target[0])}".encode())
-        digests = [{k: sha256_file(v) for k, v in files.items()} for files in (binaries, libraries)]
-        return root, binaries, digests[0], libraries, digests[1]
+        for target in LINUX_PAM_TARGETS:
+            pam_dir = base / f"pam_{target[0]}_{target[1]}"
+            pam_dir.mkdir()
+            pam_modules[target] = pam_dir / PAM_MODULE_NAME
+            pam_modules[target].write_bytes(f"{'_'.join(target)} {PAM_MODULE_NAME}".encode())
+        digests = [
+            {k: sha256_file(v) for k, v in files.items()}
+            for files in (binaries, libraries, pam_modules)
+        ]
+        return root, binaries, digests[0], libraries, digests[1], pam_modules, digests[2]
 
     def test_bundle_and_verify_bundle_full_matrix(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            root, binaries, digests, libraries, lib_digests = self._make_release_inputs(base)
+            root, binaries, digests, libraries, lib_digests, pam_modules, pam_digests = (
+                self._make_release_inputs(base)
+            )
             version = "0.2.0-rc.1"
             bundle_dir = base / "bundle"
             checksums_path, manifest_sha = bundle_release(
-                root, version, binaries, digests, libraries, lib_digests, bundle_dir
+                root,
+                version,
+                binaries,
+                digests,
+                libraries,
+                lib_digests,
+                pam_modules,
+                pam_digests,
+                bundle_dir,
             )
             self.assertEqual(
                 {p.name for p in bundle_dir.iterdir()},
                 {"checksums.txt", *release_archive_names(version)},
             )
-            self.assertEqual(len(checksums_path.read_text(encoding="utf-8").splitlines()), 10)
+            self.assertEqual(len(checksums_path.read_text(encoding="utf-8").splitlines()), 12)
 
             extract_dir = base / "extracted"
             verified_sha = verify_bundle(
@@ -201,6 +230,7 @@ class StagePrereleaseTest(unittest.TestCase):
                 manifest_sha,
                 digests,
                 lib_digests,
+                pam_digests,
                 extract_target=("windows", "amd64"),
                 extract_out=extract_dir,
             )
@@ -210,38 +240,66 @@ class StagePrereleaseTest(unittest.TestCase):
                 source = files[("windows", "amd64")]
                 self.assertEqual((extract_dir / source.name).read_bytes(), source.read_bytes())
 
+            linux_extract_dir = base / "extracted-linux"
+            verify_bundle(
+                bundle_dir,
+                version,
+                manifest_sha,
+                digests,
+                lib_digests,
+                pam_digests,
+                extract_target=("linux", "amd64"),
+                extract_out=linux_extract_dir,
+            )
+            self.assertEqual(
+                {p.name for p in linux_extract_dir.iterdir()},
+                {"pylorosctl", "libpyloros.so", "pam_pyloros.so"},
+            )
+
             for flag in ("check_links", "run_binary"):
                 with self.assertRaisesRegex(ValueError, "require --extract-target"):
-                    verify_bundle(bundle_dir, version, manifest_sha, digests, lib_digests, **{flag: True})
+                    verify_bundle(
+                        bundle_dir, version, manifest_sha, digests, lib_digests, pam_digests, **{flag: True}
+                    )
 
             # Tampered embedded digests and missing digests must be rejected.
             bad = {("linux", "arm64"): "0" * 64}
             with self.assertRaisesRegex(ValueError, "Embedded binary SHA-256 mismatch"):
-                verify_bundle(bundle_dir, version, manifest_sha, digests | bad, lib_digests)
+                verify_bundle(bundle_dir, version, manifest_sha, digests | bad, lib_digests, pam_digests)
             with self.assertRaisesRegex(ValueError, "Embedded SDK library SHA-256 mismatch"):
-                verify_bundle(bundle_dir, version, manifest_sha, digests, lib_digests | bad)
+                verify_bundle(bundle_dir, version, manifest_sha, digests, lib_digests | bad, pam_digests)
+            with self.assertRaisesRegex(ValueError, "Embedded Linux PAM module SHA-256 mismatch"):
+                verify_bundle(bundle_dir, version, manifest_sha, digests, lib_digests, pam_digests | bad)
             with self.assertRaisesRegex(ValueError, "SDK library SHA-256 digests for all targets"):
-                verify_bundle(bundle_dir, version, manifest_sha, digests, bad)
+                verify_bundle(bundle_dir, version, manifest_sha, digests, bad, pam_digests)
+            with self.assertRaisesRegex(ValueError, "Linux PAM SHA-256 digests for all targets"):
+                verify_bundle(bundle_dir, version, manifest_sha, digests, lib_digests, bad)
 
-            # An extra file and a missing SDK archive must both be rejected.
+            # An extra file and a missing SDK or PAM archive must both be rejected.
             stray = bundle_dir / "stray.txt"
             stray.write_text("oops", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Unexpected release bundle inventory"):
-                verify_bundle(bundle_dir, version, manifest_sha, digests, lib_digests)
+                verify_bundle(bundle_dir, version, manifest_sha, digests, lib_digests, pam_digests)
             stray.unlink()
-            (bundle_dir / f"libpyloros_{version}_linux_amd64.tar.gz").unlink()
+            (bundle_dir / f"pyloros-pam_{version}_linux_amd64.tar.gz").unlink()
             with self.assertRaisesRegex(ValueError, "Unexpected release bundle inventory"):
-                verify_bundle(bundle_dir, version, manifest_sha, digests, lib_digests)
+                verify_bundle(bundle_dir, version, manifest_sha, digests, lib_digests, pam_digests)
 
     def test_bundle_cli_round_trip_covers_cli_and_sdk_archives(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            root, binaries, digests, libraries, lib_digests = self._make_release_inputs(base)
+            root, binaries, digests, libraries, lib_digests, pam_modules, pam_digests = (
+                self._make_release_inputs(base)
+            )
             paths, shas = [], []
             for target in RELEASE_TARGETS:
                 flag = f"--{target[0]}-{target[1]}"
                 paths += [f"{flag}-binary", str(binaries[target]), f"{flag}-library", str(libraries[target])]
                 shas += [f"{flag}-sha256", digests[target], f"{flag}-library-sha256", lib_digests[target]]
+            for target in LINUX_PAM_TARGETS:
+                flag = f"--{target[0]}-{target[1]}"
+                paths += [f"{flag}-pam", str(pam_modules[target])]
+                shas += [f"{flag}-pam-sha256", pam_digests[target]]
             common = ["--version", "0.2.0"]
             bundle_dir = str(base / "bundle")
             out = io.StringIO()
@@ -260,7 +318,7 @@ class StagePrereleaseTest(unittest.TestCase):
     def test_sdk_archives_ship_only_the_frozen_header(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            root, _, _, libraries, _ = self._make_release_inputs(base)
+            root, _, _, libraries, _, _, _ = self._make_release_inputs(base)
             dll = libraries[("windows", "amd64")]
             header = root / "include" / "pyloros" / "pyloros.h"
             crlf = header.read_bytes().replace(b"\n", b"\r\n")
@@ -276,16 +334,28 @@ class StagePrereleaseTest(unittest.TestCase):
     def test_bundle_rejects_transit_digest_mismatch_and_missing_library(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            root, binaries, digests, libraries, lib_digests = self._make_release_inputs(base)
+            root, binaries, digests, libraries, lib_digests, pam_modules, pam_digests = (
+                self._make_release_inputs(base)
+            )
             out = base / "out"
             bad = {("linux", "amd64"): "a" * 64}
             with self.assertRaisesRegex(ValueError, "Transit digest mismatch for linux_amd64 binary"):
-                bundle_release(root, "0.2.0", binaries, digests | bad, libraries, lib_digests, out)
+                bundle_release(
+                    root, "0.2.0", binaries, digests | bad, libraries, lib_digests, pam_modules, pam_digests, out
+                )
             with self.assertRaisesRegex(ValueError, "Transit digest mismatch for linux_amd64 SDK library"):
-                bundle_release(root, "0.2.0", binaries, digests, libraries, lib_digests | bad, out)
+                bundle_release(
+                    root, "0.2.0", binaries, digests, libraries, lib_digests | bad, pam_modules, pam_digests, out
+                )
+            with self.assertRaisesRegex(ValueError, "Transit digest mismatch for linux_amd64 Linux PAM module"):
+                bundle_release(
+                    root, "0.2.0", binaries, digests, libraries, lib_digests, pam_modules, pam_digests | bad, out
+                )
             del libraries[("darwin", "arm64")]
             with self.assertRaisesRegex(ValueError, "requires a SDK library for exact targets"):
-                bundle_release(root, "0.2.0", binaries, digests, libraries, lib_digests, out)
+                bundle_release(
+                    root, "0.2.0", binaries, digests, libraries, lib_digests, pam_modules, pam_digests, out
+                )
             self.assertFalse(out.exists())
 
     def test_load_extracted_library_checks_the_reported_abi(self):
@@ -767,6 +837,177 @@ class StagePrereleaseTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "install_name"):
             check_macos_sdk_otool_output(missing_id)
+
+    def test_stage_and_verify_linux_pam_archive_and_elf_policies(self):
+        pam_version = "1.2.0"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            make_fake_repo(repo, pam_version)
+
+            with self.assertRaisesRegex(ValueError, "Unsupported Linux PAM target"):
+                pam_archive_stem(pam_version, "darwin", "arm64")
+
+            pam_mod = base / "pam_pyloros.so"
+            pam_mod.write_bytes(b"\x7fELFfake-pam-module")
+            wrong_name = base / "libpam_pyloros.so"
+            wrong_name.write_bytes(b"\x7fELFfake")
+            with self.assertRaisesRegex(ValueError, "Expected Linux PAM module named pam_pyloros.so"):
+                stage_pam_archive(repo, wrong_name, "linux", "amd64", base / "bad-name", pam_version)
+
+            a1, c1 = stage_pam_archive(repo, pam_mod, "linux", "amd64", base / "pam1", pam_version)
+            a2, c2 = stage_pam_archive(repo, pam_mod, "linux", "amd64", base / "pam2", pam_version)
+            self.assertEqual(a1.name, f"pyloros-pam_{pam_version}_linux_amd64.tar.gz")
+            self.assertEqual(a1.read_bytes(), a2.read_bytes())
+            self.assertEqual(c1.read_text(encoding="utf-8"), c2.read_text(encoding="utf-8"))
+            pam_sha = verify_pam_archive(
+                a1, c1, pam_version, "linux", "amd64", expected_pam_sha256=sha256_file(pam_mod)
+            )
+            self.assertEqual(pam_sha, sha256_file(pam_mod))
+
+            # CLI stage-pam and verify-pam round-trip.
+            cli_out = base / "pam-cli"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(
+                    main(
+                        [
+                            "stage-pam",
+                            "--repo",
+                            str(repo),
+                            "--pam",
+                            str(pam_mod),
+                            "--os",
+                            "linux",
+                            "--arch",
+                            "arm64",
+                            "--out-dir",
+                            str(cli_out),
+                        ]
+                    ),
+                    0,
+                )
+                arm_archive = cli_out / f"pyloros-pam_{pam_version}_linux_arm64.tar.gz"
+                self.assertEqual(
+                    main(
+                        [
+                            "verify-pam",
+                            "--repo",
+                            str(repo),
+                            "--archive",
+                            str(arm_archive),
+                            "--checksums",
+                            str(cli_out / "checksums.txt"),
+                            "--os",
+                            "linux",
+                            "--arch",
+                            "arm64",
+                            "--expected-pam-sha256",
+                            sha256_file(pam_mod),
+                        ]
+                    ),
+                    0,
+                )
+            self.assertIn("Verified PAM", buf.getvalue())
+
+        # ELF dynamic section, ldd, exports, version-needs, and RTLD_NOW load checks.
+        good_dyn = (
+            " 0x0000000000000001 (NEEDED) Shared library: [libpam.so.0]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libpcsclite.so.1]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libssl.so.3]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libcrypto.so.3]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libstdc++.so.6]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libgcc_s.so.1]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [ld-linux-x86-64.so.2]\n"
+            " 0x000000000000001e (FLAGS) BIND_NOW\n"
+            " 0x000000006ffffffb (FLAGS_1) Flags: NOW NODELETE\n"
+        )
+        self.assertEqual(len(check_linux_pam_readelf_dynamic(good_dyn)), 8)
+        with self.assertRaisesRegex(ValueError, "RPATH/RUNPATH"):
+            check_linux_pam_readelf_dynamic(good_dyn + " 0x0000001d (RUNPATH) Library runpath: [/tmp]\n")
+        with self.assertRaisesRegex(ValueError, "Disallowed DT_NEEDED"):
+            check_linux_pam_readelf_dynamic(
+                good_dyn + " 0x00000001 (NEEDED) Shared library: [libcustom.so.1]\n"
+            )
+        with self.assertRaisesRegex(ValueError, "BIND_NOW / NOW"):
+            check_linux_pam_readelf_dynamic(good_dyn.replace("BIND_NOW", "STATIC_TLS").replace("NOW ", ""))
+        with self.assertRaisesRegex(ValueError, "DF_1_NODELETE"):
+            check_linux_pam_readelf_dynamic(good_dyn.replace("NODELETE", ""))
+
+        good_ldd = (
+            "\tlinux-vdso.so.1 (0x00007fff)\n"
+            "\tlibpam.so.0 => /usr/lib/x86_64-linux-gnu/libpam.so.0 (0x00007f01)\n"
+            "\tlibpcsclite.so.1 => /usr/lib/x86_64-linux-gnu/libpcsclite.so.1 (0x00007f02)\n"
+            "\tlibssl.so.3 => /usr/lib/x86_64-linux-gnu/libssl.so.3 (0x00007f03)\n"
+            "\tlibcrypto.so.3 => /usr/lib/x86_64-linux-gnu/libcrypto.so.3 (0x00007f04)\n"
+            "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f05)\n"
+        )
+        self.assertEqual(len(check_linux_pam_ldd_output(good_ldd)), 6)
+        with self.assertRaisesRegex(ValueError, "Unresolved Linux PAM"):
+            check_linux_pam_ldd_output(good_ldd + "\tlibfoo.so.1 => not found\n")
+        with self.assertRaisesRegex(ValueError, "Unexpected Linux PAM library path"):
+            check_linux_pam_ldd_output(good_ldd + "\tlibssl.so.3 => /opt/openssl/libssl.so.3 (0x1)\n")
+        with self.assertRaisesRegex(ValueError, "Unexpected Linux PAM library path"):
+            check_linux_pam_ldd_output(good_ldd + "\tlibssl.so.3 => /lib-local/libssl.so.3 (0x1)\n")
+        with self.assertRaisesRegex(ValueError, "Unexpected Linux PAM library path"):
+            check_linux_pam_ldd_output(
+                good_ldd + "\tlibssl.so.3 => /usr/lib/../opt/libssl.so.3 (0x1)\n"
+            )
+        with self.assertRaisesRegex(ValueError, "Unexpected standalone Linux PAM library path"):
+            check_linux_pam_ldd_output(good_ldd + "\t/opt/custom-loader.so (0x1)\n")
+        self.assertEqual(
+            len(check_linux_pam_ldd_output(good_ldd + "\t/lib64/ld-linux-x86-64.so.2 (0x1)\n")),
+            7,
+        )
+        with self.assertRaisesRegex(ValueError, "missing required shared libraries"):
+            check_linux_pam_ldd_output("\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x1)\n")
+
+        check_linux_pam_program_headers("  GNU_RELRO      0x071110 0x071110 0x071110\n")
+        with self.assertRaisesRegex(ValueError, "PT_GNU_RELRO"):
+            check_linux_pam_program_headers("  LOAD           0x000000 0x000000 0x000000\n")
+        with self.assertRaisesRegex(ValueError, "PT_GNU_RELRO"):
+            check_linux_pam_program_headers(
+                "  LOAD           0x000000 0x000000 0x000000\n   01     .GNU_RELRO .data\n"
+            )
+
+        self.assertEqual(
+            check_linux_pam_exports_output("pam_sm_setcred T 100 d5\npam_sm_authenticate T 200 300\n"),
+            ["pam_sm_authenticate", "pam_sm_setcred"],
+        )
+        with self.assertRaisesRegex(ValueError, "Unexpected dynamic exports"):
+            check_linux_pam_exports_output("pam_sm_authenticate T 200 300\nextra_sym T 300 10\n")
+        with self.assertRaisesRegex(ValueError, "type T"):
+            check_linux_pam_exports_output("pam_sm_setcred D 100 8\npam_sm_authenticate T 200 300\n")
+
+        good_ver = (
+            "  0x0050:   Name: LIBPAM_EXTENSION_1.0  Flags: none  Version: 24\n"
+            "  0x0060:   Name: LIBPAM_1.0  Flags: none  Version: 21\n"
+            "  0x0080:   Name: OPENSSL_3.0.0  Flags: none  Version: 5\n"
+            "  0x00c0:   Name: GLIBCXX_3.4.32  Flags: none  Version: 25\n"
+            "  0x0200:   Name: GLIBC_2.38  Flags: none  Version: 14\n"
+        )
+        check_linux_pam_version_needs(good_ver)
+        for bad_ver, err_re in (
+            ("  0x01: Name: GLIBC_2.40  Flags: none\n", "GLIBC_2.40 above Ubuntu 24.04"),
+            ("  0x01: Name: GLIBCXX_3.4.33  Flags: none\n", "GLIBCXX_3.4.33 above Ubuntu 24.04"),
+            ("  0x01: Name: OPENSSL_3.2.0  Flags: none\n", "OPENSSL_3.2.0 outside OpenSSL 3.0"),
+            ("  0x01: Name: LIBPAM_2.0  Flags: none\n", "Unexpected Linux-PAM symbol version"),
+        ):
+            with self.subTest(bad_ver=bad_ver.strip()), self.assertRaisesRegex(ValueError, err_re):
+                check_linux_pam_version_needs(good_ver + bad_ver)
+        with self.assertRaisesRegex(ValueError, "missing expected LIBPAM_1.0"):
+            check_linux_pam_version_needs("  0x01: Name: GLIBC_2.34  Flags: none\n")
+
+        for rc, out, ok in ((0, "pam_ok\n", True), (0, "bad\n", False), (1, "", False)):
+            proc = subprocess.CompletedProcess([], rc, out, "")
+            with mock.patch("stage_prerelease.subprocess.run", return_value=proc):
+                if ok:
+                    load_extracted_pam_module(Path("pam_pyloros.so"))
+                else:
+                    with self.assertRaisesRegex(ValueError, "failed RTLD_NOW load"):
+                        load_extracted_pam_module(Path("pam_pyloros.so"))
 
 
 if __name__ == "__main__":

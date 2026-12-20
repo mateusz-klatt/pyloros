@@ -77,7 +77,7 @@ jobs:
       - name: Install Linux build dependencies
         if: matrix.target_os == 'linux'
         shell: bash
-        run: bash .github/scripts/install_ubuntu_dependencies.sh libpcsclite-dev libssl-dev ninja-build
+        run: bash .github/scripts/install_ubuntu_dependencies.sh libpam0g-dev libpcsclite-dev libssl-dev ninja-build
 
       - name: Install macOS OpenSSL
         if: matrix.target_os == 'darwin'
@@ -120,14 +120,24 @@ jobs:
             "-DHEADER=include/pyloros/pyloros.h" \
             -P tests/c_api_exports.cmake
           "$build_dir/c_api_test" --only-subprocess-openssl
+          pam_build_dir="$RUNNER_TEMP/pyloros-pam-release"
+          cmake -S . -B "$pam_build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SKIP_RPATH=ON -DPYLOROS_BUILD_PAM=ON -DBUILD_TESTING=OFF
+          cmake --build "$pam_build_dir" --target pam_pyloros --parallel
+          pam="$pam_build_dir/pam_pyloros.so"
+          test -f "$pam"
+          python3 -B .github/scripts/stage_prerelease.py verify-pam-module \
+            --pam "$pam" --arch "$TARGET_ARCH"
           echo "BINARY_PATH=$bin" >> "$GITHUB_ENV"
           echo "SDK_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
+          echo "PAM_MODULE_PATH=$pam" >> "$GITHUB_ENV"
 
       - name: Build unsigned Release CLI and SDK library (macOS)
         if: matrix.target_os == 'darwin'
         shell: bash
         env:
           EXPECTED_ARCH: ${{ matrix.target_arch == 'amd64' && 'x86_64' || 'arm64' }}
+          ZERO_AR_DATE: '1'
         run: |
           set -euo pipefail
           build_dir="$RUNNER_TEMP/pyloros-release"
@@ -203,6 +213,63 @@ jobs:
           echo "BINARY_PATH=$bin" >> "$GITHUB_ENV"
           echo "SDK_LIBRARY_PATH=$dll" >> "$GITHUB_ENV"
 
+      - name: Verify Release build reproducibility and absence of build-host paths
+        shell: bash
+        env:
+          TARGET_OS: ${{ matrix.target_os }}
+          TARGET_ARCH: ${{ matrix.target_arch }}
+          ZERO_AR_DATE: '1'
+        run: |
+          set -euo pipefail
+          ${{ matrix.python }} -I - <<'PY'
+          import os
+          from pathlib import Path
+
+          probes = [os.getcwd(), os.environ["RUNNER_TEMP"]]
+          paths = [Path(os.environ["BINARY_PATH"]), Path(os.environ["SDK_LIBRARY_PATH"])]
+          if os.environ.get("PAM_MODULE_PATH"):
+              paths.append(Path(os.environ["PAM_MODULE_PATH"]))
+          for target in paths:
+              blob = target.read_bytes()
+              for raw in probes:
+                  for variant in {raw, raw.replace("\\", "/")}:
+                      if variant and variant.encode("utf-8") in blob:
+                          raise SystemExit(f"Build path {variant!r} leaked into {target}")
+          PY
+          alt_root="$RUNNER_TEMP/pyloros-repro-alt/nested-source-checkout"
+          alt_build="$RUNNER_TEMP/pyloros-repro-alt/alt-build"
+          mkdir -p "$RUNNER_TEMP/pyloros-repro-alt"
+          git clone --quiet . "$alt_root"
+          if [[ "$TARGET_OS" == "linux" ]]; then
+            cmake -S "$alt_root" -B "$alt_build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_SKIP_RPATH=ON -DPYLOROS_BUILD_PAM=OFF -DBUILD_TESTING=OFF \
+              -DOPENSSL_USE_STATIC_LIBS=ON
+            cmake --build "$alt_build" --target pylorosctl pyloros --parallel
+            cmp -s "$BINARY_PATH" "$alt_build/pylorosctl"
+            cmp -s "$SDK_LIBRARY_PATH" "$alt_build/libpyloros.so"
+            alt_pam_build="$RUNNER_TEMP/pyloros-repro-alt/alt-pam-build"
+            cmake -S "$alt_root" -B "$alt_pam_build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_SKIP_RPATH=ON -DPYLOROS_BUILD_PAM=ON -DBUILD_TESTING=OFF
+            cmake --build "$alt_pam_build" --target pam_pyloros --parallel
+            cmp -s "$PAM_MODULE_PATH" "$alt_pam_build/pam_pyloros.so"
+          elif [[ "$TARGET_OS" == "darwin" ]]; then
+            cmake -S "$alt_root" -B "$alt_build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_TESTING=OFF -DOPENSSL_USE_STATIC_LIBS=ON \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
+            cmake --build "$alt_build" --target pylorosctl pyloros --parallel
+            cmp -s "$BINARY_PATH" "$alt_build/pylorosctl"
+            cmp -s "$SDK_LIBRARY_PATH" "$alt_build/libpyloros.dylib"
+          elif [[ "$TARGET_OS" == "windows" ]]; then
+            export OPENSSL_ROOT_DIR="C:/Program Files/OpenSSL"
+            cmake -S "$alt_root" -B "$alt_build" -G "Visual Studio 17 2022" -A x64 \
+              -DBUILD_TESTING=OFF -DOPENSSL_USE_STATIC_LIBS=ON \
+              -DOPENSSL_MSVC_STATIC_RT=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+            cmake --build "$alt_build" --config Release --target pylorosctl pyloros --parallel
+            cmp -s "$BINARY_PATH" "$alt_build/Release/pylorosctl.exe"
+            cmp -s "$SDK_LIBRARY_PATH" "$alt_build/Release/pyloros.dll"
+          fi
+          rm -rf "$RUNNER_TEMP/pyloros-repro-alt"
+
       - name: Stage and verify final CLI archive
         shell: bash
         run: |
@@ -246,6 +313,29 @@ jobs:
             --load-library
           cat "$sdk_stage_dir/checksums.txt" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Stage and verify Linux PAM module archive
+        if: matrix.target_os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pam_stage_dir="$RUNNER_TEMP/pyloros-pam-staged"
+          ${{ matrix.python }} -B .github/scripts/stage_prerelease.py stage-pam \
+            --repo . \
+            --pam "$PAM_MODULE_PATH" \
+            --os "${{ matrix.target_os }}" \
+            --arch "${{ matrix.target_arch }}" \
+            --out-dir "$pam_stage_dir"
+          pam_archive=$(ls "$pam_stage_dir"/pyloros-pam_*_"${{ matrix.target_os }}"_"${{ matrix.target_arch }}".tar.gz)
+          ${{ matrix.python }} -B .github/scripts/stage_prerelease.py verify-pam \
+            --repo . \
+            --archive "$pam_archive" \
+            --checksums "$pam_stage_dir/checksums.txt" \
+            --os "${{ matrix.target_os }}" \
+            --arch "${{ matrix.target_arch }}" \
+            --check-links \
+            --load-pam
+          cat "$pam_stage_dir/checksums.txt" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Verify pinned Cosign release tool digest from release.yml
         if: matrix.target_os == 'linux' && matrix.target_arch == 'amd64'
         shell: bash
@@ -274,5 +364,13 @@ jobs:
         with:
           name: prerelease-sdk-unsigned-${{ matrix.target_os }}-${{ matrix.target_arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/pyloros-sdk-staged
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.target_os == 'linux'
+        with:
+          name: prerelease-pam-unsigned-${{ matrix.target_os }}-${{ matrix.target_arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pyloros-pam-staged
           if-no-files-found: error
           retention-days: 1
