@@ -3047,6 +3047,91 @@ void test_concurrent_rejects_stop_reader()
     }
 }
 
+void test_remote_client_timeout_vs_disconnect()
+{
+    auto ca = make_test_ca("Pyloros Timeout CA");
+    const auto server_cert = issue_leaf_cert(ca, "reader", "reader.home.internal", "serverAuth");
+    const auto client_cert = issue_leaf_cert(ca, "client-to", "client-to.home.internal", "clientAuth");
+    const TlsCredentials server_creds{ca.cert_pem, server_cert.cert_pem, server_cert.key_pem};
+    const TlsCredentials client_creds{ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+
+    const auto yubikey_evp = generate_p256_key();
+    const std::vector<EnrolledKey> keys{
+        pyloros::token::parse_public_key_pem(Kind::piv_p256, write_pubkey_pem(yubikey_evp.get())),
+    };
+    const std::string one_02 =
+        "HTTP/1.1 102 Processing\r\nX-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: 5000\r\n\r\n";
+
+    // 1. Clean disconnect after HTTP 102 before deadline throws std::runtime_error, NOT RemoteTimeoutError.
+    run_scripted_mtls_server(
+        server_creds,
+        [&](const Challenge&) { return std::vector<std::string>{one_02}; },
+        [&](std::uint16_t port) {
+            ClientEndpoint ep;
+            ep.connect_host = kLoopback;
+            ep.port = port;
+            ep.server_dns_name = "reader.home.internal";
+            ep.host_header = "reader.home.internal:8443";
+            ep.credentials = client_creds;
+            PendingAttempt a("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 5s);
+            bool caught_timeout = false;
+            bool caught_runtime = false;
+            try {
+                static_cast<void>(pyloros::remote_transport::request_remote_proof(ep, a));
+            } catch (const pyloros::remote_transport::RemoteTimeoutError&) {
+                caught_timeout = true;
+            } catch (const std::runtime_error&) {
+                caught_runtime = true;
+            }
+            check(!caught_timeout && caught_runtime,
+                  "Disconnect before deadline must throw std::runtime_error, not RemoteTimeoutError");
+        });
+
+    // 2. Client deadline expiry while waiting for server response throws RemoteTimeoutError.
+    {
+        std::mutex hold_mutex;
+        std::condition_variable hold_cv;
+        bool release_hold = false;
+        run_scripted_mtls_server(
+            server_creds,
+            [&](const Challenge&) {
+                std::unique_lock lock(hold_mutex);
+                hold_cv.wait_for(lock, 5s, [&] { return release_hold; });
+                return std::vector<std::string>{};
+            },
+            [&](std::uint16_t port) {
+                struct GateRelease {
+                    std::mutex& mu;
+                    std::condition_variable& cv;
+                    bool& flag;
+                    ~GateRelease()
+                    {
+                        {
+                            std::scoped_lock lock(mu);
+                            flag = true;
+                        }
+                        cv.notify_all();
+                    }
+                };
+                const GateRelease release{hold_mutex, hold_cv, release_hold};
+                ClientEndpoint ep;
+                ep.connect_host = kLoopback;
+                ep.port = port;
+                ep.server_dns_name = "reader.home.internal";
+                ep.host_header = "reader.home.internal:8443";
+                ep.credentials = client_creds;
+                PendingAttempt a("reader.home.internal", "alice", keys, pyloros::piv::generate_challenge(), 200ms);
+                bool caught_timeout = false;
+                try {
+                    static_cast<void>(pyloros::remote_transport::request_remote_proof(ep, a));
+                } catch (const pyloros::remote_transport::RemoteTimeoutError&) {
+                    caught_timeout = true;
+                }
+                check(caught_timeout, "Client deadline expiry during mTLS read must throw RemoteTimeoutError");
+            });
+    }
+}
+
 } // namespace
 
 int main()
@@ -3064,6 +3149,7 @@ int main()
     test_concurrent_rejects_stop_reader();
     test_dos_hardening_and_client_disconnect();
     test_k1_protocol_framing_and_k6_preauth_cap();
+    test_remote_client_timeout_vs_disconnect();
     std::cout << "Remote transport mTLS tests passed.\n";
     return 0;
 }

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 namespace pyloros::remote_transport {
@@ -31,6 +32,12 @@ struct ClientEndpoint {
     // Optional Protocol v3 allowed token profile mask (bitmask of remote_reader::token_kind_bit).
     // When set, request_remote_proof negotiates Protocol v3 and rejects proofs outside this mask.
     std::optional<remote_reader::TokenKindMask> allowed_token_kinds{};
+};
+
+// Thrown when the client deadline expires while waiting for a response over mTLS.
+class RemoteTimeoutError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
 };
 
 // Execute one mTLS 1.3 /v1/pyloros/challenge exchange over a TCP socket within

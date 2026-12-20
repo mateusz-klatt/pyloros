@@ -97,7 +97,7 @@ SocketHandle connect_tcp(const std::string& host, std::uint16_t port, TimePoint 
         set_socket_nonblocking(sock.get());
 
         static_cast<void>(::connect(sock.get(), p->ai_addr, static_cast<SockLen>(p->ai_addrlen)));
-        const BioContext connect_ctx{sock.get(), addr_deadline, nullptr};
+        BioContext connect_ctx{sock.get(), addr_deadline, nullptr};
         const bool ready = wait_socket_ready(connect_ctx, POLLOUT);
         int so_error = 0;
         SockLen so_len = static_cast<SockLen>(sizeof(so_error));
@@ -112,6 +112,18 @@ SocketHandle connect_tcp(const std::string& host, std::uint16_t port, TimePoint 
         }
     }
     throw std::runtime_error("Could not connect to remote reader");
+}
+
+piv::Bytes read_response_message(TlsHttpStream& stream, const BioContext& bio_ctx)
+{
+    try {
+        return stream.read_message();
+    } catch (...) {
+        if (bio_ctx.timed_out) {
+            throw RemoteTimeoutError("Remote reader operation timed out");
+        }
+        throw;
+    }
 }
 
 } // namespace
@@ -157,7 +169,7 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
     bool saw_reserved_102 = false;
     piv::Bytes response_bytes;
     for (;;) {
-        auto message = stream.read_message();
+        auto message = read_response_message(stream, bio_ctx);
         const int status = extract_http_status_code(message);
         if (status >= 100 && status <= 199) {
             require_condition(status == 102, "Unexpected HTTP 1xx informational response");

@@ -54,12 +54,16 @@ bool is_retryable_socket_error() noexcept
 }
 #endif
 
-bool bio_still_active(const BioContext& ctx) noexcept
+bool bio_still_active(BioContext& ctx) noexcept
 {
     if (ctx.running_flag != nullptr && !ctx.running_flag->load()) {
         return false;
     }
-    return std::chrono::steady_clock::now() < ctx.deadline;
+    if (std::chrono::steady_clock::now() >= ctx.deadline) {
+        ctx.timed_out = true;
+        return false;
+    }
+    return true;
 }
 
 struct SendArgs {
@@ -87,7 +91,7 @@ int invoke_socket_recv(NativeSocket fd, const void* raw_args) noexcept
 int socket_bio_io(BIO* bio, short events, int (*op)(NativeSocket, const void*) noexcept,
                   const void* args) noexcept
 {
-    const auto* ctx = static_cast<const BioContext*>(BIO_get_data(bio));
+    auto* ctx = static_cast<BioContext*>(BIO_get_data(bio));
     for (;;) {
         if (!bio_still_active(*ctx)) {
             return -1;
@@ -305,7 +309,7 @@ AddrInfoPtr resolve_tcp_addresses(const std::string& host, std::uint16_t port, b
     return AddrInfoPtr(raw, &::freeaddrinfo);
 }
 
-bool wait_socket_ready(const BioContext& ctx, short events) noexcept
+bool wait_socket_ready(BioContext& ctx, short events) noexcept
 {
     for (;;) {
         if (!bio_still_active(ctx)) {
