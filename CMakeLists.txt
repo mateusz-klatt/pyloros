@@ -70,7 +70,10 @@ target_link_libraries(pyloros_pilot_reader PUBLIC pyloros_presentation pyloros_p
 add_library(pyloros_remote_client STATIC src/remote_socket.cpp src/remote_client.cpp)
 target_include_directories(pyloros_remote_client PUBLIC include)
 target_link_libraries(pyloros_remote_client PUBLIC pyloros_remote_reader
-                                            PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+                                            PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+if(PYLOROS_TEST_HOOKS)
+    target_compile_definitions(pyloros_remote_client PUBLIC PYLOROS_ENABLE_TEST_HOOKS)
+endif()
 if(WIN32)
     target_link_libraries(pyloros_remote_client PRIVATE ws2_32)
 endif()
@@ -140,6 +143,7 @@ if(PYLOROS_BUILD_PAM)
         pyloros_diagnostics pyloros_pcsc pyloros_pilot_reader pyloros_bindings pyloros_deadline pyloros_token
         pyloros_remote_config pyloros_remote_client "${PAM_LIBRARY}")
     target_link_options(pam_pyloros PRIVATE
+        "LINKER:-z,nodelete"
         "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/pam_pyloros.map")
     set_property(TARGET pam_pyloros APPEND PROPERTY LINK_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/pam_pyloros.map")
@@ -183,7 +187,7 @@ if(BUILD_TESTING)
     add_test(NAME pilot_reader COMMAND pilot_reader_test)
 
     add_executable(remote_client_test tests/remote_client_test.cpp)
-    target_link_libraries(remote_client_test PRIVATE pyloros_remote_client OpenSSL::SSL OpenSSL::Crypto)
+    target_link_libraries(remote_client_test PRIVATE pyloros_remote_client OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
     if(WIN32)
         target_link_libraries(remote_client_test PRIVATE ws2_32)
     endif()
@@ -301,7 +305,7 @@ if(BUILD_TESTING)
         target_link_libraries(pam_test_module PRIVATE
             pyloros_diagnostics pyloros_account_name pyloros_pilot_reader pyloros_deadline pyloros_token
             pyloros_remote_config pyloros_remote_client OpenSSL::Crypto "${PAM_LIBRARY}")
-        target_link_options(pam_test_module PRIVATE "LINKER:--wrap=pam_get_user" "LINKER:--wrap=pam_syslog")
+        target_link_options(pam_test_module PRIVATE "LINKER:-z,nodelete" "LINKER:--wrap=pam_get_user" "LINKER:--wrap=pam_syslog")
         add_executable(pam_test tests/pam_test.cpp)
         target_include_directories(pam_test PRIVATE src "${PAM_INCLUDE_DIR}")
         target_link_libraries(pam_test PRIVATE pam_test_module pyloros_deadline pyloros_remote_transport

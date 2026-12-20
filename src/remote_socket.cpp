@@ -2,7 +2,9 @@
 #include "remote_tls_internal.hpp"
 
 #ifndef _WIN32
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <unistd.h>
 #endif
 
@@ -10,9 +12,12 @@
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <condition_variable>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace pyloros::remote_transport::detail {
@@ -175,6 +180,133 @@ std::string format_comparison_code(std::span<const std::uint8_t, 5> raw)
     return std::string(chars.data(), chars.size());
 }
 
+constexpr std::size_t default_max_dns_workers = 16;
+std::atomic<std::size_t> g_active_dns_workers{0};
+
+#ifdef PYLOROS_ENABLE_TEST_HOOKS
+std::atomic<TcpResolveFn> g_tcp_resolver{nullptr};
+std::atomic<std::size_t> g_max_dns_workers{default_max_dns_workers};
+#endif
+
+std::size_t max_dns_workers() noexcept
+{
+#ifdef PYLOROS_ENABLE_TEST_HOOKS
+    return g_max_dns_workers.load();
+#else
+    return default_max_dns_workers;
+#endif
+}
+
+class DnsWorkerSlotGuard {
+public:
+    DnsWorkerSlotGuard()
+    {
+        if (g_active_dns_workers.fetch_add(1U) >= max_dns_workers()) {
+            g_active_dns_workers.fetch_sub(1U);
+            throw std::runtime_error("Too many remote reader DNS lookups in progress");
+        }
+    }
+
+    ~DnsWorkerSlotGuard() noexcept
+    {
+        g_active_dns_workers.fetch_sub(count_);
+    }
+
+    void disarm() noexcept
+    {
+        count_ = 0U;
+    }
+
+    DnsWorkerSlotGuard(const DnsWorkerSlotGuard&) = delete;
+    DnsWorkerSlotGuard& operator=(const DnsWorkerSlotGuard&) = delete;
+    DnsWorkerSlotGuard(DnsWorkerSlotGuard&&) = delete;
+    DnsWorkerSlotGuard& operator=(DnsWorkerSlotGuard&&) = delete;
+
+private:
+    std::size_t count_{1U};
+};
+
+struct DnsThreadExitRelease {
+    int marker{0};
+    ~DnsThreadExitRelease() noexcept
+    {
+        g_active_dns_workers.fetch_sub(1U);
+    }
+};
+
+int lookup_tcp_addresses(const char* host, const char* service, const addrinfo* hints, addrinfo** result) noexcept
+{
+#ifdef PYLOROS_ENABLE_TEST_HOOKS
+    if (const TcpResolveFn resolver = g_tcp_resolver.load(); resolver != nullptr) {
+        return resolver(host, service, hints, result);
+    }
+#endif
+    return ::getaddrinfo(host, service, hints, result);
+}
+
+bool is_numeric_tcp_host(const std::string& host) noexcept
+{
+    in_addr v4{};
+    if (::inet_pton(AF_INET, host.c_str(), &v4) == 1) {
+        return true;
+    }
+    in6_addr v6{};
+    return ::inet_pton(AF_INET6, host.c_str(), &v6) == 1;
+}
+
+struct DnsLookupState {
+    std::string host;
+    std::string service;
+    addrinfo hints{};
+    std::mutex mutex;
+    std::condition_variable cv;
+    addrinfo* raw{nullptr};
+    int rc{EAI_FAIL};
+    bool done{false};
+
+    DnsLookupState(std::string target_host, std::string target_service, const addrinfo& addr_hints)
+        : host(std::move(target_host)), service(std::move(target_service)), hints(addr_hints)
+    {
+    }
+
+    ~DnsLookupState() noexcept
+    {
+        if (raw != nullptr) {
+            ::freeaddrinfo(raw);
+        }
+    }
+
+    DnsLookupState(const DnsLookupState&) = delete;
+    DnsLookupState& operator=(const DnsLookupState&) = delete;
+    DnsLookupState(DnsLookupState&&) = delete;
+    DnsLookupState& operator=(DnsLookupState&&) = delete;
+};
+
+void run_dns_lookup_worker(std::shared_ptr<DnsLookupState> state) noexcept
+{
+    thread_local DnsThreadExitRelease release_on_thread_exit{};
+    release_on_thread_exit.marker = 1;
+    addrinfo* resolved = nullptr;
+    const int rc = lookup_tcp_addresses(
+        state->host.c_str(), state->service.c_str(), &state->hints, &resolved);
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->raw = resolved;
+        state->rc = rc;
+        state->done = true;
+    }
+    state->cv.notify_one();
+    state.reset();
+}
+
+AddrInfoPtr finish_resolved_addresses(int rc, addrinfo* raw)
+{
+    AddrInfoPtr addresses(raw, &::freeaddrinfo);
+    require_condition(rc == 0, "Could not resolve remote reader network address");
+    require_condition(addresses != nullptr, "No network address available for remote reader");
+    return addresses;
+}
+
 } // namespace
 
 void require_condition(bool condition, const char* message)
@@ -303,10 +435,48 @@ AddrInfoPtr resolve_tcp_addresses(const std::string& host, std::uint16_t port, b
     hints.ai_flags = passive ? AI_PASSIVE : 0;
     addrinfo* raw = nullptr;
     const auto service = std::to_string(port);
-    require_condition(::getaddrinfo(host.c_str(), service.c_str(), &hints, &raw) == 0,
-                      "Could not resolve remote reader network address");
-    require_condition(raw != nullptr, "No network address available for remote reader");
-    return AddrInfoPtr(raw, &::freeaddrinfo);
+    const int rc = lookup_tcp_addresses(host.c_str(), service.c_str(), &hints, &raw);
+    return finish_resolved_addresses(rc, raw);
+}
+
+AddrInfoPtr resolve_tcp_addresses(const std::string& host, std::uint16_t port, TimePoint deadline)
+{
+    constexpr auto timeout_message = "Remote reader operation timed out";
+    ensure_socket_runtime();
+    require_condition(std::chrono::steady_clock::now() < deadline, timeout_message);
+
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    const auto service = std::to_string(port);
+
+    if (is_numeric_tcp_host(host)) {
+        hints.ai_flags = AI_NUMERICHOST;
+        addrinfo* raw = nullptr;
+        const int rc = lookup_tcp_addresses(host.c_str(), service.c_str(), &hints, &raw);
+        return finish_resolved_addresses(rc, raw);
+    }
+
+    DnsWorkerSlotGuard slot_guard;
+    auto state = std::make_shared<DnsLookupState>(host, service, hints);
+    std::thread worker(&run_dns_lookup_worker, state);
+    slot_guard.disarm();
+    worker.detach();
+
+    int rc = EAI_FAIL;
+    AddrInfoPtr addresses(nullptr, &::freeaddrinfo);
+    bool completed = false;
+    {
+        std::unique_lock<std::mutex> lock(state->mutex);
+        completed = state->cv.wait_until(lock, deadline, [&state]() noexcept { return state->done; });
+        if (completed) {
+            rc = state->rc;
+            addresses.reset(std::exchange(state->raw, nullptr));
+        }
+    }
+    require_condition(completed, timeout_message);
+    require_condition(std::chrono::steady_clock::now() < deadline, timeout_message);
+    return finish_resolved_addresses(rc, addresses.release());
 }
 
 bool wait_socket_ready(BioContext& ctx, short events) noexcept
@@ -419,5 +589,22 @@ std::chrono::milliseconds remaining_until(TimePoint deadline) noexcept
     return (std::max)(std::chrono::milliseconds::zero(),
                       std::chrono::ceil<std::chrono::milliseconds>(deadline - now));
 }
+
+#ifdef PYLOROS_ENABLE_TEST_HOOKS
+void set_tcp_resolver_for_tests(TcpResolveFn resolver) noexcept
+{
+    g_tcp_resolver.store(resolver);
+}
+
+void set_max_dns_workers_for_tests(std::size_t max_workers) noexcept
+{
+    g_max_dns_workers.store(max_workers > 0U ? max_workers : default_max_dns_workers);
+}
+
+std::size_t active_dns_workers_for_tests() noexcept
+{
+    return g_active_dns_workers.load();
+}
+#endif
 
 } // namespace pyloros::remote_transport::detail
