@@ -3643,7 +3643,11 @@ void test_clock_active_request_overlaps_concurrent_reject_without_deadlock(const
                 check(cv.wait_for(lock, 5s, [&] { return reject_thread_started; }),
                       "Timed out waiting for concurrent reject thread");
             }
-            // Invoked while PilotReader::mutex_ is held; overlaps with reject_active() on thread 2.
+            // Give the reject thread time to enter reject_active() and block on PilotReader::mutex_
+            // inside reader_.disconnect() while this thread still holds PilotReader::mutex_.
+            // If reject_active() held ApprovalController::mutex_ across disconnect(), active_request()
+            // below would deterministically invert lock order (caught by TSan and CTest timeout).
+            std::this_thread::sleep_for(10ms);
             static_cast<void>(controller_ptr->active_request());
         }
         std::scoped_lock lock(clock_mu);

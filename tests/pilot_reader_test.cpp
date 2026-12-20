@@ -1421,6 +1421,34 @@ void test_mid_exchange_abort_between_apdus()
                     && res.failure_category == FailureCategory::none,
                 "Cancellation during a false transport probe must still abort before APDU #2");
     }
+
+    // 7. Flag-only cancellation set after the final transport probe returns false must still
+    //    discard the late proof atomically under PilotReader::mutex_.
+    {
+        int apdu_calls = 0;
+        std::atomic<bool> cancel_flag{false};
+        const auto piv_ex = make_piv_exchange(yubikey_evp.get());
+        PilotReader pilot(std::string(kReader), make_deps(
+            [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+                use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                    ++apdu_calls;
+                    return piv_ex(cmd);
+                });
+            }));
+        auto req = make_request("piv-post-probe-cancel-flag", clock() + 1000ms);
+        req.cancel_flag = &cancel_flag;
+        req.check_disconnected = [&] {
+            if (apdu_calls == 2) {
+                cancel_flag.store(true);
+            }
+            return false;
+        };
+        const auto res = pilot.sign_fresh_presentation(req);
+        require(apdu_calls == 2 && res.outcome == Outcome::disconnected && !res.proof.has_value()
+                    && res.failure_category == FailureCategory::none
+                    && pilot.discarded_result_count() == 1,
+                "cancel_flag set during final false transport probe must discard proof under reader lock");
+    }
 }
 
 void test_predicate_throw_after_final_apdu()

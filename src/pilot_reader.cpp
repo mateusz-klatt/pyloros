@@ -548,11 +548,14 @@ SignResult PilotReader::execute_signing(const SignRequest& request)
         with_card_session_, coordinator_.reader_name(), request,
         [this, &request] { return signing_aborted(request); });
 
-    if (poll_disconnected(request) || (request.cancel_flag != nullptr && request.cancel_flag->load())) {
+    if (poll_disconnected(request)) {
         static_cast<void>(disconnect(request.request_id));
     }
 
     std::unique_lock lock(mutex_);
+    if (request.cancel_flag != nullptr && request.cancel_flag->load()) {
+        static_cast<void>(coordinator_.disconnect(request.request_id));
+    }
     std::optional<presentation::Bytes> signature_bytes;
     if (collected.proof.has_value()) {
         signature_bytes = collected.proof->signature;
