@@ -73,7 +73,7 @@ struct DeadlineOptions {
     std::chrono::milliseconds timeout{default_deadline_timeout};
     bool has_timeout{false};
     bool check_config{false};
-    std::map<uid_t, std::optional<std::set<std::string>>> delegated_callers;
+    std::map<uid_t, deadline::DelegatedScope> delegated_callers;
 };
 
 int deadline_help(std::ostream& err)
@@ -126,7 +126,8 @@ bool parse_account_list(std::string_view text, std::set<std::string>& accounts)
 }
 
 bool parse_delegate_option(std::string_view spec,
-                           std::map<uid_t, std::optional<std::set<std::string>>>& callers)
+                           std::map<uid_t, deadline::DelegatedScope>& callers,
+                           std::string& error_message)
 {
     const auto colon = spec.find(':');
     const auto uid_text = colon == std::string_view::npos ? spec : spec.substr(0, colon);
@@ -139,14 +140,20 @@ bool parse_delegate_option(std::string_view spec,
         return false;
     }
     if (colon == std::string_view::npos) {
-        callers.emplace(uid, std::nullopt);
+        error_message = "Error: --delegate-uid requires an explicit account list (<uid>:<user1,user2,...>) "
+                        "or explicit full scope (<uid>:*).\n";
+        return false;
+    }
+    const auto target = spec.substr(colon + 1);
+    if (target == "*") {
+        callers.emplace(uid, deadline::DelegatedScope::any_account());
         return true;
     }
     std::set<std::string> allowed;
-    if (!parse_account_list(spec.substr(colon + 1), allowed)) {
+    if (!parse_account_list(target, allowed)) {
         return false;
     }
-    callers.emplace(uid, std::move(allowed));
+    callers.emplace(uid, deadline::DelegatedScope::only(std::move(allowed)));
     return true;
 }
 
@@ -178,7 +185,9 @@ bool set_timeout_option(std::string_view value, DeadlineOptions& options)
     return true;
 }
 
-bool consume_option(std::span<const std::string_view>& args, DeadlineOptions& options)
+bool consume_option(std::span<const std::string_view>& args,
+                    DeadlineOptions& options,
+                    std::string& error_message)
 {
     const auto flag = args.front();
     if (flag == "--check-config") {
@@ -204,15 +213,17 @@ bool consume_option(std::span<const std::string_view>& args, DeadlineOptions& op
         return set_timeout_option(value, options);
     }
     if (flag == "--delegate-uid") {
-        return parse_delegate_option(value, options.delegated_callers);
+        return parse_delegate_option(value, options.delegated_callers, error_message);
     }
     return false;
 }
 
-bool parse_deadline_options(std::span<const std::string_view> args, DeadlineOptions& options)
+bool parse_deadline_options(std::span<const std::string_view> args,
+                            DeadlineOptions& options,
+                            std::string& error_message)
 {
     while (!args.empty()) {
-        if (!consume_option(args, options)) {
+        if (!consume_option(args, options, error_message)) {
             return false;
         }
     }
@@ -398,7 +409,11 @@ int run_deadline_cli(std::span<const std::string_view> args,
                      DeadlineServerRuntime runtime)
 {
     DeadlineOptions options;
-    if (!parse_deadline_options(args, options)) {
+    std::string error_message;
+    if (!parse_deadline_options(args, options, error_message)) {
+        if (!error_message.empty()) {
+            err << error_message;
+        }
         return deadline_help(err);
     }
 

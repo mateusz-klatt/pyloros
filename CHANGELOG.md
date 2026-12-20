@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`serve-deadline --delegate-uid` (breaking):** passing `--delegate-uid <uid>`
+  without an account list now stops startup with an error showing the required
+  syntax. Specify an explicit allowlist (`--delegate-uid <uid>:<user1,user2,...>`)
+  or opt in to full scope explicitly (`--delegate-uid <uid>:*`).
+
 ## [1.2.0] - 2026-12-18
 
 ### Added

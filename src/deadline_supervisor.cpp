@@ -477,8 +477,8 @@ bool authorize_caller(const PeerCredentials& peer, std::string_view account,
     }
     const auto delegated = policy.delegated_callers.find(peer.uid);
     if (delegated != policy.delegated_callers.end()) {
-        const auto& allowed = delegated->second;
-        return !allowed.has_value() || allowed->contains(std::string(account));
+        const auto& scope = delegated->second;
+        return scope.allow_any_account || scope.accounts.contains(std::string(account));
     }
     const auto resolved = policy.resolve_uid ? policy.resolve_uid(peer.uid) : resolve_system_uid(peer.uid);
     return resolved.has_value() && *resolved == account;

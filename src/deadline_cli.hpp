@@ -19,7 +19,7 @@ namespace pyloros {
 
 inline constexpr std::string_view deadline_usage =
     "       pylorosctl serve-deadline --socket <abs-path> [--reader <exact PC/SC name>] "
-    "[--timeout-ms <100..60000>] [--delegate-uid <uid>[:<user1,user2,...>]] [--check-config]\n";
+    "[--timeout-ms <100..60000>] [--delegate-uid <uid>:<user1,user2,...|*>] [--check-config]\n";
 
 struct DeadlineWorkerRuntime {
     std::function<AccountBinding(std::string_view)> load_binding{&pyloros::load_binding};
