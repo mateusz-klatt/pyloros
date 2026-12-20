@@ -37,9 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`--delegate-uid <uid>:<user1,user2,...>`) or opt in to full scope explicitly
   (`--delegate-uid <uid>:*`).
 - **`pylorosctl remote verify`:** negotiates Protocol v3 allowed-token profiles
-  with the reader proxy (`X-Pyloros-Protocol: 3` and `X-Pyloros-Token-Kinds`)
-  derived from the target account's enrolled keys, matching the C ABI client
-  (`libpyloros`).
+  with the reader proxy (`X-Pyloros-Protocol: 3` and `X-Pyloros-Token-Kinds`).
+  It derives the requested profiles from the keys passed on the command line.
 
 ### Fixed
 
