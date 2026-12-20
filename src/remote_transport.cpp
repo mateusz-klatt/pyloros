@@ -492,10 +492,11 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         sign_req.connected = true;
         // Published probe owns probe_state so retained callbacks report disconnected
         // once ProbeCloseGuard closes the attempt, without touching stack state.
+        // Operator rejection is wired separately via sign_req.cancel_flag so PilotReader
+        // checks it alongside deadline and phase right at APDU admission.
         const auto check_transport_gone = [probe_state] { return probe_state->transport_gone(); };
-        sign_req.check_disconnected = [probe_state] {
-            return probe_state->transport_gone() || probe_state->rejected.load();
-        };
+        sign_req.check_disconnected = check_transport_gone;
+        sign_req.cancel_flag = &probe_state->rejected;
         sign_req.refresh_baseline_after_prompt = refresh_baseline_after_prompt_;
         sign_req.on_reserved = [this, &request, numeric_id, &request_id, &reserved_entered, probe_state,
                                 check_transport_gone] {

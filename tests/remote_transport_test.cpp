@@ -3617,6 +3617,101 @@ void test_late_reject_after_reader_signed_ok_suppresses_proof_and_arms_cooldown(
           "Reject accepted after reader signed_ok must arm post_cancel_cooldown");
 }
 
+void test_clock_active_request_overlaps_concurrent_reject_without_deadlock(const StopBoundsFixture& fx)
+{
+    const auto piv_ex = make_piv_exchange(fx.yubikey_evp);
+    std::mutex mu;
+    std::condition_variable cv;
+    bool in_signing_clock = false;
+    bool reject_thread_started = false;
+    bool reject_finished = false;
+    std::atomic<bool> entered_signing{false};
+    ApprovalController* controller_ptr = nullptr;
+    const StopGateRelease reject_done_guard{mu, cv, reject_finished};
+
+    std::mutex clock_mu;
+    auto fake_now = pyloros::presentation::TimePoint{800'000ms};
+    const auto reader_clock = [&] {
+        if (entered_signing.exchange(false)) {
+            {
+                std::scoped_lock lock(mu);
+                in_signing_clock = true;
+            }
+            cv.notify_all();
+            {
+                std::unique_lock lock(mu);
+                check(cv.wait_for(lock, 5s, [&] { return reject_thread_started; }),
+                      "Timed out waiting for concurrent reject thread");
+            }
+            // Invoked while PilotReader::mutex_ is held; overlaps with reject_active() on thread 2.
+            static_cast<void>(controller_ptr->active_request());
+        }
+        std::scoped_lock lock(clock_mu);
+        return fake_now;
+    };
+
+    Dependencies deps;
+    deps.clock = reader_clock;
+    deps.poll_slice = 20ms;
+    deps.watch_status = [&](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+        int polls = 0;
+        observe([&](std::chrono::milliseconds) -> ReaderObservation {
+            ++polls;
+            if (polls == 2) {
+                entered_signing.store(true);
+                return {ReaderCardState::present_usable, false};
+            }
+            return {ReaderCardState::empty, false};
+        });
+    };
+    deps.with_card_session = [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+        {
+            std::unique_lock lock(mu);
+            static_cast<void>(cv.wait_for(lock, 5s, [&] { return reject_finished; }));
+        }
+        use(piv_ex);
+    };
+    PilotReader pilot(std::string(kReader), std::move(deps));
+    ApprovalController controller(
+        pilot,
+        {},
+        ApprovalControllerOptions{
+            [&] {
+                std::scoped_lock lock(clock_mu);
+                return fake_now;
+            },
+            0ms,
+        });
+    controller_ptr = &controller;
+
+    std::atomic<bool> reject_ok{false};
+    StopTestJoinThread rejecter{std::thread([&] {
+        {
+            std::unique_lock lock(mu);
+            check(cv.wait_for(lock, 5s, [&] { return in_signing_clock; }),
+                  "Timed out waiting for reader clock under PilotReader::mutex_");
+            reject_thread_started = true;
+        }
+        cv.notify_all();
+        reject_ok.store(controller.reject_active());
+        {
+            std::scoped_lock lock(mu);
+            reject_finished = true;
+        }
+        cv.notify_all();
+    })};
+
+    ApprovalRequest req;
+    req.challenge = pyloros::piv::generate_challenge();
+    req.authorized_client_host = "workstation-1";
+    req.comparison_code = "LOCK-FREE";
+    req.deadline = fake_now + 5s;
+    const auto resp = controller.handle_request(req);
+    rejecter.thread.join();
+    check(reject_ok.load() && resp.http_status == 403 && !resp.proof.has_value(),
+          "Overlapping clock active_request() and concurrent reject_active() must not deadlock");
+}
+
 // Measure RemoteReaderServer::stop() against a fake PC/SC reader delaying card exchanges (#145).
 void test_proxy_stop_bounds_with_delayed_pcsc()
 {
@@ -3643,6 +3738,7 @@ void test_proxy_stop_bounds_with_delayed_pcsc()
     test_retained_probe_after_request_destroyed(fx);
     test_late_reject_on_final_apdu_suppresses_proof_and_arms_cooldown(fx);
     test_late_reject_after_reader_signed_ok_suppresses_proof_and_arms_cooldown(fx);
+    test_clock_active_request_overlaps_concurrent_reject_without_deadlock(fx);
 }
 
 } // namespace

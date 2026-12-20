@@ -4,6 +4,7 @@
 #include "pyloros/presentation.hpp"
 #include "pyloros/token.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +45,9 @@ struct SignRequest {
     // Optional predicate polled between wait slices; returning true cancels the
     // active reservation as disconnected (e.g. when a remote peer closes TCP).
     std::function<bool()> check_disconnected{};
+    // Optional lock-free cancellation flag (e.g. operator rejection) read alongside
+    // deadline and reader phase under PilotReader's lock right before each APDU.
+    const std::atomic<bool>* cancel_flag{nullptr};
     // Effective policy for this attempt, applied before signing or EMV processing.
     std::uint32_t allowed_token_kinds{token::mask_all};
     bool refresh_baseline_after_prompt{false};

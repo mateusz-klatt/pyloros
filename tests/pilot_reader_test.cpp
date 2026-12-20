@@ -1387,6 +1387,40 @@ void test_mid_exchange_abort_between_apdus()
                     && pilot.discarded_result_count() == 1,
                 "Disconnect during the final APDU must discard the late signature");
     }
+
+    // 6. Direct disconnect() or deadline expiry occurring DURING a false check_disconnected() probe
+    //    must still prevent the next APDU from being admitted.
+    for (const bool expire_deadline : {false, true}) {
+        int apdu_calls = 0;
+        PilotReader* pilot_ptr = nullptr;
+        auto req = make_request(expire_deadline ? "emv-probe-deadline" : "emv-probe-disconnect",
+                                clock() + 1000ms);
+        req.check_disconnected = [&] {
+            if (apdu_calls == 1) {
+                if (expire_deadline) {
+                    clock.advance(1500ms);
+                } else {
+                    require(pilot_ptr->disconnect(req.request_id),
+                            "Expected disconnect during false probe to succeed");
+                }
+            }
+            return false;
+        };
+        const auto emv_ex = make_emv_exchange(mc.mastercard_replies(pyloros::token::derive_emv_challenge(req.challenge)));
+        PilotReader pilot(std::string(kReader), make_deps(
+            [&](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+                use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                    ++apdu_calls;
+                    return emv_ex(cmd);
+                });
+            }));
+        pilot_ptr = &pilot;
+        const auto res = pilot.sign_fresh_presentation(req);
+        const auto expected = expire_deadline ? Outcome::deadline : Outcome::disconnected;
+        require(apdu_calls == 1 && res.outcome == expected && !res.proof.has_value()
+                    && res.failure_category == FailureCategory::none,
+                "Cancellation during a false transport probe must still abort before APDU #2");
+    }
 }
 
 void test_predicate_throw_after_final_apdu()
