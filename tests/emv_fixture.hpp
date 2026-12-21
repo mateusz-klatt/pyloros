@@ -97,7 +97,7 @@ inline Proof proof(Profile profile)
 
 // SFI 1, record 1 is the only signed record. The test CA index 7F selects
 // the independently generated test key through the injected authority lookup.
-inline std::vector<Bytes> replies(Profile profile)
+inline std::vector<Bytes> replies(Profile profile, std::uint8_t ca_index = 0x7F)
 {
     const bool visa = profile == Profile::visa_fdda;
     const auto aid = hex(visa ? "A0000000031010" : "A0000000041010");
@@ -109,7 +109,7 @@ inline std::vector<Bytes> replies(Profile profile)
         : tlv("80", hex("010008010301"));
 
     const auto certificates = chain();
-    const auto issuer_record = tlv("70", join({tlv("8F", {0x7F}), tlv("90", certificates.issuer.signature),
+    const auto issuer_record = tlv("70", join({tlv("8F", {ca_index}), tlv("90", certificates.issuer.signature),
         tlv("9F32", certificates.issuer.exponent), tlv("9F47", certificates.card.exponent)}));
     const auto cdol = visa ? Bytes{} : tlv("8C", hex("9F02065F2A029F3704"));
     const auto card_record = tlv("70", join({tlv("9F46", certificates.card.signature),

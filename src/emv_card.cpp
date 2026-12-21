@@ -68,9 +68,22 @@ void append(Bytes& to, View from)
     to.insert(to.end(), from.begin(), from.end());
 }
 
+constexpr std::string_view digits = "0123456789ABCDEF";
+
+[[noreturn]] void unsupported_ca_index(Profile profile, std::uint8_t index)
+{
+    const auto network = profile == Profile::mastercard_cda ? "Mastercard" : "Visa";
+    auto message = std::string("Unsupported ") + network + " CA key index 0x"
+        + digits[index >> 4] + digits[index & 0x0f];
+    // Visa VSDC CA Public Keys, October 2026, Table 3.
+    if (profile == Profile::visa_fdda && index == 0x10) {
+        message += " (restricted to transit fare gates)";
+    }
+    throw std::runtime_error(message);
+}
+
 Bytes unhex(std::string_view value)
 {
-    constexpr std::string_view digits = "0123456789ABCDEF";
     Bytes result(value.size() / 2);
     for (std::size_t pos = 0; pos < result.size(); ++pos) {
         const auto high = digits.find(value[2 * pos]);
@@ -89,15 +102,17 @@ RsaPublicKey demo_authority(Profile profile, View index)
     if (profile == Profile::mastercard_cda) {
         if (index.front() == 0x05) {
             key.modulus = unhex(mastercard_05);
-        } else {
-            require(index.front() == 0x06, "Unsupported Mastercard CA key index");
+        } else if (index.front() == 0x06) {
             key.modulus = unhex(mastercard_06);
+        } else {
+            unsupported_ca_index(profile, index.front());
         }
     } else if (index.front() == 0x08) {
         key.modulus = unhex(visa_08);
-    } else {
-        require(index.front() == 0x09, "Unsupported Visa CA key index");
+    } else if (index.front() == 0x09) {
         key.modulus = unhex(visa_09);
+    } else {
+        unsupported_ca_index(profile, index.front());
     }
     key.exponent = {3};
     return key;

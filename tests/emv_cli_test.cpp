@@ -3,6 +3,9 @@
 #include "emv_vectors.hpp"
 #include "pyloros/pcsc.hpp"
 
+#include <openssl/evp.h>
+
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -21,6 +24,7 @@ using pyloros::emv::Profile;
 
 const std::string kReader = "ACS ACR1252 1S CL Reader PICC 0";
 Profile current_profile = Profile::mastercard_cda;
+std::uint8_t current_index = 0x7F;
 unsigned int reader_enumerations = 0;
 unsigned int card_sessions = 0;
 
@@ -84,6 +88,53 @@ void expect_usage(std::initializer_list<std::string_view> args)
             "Invalid emv CLI options must report usage without opening a reader");
 }
 
+void expect_card_error(std::initializer_list<std::string_view> args, std::string_view expected)
+{
+    try {
+        static_cast<void>(run(args));
+    } catch (const std::runtime_error& error) {
+        require(error.what() == expected && card_sessions == 1, error.what());
+        return;
+    }
+    throw std::runtime_error("Expected card verification to fail");
+}
+
+void test_transit_ca()
+{
+    using namespace emv_fixture;
+    const auto key = pyloros::emv_cli_authority(Profile::visa_fdda, hex("10"));
+    const auto input = join({hex("A00000000310"), key.modulus, key.exponent});
+    std::array<std::uint8_t, 20> digest{};
+    require(EVP_Q_digest(nullptr, "SHA1", nullptr, input.data(), input.size(), digest.data(), nullptr) == 1,
+            "CAPK checksum computation failed");
+    require(key.modulus.size() == 192 && key.exponent == Bytes{3}
+                && std::ranges::equal(digest, hex("BABB22F092C269235FFBFD5233853AFD769CB6FA")),
+            "Visa 10 CAPK differs from its published checksum");
+
+    for (const auto& invalid : {Bytes{}, hex("1099")}) {
+        try {
+            static_cast<void>(pyloros::emv_cli_authority(Profile::visa_fdda, invalid));
+            throw std::logic_error("Accepted malformed CA index");
+        } catch (const std::runtime_error& error) {
+            require(std::string_view(error.what()).find("key identifier") != std::string_view::npos, error.what());
+        }
+    }
+
+    require(pyloros::emv_cli_authority(Profile::visa_fdda, hex("09"))
+                == pyloros::emv::demo_authority(Profile::visa_fdda, hex("09")),
+            "Legacy CLI authority selection changed");
+    current_profile = Profile::mastercard_cda;
+    current_index = 0x10;
+    expect_card_error({"prove", emv_vectors::nonce}, "Unsupported Mastercard CA key index 0x10");
+
+    // The test issuer certificate uses a different root. Matching the index
+    // alone must never allow an export or a proof.
+    current_profile = Profile::visa_fdda;
+    expect_card_error({"export-key"}, "Unexpected RSA signature length");
+    expect_card_error({"prove", emv_vectors::nonce}, "Unexpected RSA signature length");
+    current_index = 0x7F;
+}
+
 } // namespace
 
 namespace pyloros {
@@ -98,7 +149,7 @@ void with_card(const std::string& reader, const std::function<void(const ApduExc
 {
     require(reader == kReader, "Unexpected reader selected");
     ++card_sessions;
-    const auto responses = emv_fixture::replies(current_profile);
+    const auto responses = emv_fixture::replies(current_profile, current_index);
     std::size_t index = 0;
     use([&](std::span<const std::uint8_t>) { return responses.at(index++); });
 }
@@ -136,7 +187,9 @@ int main()
                     "Invalid --ca-key file must fail before touching PC/SC");
         }
 
-        // Custom --ca-key overrides demo_authority for synthetic CA index 0x7F on both profiles,
+        test_transit_ca();
+
+        // Custom --ca-key overrides emv_cli_authority for synthetic CA index 0x7F on both profiles,
         // and --print-kind reports the exact canonical credential kind on stderr.
         for (const auto& [profile, expected_kind, expected_tag] :
              {std::tuple{Profile::mastercard_cda, "emv-mastercard-cda", "pyloros-emv1-cda "},

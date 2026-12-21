@@ -98,7 +98,7 @@ sudo install -d -o root -g root -m 0700 /etc/pyloros/remote
 sudo install -o root -g root -m 0600 ca.pem client.pem client.key /etc/pyloros/remote/
 ```
 
-### 2. Export public keys from your physical tokens (read-only)
+### 2. Export public keys from your physical tokens
 
 ```sh
 # YubiKey PIV slot 9E
@@ -108,7 +108,14 @@ pylorosctl piv export-key --print-kind > piv-p256.pem || rm -f piv-p256.pem
 pylorosctl emv export-key --print-kind > card.pem || rm -f card.pem
 ```
 
-These commands only read public data. They never write to the token, change its PIN, or reset it. For `piv-p256`, slot `9E` must already hold an ECC P-256 key generated on the token (for example `ykman piv keys generate --algorithm ECCP256 9e pub.pem`; see [`docs/piv-verification.md`](docs/piv-verification.md)). Generating a key replaces what is in the slot, so only do this on a token or slot you have set aside for Pyloros.
+The EMV commands select the certificate authority by network and key index.
+Since 1.3.2 the local CLI recognizes Visa index `0x10` in `emv export-key` and
+`emv prove`. No external CA file is needed for that index. See the
+[scope of the Visa key](SECURITY.md#visa-ca-index-0x10).
+A contactless exchange can increment the card's transaction counter.
+Keep the exported public key private and pair EMV with the account password.
+
+For `piv-p256`, slot `9E` must already hold an ECC P-256 key generated on the token (for example `ykman piv keys generate --algorithm ECCP256 9e pub.pem`; see [`docs/piv-verification.md`](docs/piv-verification.md)). Generating a key replaces what is in the slot, so only do this on a token or slot you have set aside for Pyloros.
 
 ### 3. Enroll & manage keys on the remote Linux host
 
