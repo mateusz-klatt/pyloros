@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-21
+
+### Added
+
+- The local, non-payment `emv export-key` and `emv prove` commands recognize
+  Visa CA index `0x10` without an external PEM file. See the
+  [Visa key scope](SECURITY.md#visa-ca-index-0x10). The C ABI and the PAM
+  and remote authentication policies are unchanged.
+
+### Fixed
+
+- Unsupported EMV certificate authorities now report the network and the
+  two-digit hexadecimal CA index, without printing card identifiers.
+
 ## [1.3.0] - 2026-12-20
 
 ### Added

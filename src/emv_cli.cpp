@@ -206,6 +206,23 @@ int run_emv_card_command(bool prove, std::span<const std::string_view> args, std
 
 } // namespace
 
+emv::RsaPublicKey emv_cli_authority(Profile profile, std::span<const std::uint8_t> index)
+{
+    if (profile != Profile::visa_fdda || index.size() != 1 || index.front() != 0x10) {
+        return emv::demo_authority(profile, index);
+    }
+    // Visa VSDC CA Public Keys, October 2026, Table 3. Payment terminal use
+    // is restricted to transit fare gates. Keep this key out of default trust.
+    constexpr std::string_view modulus =
+        "E9E77CD1BAB4885B6609D792DF96C600653DDF0A728983F7B4E46CBA5332BC02"
+        "6BA4FB1C1A6DC562EAADCF2A8AE987788B3680F176A21EE087327DB745DD902E"
+        "4A27339BBF22A678B53CCEE23B36DCA238DB8EA3A6C3082CC4D1144CDE2793A2"
+        "292E923D0C941068C5C67A8CE72D94AA96D0CFDB181E99609E0CD0731466CF2D"
+        "20B65ADBAB676A6997A3EF10A5B6C8870DE21AE97803B6F71B9F1F25DF53D62B"
+        "055176CF32B2ACC3644F2350F73816F3D14C1FB6D8D30695E36F377AB0F4456D";
+    return {unhex(modulus), {3}};
+}
+
 int run_emv_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err,
                 const emv::AuthorityLookup& lookup)
 {

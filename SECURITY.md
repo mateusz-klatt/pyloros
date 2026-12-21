@@ -55,6 +55,21 @@ We aim to acknowledge reports within 72 hours and coordinate disclosure once a t
 - **`emv-mastercard-cda` (including Walletmor) and `emv-visa-fdda`:** Constrained by the EMV contactless specification to a 32-bit Unpredictable Number (`9F37`) and legacy RSA with SHA-1 signature recovery (`src/emv_legacy_digest.cpp`), and increment the on-card transaction counter (`9F36`). See [Known limitations](#known-limitations). Always pair EMV tokens with the account password (`auth requisite pam_unix.so` before the module) and a failed-attempt lockout.
 - **Legacy card UID (`enroll`):** A contactless UID can be cloned. Direct local PAM accepts UID bindings only with the `allow_legacy_uid` module option; `remote=` and `supervisor=` modes reject them. Use cryptographic token bindings for authentication.
 
+### Visa CA index 0x10
+
+The local CLI uses the Visa public key for RID `A000000003` and index `0x10`
+only in the non-payment EMV demonstration commands `emv export-key` and
+`emv prove`. [Visa VSDC CA Public Keys, tables 1 and 3](https://digitalpartnerservices.visaonline.com/Document/Download/579)
+restricts the 1536-bit key in payment terminals to transit fare gates.
+Do not use Pyloros to authorize payments. The demo checks the certificate
+chain but does not check certificate expiry or revocation. An explicit
+`--ca-key` overrides the built-in lookup and must come from a trusted source.
+
+PAM and remote verification continue to use the enrolled card public key.
+The CLI checks the chain before exporting a key and verifies the challenge
+signature before returning a proof. A successful export alone does not
+demonstrate possession of the private key.
+
 ## Pre-`v1.0.0` Security Review Summary
 
 Before cutting `v1.0.0`, the C++20 production codebase went through internal review covering all modules added since `#21` (`ae97698`), followed by an independent whole-code review. Zero `CRITICAL` issues were found. The `HIGH` and `MEDIUM` findings were fixed before release, except those listed under [Known limitations](#known-limitations) (EMV challenge binding, the trusted reader host, and the direct-mode reservation), which are documented instead:

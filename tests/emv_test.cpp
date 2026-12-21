@@ -447,8 +447,12 @@ void test_card_protocol()
     check(demo_authority(Profile::visa_fdda, hex("08")).modulus.size() == 176, "Archived Visa CAPK");
     check(demo_authority(Profile::visa_fdda, hex("09")).modulus.size() == 248, "Visa CAPK");
     rejected([] { demo_authority(Profile::visa_fdda, {}); }, "key identifier");
-    rejected([] { demo_authority(Profile::visa_fdda, hex("10")); }, "Unsupported Visa");
-    rejected([] { demo_authority(Profile::mastercard_cda, hex("07")); }, "Unsupported Mastercard");
+    rejected([] { demo_authority(Profile::visa_fdda, hex("1099")); }, "key identifier");
+    rejected([] { demo_authority(Profile::visa_fdda, hex("10")); },
+             "Unsupported Visa CA key index 0x10 (restricted to transit fare gates)");
+    rejected([] { demo_authority(Profile::visa_fdda, hex("AF")); }, "Unsupported Visa CA key index 0xAF");
+    rejected([] { demo_authority(Profile::mastercard_cda, hex("07")); },
+             "Unsupported Mastercard CA key index 0x07");
 }
 
 } // namespace
