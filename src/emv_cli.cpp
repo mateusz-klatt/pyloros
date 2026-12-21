@@ -220,7 +220,10 @@ emv::RsaPublicKey emv_cli_authority(Profile profile, std::span<const std::uint8_
         "292E923D0C941068C5C67A8CE72D94AA96D0CFDB181E99609E0CD0731466CF2D"
         "20B65ADBAB676A6997A3EF10A5B6C8870DE21AE97803B6F71B9F1F25DF53D62B"
         "055176CF32B2ACC3644F2350F73816F3D14C1FB6D8D30695E36F377AB0F4456D";
-    return {unhex(modulus), {3}};
+    emv::RsaPublicKey key;
+    key.modulus = unhex(modulus);
+    key.exponent = {3};
+    return key;
 }
 
 int run_emv_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err,
