@@ -526,8 +526,8 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
             requested.check_disconnected = check_transport_gone;
             notify(request, std::move(requested));
         };
-        sign_req.on_tap_again = [this, &request, numeric_id](const pilot_reader::SignResult& broken_off) {
-            notify(request, ApprovalEvent{
+        const auto ask_for_another_tap = [this, &request, numeric_id](const pilot_reader::SignResult& broken_off) {
+            ApprovalEvent tap_again{
                 ApprovalEventKind::tap_again,
                 request.authorized_client_host,
                 request.comparison_code,
@@ -535,8 +535,10 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
                 numeric_id,
                 broken_off.failure_category,
                 broken_off.pcsc_status,
-            });
+            };
+            notify(request, std::move(tap_again));
         };
+        sign_req.on_tap_again = ask_for_another_tap;
         result = reader_.sign_fresh_presentation(sign_req);
         signed_ok = (result.outcome == presentation::Outcome::signed_ok);
         run_before_slot_finish_hook_for_tests();
