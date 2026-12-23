@@ -27,12 +27,14 @@ four files:
 - `NOTICE`
 - `THIRD_PARTY_NOTICES.md`
 
-**Linux PAM module (`pam_pyloros.so`)**: not distributed in the CLI archives.
-It depends on the host distribution's `libpam` and `glibc`, and requires root
-installation under `/usr/local/lib/pyloros` with `/etc/security/pyloros`
-(`0700`, `root:root`) and explicit PAM stack configuration. Build and install
-it from source with `sudo cmake --install build`; see
-[the PAM binding-store access model](pam-binding-access.md).
+**Linux PAM module (`pam_pyloros.so`)**: not in the CLI archives. Since 1.3.0 it
+has its own archives, `pyloros-pam_<version>_linux_<arch>.tar.gz`; see
+[Official signed releases](../README.md#official-signed-releases). It depends on
+the host distribution's `libpam` and `glibc`, and requires root installation
+under `/usr/local/lib/pyloros` with `/etc/security/pyloros` (`0700`,
+`root:root`) and explicit PAM stack configuration. On hosts that the archives do
+not support, build and install it from source with `sudo cmake --install build`.
+See [the PAM binding-store access model](pam-binding-access.md).
 
 ## Platform linking and verification policy
 

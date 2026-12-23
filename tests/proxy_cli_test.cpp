@@ -1715,7 +1715,7 @@ int main()
                 {FailMode::busy, " (card busy in another program, PC/SC 0x8010000b).\n"},
                 {FailMode::removed, " (card removed during exchange, PC/SC 0x80100069).\n"},
                 {FailMode::reset, " (card reset by another program, PC/SC 0x80100068).\n"},
-                {FailMode::exchange_with_code, " (card exchange error, PC/SC 0x8010002f).\n"},
+                {FailMode::exchange_with_code, " (card exchange error, PC/SC 0x0000001f).\n"},
                 {FailMode::exchange_plain, " (card exchange error).\n"},
                 {FailMode::reader_unavail_with_code, " (reader unavailable, PC/SC 0x80100017).\n"},
                 {FailMode::token_err, " (token returned an error).\n"},
@@ -1756,7 +1756,8 @@ int main()
                                                      "SENSITIVE_CARD_DATA_MUST_NOT_LEAK");
                         }
                         if (mode == FailMode::exchange_with_code) {
-                            throw pyloros::PcscError(0x8010002fU, pyloros::PcscErrorCategory::other,
+                            // Windows also reports plain system errors, here ERROR_GEN_FAILURE.
+                            throw pyloros::PcscError(0x1fU, pyloros::PcscErrorCategory::other,
                                                      "SENSITIVE_CARD_DATA_MUST_NOT_LEAK");
                         }
                         if (mode == FailMode::exchange_plain) {
