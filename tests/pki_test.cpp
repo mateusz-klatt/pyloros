@@ -125,7 +125,7 @@ pyloros::piv::Bytes sign_piv_challenge(EVP_PKEY* token_key, const pyloros::piv::
     return sig;
 }
 
-// The certificate ends on 30 February.
+// The certificate ends on 30 February. OpenSSL 3.0 keeps writing the old end date until i2d_re_X509_tbs.
 std::string with_impossible_end_date(std::string_view cert_pem)
 {
     const std::unique_ptr<BIO, decltype(&BIO_free)> in(
@@ -136,7 +136,8 @@ std::string with_impossible_end_date(std::string_view cert_pem)
         ASN1_STRING_type_new(V_ASN1_UTCTIME), &ASN1_STRING_free);
     const std::unique_ptr<BIO, decltype(&BIO_free)> out(BIO_new(BIO_s_mem()), &BIO_free);
     check(cert != nullptr && ASN1_STRING_set(end.get(), "300230120000Z", -1) == 1
-              && X509_set1_notAfter(cert.get(), end.get()) == 1 && PEM_write_bio_X509(out.get(), cert.get()) == 1,
+              && X509_set1_notAfter(cert.get(), end.get()) == 1 && i2d_re_X509_tbs(cert.get(), nullptr) > 0
+              && PEM_write_bio_X509(out.get(), cert.get()) == 1,
           "Failed to make a certificate with an impossible end date");
     std::string pem(BIO_ctrl_pending(out.get()), '\0');
     check(BIO_read(out.get(), pem.data(), static_cast<int>(pem.size())) == static_cast<int>(pem.size()),
