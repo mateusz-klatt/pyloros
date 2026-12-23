@@ -162,6 +162,7 @@ std::string read_bounded_pem_file(const std::filesystem::path& path, const char*
     const int fd = ::open(path.c_str(), open_flags);
     if (fd < 0) {
         const std::error_code reason{errno, std::generic_category()};
+        require(!secret || reason.value() != ELOOP, "Refusing to follow symbolic link for the CA private key file");
         throw std::runtime_error(detail::with_reason(std::string("Could not open ") + label, reason));
     }
     std::unique_ptr<std::FILE, FileCloser> file(::fdopen(fd, "rb"));

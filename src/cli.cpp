@@ -192,6 +192,16 @@ int enroll_key_command(std::span<const std::string_view> args, std::ostream& out
 }
 #endif
 
+// Only the word directly after the command or its subcommand asks for help. Further on it can
+// be a value, such as an account name, and then a command that verifies something must not
+// report success without doing it.
+bool asks_for_help(std::span<const std::string_view> args)
+{
+    constexpr std::array<std::string_view, 4> with_subcommands{"emv", "piv", "pki", "remote"};
+    const std::size_t position = std::ranges::find(with_subcommands, args.front()) == with_subcommands.end() ? 1 : 2;
+    return args.size() > 1 && args.size() <= position + 1 && is_help(args.back());
+}
+
 std::optional<int> dispatch_subcommand(std::span<const std::string_view> args,
                                        std::ostream& out,
                                        std::ostream& err)
@@ -255,7 +265,7 @@ int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostr
         show_all_usages(err);
         return 2;
     }
-    if (args.size() > 1 && is_help(args.back())) {
+    if (asks_for_help(args)) {
         out << "Usage:\n" << command->usage;
         return 0;
     }
