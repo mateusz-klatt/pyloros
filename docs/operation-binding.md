@@ -1,6 +1,7 @@
 # Operation-bound approval (protocol 4)
 
-Status: **proposal, not implemented.** It answers the five open items of
+Status: **proposal. Only the library (step 2) exists, and nothing uses it
+yet.** It answers the five open items of
 [`pyl6-approval-binding.md`](pyl6-approval-binding.md) for Linux-PAM requests.
 Decisions P1A and P2A stay as they are. The code comes in the steps listed
 under [Steps](#steps). Before a release, the owner of the project has to
@@ -346,8 +347,8 @@ Not covered:
 
 Each step leaves `master` releasable.
 
-1. **This document.**
-2. **Library.** `include/pyloros/operation.hpp` and `src/operation.cpp`: the
+1. **This document.** Done.
+2. **Library.** Done: `include/pyloros/operation.hpp` and `src/operation.cpp`, the
    description type, `encode`, `decode`, `digest` and `bind_challenge`. Tests:
    the three vectors, every decoder rule above with one failing input each,
    and `decode(encode(x)) == x` over the limits. Nothing calls it yet.

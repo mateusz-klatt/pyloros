@@ -253,14 +253,15 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++ \
             -DBUILD_TESTING=OFF -DPYLOROS_BUILD_FUZZERS=ON
-          cmake --build build --parallel --target http_fuzzer config_fuzzer piv_fuzzer supervisor_fuzzer
+          cmake --build build --parallel \
+            --target http_fuzzer config_fuzzer piv_fuzzer operation_fuzzer supervisor_fuzzer
 
       - name: Run every target for one minute
         env:
           ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer
         run: |
           mkdir -p build/findings
-          targets=(http config piv supervisor)
+          targets=(http config piv operation supervisor)
           pids=()
           for target in "${targets[@]}"; do
             mkdir -p "build/new/$target"

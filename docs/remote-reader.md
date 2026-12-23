@@ -236,7 +236,7 @@ Before presenting a contactless token or hand implant, the operator must be able
 ## Supervise the proxy with a desktop application
 
 Pyloros.Tray starts the proxy through redirected pipes using
-`pylorosctl serve-proxy --config <proxy.conf> --approval-mode jsonl`.
+`pylorosctl serve-proxy --config <proxy.conf> --approval-mode jsonl --jsonl-events 2`.
 In this mode, stdout carries UTF-8 JSON Lines and startup and connection
 diagnostics go to stderr. The default `--approval-mode console` keeps the
 interactive operator prompt.
