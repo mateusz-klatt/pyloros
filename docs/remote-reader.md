@@ -91,11 +91,12 @@ and omit the names you want to exclude. Empty lists, duplicate or unknown
 names, out-of-order entries and spaces inside the list fail configuration
 validation. This setting is invalid in the client's `remote.conf`.
 
-The existing PAM and CLI clients use protocol 2. They send no profile list,
-so the proxy enforces its own list. A tap with an excluded profile ends
+The remote mode of `pam_pyloros.so` uses protocol 2. It sends no profile
+list, so the proxy enforces its own list. A tap with an excluded profile ends
 with the existing HTTP 502 signing failure.
 
-The SDKs use [protocol 3](c-abi.md#protocol-3-and-migration) and send a
+The SDKs and, since 1.3, `pylorosctl remote verify` use
+[protocol 3](c-abi.md#protocol-3-and-migration) and send a
 canonical `X-Pyloros-Token-Kinds` list. The proxy accepts only profiles on
 both lists. If the intersection is empty, the proxy returns HTTP 422 before
 reserving the reader. If the reader detects an excluded profile after

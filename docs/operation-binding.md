@@ -21,9 +21,9 @@ description, the codes differ and the signature does not verify.
 - In scope: remote mode of `pam_pyloros.so` (`remote=`), `serve-proxy`, the
   proxy console and Pyloros.Tray.
 - Not in scope: local PAM mode and `supervisor=` mode (there is no remote
-  display), the C ABI and the Java and .NET SDKs (they stay on protocol 3),
-  `pylorosctl remote verify` (stays on protocol 2), and the approval of
-  software publication (P2A; it reuses this format later with its own `kind`).
+  display), the C ABI, the Java and .NET SDKs and `pylorosctl remote verify`
+  (they stay on protocol 3), and the approval of software publication (P2A; it
+  reuses this format later with its own `kind`).
 - The code that reads payment cards and lets them sign is not changed. It
   receives a 32-byte challenge as before.
 
