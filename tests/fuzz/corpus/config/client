@@ -1,0 +1,9 @@
+# client
+connect_host = reader.example
+port = 8443
+server_dns_name = reader.example
+host_header = reader.example:8443
+ca_cert = /etc/pyloros/ca.pem
+client_cert = /etc/pyloros/client.pem
+client_key = /etc/pyloros/client.key
+timeout_ms = 22000

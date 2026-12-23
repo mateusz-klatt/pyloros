@@ -1,0 +1,6 @@
+connect_host=192.0.2.1
+port=1
+server_dns_name=a
+ca_cert=a
+client_cert=b
+client_key=c

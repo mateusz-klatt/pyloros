@@ -65,7 +65,8 @@ struct ExchangeResult {
 // Compute the SHA-256 leaf certificate fingerprint from a PEM-encoded X.509 certificate.
 Fingerprint certificate_sha256_pem(std::string_view cert_pem);
 
-// Format and strictly parse 64-character lowercase hexadecimal SHA-256 fingerprints.
+// Format a SHA-256 fingerprint as 64 lowercase hexadecimal characters, and strictly
+// parse one. Parsing also accepts uppercase characters.
 std::string fingerprint_hex(const Fingerprint& fingerprint);
 Fingerprint parse_fingerprint_hex(std::string_view hex);
 
