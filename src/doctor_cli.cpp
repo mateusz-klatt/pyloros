@@ -35,7 +35,6 @@ namespace {
 #define PYLOROS_VERSION "0.0.0"
 #endif
 
-constexpr int expiry_warning_days = 30;
 constexpr int http_bad_request = 400;
 constexpr int http_forbidden = 403;
 constexpr int http_upgrade_required = 426;
@@ -205,7 +204,7 @@ void check_certificate_window(X509* cert,
         ++counts.errors;
         return;
     }
-    if (after_days < expiry_warning_days) {
+    if (after_days < remote_reader::certificate_expiry_notice.count()) {
         out << "[WARN] " << label << ": expires in " << after_days << " day(s)\n";
         ++counts.warnings;
         return;

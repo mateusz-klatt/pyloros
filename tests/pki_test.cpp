@@ -132,6 +132,11 @@ void test_pki_library()
     check(!ca.cert_pem.empty() && !ca.key_pem.empty(), "Generated CA PEMs must not be empty");
     check(ca.fingerprint != ca2.fingerprint, "Two freshly generated CAs must have distinct fingerprints");
     check(rr::certificate_sha256_pem(ca.cert_pem) == ca.fingerprint, "CA fingerprint mismatch");
+    const auto end_error = rr::certificate_not_after(ca2.cert_pem)
+                           - (std::chrono::system_clock::now() + std::chrono::days(30));
+    check(std::chrono::abs(end_error) < std::chrono::minutes(1), "Wrong end date of a certificate for 30 days");
+    expect_throws([] { static_cast<void>(rr::certificate_not_after("no certificate")); },
+                  "Could not parse X.509 certificate PEM", "End date of an unreadable certificate accepted");
 
     // Invalid CA parameters.
     expect_throws([] { static_cast<void>(pki::generate_ca("")); }, "Invalid CA common name",

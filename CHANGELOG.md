@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   connection to the proxy without a tap and without reserving the reader:
   network, TLS, both certificates, `allow_client` and the Host header. For such
   a check the proxy prints one line `Rejected before reservation: ... HTTP 426`.
+- In the last 30 days of this host's client certificate, the remote mode of the
+  PAM module shows its end date after each successful tap. Once it has expired,
+  the message is `this host's certificate has expired. Renew it.` instead of
+  `cannot reach the reader`.
 
 ### Changed
 

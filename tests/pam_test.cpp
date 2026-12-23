@@ -168,6 +168,17 @@ int capture_info_prompt(int num_msg, const pam_message** msg, pam_response** res
     return PAM_SUCCESS;
 }
 
+// Shows the first message and fails on every later one.
+int fail_second_message(int num_msg, const pam_message** msg, pam_response** resp, void* context)
+{
+    auto* state = static_cast<CapturedInfo*>(context);
+    if (state->messages.empty()) {
+        return capture_info_prompt(num_msg, msg, resp, context);
+    }
+    state->messages.emplace_back(msg[0]->msg);
+    return PAM_CONV_ERR;
+}
+
 int run_pam_conversation(const fs::path& directory, const char* user, int flags, const pam_conv& conversation)
 {
     pam_handle_t* handle = nullptr;
@@ -535,7 +546,15 @@ struct PamTestPki {
     pyloros::remote_reader::Fingerprint client_fp{};
     std::string unenrolled_cert_pem;
     std::string unenrolled_key_pem;
+    std::string expiring_cert_pem;
+    std::string expiring_key_pem;
+    std::string expiring_date;
+    std::string expired_cert_pem;
+    std::string expired_key_pem;
 };
+
+constexpr long hour = 3600;
+constexpr long notice_period = 30 * 24 * hour;
 
 PamTestPki build_pam_test_pki()
 {
@@ -567,7 +586,7 @@ PamTestPki build_pam_test_pki()
     if (!ca_cert || !ca_name || X509_set_version(ca_cert.get(), 2) != 1
         || ASN1_INTEGER_set(X509_get_serialNumber(ca_cert.get()), 1) != 1
         || X509_gmtime_adj(X509_getm_notBefore(ca_cert.get()), -3600) == nullptr
-        || X509_gmtime_adj(X509_getm_notAfter(ca_cert.get()), 86400) == nullptr
+        || X509_gmtime_adj(X509_getm_notAfter(ca_cert.get()), 2 * notice_period) == nullptr
         || X509_set_pubkey(ca_cert.get(), ca_key.get()) != 1
         || X509_NAME_add_entry_by_txt(ca_name.get(), "CN", MBSTRING_ASC,
                                       reinterpret_cast<const unsigned char*>("Pyloros PAM Test CA"), -1, -1, 0) != 1
@@ -583,14 +602,16 @@ PamTestPki build_pam_test_pki()
     }
 
     long serial = 2;
-    auto issue = [&](const char* cn, const char* dns, const char* eku) {
+    std::string last_expiry_date;
+    // Just long enough to stay silent about the expiry, unless a test asks for something else.
+    auto issue = [&](const char* cn, const char* dns, const char* eku, long lifetime = notice_period + hour) {
         auto leaf_key = gen_key();
         OpenSslPtr<X509, X509_free> leaf(X509_new(), X509_free);
         OpenSslPtr<X509_NAME, X509_NAME_free> sub(X509_NAME_new(), X509_NAME_free);
         if (!leaf || !sub || X509_set_version(leaf.get(), 2) != 1
             || ASN1_INTEGER_set(X509_get_serialNumber(leaf.get()), serial++) != 1
             || X509_gmtime_adj(X509_getm_notBefore(leaf.get()), -3600) == nullptr
-            || X509_gmtime_adj(X509_getm_notAfter(leaf.get()), 3600) == nullptr
+            || X509_gmtime_adj(X509_getm_notAfter(leaf.get()), lifetime) == nullptr
             || X509_set_pubkey(leaf.get(), leaf_key.get()) != 1
             || X509_NAME_add_entry_by_txt(sub.get(), "CN", MBSTRING_ASC,
                                           reinterpret_cast<const unsigned char*>(cn), -1, -1, 0) != 1
@@ -607,6 +628,13 @@ PamTestPki build_pam_test_pki()
         if (X509_sign(leaf.get(), ca_key.get(), EVP_sha256()) <= 0) {
             throw std::runtime_error("Failed to sign leaf cert");
         }
+        std::tm end{};
+        std::array<char, 11> date{};
+        if (ASN1_TIME_to_tm(X509_get0_notAfter(leaf.get()), &end) != 1
+            || std::strftime(date.data(), date.size(), "%Y-%m-%d", &end) != 10) {
+            throw std::runtime_error("Failed to read the end date of a leaf cert");
+        }
+        last_expiry_date = date.data();
         return std::pair{cert_pem(leaf.get()), key_pem(leaf_key.get())};
     };
 
@@ -623,6 +651,11 @@ PamTestPki build_pam_test_pki()
     pki.client_fp = pyloros::remote_reader::certificate_sha256_pem(cli.first);
     pki.unenrolled_cert_pem = rogue.first;
     pki.unenrolled_key_pem = rogue.second;
+    std::tie(pki.expired_cert_pem, pki.expired_key_pem) =
+        issue("sudo-host", "sudo-host.home.internal", "clientAuth", -60);
+    std::tie(pki.expiring_cert_pem, pki.expiring_key_pem) =
+        issue("sudo-host", "sudo-host.home.internal", "clientAuth", notice_period - hour);
+    pki.expiring_date = last_expiry_date;
     return pki;
 }
 
@@ -644,6 +677,8 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
     constexpr auto host_refused_text = "Pyloros: this host is not allowed to use the reader.";
     constexpr auto unavailable_log = "Pyloros remote reader is unavailable";
     constexpr auto unavailable_text = "Pyloros: the reader is unavailable.";
+    constexpr auto expired_log = "The Pyloros client certificate of this host has expired";
+    constexpr auto expired_text = "Pyloros: this host's certificate has expired. Renew it.";
 
     // Option validation in remote mode.
     check(directory, "empty remote option", "present", multi_user, auth + " remote=\n",
@@ -664,6 +699,14 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
     write_text_file(wide_key_path, pki.client_key_pem, 0640);
     write_text_file(rogue_cert_path, pki.unenrolled_cert_pem);
     write_text_file(rogue_key_path, pki.unenrolled_key_pem, 0600);
+    const auto expiring_cert_path = directory / "client-expiring.pem";
+    const auto expiring_key_path = directory / "client-expiring.key";
+    const auto expired_cert_path = directory / "client-expired.pem";
+    const auto expired_key_path = directory / "client-expired.key";
+    write_text_file(expiring_cert_path, pki.expiring_cert_pem);
+    write_text_file(expiring_key_path, pki.expiring_key_pem, 0600);
+    write_text_file(expired_cert_path, pki.expired_cert_pem);
+    write_text_file(expired_key_path, pki.expired_key_pem, 0600);
 
     std::mutex sim_mutex;
     std::deque<pyloros::ReaderObservation> events;
@@ -698,6 +741,8 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
     pyloros::pilot_reader::PilotReader pilot("ACS ACR1252 Dual Reader PICC 00 00", std::move(deps));
     pyloros::remote_reader::ClientAllowlist allowlist;
     allowlist.enroll(pki.client_fp, "sudo-host");
+    allowlist.enroll(pyloros::remote_reader::certificate_sha256_pem(pki.expiring_cert_pem), "sudo-host");
+    allowlist.enroll(pyloros::remote_reader::certificate_sha256_pem(pki.expired_cert_pem), "sudo-host");
 
     std::mutex approval_mutex;
     std::vector<pyloros::remote_transport::ApprovalEvent> approval_events;
@@ -725,6 +770,9 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
     const auto unenrolled_conf_path = directory / "remote-unenrolled.conf";
     const auto relative_key_conf_path = directory / "remote-relative.conf";
     const auto wide_key_conf_path = directory / "remote-wide-key.conf";
+    const auto expiring_conf_path = directory / "remote-expiring.conf";
+    const auto expired_conf_path = directory / "remote-expired.conf";
+    const auto no_cert_conf_path = directory / "remote-no-cert.conf";
     const std::string remote_required = auth + " remote=" + remote_conf_path.string() + "\n";
     const std::string remote_both = remote_required + "auth required pam_permit.so\n";
 
@@ -760,6 +808,9 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
         write_remote_conf(unenrolled_conf_path, server.bound_port(), rogue_cert_path, rogue_key_path);
         write_remote_conf(relative_key_conf_path, server.bound_port(), cli_cert_path, "client.key");
         write_remote_conf(wide_key_conf_path, server.bound_port(), cli_cert_path, wide_key_path);
+        write_remote_conf(expiring_conf_path, server.bound_port(), expiring_cert_path, expiring_key_path);
+        write_remote_conf(expired_conf_path, server.bound_port(), expired_cert_path, expired_key_path);
+        write_remote_conf(no_cert_conf_path, server.bound_port(), cli_key_path, cli_key_path);
 
         auto arm_tap = [&](std::string mode, std::deque<pyloros::ReaderObservation> obs) {
             std::scoped_lock lock(sim_mutex);
@@ -774,7 +825,8 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
                                      int expected, std::string_view expected_log = {},
                                      bool expect_prompt = true,
                                      std::string_view expected_error = {},
-                                     int flags = 0) -> std::vector<std::string> {
+                                     int flags = 0,
+                                     std::string_view expected_notice = {}) -> std::vector<std::string> {
             take_pam_test_uid_calls();
             write_policy_and_case(directory, "present", stack);
             CapturedInfo captured;
@@ -787,12 +839,15 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
             if (captured.saw_unexpected_style) {
                 throw std::runtime_error(std::string(label) + " sent a non-PAM_TEXT_INFO message");
             }
-            const std::size_t expected_msgs = expect_prompt ? 1U : 0U;
+            const std::size_t expected_msgs = (expect_prompt ? 1U : 0U) + (expected_notice.empty() ? 0U : 1U);
             if (captured.messages.size() != expected_msgs) {
                 throw std::runtime_error(std::string(label) + " produced "
                                          + std::to_string(captured.messages.size())
                                          + " PAM_TEXT_INFO message(s), expected "
                                          + std::to_string(expected_msgs));
+            }
+            if (!expected_notice.empty() && captured.messages.back() != expected_notice) {
+                throw std::runtime_error(std::string(label) + " ended with: " + captured.messages.back());
             }
             const bool error_matches = expected_error.empty()
                 ? captured.errors.empty()
@@ -868,6 +923,45 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
         if (take_remote_sign_calls() != 1) {
             throw std::runtime_error("Remote PAM under PAM_SILENT did not sign exactly once");
         }
+
+        // 3b2. In the last 30 days of the certificate, a successful login names its end, also under PAM_SILENT.
+        const std::string expiring_both = auth + " remote=" + expiring_conf_path.string()
+                                          + "\nauth required pam_permit.so\n";
+        const std::string expiry_notice = "Pyloros: this host's certificate expires on " + pki.expiring_date
+                                          + ". Renew it before then, or the reader will refuse this host.";
+        for (const int flags : {0, static_cast<int>(PAM_SILENT)}) {
+            arm_tap("piv-valid", {{pyloros::ReaderCardState::empty, false},
+                                  {pyloros::ReaderCardState::present_usable, false}});
+            static_cast<void>(check_remote_info("Remote PAM names the end of the certificate", multi_user,
+                                                expiring_both, PAM_SUCCESS, {}, true, {}, flags, expiry_notice));
+        }
+
+        // 3b3. The notice comes after the decision: a conversation that cannot show it changes nothing.
+        {
+            arm_tap("piv-valid", {{pyloros::ReaderCardState::empty, false},
+                                  {pyloros::ReaderCardState::present_usable, false}});
+            write_policy_and_case(directory, "present", expiring_both);
+            CapturedInfo shown;
+            const pam_conv conversation{fail_second_message, &shown};
+            const int status = run_pam_conversation(directory, multi_user, 0, conversation);
+            verify_pam_outcome("Remote PAM ignores PAM_CONV_ERR on the expiry notice", status, PAM_SUCCESS, {}, 0);
+            if (shown.messages.size() != 2 || shown.messages.back() != expiry_notice) {
+                throw std::runtime_error("Remote PAM did not try to show the expiry notice once");
+            }
+        }
+
+        // 3b4. A refused login doesn't mention the certificate.
+        arm_tap("piv-wrong-key", {{pyloros::ReaderCardState::empty, false},
+                                  {pyloros::ReaderCardState::present_usable, false}});
+        static_cast<void>(check_remote_info("Remote PAM keeps the expiry notice for successful logins", multi_user,
+                                            expiring_both, PAM_AUTH_ERR, token_verify_failure, true,
+                                            wrong_token_text));
+
+        // 3b5. An expired certificate is named as the reason, and the login fails.
+        static_cast<void>(check_remote_info("Remote PAM names an expired certificate", multi_user,
+                                            auth + " remote=" + expired_conf_path.string() + "\n",
+                                            PAM_AUTH_ERR, expired_log, false, expired_text));
+        static_cast<void>(take_remote_sign_calls());
 
         // 3c. A failing conversation (PAM_CONV_ERR) abandons the request before any tap.
         clear_approval_events();
@@ -978,6 +1072,9 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
                                             PAM_AUTH_ERR, remote_config_failure, false));
         static_cast<void>(check_remote_info("Remote PAM rejects non-owner-only client key (0640)", multi_user,
                                             auth + " remote=" + wide_key_conf_path.string() + "\n",
+                                            PAM_AUTH_ERR, remote_config_failure, false));
+        static_cast<void>(check_remote_info("Remote PAM rejects a client certificate file without a certificate",
+                                            multi_user, auth + " remote=" + no_cert_conf_path.string() + "\n",
                                             PAM_AUTH_ERR, remote_config_failure, false));
 
         // 6b. Each remaining proxy status gets its own static log and user message.

@@ -181,6 +181,20 @@ void show_result(pam_handle_t* pamh, const char* text) noexcept
 
 constexpr auto wrong_token_text = "Pyloros: this token is not enrolled for this account.";
 
+// Once the certificate has expired, the reader refuses every request of this host.
+// The warning comes after the decision, and nothing here can change it.
+void warn_before_expiry(pam_handle_t* pamh, std::chrono::sys_seconds not_after) noexcept
+{
+    if (not_after - std::chrono::system_clock::now() >= pyloros::remote_reader::certificate_expiry_notice) {
+        return;
+    }
+    const std::chrono::year_month_day date{std::chrono::floor<std::chrono::days>(not_after)};
+    static_cast<void>(pam_info(
+        pamh, "Pyloros: this host's certificate expires on %04d-%02u-%02u. "
+              "Renew it before then, or the reader will refuse this host.",
+        static_cast<int>(date.year()), static_cast<unsigned>(date.month()), static_cast<unsigned>(date.day())));
+}
+
 struct RemoteStatusText {
     const char* log;
     const char* user;
@@ -240,6 +254,7 @@ int authenticate_remote_keys(pam_handle_t* pamh,
     endpoint.host_header = config.host_header;
     endpoint.credentials = std::move(credentials);
     const CredentialsGuard cleanse_credentials(endpoint.credentials);
+    const auto not_after = pyloros::remote_reader::certificate_not_after(endpoint.credentials.cert_pem);
     // The user must see the code before tapping, so a request whose code cannot be shown is abandoned.
     struct PromptState {
         pam_handle_t* pamh;
@@ -271,6 +286,14 @@ int authenticate_remote_keys(pam_handle_t* pamh,
 
     constexpr auto contact_failure = "Cannot contact the Pyloros remote reader";
     failure_message = contact_failure;
+    const auto show_unreachable = [&] {
+        if (not_after > std::chrono::system_clock::now()) {
+            show_result(pamh, "Pyloros: cannot reach the reader. Check that the reader service is running.");
+            return;
+        }
+        failure_message = "The Pyloros client certificate of this host has expired";
+        show_result(pamh, "Pyloros: this host's certificate has expired. Renew it.");
+    };
     const auto result = [&] {
         try {
             return pyloros::remote_transport::request_remote_proof(endpoint, attempt);
@@ -279,7 +302,7 @@ int authenticate_remote_keys(pam_handle_t* pamh,
                 failure_message = "Pyloros remote reader timed out waiting for the token";
                 show_result(pamh, "Pyloros: no token was presented in time.");
             } else {
-                show_result(pamh, "Pyloros: cannot reach the reader. Check that the reader service is running.");
+                show_unreachable();
             }
             throw;
         } catch (...) {
@@ -287,7 +310,7 @@ int authenticate_remote_keys(pam_handle_t* pamh,
             // reader could not be reached (proxy down, TLS or certificate failure,
             // or a lost connection after reservation).
             if (failure_message == contact_failure) {
-                show_result(pamh, "Pyloros: cannot reach the reader. Check that the reader service is running.");
+                show_unreachable();
             }
             throw;
         }
@@ -303,6 +326,7 @@ int authenticate_remote_keys(pam_handle_t* pamh,
         show_result(pamh, wrong_token_text);
         throw std::runtime_error("Remote token signature verification failed");
     }
+    warn_before_expiry(pamh, not_after);
     return PAM_SUCCESS;
 }
 
