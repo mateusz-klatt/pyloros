@@ -1054,11 +1054,17 @@ void test_another_tap_in_the_same_request()
                 "A request got more taps than allowed");
     }
 
-    // 4. No other tap follows. The answer names the failed exchange, not a missing token.
+    // 4. No other tap follows. The answer names the last failed exchange, not a missing token.
     {
         TapScript script;
         script.watches = {tap, {empty}};
         require(broke_off(script.run(), 1) && script.sessions == 1, "The deadline hid the failed exchange");
+    }
+    {
+        TapScript script;
+        script.watches = {tap, tap, {empty}};
+        script.broken_sessions = 2;
+        require(broke_off(script.run(), 2) && script.sessions == 2, "The deadline hid the second failed exchange");
     }
 
     // 5. The next tap comes at the deadline, which has not moved.
@@ -1086,6 +1092,17 @@ void test_another_tap_in_the_same_request()
         require(result.outcome == Outcome::disconnected && result.failure_category == FailureCategory::none
                     && result.sign_calls == 1 && script.sessions == 1,
                 "A tap after the client left was accepted");
+    }
+    // The proxy does not call disconnect(). It learns from check_disconnected that the client left.
+    {
+        TapScript script;
+        script.watches = {tap, tap};
+        bool client_left = false;
+        script.request.check_disconnected = [&client_left] { return client_left; };
+        script.on_tap_again = [&client_left] { client_left = true; };
+        const auto result = script.run();
+        require(result.outcome == Outcome::disconnected && result.sign_calls == 1 && script.sessions == 1,
+                "The reader stayed reserved after the client had left");
     }
 
     // 7. The reader disappears, or cannot be watched any more.

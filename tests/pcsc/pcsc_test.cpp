@@ -362,7 +362,7 @@ void test_with_card()
         Status status;
         pyloros::PcscErrorCategory category;
     };
-    const std::array<ErrorCase, 12> error_cases{{
+    const std::array<ErrorCase, 13> error_cases{{
         {static_cast<Status>(SCARD_E_SHARING_VIOLATION), pyloros::PcscErrorCategory::card_busy},
         {static_cast<Status>(SCARD_E_NO_SMARTCARD), pyloros::PcscErrorCategory::card_removed},
         {static_cast<Status>(SCARD_W_REMOVED_CARD), pyloros::PcscErrorCategory::card_removed},
@@ -374,6 +374,7 @@ void test_with_card()
         {static_cast<Status>(SCARD_E_SERVICE_STOPPED), pyloros::PcscErrorCategory::reader_unavailable},
         {static_cast<Status>(SCARD_E_READER_UNAVAILABLE), pyloros::PcscErrorCategory::reader_unavailable},
         {static_cast<Status>(SCARD_E_UNKNOWN_READER), pyloros::PcscErrorCategory::reader_unavailable},
+        {static_cast<Status>(SCARD_W_SECURITY_VIOLATION), pyloros::PcscErrorCategory::reader_unavailable},
         {static_cast<Status>(SCARD_E_COMM_DATA_LOST), pyloros::PcscErrorCategory::other},
     }};
     for (const auto& entry : error_cases) {
