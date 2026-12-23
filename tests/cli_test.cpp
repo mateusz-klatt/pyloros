@@ -1,6 +1,7 @@
 #include "cli.hpp"
 #include "doctor_cli.hpp"
 #include "emv_cli.hpp"
+#include "input_file.hpp"
 #include "piv_cli.hpp"
 #include "pki_cli.hpp"
 #include "proxy_cli.hpp"
@@ -27,6 +28,7 @@
 #include <fstream>
 #include <functional>
 #include <initializer_list>
+#include <ios>
 #include <iostream>
 #include <random>
 #include <sstream>
@@ -151,6 +153,18 @@ void test_command_help()
     require(wrong_option.status == 2 && wrong_option.out.empty()
                 && wrong_option.err == "Usage:\n" + std::string(uid_usage),
             "A wrong option must print the usage of its command only");
+}
+
+void test_file_error_reason()
+{
+    using pyloros::detail::with_reason;
+    require(with_reason("Could not open file", {EACCES, std::generic_category()})
+                == "Could not open file: " + std::generic_category().message(EACCES),
+            "A file error must give the reason of the system");
+    require(with_reason("Could not open file", {}) == "Could not open file",
+            "A file error without a known reason must not make one up");
+    require(with_reason("Could not open file", std::make_error_code(std::io_errc::stream)) == "Could not open file",
+            "A reason without a portable meaning must be left out");
 }
 
 struct TestFiles {
@@ -798,6 +812,7 @@ int main()
         require(run({"uid"}).status == 1 && reads == 1, "Disconnected reader");
         test_emv();
         test_command_help();
+        test_file_error_reason();
         const auto help = run({"--help"});
         require(help.status == 0 && help.out.find("doctor") != std::string::npos
                     && help.out.find("serve-proxy") != std::string::npos
