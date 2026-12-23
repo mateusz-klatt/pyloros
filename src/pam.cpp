@@ -181,18 +181,29 @@ void show_result(pam_handle_t* pamh, const char* text) noexcept
 
 constexpr auto wrong_token_text = "Pyloros: this token is not enrolled for this account.";
 
+// In whole seconds, like the end of a certificate. That end can be in the year 9999, and the
+// nanoseconds of the system clock do not reach beyond 2262.
+std::chrono::sys_seconds current_time()
+{
+    return std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+}
+
 // Once the certificate has expired, the reader refuses every request of this host.
 // The warning comes after the decision, and nothing here can change it.
 void warn_before_expiry(pam_handle_t* pamh, std::chrono::sys_seconds not_after) noexcept
 {
-    if (not_after - std::chrono::system_clock::now() >= pyloros::remote_reader::certificate_expiry_notice) {
+    if (not_after - current_time() >= pyloros::remote_reader::certificate_expiry_notice) {
         return;
     }
     const std::chrono::year_month_day date{std::chrono::floor<std::chrono::days>(not_after)};
-    static_cast<void>(pam_info(
-        pamh, "Pyloros: this host's certificate expires on %04d-%02u-%02u. "
-              "Renew it before then, or the reader will refuse this host.",
-        static_cast<int>(date.year()), static_cast<unsigned>(date.month()), static_cast<unsigned>(date.day())));
+    try {
+        static_cast<void>(pam_info(
+            pamh, "Pyloros: this host's certificate expires on %04d-%02u-%02u. "
+                  "Renew it before then, or the reader will refuse this host.",
+            static_cast<int>(date.year()), static_cast<unsigned>(date.month()), static_cast<unsigned>(date.day())));
+    } catch (...) {
+        // The conversation belongs to the application and can throw. The login has succeeded anyway.
+    }
 }
 
 struct RemoteStatusText {
@@ -287,7 +298,8 @@ int authenticate_remote_keys(pam_handle_t* pamh,
     constexpr auto contact_failure = "Cannot contact the Pyloros remote reader";
     failure_message = contact_failure;
     const auto show_unreachable = [&] {
-        if (not_after > std::chrono::system_clock::now()) {
+        // The proxy only sends the code to a host whose certificate it has accepted.
+        if (prompt_state.prompt_shown || not_after > current_time()) {
             show_result(pamh, "Pyloros: cannot reach the reader. Check that the reader service is running.");
             return;
         }

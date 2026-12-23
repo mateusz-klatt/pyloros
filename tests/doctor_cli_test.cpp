@@ -439,6 +439,24 @@ int main()
                       && warn_res.out.find("Doctor OK (1 warning(s)).") != std::string::npos,
                   "Soon-expiring leaf certificate must warn");
         }
+        // The warning starts when less than 30 days are left.
+        for (const auto& [left, expected] : {
+                 std::pair<std::chrono::seconds, const char*>{
+                     std::chrono::days(30), "[OK]   Proxy leaf certificate: valid (30 day(s) remaining)\n"},
+                 std::pair<std::chrono::seconds, const char*>{
+                     std::chrono::days(30) - std::chrono::seconds(1),
+                     "[WARN] Proxy leaf certificate: expires in 29 day(s)\n"},
+             }) {
+            const auto then = std::chrono::system_clock::to_time_t(rr::certificate_not_after(server.cert_pem) - left);
+            const pyloros::DoctorRuntime later_rt{
+                [] { return std::vector<std::string>{picc}; },
+                [then] { return then; },
+                "1.0.0",
+            };
+            const auto later_res = run_doctor({"--proxy-config", proxy_ok_cfg.string()}, later_rt);
+            check(later_res.status == 0 && later_res.out.find(expected) != std::string::npos,
+                  "The warning must start 30 days before the end");
+        }
         {
             const pyloros::DoctorRuntime future_rt{
                 [] { return std::vector<std::string>{picc}; },
