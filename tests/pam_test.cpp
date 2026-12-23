@@ -326,16 +326,16 @@ void test_piv_stack(const fs::path& directory, const std::string& auth, const st
     check_local_presentation("Local watch error fails without signing", "local-watch-error",
                              short_timeout, PAM_AUTH_ERR, reader_failure, 0);
     check_messages(directory, "Local mode tells the user to tap", "local-timeout-empty", piv_user, short_timeout,
-                   PAM_AUTH_ERR, reader_failure, {"Pyloros: tap your token on the reader within 1s."},
+                   PAM_AUTH_ERR, reader_failure, {"Pyloros: tap your token on the reader within 1s and hold it there until the result appears."},
                    {"Pyloros: no token was presented in time."});
     check_messages(directory, "Local tap prompt shows the default timeout", "piv-valid", piv_user, required,
-                   PAM_SUCCESS, {}, {"Pyloros: tap your token on the reader within 15s."});
+                   PAM_SUCCESS, {}, {"Pyloros: tap your token on the reader within 15s and hold it there until the result appears."});
     check_messages(directory, "Local wrong token tells the user", "piv-wrong-key", piv_user, required, PAM_AUTH_ERR,
-                   token_verify_failure, {"Pyloros: tap your token on the reader within 15s."},
+                   token_verify_failure, {"Pyloros: tap your token on the reader within 15s and hold it there until the result appears."},
                    {"Pyloros: this token is not enrolled for this account."});
     // sudo passes PAM_SILENT by default; the tap prompt must still reach the user.
     check_messages(directory, "Local tap prompt under PAM_SILENT", "piv-valid", piv_user, required,
-                   PAM_SUCCESS, {}, {"Pyloros: tap your token on the reader within 15s."}, {}, PAM_SILENT);
+                   PAM_SUCCESS, {}, {"Pyloros: tap your token on the reader within 15s and hold it there until the result appears."}, {}, PAM_SILENT);
     // The local prompt is informational: a failing conversation does not change the result.
     {
         write_policy_and_case(directory, "piv-valid", required);
@@ -804,7 +804,9 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
             }
             const std::string expected_prefix =
                 "Pyloros: request code " + server_code + " via reader reader.home.internal (";
-            if (pam_prompt.find(expected_prefix) == std::string::npos) {
+            if (pam_prompt.find(expected_prefix) == std::string::npos
+                || !pam_prompt.ends_with("s). Tap your token only if the reader shows the same code, "
+                                         "and hold it there until the result appears.")) {
                 throw std::runtime_error(std::string(label) + " PAM_TEXT_INFO did not match server code: "
                                          + pam_prompt);
             }
@@ -1003,7 +1005,8 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
                      StatusCase{426, false, "Pyloros remote reader requires a different protocol version",
                                 "Pyloros: this host and the reader run different Pyloros versions. Upgrade both."},
                      StatusCase{502, true, "Pyloros remote reader could not get a signature from the token",
-                                "Pyloros: the reader could not get a signature from the token."},
+                                "Pyloros: the reader could not get a signature from the token. "
+                                "Hold the token on the reader until the result appears."},
                      StatusCase{504, true, "Pyloros remote reader timed out waiting for the token",
                                 "Pyloros: no token was presented in time."},
                      StatusCase{400, false, remote_contact_failure, "Pyloros: the reader returned an error."},
@@ -1408,9 +1411,9 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
           PAM_SILENT, 0);
     // The tap prompt follows the supervisor's "accepted" packet, also under PAM_SILENT.
     check_messages(directory, "Supervised mode prompts after accepted", "binding-error", "self-user", sup_reversed,
-                   PAM_SUCCESS, {}, {"Pyloros: tap your token on the reader within 1s."});
+                   PAM_SUCCESS, {}, {"Pyloros: tap your token on the reader within 1s and hold it there until the result appears."});
     check_messages(directory, "Supervised prompt under PAM_SILENT", "binding-error", "self-user", sup_reversed,
-                   PAM_SUCCESS, {}, {"Pyloros: tap your token on the reader within 1s."}, {}, PAM_SILENT);
+                   PAM_SUCCESS, {}, {"Pyloros: tap your token on the reader within 1s and hold it there until the result appears."}, {}, PAM_SILENT);
 
     // A refused request (here: no usable binding) gets no prompt, starts no worker and arms no cooldown.
     account_enrolled.store(false);

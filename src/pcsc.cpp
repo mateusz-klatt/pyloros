@@ -43,6 +43,8 @@ PcscErrorCategory classify_pcsc_error(PcscStatus status) noexcept
     case static_cast<std::uint32_t>(SCARD_W_REMOVED_CARD):
     case static_cast<std::uint32_t>(SCARD_W_UNRESPONSIVE_CARD):
     case static_cast<std::uint32_t>(SCARD_W_UNPOWERED_CARD):
+    // A contactless token lifted during an APDU (measured in docs/piv-verification.md).
+    case static_cast<std::uint32_t>(SCARD_E_NOT_TRANSACTED):
         return PcscErrorCategory::card_removed;
     case static_cast<std::uint32_t>(SCARD_W_RESET_CARD):
         return PcscErrorCategory::card_reset;
