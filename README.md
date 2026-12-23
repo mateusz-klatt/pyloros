@@ -334,6 +334,7 @@ All CTest suites run as an unprivileged user without physical readers or host PA
 - [Linux-PAM Deadline Supervisor](docs/pcsc-deadline.md)
 - [PAM Binding-Store Access Model](docs/pam-binding-access.md)
 - [Hardware Trial Checklist](docs/hardware-trial.md)
+- [Operation-Bound Approval, a Proposal](docs/operation-binding.md)
 - [Signed Release Pipeline & Verification](docs/release.md)
 - [Third-Party Notices](THIRD_PARTY_NOTICES.md)
 

@@ -5,7 +5,7 @@ decisions taken on 15 December 2026 (`PYL-6`) so the requirements and scope
 boundaries remain documented in the repository (tracked in
 [`mateusz-klatt/pyloros#145`](https://github.com/mateusz-klatt/pyloros/issues/145)).
 
-## Current guarantee (v1.0–v1.2)
+## Current guarantee (v1.0–v1.3)
 
 In Protocols v2 and v3 of `/v1/pyloros/challenge` (see
 [Remote reader](remote-reader.md) and [C ABI](c-abi.md)), the 40-bit comparison
@@ -47,24 +47,11 @@ operation-bound approvals after v1.1.0:
   support `piv-p256`, `emv-mastercard-cda`, and `emv-visa-fdda` according to
   each host and account policy.
 
-## Open items to settle before implementation
+## Open items
 
-The following details were intentionally left as proposals until implementation
-starts and require explicit specification and security review before coding:
-
-1. **Canonical description format and domain-separation label:** exact schema,
-   serialization, size bounds, UTF-8/control-character rules, and hash/KDF
-   construction combining the operation description digest with the library's
-   32-byte fresh nonce.
-2. **Protocol versioning and downgrade protection:** distinct protocol version
-   or extension negotiation that fails closed when either peer does not support
-   operation binding.
-3. **Transport to the trusted view:** authenticated delivery of the structured
-   operation description from the requester through the proxy (or directly) to
-   the trusted view without letting an untrusted UI alter what is rendered.
-4. **Trusted-view isolation model:** process/UI boundary between the proxy
-   daemon, `Pyloros.Tray` (or console view), and any untrusted requester so the
-   view checks the binding before the reader accepts a tap.
-5. **PAM service and account binding:** whether and how Linux-PAM (`pam_pyloros.so`)
-   optionally participates in the same extension to bind the target account and
-   PAM service name into remote approvals.
+This record left five points open: the format of the description with its hash
+construction, the protocol version and protection against a downgrade, the way
+to the trusted view, the isolation of that view, and the part that Linux-PAM
+takes. [Operation-bound approval (protocol 4)](operation-binding.md) proposes an
+answer to each of them. It is not implemented. It needs a security review and
+the confirmations listed there before a release.
