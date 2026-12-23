@@ -141,8 +141,11 @@ std::string checked_host_header(const ClientEndpoint& endpoint)
     return host_header;
 }
 
-std::string handshake_error(const SSL* ssl)
+std::string handshake_error(const SSL* ssl, bool timed_out)
 {
+    if (timed_out) {
+        return "mTLS client handshake timed out";
+    }
     const std::string message = "mTLS client handshake failed";
     const long verified = SSL_get_verify_result(ssl);
     // X509_V_OK here means that the certificate of the proxy was not the reason.
@@ -172,7 +175,7 @@ public:
         attach_socket_bio(ssl_.get(), bio_method_.get(), bio_context_);
         remote_reader::detail::configure_client_hostname_check(ssl_.get(), server_dns_name);
         if (SSL_connect(ssl_.get()) != 1) {
-            throw std::runtime_error(handshake_error(ssl_.get()));
+            throw std::runtime_error(handshake_error(ssl_.get(), bio_context_.timed_out));
         }
         require_condition(SSL_version(ssl_.get()) == TLS1_3_VERSION, "Client did not negotiate TLS 1.3");
     }

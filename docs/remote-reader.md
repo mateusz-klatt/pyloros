@@ -357,7 +357,9 @@ the reader, but only after it has checked the client certificate and the Host
 header. So HTTP 426 means that the proxy accepts this client. HTTP 403 means that
 the client certificate has no `allow_client` line, and HTTP 400 that `host_header`
 differs from `expected_host_header`. The check does not test the reader, and
-nobody sees an approval prompt. The proxy prints one line for it:
+nobody sees an approval prompt. It does not compare versions either: a proxy that
+is too old for this client passes it, and only a real request then ends with HTTP 426.
+The proxy prints a line for the check, but not again within 5 seconds:
 `Rejected before reservation: [<host-alias>] HTTP 426 (Unsupported protocol version).`
 
 All C++20 unit and loopback integration tests (`pki_cli`, `doctor_cli`, `remote_reader_mtls`, `remote_config`, `pilot_reader`, `remote_transport_mtls`, `proxy_cli`, `remote_cli`, `token_crypto`) run under CTest on Linux, Windows and macOS without touching physical readers or host PAM configuration.

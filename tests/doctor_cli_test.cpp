@@ -339,6 +339,7 @@ int main()
         // --connect hands the loaded configuration to the check, and only when asked to.
         {
             std::size_t probe_calls = 0;
+            int answer = 503;
             pyloros::DoctorRuntime connect_rt = ok_rt;
             connect_rt.probe_remote = [&](const rt::ClientEndpoint& endpoint, std::chrono::milliseconds timeout,
                                           rt::ProbeStep&) {
@@ -351,18 +352,25 @@ int main()
                           && endpoint.credentials.key_pem == client.key_pem
                           && timeout == pyloros::remote_config::default_client_timeout,
                       "Doctor passed a different configuration to the connection check");
-                return 503;
+                return answer;
             };
             const auto offline = run_doctor({"--remote-config", remote_ok_cfg.string()}, connect_rt);
             check(offline.status == 0 && probe_calls == 0
                       && offline.out.find("Remote connection") == std::string::npos,
                   "Doctor must stay offline without --connect");
-            const auto unexpected = run_doctor({"--connect", "--remote-config", remote_ok_cfg.string()}, connect_rt);
-            check(unexpected.status == 1 && probe_calls == 1
-                      && unexpected.out.find(
-                             "[FAIL] Remote connection: unexpected answer (HTTP 503). Check that connect_host and "
-                             "port belong to pylorosctl serve-proxy.\nDoctor found 1 error(s)") != std::string::npos,
-                  "An unknown answer must fail the connection check");
+            // Only a refusal of the version is good news. A proxy that accepts the check is not one of ours.
+            for (const int status : {102, 200, 503}) {
+                answer = status;
+                probe_calls = 0;
+                const auto unexpected =
+                    run_doctor({"--connect", "--remote-config", remote_ok_cfg.string()}, connect_rt);
+                check(unexpected.status == 1 && probe_calls == 1
+                          && unexpected.out.find(
+                                 "[FAIL] Remote connection: unexpected answer (HTTP " + std::to_string(status)
+                                 + "). Check that connect_host and port belong to pylorosctl serve-proxy.\n"
+                                   "Doctor found 1 error(s)") != std::string::npos,
+                      "An unknown answer must fail the connection check");
+            }
             const auto broken = run_doctor(
                 {"--remote-config", (temp.path / "missing-remote.conf").string(), "--connect"}, connect_rt);
             check(broken.status == 1 && probe_calls == 1

@@ -419,7 +419,7 @@ void test_doctor_connect(const TempDir& dir, TestCa& ca, const LeafCert& server_
     auto server = make_server();
     // Before start() the port is open but nothing answers, so the handshake times out.
     expect_connection(write_conf(known, {.port = server->bound_port(), .timeout_ms = 1000}), 1,
-                      "[FAIL] Remote connection: mTLS client handshake failed" + std::string(handshake_advice),
+                      "[FAIL] Remote connection: mTLS client handshake timed out" + std::string(handshake_advice),
                       "A proxy that does not answer must fail the handshake");
 
     server->start();
