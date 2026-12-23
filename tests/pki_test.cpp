@@ -125,6 +125,26 @@ pyloros::piv::Bytes sign_piv_challenge(EVP_PKEY* token_key, const pyloros::piv::
     return sig;
 }
 
+// The certificate ends on 30 February. OpenSSL 3.0 keeps writing the old end date until i2d_re_X509_tbs.
+std::string with_impossible_end_date(std::string_view cert_pem)
+{
+    const std::unique_ptr<BIO, decltype(&BIO_free)> in(
+        BIO_new_mem_buf(cert_pem.data(), static_cast<int>(cert_pem.size())), &BIO_free);
+    const std::unique_ptr<X509, decltype(&X509_free)> cert(
+        PEM_read_bio_X509(in.get(), nullptr, nullptr, nullptr), &X509_free);
+    const std::unique_ptr<ASN1_STRING, decltype(&ASN1_STRING_free)> end(
+        ASN1_STRING_type_new(V_ASN1_UTCTIME), &ASN1_STRING_free);
+    const std::unique_ptr<BIO, decltype(&BIO_free)> out(BIO_new(BIO_s_mem()), &BIO_free);
+    check(cert != nullptr && ASN1_STRING_set(end.get(), "300230120000Z", -1) == 1
+              && X509_set1_notAfter(cert.get(), end.get()) == 1 && i2d_re_X509_tbs(cert.get(), nullptr) > 0
+              && PEM_write_bio_X509(out.get(), cert.get()) == 1,
+          "Failed to make a certificate with an impossible end date");
+    std::string pem(BIO_ctrl_pending(out.get()), '\0');
+    check(BIO_read(out.get(), pem.data(), static_cast<int>(pem.size())) == static_cast<int>(pem.size()),
+          "Failed to read a certificate with an impossible end date");
+    return pem;
+}
+
 void test_pki_library()
 {
     const auto ca = pki::generate_ca();
@@ -132,6 +152,13 @@ void test_pki_library()
     check(!ca.cert_pem.empty() && !ca.key_pem.empty(), "Generated CA PEMs must not be empty");
     check(ca.fingerprint != ca2.fingerprint, "Two freshly generated CAs must have distinct fingerprints");
     check(rr::certificate_sha256_pem(ca.cert_pem) == ca.fingerprint, "CA fingerprint mismatch");
+    const auto end_error = rr::certificate_not_after(ca2.cert_pem)
+                           - (std::chrono::system_clock::now() + std::chrono::days(30));
+    check(std::chrono::abs(end_error) < std::chrono::minutes(1), "Wrong end date of a certificate for 30 days");
+    expect_throws([] { static_cast<void>(rr::certificate_not_after("no certificate")); },
+                  "Could not parse X.509 certificate PEM", "End date of an unreadable certificate accepted");
+    expect_throws([&] { static_cast<void>(rr::certificate_not_after(with_impossible_end_date(ca2.cert_pem))); },
+                  "Could not read the expiry of a certificate", "Impossible end date accepted");
 
     // Invalid CA parameters.
     expect_throws([] { static_cast<void>(pki::generate_ca("")); }, "Invalid CA common name",

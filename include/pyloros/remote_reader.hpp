@@ -67,6 +67,12 @@ struct ExchangeResult {
 // Compute the SHA-256 leaf certificate fingerprint from a PEM-encoded X.509 certificate.
 Fingerprint certificate_sha256_pem(std::string_view cert_pem);
 
+// The moment when a PEM-encoded X.509 certificate expires.
+std::chrono::sys_seconds certificate_not_after(std::string_view cert_pem);
+
+// How long before the expiry of a certificate the user is told to renew it.
+inline constexpr std::chrono::days certificate_expiry_notice{30};
+
 // Format a SHA-256 fingerprint as 64 lowercase hexadecimal characters, and strictly
 // parse one. Parsing also accepts uppercase characters.
 std::string fingerprint_hex(const Fingerprint& fingerprint);

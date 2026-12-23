@@ -339,6 +339,7 @@ int main()
         // --connect hands the loaded configuration to the check, and only when asked to.
         {
             std::size_t probe_calls = 0;
+            int answer = 503;
             pyloros::DoctorRuntime connect_rt = ok_rt;
             connect_rt.probe_remote = [&](const rt::ClientEndpoint& endpoint, std::chrono::milliseconds timeout,
                                           rt::ProbeStep&) {
@@ -351,21 +352,40 @@ int main()
                           && endpoint.credentials.key_pem == client.key_pem
                           && timeout == pyloros::remote_config::default_client_timeout,
                       "Doctor passed a different configuration to the connection check");
-                return 503;
+                return answer;
             };
             const auto offline = run_doctor({"--remote-config", remote_ok_cfg.string()}, connect_rt);
             check(offline.status == 0 && probe_calls == 0
                       && offline.out.find("Remote connection") == std::string::npos,
                   "Doctor must stay offline without --connect");
-            const auto unexpected = run_doctor({"--connect", "--remote-config", remote_ok_cfg.string()}, connect_rt);
-            check(unexpected.status == 1 && probe_calls == 1
-                      && unexpected.out.find(
-                             "[FAIL] Remote connection: unexpected answer (HTTP 503). Check that connect_host and "
-                             "port belong to pylorosctl serve-proxy.\nDoctor found 1 error(s)") != std::string::npos,
-                  "An unknown answer must fail the connection check");
+            // Only a refusal of the version is good news. A proxy that accepts the check is not one of ours.
+            for (const int status : {102, 200, 503}) {
+                answer = status;
+                probe_calls = 0;
+                const auto unexpected =
+                    run_doctor({"--connect", "--remote-config", remote_ok_cfg.string()}, connect_rt);
+                check(unexpected.status == 1 && probe_calls == 1
+                          && unexpected.out.find(
+                                 "[FAIL] Remote connection: unexpected answer (HTTP " + std::to_string(status)
+                                 + "). Check that connect_host and port belong to pylorosctl serve-proxy.\n"
+                                   "Doctor found 1 error(s)") != std::string::npos,
+                      "An unknown answer must fail the connection check");
+            }
+            pyloros::DoctorRuntime silent_rt = ok_rt;
+            silent_rt.probe_remote = [](const rt::ClientEndpoint&, std::chrono::milliseconds, rt::ProbeStep&) -> int {
+                throw rt::RemoteTimeoutError("Remote reader operation timed out");
+            };
+            const auto silent = run_doctor({"--connect", "--remote-config", remote_ok_cfg.string()}, silent_rt);
+            check(silent.status == 1
+                      && silent.out.find(
+                             "[FAIL] Remote connection: the proxy accepted the connection but did not answer in time. "
+                             "It may be paused, for example by selected text in its console window, or busy. Try "
+                             "again, then restart it.\nDoctor found 1 error(s)") != std::string::npos,
+                  "A proxy that does not answer must not be blamed on the certificate");
+            probe_calls = 0;
             const auto broken = run_doctor(
                 {"--remote-config", (temp.path / "missing-remote.conf").string(), "--connect"}, connect_rt);
-            check(broken.status == 1 && probe_calls == 1
+            check(broken.status == 1 && probe_calls == 0
                       && broken.out.find("[FAIL] Remote config:") != std::string::npos,
                   "Doctor must not connect with a configuration that it cannot load");
         }
@@ -418,6 +438,24 @@ int main()
                       && warn_res.out.find("[WARN] Proxy leaf certificate: expires in") != std::string::npos
                       && warn_res.out.find("Doctor OK (1 warning(s)).") != std::string::npos,
                   "Soon-expiring leaf certificate must warn");
+        }
+        // The warning starts when less than 30 days are left.
+        for (const auto& [left, expected] : {
+                 std::pair<std::chrono::seconds, const char*>{
+                     std::chrono::days(30), "[OK]   Proxy leaf certificate: valid (30 day(s) remaining)\n"},
+                 std::pair<std::chrono::seconds, const char*>{
+                     std::chrono::days(30) - std::chrono::seconds(1),
+                     "[WARN] Proxy leaf certificate: expires in 29 day(s)\n"},
+             }) {
+            const auto then = std::chrono::system_clock::to_time_t(rr::certificate_not_after(server.cert_pem) - left);
+            const pyloros::DoctorRuntime later_rt{
+                [] { return std::vector<std::string>{picc}; },
+                [then] { return then; },
+                "1.0.0",
+            };
+            const auto later_res = run_doctor({"--proxy-config", proxy_ok_cfg.string()}, later_rt);
+            check(later_res.status == 0 && later_res.out.find(expected) != std::string::npos,
+                  "The warning must start 30 days before the end");
         }
         {
             const pyloros::DoctorRuntime future_rt{

@@ -647,6 +647,18 @@ Fingerprint certificate_sha256_pem(std::string_view cert_pem)
     return certificate_sha256(cert.get());
 }
 
+std::chrono::sys_seconds certificate_not_after(std::string_view cert_pem)
+{
+    const auto cert = read_cert_pem(cert_pem);
+    const OpenSslPtr<ASN1_TIME, ASN1_TIME_free> epoch(ASN1_TIME_set(nullptr, 0), ASN1_TIME_free);
+    require(epoch != nullptr, "Could not allocate the reference time for a certificate");
+    int days = 0;
+    int seconds = 0;
+    require(ASN1_TIME_diff(&days, &seconds, epoch.get(), X509_get0_notAfter(cert.get())) == 1,
+            "Could not read the expiry of a certificate");
+    return std::chrono::sys_seconds(std::chrono::days(days) + std::chrono::seconds(seconds));
+}
+
 std::string fingerprint_hex(const Fingerprint& fingerprint)
 {
     return encode_hex(fingerprint);

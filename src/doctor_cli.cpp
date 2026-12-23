@@ -35,7 +35,6 @@ namespace {
 #define PYLOROS_VERSION "0.0.0"
 #endif
 
-constexpr int expiry_warning_days = 30;
 constexpr int http_bad_request = 400;
 constexpr int http_forbidden = 403;
 constexpr int http_upgrade_required = 426;
@@ -205,7 +204,7 @@ void check_certificate_window(X509* cert,
         ++counts.errors;
         return;
     }
-    if (after_days < expiry_warning_days) {
+    if (after_days < remote_reader::certificate_expiry_notice.count()) {
         out << "[WARN] " << label << ": expires in " << after_days << " day(s)\n";
         ++counts.warnings;
         return;
@@ -331,14 +330,14 @@ std::optional<std::string> check_proxy_config(const std::string& path,
 void report_probe_status(int status, std::ostream& out, CheckCounters& counts)
 {
     if (status == http_upgrade_required) {
-        out << "[OK]   Remote connection: the proxy accepts this host (the reader was not checked)\n";
+        out << "[OK]   Remote connection: the proxy accepts this host (its reader and version were not checked)\n";
         return;
     }
     ++counts.errors;
     out << "[FAIL] Remote connection: ";
     if (status == http_forbidden) {
-        out << "the proxy does not allow this host's certificate (HTTP 403). Add an allow_client line with "
-               "the client fingerprint above to the proxy configuration and restart the proxy.\n";
+        out << "the proxy does not allow this host's certificate (HTTP 403). Add allow_client = <client "
+               "fingerprint above> <name of this host> to the proxy configuration and restart the proxy.\n";
     } else if (status == http_bad_request) {
         out << "the proxy does not accept the Host header (HTTP 400). Make host_header the same as "
                "expected_host_header in the proxy configuration.\n";
@@ -354,7 +353,8 @@ std::string_view probe_advice(remote_transport::ProbeStep step) noexcept
         return "Check connect_host, port and the firewall, and that the proxy is running.";
     }
     if (step == remote_transport::ProbeStep::handshake) {
-        return "Check ca_cert, server_dns_name and port, and the certificate of the proxy.";
+        // A port forwarder accepts the connection even when the proxy behind it is stopped.
+        return "Check that the proxy is running, then ca_cert, server_dns_name, port and the certificate of the proxy.";
     }
     // Proxies before 1.2 can also lose their HTTP 403 here.
     return "The proxy may have refused this host's certificate. Check its allow_client line, that the CA of "
@@ -370,6 +370,11 @@ void check_remote_connection(const remote_transport::ClientEndpoint& endpoint,
     auto step = remote_transport::ProbeStep::connect;
     try {
         report_probe_status(probe(endpoint, timeout, step), out, counts);
+    } catch (const remote_transport::RemoteTimeoutError&) {
+        // A proxy that refuses the certificate closes the connection, so the certificate is not the reason.
+        out << "[FAIL] Remote connection: the proxy accepted the connection but did not answer in time. It may be "
+               "paused, for example by selected text in its console window, or busy. Try again, then restart it.\n";
+        ++counts.errors;
     } catch (const std::exception& error) {
         out << "[FAIL] Remote connection: " << error.what() << ". " << probe_advice(step) << '\n';
         ++counts.errors;
