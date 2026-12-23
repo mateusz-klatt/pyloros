@@ -1,0 +1,14 @@
+listen_host = 127.0.0.1
+listen_port = 8443
+expected_host_header = reader.example:8443
+reader = ACS ACR1252 Dual Reader PICC
+ca_cert = ca.pem
+server_cert = server.pem
+server_key = server.key
+allow_client = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef host-a.example
+allow_client = 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF host-b.example
+allowed_token_kinds = piv-p256,emv-visa-fdda
+max_connections = 8
+handshake_timeout_ms = 5000
+request_timeout_ms = 15000
+poll_slice_ms = 100

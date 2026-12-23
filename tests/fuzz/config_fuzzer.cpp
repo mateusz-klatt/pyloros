@@ -43,6 +43,10 @@ void fuzz_proxy(const std::string& text)
               && proxy->allowed_clients.size() <= config::max_allowed_clients
               && pyloros::token::valid_kind_mask(proxy->allowed_token_kinds),
           "proxy limits must hold");
+    check(proxy->listen_port != 0 && !proxy->expected_host_header.empty() && !proxy->ca_cert_path.empty()
+              && !proxy->server_cert_path.empty() && !proxy->server_key_path.empty()
+              && !proxy->allowed_clients.empty(),
+          "a proxy configuration must be complete");
     pyloros::remote_reader::ClientAllowlist allowlist;
     config::populate_client_allowlist(*proxy, allowlist);
     check(std::ranges::all_of(proxy->allowed_clients,
