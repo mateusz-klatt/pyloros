@@ -421,8 +421,11 @@ void test_posix_process_worker()
     }
     {
         // Destructor (including polymorphic delete) must SIGKILL and reap an active worker cleanly.
-        std::unique_ptr<Worker> worker = std::make_unique<PosixProcessWorker>(spawn_sleeping_child());
+        const pid_t pid = spawn_sleeping_child();
+        std::unique_ptr<Worker> worker = std::make_unique<PosixProcessWorker>(pid);
         require(worker->poll() == WorkerStatus::running, "live child before polymorphic dtor");
+        worker.reset();
+        require(::waitpid(pid, nullptr, WNOHANG) == -1 && errno == ECHILD, "destructor did not collect the worker");
     }
     {
         // A worker that never ends after SIGKILL must not block its owner.

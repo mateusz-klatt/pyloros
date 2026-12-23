@@ -33,8 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Commands that change account bindings wait at most 10 seconds for another
   such command. Then they stop with a message and change nothing. Before, a
   suspended command could block all later ones without a message.
-- `serve-deadline` waits at most one second for a worker that it has killed.
-  Before, a worker stuck in the kernel could block the whole supervisor.
+- `serve-deadline` waits at most one second for a recovery probe that it has
+  killed, and for a killed worker when the service stops. Before, a process stuck
+  in the kernel could hang the supervisor.
 - A token that leaves the reader during the exchange (PC/SC `0x80100016`) is
   now reported as `card removed during exchange`, no longer as
   `card exchange error`.
