@@ -71,6 +71,13 @@ option(BUILD_TESTING "Build the tests" ON)
 include(CMakeDependentOption)
 cmake_dependent_option(PYLOROS_TEST_HOOKS "Compile fault injection into the libraries" ON "BUILD_TESTING" OFF)
 
+# Fuzz targets for libFuzzer, see tests/fuzz/README.md. All libraries get the instrumentation.
+option(PYLOROS_BUILD_FUZZERS "Build the fuzz targets (needs Clang)" OFF)
+if(PYLOROS_BUILD_FUZZERS)
+    add_compile_options(-fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
 add_library(pyloros_diagnostics STATIC src/diagnostics.cpp)
 target_include_directories(pyloros_diagnostics PUBLIC include)
 
@@ -384,3 +391,25 @@ if(BUILD_TESTING)
 endif()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/libpyloros.cmake")
+
+# A fuzz target, and a test that replays its corpus with any compiler.
+function(add_pyloros_fuzz_target name library)
+    if(PYLOROS_BUILD_FUZZERS)
+        add_executable(${name}_fuzzer tests/fuzz/${name}_fuzzer.cpp)
+        target_include_directories(${name}_fuzzer PRIVATE src)
+        target_link_libraries(${name}_fuzzer PRIVATE ${library} -fsanitize=fuzzer)
+    endif()
+    if(BUILD_TESTING)
+        add_executable(${name}_fuzz_replay tests/fuzz/${name}_fuzzer.cpp tests/fuzz/replay.cpp)
+        target_include_directories(${name}_fuzz_replay PRIVATE src)
+        target_link_libraries(${name}_fuzz_replay PRIVATE ${library})
+        add_test(NAME fuzz_corpus_${name}
+            COMMAND ${name}_fuzz_replay "${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus/${name}")
+    endif()
+endfunction()
+add_pyloros_fuzz_target(http pyloros_remote_reader)
+add_pyloros_fuzz_target(config pyloros_remote_config)
+add_pyloros_fuzz_target(piv pyloros_piv)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_pyloros_fuzz_target(supervisor pyloros_deadline)
+endif()

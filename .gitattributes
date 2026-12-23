@@ -8,3 +8,5 @@ include/pyloros/pyloros.h text eol=lf
 LICENSE text eol=lf
 NOTICE text eol=lf
 THIRD_PARTY_NOTICES.md text eol=lf
+# The fuzz corpus holds exact bytes, for example CRLF line ends.
+tests/fuzz/corpus/** -text
