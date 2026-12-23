@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The PAM prompts now ask you to hold the token on the reader until the result
-  appears. Many readers beep before the token has signed. The message after a
-  failed signature says the same.
+  appears. Many readers beep as soon as they detect the token, before it has
+  signed. The message after a failed signature says the same.
 
 ### Fixed
 
