@@ -31,8 +31,8 @@ namespace {
 #endif
 
 constexpr std::string_view general_usage =
-    "       pylorosctl --version\n"
-    "       pylorosctl [<command>] --help\n";
+    "Usage: pylorosctl [<command>] --help\n"
+    "       pylorosctl --version\n";
 constexpr std::string_view readers_usage =
     "       pylorosctl readers\n";
 constexpr std::string_view uid_usage =
@@ -75,7 +75,7 @@ constexpr auto command_usages = std::to_array<CommandUsage>({
 
 void show_all_usages(std::ostream& stream)
 {
-    stream << "Usage:\n" << general_usage;
+    stream << general_usage;
     for (const auto& entry : command_usages) {
         stream << entry.usage;
     }
