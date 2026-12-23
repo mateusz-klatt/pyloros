@@ -59,7 +59,7 @@ using WindowsFileHandle = std::unique_ptr<void, void (*)(void*) noexcept>;
 // The single open used by every configuration and credential read: FILE_FLAG_OPEN_REPARSE_POINT
 // and FILE_SHARE_READ | FILE_SHARE_DELETE (no FILE_SHARE_WRITE). A sharing violation is
 // reported as "<subject> is open for writing or locked by another process"; any other failure throws
-// open_error.
+// open_error with the reason of the system.
 [[nodiscard]] WindowsFileHandle open_windows_file_for_read(const std::filesystem::path& path,
                                                            const std::string& subject,
                                                            const char* open_error);

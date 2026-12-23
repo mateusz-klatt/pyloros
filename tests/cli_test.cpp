@@ -123,22 +123,37 @@ void test_command_help()
         expect_command_help({"readers", flag}, "       pylorosctl readers\n");
         expect_command_help({"uid", flag}, uid_usage);
         expect_command_help({"doctor", flag}, pyloros::doctor_usage);
-        expect_command_help({"serve-proxy", "--config", "proxy.conf", flag}, pyloros::proxy_usage);
+        expect_command_help({"serve-proxy", flag}, pyloros::proxy_usage);
+        expect_command_help({"remote", flag}, pyloros::remote_usage);
         expect_command_help({"remote", "verify", flag}, pyloros::remote_usage);
-        expect_command_help({"pki", "init-ca", "--force", flag}, pyloros::pki_usage);
+        expect_command_help({"pki", "init-ca", flag}, pyloros::pki_usage);
         expect_command_help({"piv", flag}, pyloros::piv_usage);
         expect_command_help({"emv", "prove", flag}, pyloros::emv_usage);
 #ifdef __linux__
         expect_command_help({"enroll", flag},
                             "       pylorosctl enroll <user> [--reader <exact PC/SC name>]\n");
-        expect_command_help({"enroll-piv", "alice", flag},
+        expect_command_help({"enroll-piv", flag},
                             "       pylorosctl enroll-piv <user> <public-key.pem> [--reader <exact PC/SC name>]\n");
         expect_command_help({"enroll-key", flag},
                             "       pylorosctl enroll-key <user> <piv-p256|emv-mastercard-cda|emv-visa-fdda> "
                             "<public-key.pem> [--add] [--offline | --reader <exact PC/SC name>]\n");
         expect_command_help({"list-keys", flag}, pyloros::list_keys_usage);
-        expect_command_help({"revoke-key", "alice", flag}, pyloros::revoke_key_usage);
+        expect_command_help({"revoke-key", flag}, pyloros::revoke_key_usage);
         expect_command_help({"serve-deadline", flag}, pyloros::deadline_usage);
+#endif
+
+        // Later in the command line it can be a value, so the command itself must see it. A script
+        // may trust exit status 0 of "remote verify" with an account name from somebody else.
+        static_cast<void>(run({"remote", "verify", "--config", "c", "--key", "k", "--user", flag}));
+        require(remote_calls == 1, "remote verify must run when the account name looks like a request for help");
+        require(run({"emv", "verify", "missing.key", "challenge", flag}).status != 0,
+                "emv verify must not report success without verifying");
+        expect_usage_error({"uid", "--reader", "ACS", flag});
+#ifdef __linux__
+        static_cast<void>(run({"revoke-key", "alice", flag}));
+        require(revoke_key_calls == 1, "revoke-key must see every argument after the account");
+        expect_usage_error({"enroll-piv", "alice", flag});
+        expect_usage_error({"enroll-key", "alice", "piv-p256", "missing.pem", "--offline", flag});
 #endif
     }
 

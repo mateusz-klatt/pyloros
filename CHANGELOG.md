@@ -12,8 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `serve-proxy --approval-mode jsonl` adds the PC/SC status as `pcsc` to a
   `failed` event when the reader reported one. The Windows tray can then show
   why a tap failed.
-- Every command answers `--help` and `-h` with its own usage and exit status 0.
-  Before, only `serve-proxy` did.
+- Every command answers `--help` and `-h` with its own usage and exit status 0,
+  for example `pylorosctl pki --help` or `pylorosctl remote verify -h`. Before,
+  only `serve-proxy` did. Further on in the command line, `-h` is an ordinary
+  argument as before.
 
 ### Changed
 

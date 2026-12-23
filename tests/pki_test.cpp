@@ -405,7 +405,7 @@ void test_pki_cli()
         f << "block";
     }
     expect_throws([&] { static_cast<void>(run_pki({"init-ca", "--out-dir", blocking_file.string()})); },
-                  "Could not create CA output directory", "init-ca succeeded on non-directory path");
+                  "Could not create CA output directory: ", "init-ca succeeded on non-directory path");
 
     // issue-server and issue-client missing-option matrix.
     expect_usage({"issue-server"}, "issue-server with no options accepted");
@@ -511,7 +511,7 @@ void test_pki_cli()
                                        "--out-cert", (temp.path / "bad2.pem").string(),
                                        "--out-key", (temp.path / "bad2.key").string()}));
         },
-        "Could not open", "issue-client followed symlink for --ca-key");
+        "Refusing to follow symbolic link", "issue-client followed symlink for --ca-key");
 #endif
 
     const auto fp_res = run_pki({"fingerprint", cli_cert.string()});
