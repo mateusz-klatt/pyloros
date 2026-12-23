@@ -1,5 +1,5 @@
 #include "remote_config_internal.hpp"
-#include "input_file.hpp"
+#include "file_error.hpp"
 
 #include <algorithm>
 #include <array>
@@ -158,7 +158,7 @@ void read_bounded_file(const std::filesystem::path& path,
 {
     const ScopedFd file{::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | O_NOFOLLOW)};
     if (file.fd < 0) {
-        const auto reason = pyloros::detail::last_errno();
+        const std::error_code reason{errno, std::generic_category()};
         require(reason.value() != ELOOP, "Refusing to follow symbolic link");
         throw std::runtime_error(pyloros::detail::with_reason(open_error, reason));
     }

@@ -1,7 +1,7 @@
 #include "cli.hpp"
 #include "doctor_cli.hpp"
 #include "emv_cli.hpp"
-#include "input_file.hpp"
+#include "file_error.hpp"
 #include "piv_cli.hpp"
 #include "pki_cli.hpp"
 #include "proxy_cli.hpp"

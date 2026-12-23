@@ -1,5 +1,5 @@
 #include "pki_cli.hpp"
-#include "input_file.hpp"
+#include "file_error.hpp"
 
 #include "pyloros/pki.hpp"
 #include "pyloros/remote_reader.hpp"
@@ -8,6 +8,7 @@
 #include <openssl/rand.h>
 
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +19,7 @@
 #include <ostream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -147,7 +149,7 @@ std::string read_bounded_pem_file(const std::filesystem::path& path, const char*
     errno = 0;
     std::ifstream input(path, std::ios::binary);
     if (!input.is_open()) {
-        const auto reason = detail::last_errno();
+        const std::error_code reason{errno, std::generic_category()};
         throw std::runtime_error(detail::with_reason(std::string("Could not open ") + label, reason));
     }
     input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
@@ -159,7 +161,7 @@ std::string read_bounded_pem_file(const std::filesystem::path& path, const char*
     const int open_flags = O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | (secret ? O_NOFOLLOW : 0);
     const int fd = ::open(path.c_str(), open_flags);
     if (fd < 0) {
-        const auto reason = detail::last_errno();
+        const std::error_code reason{errno, std::generic_category()};
         throw std::runtime_error(detail::with_reason(std::string("Could not open ") + label, reason));
     }
     std::unique_ptr<std::FILE, FileCloser> file(::fdopen(fd, "rb"));
@@ -283,7 +285,7 @@ void write_staged_file(const std::filesystem::path& temp_path, std::string_view 
     const mode_t mode = secret ? 0600 : 0644;
     const int fd = ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
     if (fd < 0) {
-        const auto reason = detail::last_errno();
+        const std::error_code reason{errno, std::generic_category()};
         throw std::runtime_error(detail::with_reason("Could not create output PEM file", reason));
     }
     std::unique_ptr<std::FILE, FileCloser> file(::fdopen(fd, "wb"));
