@@ -8,6 +8,7 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 
+#include <cerrno>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -19,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #ifdef _WIN32
@@ -403,7 +405,7 @@ void test_pki_cli()
         f << "block";
     }
     expect_throws([&] { static_cast<void>(run_pki({"init-ca", "--out-dir", blocking_file.string()})); },
-                  "Could not create CA output directory", "init-ca succeeded on non-directory path");
+                  "Could not create CA output directory: ", "init-ca succeeded on non-directory path");
 
     // issue-server and issue-client missing-option matrix.
     expect_usage({"issue-server"}, "issue-server with no options accepted");
@@ -500,6 +502,14 @@ void test_pki_cli()
                                        "--out-key", (temp.path / "bad.key").string()}));
         },
         "readable only by its owner", "issue-client accepted 0644 CA private key");
+    expect_throws(
+        [&] {
+            static_cast<void>(run_pki({"issue-client", "--ca-cert", ca_cert.string(),
+                                       "--ca-key", (temp.path / "missing.key").string(), "--name", "holzera",
+                                       "--out-cert", (temp.path / "bad3.pem").string(),
+                                       "--out-key", (temp.path / "bad3.key").string()}));
+        },
+        "Could not open CA private key file: ", "issue-client accepted a missing CA private key");
     const auto key_symlink = temp.path / "ca-key-link.key";
     fs::create_symlink(ca_key, key_symlink);
     expect_throws(
@@ -509,7 +519,7 @@ void test_pki_cli()
                                        "--out-cert", (temp.path / "bad2.pem").string(),
                                        "--out-key", (temp.path / "bad2.key").string()}));
         },
-        "Could not open", "issue-client followed symlink for --ca-key");
+        "Refusing to follow symbolic link", "issue-client followed symlink for --ca-key");
 #endif
 
     const auto fp_res = run_pki({"fingerprint", cli_cert.string()});
@@ -525,7 +535,8 @@ void test_pki_cli()
     expect_usage({"fingerprint", ""}, "fingerprint with empty path accepted");
     expect_usage({"fingerprint", "--help"}, "fingerprint with flag accepted");
     expect_throws([&] { static_cast<void>(run_pki({"fingerprint", (temp.path / "missing.pem").string()})); },
-                  "Could not open", "Missing fingerprint file did not fail");
+                  "Could not open certificate file: " + std::generic_category().message(ENOENT),
+                  "Missing fingerprint file did not fail");
 
     const auto huge_file = temp.path / "huge.pem";
     {
@@ -566,7 +577,8 @@ void test_pki_cli()
                                        "--name", "holzera", "--out-cert", missing_parent.string(),
                                        "--out-key", keep_key.string(), "--force"}));
         },
-        "Could not", "Issuing cert into missing parent directory succeeded");
+        "Could not create output PEM file: " + std::generic_category().message(ENOENT),
+        "Issuing cert into missing parent directory succeeded");
     const std::string preserved_key_contents = [&] {
         std::ifstream f(keep_key, std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());

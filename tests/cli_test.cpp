@@ -1,6 +1,7 @@
 #include "cli.hpp"
 #include "doctor_cli.hpp"
 #include "emv_cli.hpp"
+#include "file_error.hpp"
 #include "piv_cli.hpp"
 #include "pki_cli.hpp"
 #include "proxy_cli.hpp"
@@ -22,14 +23,17 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <initializer_list>
+#include <ios>
 #include <iostream>
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 
 namespace {
 
@@ -98,6 +102,84 @@ void expect_usage_error(std::initializer_list<std::string_view> args)
     require(result.status == 2 && result.out.empty() && result.err.starts_with("Usage:")
             && enumerations == 0 && reads == 0 && emv_sessions == 0,
             "Invalid command must show usage before reader access");
+}
+
+void expect_command_help(std::initializer_list<std::string_view> args, std::string_view usage)
+{
+    const auto result = run(args);
+    unsigned int calls = enumerations + reads + emv_sessions + doctor_calls + piv_cli_calls + pki_cli_calls
+                         + proxy_calls + remote_calls;
+#ifdef __linux__
+    calls += deadline_calls + list_keys_calls + revoke_key_calls + enrollments + piv_enrollments + key_enrollments;
+#endif
+    require(result.status == 0 && result.err.empty() && result.out == "Usage:\n" + std::string(usage) && calls == 0,
+            "A command must answer --help with its own usage and do nothing else");
+}
+
+void test_command_help()
+{
+    constexpr std::string_view uid_usage = "       pylorosctl uid [--reader <exact PC/SC name>]\n";
+    for (const std::string_view flag : {"--help", "-h"}) {
+        expect_command_help({"readers", flag}, "       pylorosctl readers\n");
+        expect_command_help({"uid", flag}, uid_usage);
+        expect_command_help({"doctor", flag}, pyloros::doctor_usage);
+        expect_command_help({"serve-proxy", flag}, pyloros::proxy_usage);
+        expect_command_help({"remote", flag}, pyloros::remote_usage);
+        expect_command_help({"remote", "verify", flag}, pyloros::remote_usage);
+        expect_command_help({"pki", "init-ca", flag}, pyloros::pki_usage);
+        expect_command_help({"piv", flag}, pyloros::piv_usage);
+        expect_command_help({"emv", "prove", flag}, pyloros::emv_usage);
+#ifdef __linux__
+        expect_command_help({"enroll", flag},
+                            "       pylorosctl enroll <user> [--reader <exact PC/SC name>]\n");
+        expect_command_help({"enroll-piv", flag},
+                            "       pylorosctl enroll-piv <user> <public-key.pem> [--reader <exact PC/SC name>]\n");
+        expect_command_help({"enroll-key", flag},
+                            "       pylorosctl enroll-key <user> <piv-p256|emv-mastercard-cda|emv-visa-fdda> "
+                            "<public-key.pem> [--add] [--offline | --reader <exact PC/SC name>]\n");
+        expect_command_help({"list-keys", flag}, pyloros::list_keys_usage);
+        expect_command_help({"revoke-key", flag}, pyloros::revoke_key_usage);
+        expect_command_help({"serve-deadline", flag}, pyloros::deadline_usage);
+#endif
+
+        // Later in the command line it can be a value, so the command itself must see it. A script
+        // may trust exit status 0 of "remote verify" with an account name from somebody else.
+        static_cast<void>(run({"remote", "verify", "--config", "c", "--key", "k", "--user", flag}));
+        require(remote_calls == 1, "remote verify must run when the account name looks like a request for help");
+        require(run({"emv", "verify", "missing.key", "challenge", flag}).status != 0,
+                "emv verify must not report success without verifying");
+        expect_usage_error({"uid", "--reader", "ACS", flag});
+#ifdef __linux__
+        static_cast<void>(run({"revoke-key", "alice", flag}));
+        require(revoke_key_calls == 1, "revoke-key must see every argument after the account");
+        expect_usage_error({"enroll-piv", "alice", flag});
+        expect_usage_error({"enroll-key", "alice", "piv-p256", "missing.pem", "--offline", flag});
+#endif
+    }
+
+    const auto all = run({"--help"});
+    require(run({"-h"}).out == all.out, "-h and --help must print the same list");
+    for (const std::string_view unknown : {"help", "enrol", "--invalid", ""}) {
+        const auto result = run({unknown});
+        require(result.status == 2 && result.out.empty() && result.err == all.out,
+                "An unknown command must print the list of all commands");
+    }
+    const auto wrong_option = run({"uid", "--unknown"});
+    require(wrong_option.status == 2 && wrong_option.out.empty()
+                && wrong_option.err == "Usage:\n" + std::string(uid_usage),
+            "A wrong option must print the usage of its command only");
+}
+
+void test_file_error_reason()
+{
+    using pyloros::detail::with_reason;
+    require(with_reason("Could not open file", {EACCES, std::generic_category()})
+                == "Could not open file: " + std::generic_category().message(EACCES),
+            "A file error must give the reason of the system");
+    require(with_reason("Could not open file", {}) == "Could not open file",
+            "A file error without a known reason must not make one up");
+    require(with_reason("Could not open file", std::make_error_code(std::io_errc::stream)) == "Could not open file",
+            "A reason without a portable meaning must be left out");
 }
 
 struct TestFiles {
@@ -319,6 +401,11 @@ void test_piv_enrollment()
             && enumerations == 0 && piv_sessions == 0 && piv_enrollments == 0,
             "Invalid PIV account name must fail before reading key or accessing reader");
 
+    const auto missing_file = run({"enroll-piv", "test-user", missing_path});
+    require(missing_file.status == 1
+                && missing_file.err == "pylorosctl: Could not open public key file: "
+                                           + std::generic_category().message(ENOENT) + "\n",
+            "A missing public key file must be reported with the reason");
     for (const auto& invalid_file : {missing_path, oversized_path, bad_path}) {
         const auto bad_file = run({"enroll-piv", "test-user", invalid_file});
         require(bad_file.status == 1 && bad_file.out.empty() && !bad_file.err.empty()
@@ -739,6 +826,8 @@ int main()
         disconnected = true;
         require(run({"uid"}).status == 1 && reads == 1, "Disconnected reader");
         test_emv();
+        test_command_help();
+        test_file_error_reason();
         const auto help = run({"--help"});
         require(help.status == 0 && help.out.find("doctor") != std::string::npos
                     && help.out.find("serve-proxy") != std::string::npos

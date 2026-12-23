@@ -421,8 +421,25 @@ void test_posix_process_worker()
     }
     {
         // Destructor (including polymorphic delete) must SIGKILL and reap an active worker cleanly.
-        std::unique_ptr<Worker> worker = std::make_unique<PosixProcessWorker>(spawn_sleeping_child());
+        const pid_t pid = spawn_sleeping_child();
+        std::unique_ptr<Worker> worker = std::make_unique<PosixProcessWorker>(pid);
         require(worker->poll() == WorkerStatus::running, "live child before polymorphic dtor");
+        worker.reset();
+        require(::waitpid(pid, nullptr, WNOHANG) == -1 && errno == ECHILD, "destructor did not collect the worker");
+    }
+    {
+        // A worker that never ends after SIGKILL must not block its owner.
+        const pid_t pid = spawn_sleeping_child();
+        const auto started = std::chrono::steady_clock::now();
+        {
+            PosixProcessWorker worker(pid, [](pid_t, int*, int) -> pid_t { return 0; });
+            require(worker.poll() == WorkerStatus::running, "worker that never ends");
+        }
+        require(std::chrono::steady_clock::now() - started >= pyloros::deadline::worker_reap_timeout,
+                "destructor gave up before its limit");
+        int status = 0;
+        require(::waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+                "destructor did not kill the worker");
     }
     {
         // Already-reaped child triggers waitpid < 0 (ECHILD).

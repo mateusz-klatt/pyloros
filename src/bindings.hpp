@@ -2,6 +2,7 @@
 
 #include "pyloros/token.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <span>
@@ -46,6 +47,7 @@ struct BindingDirectory {
     uid_t owner;
     gid_t group;
     int (*lock_fn)(int, int){&::flock};
+    std::chrono::milliseconds lock_timeout{10'000};
 };
 
 bool matches_binding(const BindingDirectory& store, std::string_view user,

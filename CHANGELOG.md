@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `serve-proxy --approval-mode jsonl` adds the PC/SC status as `pcsc` to a
+  `failed` event when the reader reported one. The Windows tray can then show
+  why a tap failed.
+- Every command answers `--help` and `-h` with its own usage and exit status 0,
+  for example `pylorosctl pki --help` or `pylorosctl remote verify -h`. Before,
+  only `serve-proxy` did. Further on in the command line, `-h` is an ordinary
+  argument as before.
+
+### Changed
+
+- The PAM prompts now ask you to hold the token on the reader until the result
+  appears. Many readers beep as soon as they detect the token, before it has
+  signed. In remote mode, the message after a failed signature asks you to try
+  again and hold the token.
+- An unknown command prints the usage of all commands. A wrong option prints
+  only the usage of its command.
+- Errors about files that cannot be opened or created now give the reason, for
+  example `Permission denied`.
+
+### Fixed
+
+- Commands that change account bindings wait at most 10 seconds for another
+  such command. Then they stop with a message and change nothing. Before, a
+  suspended command could block all later ones without a message.
+- `serve-deadline` waits at most one second for a recovery probe that it has
+  killed, and for a killed worker when the service stops. Before, a process stuck
+  in the kernel could hang the supervisor.
+- A token that leaves the reader during the exchange (PC/SC `0x80100016`) is
+  now reported as `card removed during exchange`, no longer as
+  `card exchange error`.
+- The README and `docs/prerelease.md` said that you have to build
+  `pam_pyloros.so` from source. Since 1.3.0, releases have it in separate
+  archives.
+
 ## [1.3.2] - 2026-12-21
 
 ### Added

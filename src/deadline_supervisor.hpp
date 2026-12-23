@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <utility>
 
 namespace pyloros::deadline {
@@ -22,6 +23,11 @@ inline constexpr std::size_t max_pending_handshakes = 8;
 inline constexpr std::size_t max_accepts_per_step = max_pending_handshakes;
 inline constexpr int worker_exit_unavailable = 10;
 inline constexpr std::chrono::milliseconds default_post_cancel_cooldown{2000};
+inline constexpr std::chrono::milliseconds worker_reap_timeout{1000};
+
+namespace detail {
+using WaitPidFn = pid_t (*)(pid_t, int*, int);
+} // namespace detail
 
 enum class Outcome {
     ok,
@@ -96,7 +102,7 @@ public:
 // Non-blocking POSIX process handle for an isolated reader worker.
 class PosixProcessWorker final : public Worker {
 public:
-    explicit PosixProcessWorker(pid_t pid);
+    explicit PosixProcessWorker(pid_t pid, detail::WaitPidFn waitpid_fn = &::waitpid);
     ~PosixProcessWorker() override;
     PosixProcessWorker(const PosixProcessWorker&) = delete;
     PosixProcessWorker& operator=(const PosixProcessWorker&) = delete;
@@ -108,6 +114,7 @@ public:
 
 private:
     pid_t pid_{-1};
+    detail::WaitPidFn waitpid_fn_;
     bool reaped_{false};
     WorkerStatus status_{WorkerStatus::running};
 };
@@ -180,7 +187,6 @@ private:
 };
 
 namespace detail {
-using WaitPidFn = pid_t (*)(pid_t, int*, int);
 std::optional<std::string> resolve_system_uid_with_buffer(uid_t uid, std::size_t buffer_size);
 bool valid_socket_directory_metadata(uid_t owner, mode_t mode, uid_t expected_uid) noexcept;
 pid_t waitpid_no_eintr(WaitPidFn fn, pid_t pid, int* wstatus, int options) noexcept;

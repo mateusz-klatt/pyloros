@@ -163,7 +163,9 @@ long long whole_seconds(std::chrono::milliseconds duration) noexcept
 // same). A failing conversation does not change the local result.
 void show_tap_prompt(pam_handle_t* pamh, std::chrono::milliseconds timeout) noexcept
 {
-    static_cast<void>(pam_info(pamh, "Pyloros: tap your token on the reader within %llds.", whole_seconds(timeout)));
+    static_cast<void>(pam_info(
+        pamh, "Pyloros: tap your token on the reader within %llds and hold it there until the result appears.",
+        whole_seconds(timeout)));
 }
 
 void show_result(pam_handle_t* pamh, const char* text) noexcept
@@ -200,7 +202,8 @@ RemoteStatusText remote_status_text(int http_status, bool reserved) noexcept
                 "Pyloros: the reader is busy with another request. Try again."};
     case 502:
         return {"Pyloros remote reader could not get a signature from the token",
-                "Pyloros: the reader could not get a signature from the token."};
+                "Pyloros: the reader could not get a signature from the token. "
+                "Try again and hold the token on the reader until the result appears."};
     case 503:
         return {"Pyloros remote reader is unavailable", "Pyloros: the reader is unavailable."};
     case 504:
@@ -242,7 +245,7 @@ int authenticate_remote_keys(pam_handle_t* pamh,
         const int shown = pam_info(
             prompt_state.pamh,
             "Pyloros: request code %s via reader %s (%llds). "
-            "Tap your token only if the reader shows the same code.",
+            "Tap your token only if the reader shows the same code, and hold it there until the result appears.",
             prompt.comparison_code.c_str(),
             prompt.peer_host.c_str(),
             whole_seconds(prompt.remaining));

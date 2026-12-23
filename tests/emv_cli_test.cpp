@@ -6,6 +6,7 @@
 #include <openssl/evp.h>
 
 #include <array>
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <tuple>
 #include <vector>
 
@@ -180,8 +182,10 @@ int main()
             bool threw = false;
             try {
                 static_cast<void>(run({"export-key", "--ca-key", invalid_ca}));
-            } catch (const std::runtime_error&) {
-                threw = true;
+            } catch (const std::runtime_error& error) {
+                threw = invalid_ca == bad_pem
+                        || error.what() == "Could not open EMV CA public key file: "
+                                               + std::generic_category().message(ENOENT);
             }
             require(threw && reader_enumerations == 0 && card_sessions == 0,
                     "Invalid --ca-key file must fail before touching PC/SC");

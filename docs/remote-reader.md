@@ -264,6 +264,11 @@ The proxy also emits `approved`, `rejected`, `expired`, and `failed` with
 per client. Comparison codes are sent
 only in `requested` events.
 
+A `failed` event can also have a `reason`, for example
+`card removed during exchange`. If the reader reported an error, `pcsc` holds
+its PC/SC status, for example `0x80100016`. Both only help to find the cause.
+Show them as text and do not decide anything by them.
+
 ## Run the C++20 stateless HTTPS mTLS proxy
 
 The C++20 stack provides:

@@ -622,6 +622,13 @@ std::string_view failure_category_label(pilot_reader::FailureCategory category) 
     }
 }
 
+std::string pcsc_status_text(std::uint32_t status)
+{
+    std::ostringstream text;
+    text << "0x" << std::hex << std::setw(8) << std::setfill('0') << status;
+    return std::move(text).str();
+}
+
 void write_failure_reason(std::ostream& out,
                           pilot_reader::FailureCategory category,
                           std::optional<std::uint32_t> pcsc_status)
@@ -632,11 +639,7 @@ void write_failure_reason(std::ostream& out,
     }
     out << " (" << label;
     if (pcsc_status.has_value()) {
-        const auto flags = out.flags();
-        const auto fill = out.fill();
-        out << ", PC/SC 0x" << std::hex << std::nouppercase << std::setw(8) << std::setfill('0') << *pcsc_status;
-        out.fill(fill);
-        out.flags(flags);
+        out << ", PC/SC " << pcsc_status_text(*pcsc_status);
     }
     out << ')';
 }
@@ -724,6 +727,9 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event,
         out << ",\"remaining_ms\":" << std::to_string(event.remaining.count());
     } else if (event.kind == failed && event.failure_category != pilot_reader::FailureCategory::none) {
         out << ",\"reason\":" << std::quoted(failure_category_label(event.failure_category));
+        if (event.pcsc_status.has_value()) {
+            out << ",\"pcsc\":" << std::quoted(pcsc_status_text(*event.pcsc_status));
+        }
     }
     out << "}\n";
     if (event.kind != requested) {
@@ -877,11 +883,6 @@ static int serve_proxy(std::span<const std::string_view> args,
                        ProxyRuntime& runtime,
                        bool& stalled)
 {
-    if (args.size() == 1 && (args.front() == "--help" || args.front() == "-h")) {
-        out << "Usage:\n" << proxy_usage;
-        return 0;
-    }
-
     ProxyOptions options;
     if (!parse_proxy_options(args, options)) {
         return proxy_help(err);

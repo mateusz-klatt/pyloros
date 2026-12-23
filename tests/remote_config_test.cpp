@@ -6,6 +6,7 @@
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
+#include <cerrno>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 #ifndef _WIN32
@@ -160,7 +162,8 @@ void test_client_config(const TempDir& dir)
 
     // File loading errors (missing and oversized).
     expect_rejection([&] { return rc::load_client_config(dir.path / "missing.conf"); },
-                     "Could not open remote client", "Missing client config loaded");
+                     "Could not open remote client configuration file: " + std::generic_category().message(ENOENT),
+                     "Missing client config loaded");
     const auto huge = dir.write("huge_client.conf", std::string(rc::max_config_size + 1, '#'));
     expect_rejection([&] { return rc::load_client_config(huge); },
                      "exceeds maximum size", "Oversized client config file loaded");
@@ -548,7 +551,8 @@ void test_load_tls_credentials(const TempDir& dir)
     expect_rejection([&] { return rc::load_tls_credentials(ca_path, huge_pem, key_path); },
                      "Host certificate PEM file exceeds", "Oversized host cert PEM loaded");
     expect_rejection([&] { return rc::load_tls_credentials(ca_path, leaf_path, missing); },
-                     "Could not open host private key", "Missing host key PEM loaded");
+                     "Could not open host private key PEM file: " + std::generic_category().message(ENOENT),
+                     "Missing host key PEM loaded");
     expect_rejection([&] { return rc::load_tls_credentials(ca_path, leaf_path, huge_pem); },
                      "Host private key PEM file exceeds", "Oversized host key PEM loaded");
     expect_rejection([&] { return rc::load_tls_credentials(bad_pem, leaf_path, key_path); },

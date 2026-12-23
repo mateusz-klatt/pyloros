@@ -62,7 +62,7 @@ Expected, in this order:
    `allowed_token_kinds`, expect that subset in the prompt and after the
    code on the proxy's terminal result lines.
 2. Linux client:
-   `Pyloros: request code <XXXX-XXXX> via reader <server_dns_name> (<N>s). Tap your token only if the reader shows the same code.`
+   `Pyloros: request code <XXXX-XXXX> via reader <server_dns_name> (<N>s). Tap your token only if the reader shows the same code, and hold it there until the result appears.`
 
 Check that the codes match, then tap the enrolled token. Expected: proxy prints
 `Approved: [<host-alias>] code <XXXX-XXXX>.` and the client prints
@@ -114,8 +114,9 @@ and `Authentication failure`. Start `serve-proxy` again.
 (it must be able to sign) that is not enrolled for `<user>`. A token that
 cannot sign gives `Failed: [<host-alias>] code <XXXX-XXXX> (<reason>).`
 (for example `(unsupported token)` or `(token returned an error)`) on the proxy
-and `the reader could not get a signature from the token.` on the client:
-correct behaviour, but not this test. The parenthesized reason is a diagnostic
+and `the reader could not get a signature from the token. Try again and hold the
+token on the reader until the result appears.` on the client: correct behaviour,
+but not this test. The parenthesized reason is a diagnostic
 hint for the operator, not an authentication result.
 With only one token, use the temporary account from
 [One token only](#one-token-only) instead of `<user>`, or mark A6 `SKIPPED`.
@@ -129,7 +130,7 @@ does not know the enrollments); the client prints
 ## Part B — direct local mode (`pyloros-test`, about 3 minutes, reader on the Linux host)
 
 **B1. Success.** `sudo pamtester pyloros-test <user> authenticate`.
-Expected: `Pyloros: tap your token on the reader within 15s.`, tap, then
+Expected: `Pyloros: tap your token on the reader within 15s and hold it there until the result appears.`, tap, then
 `pamtester: successfully authenticated`.
 `[ ] PASS / [ ] FAIL`
 
@@ -156,7 +157,7 @@ Remove the file and the account afterwards.
 (`sudo systemctl restart pyloros-deadline.service`, or in a terminal:
 `sudo install -d -o root -g root -m 0700 /run/pyloros && sudo pylorosctl serve-deadline --socket /run/pyloros/reader.sock --timeout-ms 15000`),
 then run `sudo pamtester pyloros-supervised-test <user> authenticate`.
-Expected: `Pyloros: tap your token on the reader within 15s.`, tap, then
+Expected: `Pyloros: tap your token on the reader within 15s and hold it there until the result appears.`, tap, then
 `pamtester: successfully authenticated`.
 `[ ] PASS / [ ] FAIL`
 
