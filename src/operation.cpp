@@ -40,9 +40,9 @@ void require(bool condition, const char* message)
     }
 }
 
-Digest sha256(std::span<const std::uint8_t> data)
+std::array<std::uint8_t, 32> sha256(std::span<const std::uint8_t> data)
 {
-    Digest hash{};
+    std::array<std::uint8_t, 32> hash{};
     unsigned int length = 0;
     require(EVP_Digest(data.data(), data.size(), hash.data(), &length, EVP_sha256(), nullptr) == 1,
             "Could not hash the operation");
@@ -99,14 +99,14 @@ PamOperation decode(std::span<const std::uint8_t> description)
 
 Digest digest(std::span<const std::uint8_t> description)
 {
-    return sha256(description);
+    return {sha256(description)};
 }
 
 Challenge bind_challenge(const Challenge& nonce, const Digest& operation_digest)
 {
     Bytes input(binding_context.begin(), binding_context.end());
     input.insert(input.end(), nonce.begin(), nonce.end());
-    input.insert(input.end(), operation_digest.begin(), operation_digest.end());
+    input.insert(input.end(), operation_digest.bytes.begin(), operation_digest.bytes.end());
     return sha256(input);
 }
 

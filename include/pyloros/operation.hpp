@@ -13,7 +13,11 @@ namespace pyloros::operation {
 
 using token::Bytes;
 using token::Challenge;
-using Digest = std::array<std::uint8_t, 32>;
+
+// SHA-256 of a description. It has its own type, so that nobody can mix it up with a nonce.
+struct Digest {
+    std::array<std::uint8_t, 32> bytes{};
+};
 
 // The values come from the PAM application, so they are as trustworthy as that application.
 struct PamOperation {

@@ -109,7 +109,7 @@ void test_vectors()
         const auto operation_digest = digest(encoded);
         const std::string name = "Vector " + vector.operation.service;
         check(hex(encoded) == vector.description, name + " has other bytes: " + hex(encoded));
-        check(hex(operation_digest) == vector.digest, name + " has another digest");
+        check(hex(operation_digest.bytes) == vector.digest, name + " has another digest");
         check(hex(bind_challenge(nonce, operation_digest)) == vector.challenge, name + " has another challenge");
         check(decode(encoded) == vector.operation, name + " does not survive decoding");
     }
@@ -141,6 +141,8 @@ void test_limits()
     const PamOperation longest{std::string(64, 's'), std::string(32, 'a'), std::string(64, 'r'), std::string(64, 't')};
     check(encode(longest).size() == 234 && decode(encode(longest)) == longest, "The longest description has 234 bytes");
     check(encode({"s", "a"}).size() == 8, "The shortest description has 8 bytes");
+    check(hex(digest(encode(longest)).bytes) == "86fe858127f2580ef5742ab88d8ba7019fc85b745655ca66f7a15227650150a8",
+          "The longest description has another digest");
 }
 
 void test_values()

@@ -1,4 +1,5 @@
 // The description of a login, which the reader proxy gets from a Linux host.
+#include "account_name.hpp"
 #include "fuzz.hpp"
 #include "pyloros/operation.hpp"
 
@@ -10,13 +11,12 @@ namespace operation = pyloros::operation;
 using pyloros::fuzz::accepted;
 using pyloros::fuzz::check;
 
-// Characters that need no escaping on a console, in JSON or in a window.
-bool is_plain(const std::string& text)
+// The rule of docs/operation-binding.md. None of these characters needs escaping on a console, in JSON or in a window.
+bool is_allowed(const std::string& text)
 {
-    constexpr std::string_view special = " \"'\\<>&%$`";
-    return std::ranges::all_of(text, [special](char character) {
-        return character > ' ' && character < 0x7f && special.find(character) == std::string_view::npos;
-    });
+    return text.size() <= 64
+        && text.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:/@+-")
+               == std::string::npos;
 }
 
 } // namespace
@@ -29,10 +29,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         return 0;
     }
     check(size >= 8 && size <= 234, "a description must keep its size limits");
-    check(!decoded->service.empty() && !decoded->account.empty(), "the service and the account must be there");
-    check(is_plain(decoded->service) && is_plain(decoded->account) && is_plain(decoded->requester)
-              && is_plain(decoded->tty),
-          "a value must be safe to show");
+    check(!decoded->service.empty() && pyloros::detail::valid_account_name(decoded->account),
+          "the service and a valid account must be there");
+    check(is_allowed(decoded->service) && is_allowed(decoded->requester) && is_allowed(decoded->tty),
+          "a value must be short and safe to show");
     check(std::ranges::equal(operation::encode(*decoded), input), "a description must have only one form");
     return 0;
 }
