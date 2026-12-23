@@ -270,8 +270,13 @@ its PC/SC status, for example `0x80100016`. Both only help to find the cause.
 Show them as text and do not decide anything by them.
 
 If the token leaves the reader too early, the request stays open for another
-tap (see [card presentation](card-presentation.md)). No event reports this.
-The next event for the request is its result.
+tap (see [card presentation](card-presentation.md)). With `--jsonl-events 2`
+the proxy reports this as `tap_again`, with `id`, `client`, `remaining_ms` and,
+if known, `reason` and `pcsc`. The view can then ask the user to lift the token
+and tap it again. It sends no command for this event. Without the option the
+proxy writes only the events above, because `Pyloros.Tray` 1.3.2 and older stop
+the proxy on an event they do not know. The next event for the request is then
+its result.
 
 ## Run the C++20 stateless HTTPS mTLS proxy
 

@@ -20,7 +20,7 @@ namespace pyloros {
 
 inline constexpr std::string_view proxy_usage =
     "       pylorosctl serve-proxy --config <proxy.conf> [--reader <exact PC/SC name>] [--check-config]\n"
-    "                              [--approval-mode console|jsonl]\n";
+    "                              [--approval-mode console|jsonl] [--jsonl-events 1|2]\n";
 
 class LineWriter;
 
@@ -30,6 +30,8 @@ struct ProxyConsole {
     // Protected by mutex, together with the output that tells the operator what they can reject.
     std::optional<std::uint64_t> displayed_request_id{};
     bool jsonl{false};
+    // The program that reads the JSON Lines knows the event "tap_again" (--jsonl-events 2).
+    bool tap_again_events{false};
     bool commands_closed{false};
     std::optional<std::uint64_t> acknowledged_request_id{};
     // Set only for a request that was active. The rejection can arrive before the request is displayed.

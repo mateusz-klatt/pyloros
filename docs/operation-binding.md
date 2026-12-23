@@ -192,8 +192,8 @@ a request with protocol 2 or 3.
 | 2 or 3 | with protocol 4 | As today. The display says that the operation is not stated. |
 | 4 | 1.3.x | `426` before the reservation (the old parser accepts the 32-byte body and then refuses the version). PAM: "this host and the reader run different Pyloros versions. Upgrade both." |
 | 4 | with protocol 4, console mode | Bound request. |
-| 4 | with protocol 4, JSONL mode with `--jsonl-events 2` | Bound request. |
-| 4 | with protocol 4, JSONL mode without `--jsonl-events 2` | `426` before the reservation: the display cannot show the operation. |
+| 4 | with protocol 4, JSONL mode with `--jsonl-events 3` | Bound request. |
+| 4 | with protocol 4, JSONL mode without `--jsonl-events 3` | `426` before the reservation: the display cannot show the operation. |
 
 Upgrade the reader host first, then the clients. A new proxy serves old and
 new clients. A new PAM module needs a new proxy.
@@ -229,12 +229,12 @@ console needs no second check.
 
 ### JSONL mode
 
-`serve-proxy --approval-mode jsonl --jsonl-events 2` selects the new event
-set. Without the option the proxy writes exactly the 1.3 events, because the
-1.3.2 tray stops on an event it does not know. The option is valid only with
-`--approval-mode jsonl`; the values are `1` (default) and `2`.
+`serve-proxy --approval-mode jsonl --jsonl-events 3` tells the proxy that the
+view can check and show an operation. The option exists already: `1` is the
+default with the events of 1.3, and `2` adds `tap_again` (see
+[Remote reader](remote-reader.md)). `3` adds to that.
 
-With `--jsonl-events 2`, a `requested` event has these extra members:
+With `--jsonl-events 3`, a `requested` event has these extra members:
 
 ```json
 {"type":"requested","client":"ws-a","id":7,"code":"7K3M-9QXA","remaining_ms":15000,"protocol":4,"op":{"kind":"pam","service":"sudo","account":"alice","requester":"alice","tty":"/dev/pts/3"},"op_digest":"348cfed938fa6eab6401596be7f8301c378936801d6e1517f7220159c3c353b7"}
@@ -243,16 +243,6 @@ With `--jsonl-events 2`, a `requested` event has these extra members:
 - `protocol` is `2`, `3` or `4` on every `requested` event.
 - `op` and `op_digest` are present only for protocol 4. In `op`, absent
   optional fields are left out.
-
-Set 2 also has one new event. It says that a tap broke off and that the same
-request waits for another one (see [card presentation](card-presentation.md)):
-
-```json
-{"type":"tap_again","client":"ws-a","id":7,"remaining_ms":9000,"reason":"card removed during exchange","pcsc":"0x80100016"}
-```
-
-`reason` and `pcsc` follow the rules of the `failed` event. The event does not
-depend on the protocol of the request.
 
 The view must do this before it shows a protocol 4 request:
 
@@ -294,7 +284,7 @@ request line and the `requested` event.
 | Case | At the reader | In the PAM application |
 | --- | --- | --- |
 | The module cannot build the description (item missing, too long, bad character) | Nothing; no connection is made | `Pyloros: this login cannot be described to the reader.` Syslog: `Cannot describe the PAM operation for the Pyloros reader` |
-| Proxy older than protocol 4, or tray without `--jsonl-events 2` | A `426` line in the proxy diagnostics | `Pyloros: this host and the reader run different Pyloros versions. Upgrade both.` |
+| Proxy older than protocol 4, or tray without `--jsonl-events 3` | A `426` line in the proxy diagnostics | `Pyloros: this host and the reader run different Pyloros versions. Upgrade both.` |
 | The proxy cannot decode the description | A `400` line in the proxy diagnostics | `Pyloros: the reader returned an error.` |
 | The view computes another digest | The tray shows `Request from <host> rejected: the operation could not be checked.` | `Pyloros: the request was rejected at the reader.` |
 | Client and reader host hold different descriptions in spite of all checks | The codes differ; the user should not tap | After a tap: `Pyloros: this token is not enrolled for this account.` The proof cannot verify, and the client cannot tell this case from a wrong token. |
@@ -364,12 +354,12 @@ Each step leaves `master` releasable.
 3. **Proxy.** Protocol 4 in the request and response framing of
    `remote_reader`, the dispatch in `remote_transport` (compute `C`, carry
    the description in `ApprovalRequest` and `ApprovalEvent`), the console
-   line, `--jsonl-events 2` with `protocol`, `op`, `op_digest`, `tap_again` and
-   the checked `displayed` command, and `426` for protocol 4 in JSONL mode
+   line, `--jsonl-events 3` with `protocol`, `op`, `op_digest` and the
+   checked `displayed` command, and `426` for protocol 4 in JSONL mode
    without the option. Protocols 2 and 3 behave as before apart from the
    `[operation not stated]` bracket. No shipped client sends protocol 4 yet.
-4. **Tray** (`pyloros-dotnet`). Start the proxy with `--jsonl-events 2`, parse
-   the new members and `tap_again`, run the five steps above, show the fields. The tray and
+4. **Tray** (`pyloros-dotnet`). Start the proxy with `--jsonl-events 3`, parse
+   the new members, run the five steps above, show the fields. The tray and
    the bundled `pylorosctl.exe` ship together, so the option is always
    understood.
 5. **Client.** `request_remote_proof` sends protocol 4 when the endpoint has
@@ -398,7 +388,7 @@ Proxy, with a simulated reader:
 | The same request, but the client derives the code from `N` | The codes differ. |
 | Protocol 4 without `X-Pyloros-Operation`, with it twice, with uppercase hex, with a `D` that breaks each decoder rule | `400`, no reservation, no token contact. |
 | Protocol 2 or 3 with `X-Pyloros-Operation` | `400`, no reservation. |
-| Protocol 4 in JSONL mode without `--jsonl-events 2` | `426`, no reservation. |
+| Protocol 4 in JSONL mode without `--jsonl-events 3` | `426`, no reservation. |
 | Protocol 4 in JSONL mode with the option, `displayed` with the right digest | The tap is accepted after the command. |
 | The same, `displayed` without a digest or with another digest | `rejected`, `403`, zero signing calls. |
 | Protocol 3 in JSONL mode with the option | `requested` has `"protocol":3` and no `op`; a plain `displayed` is accepted. |
