@@ -247,7 +247,7 @@ jobs:
       - name: Install Linux dependencies
         run: |
           bash .github/scripts/install_ubuntu_dependencies.sh \
-            libpcsclite-dev libssl-dev ninja-build clang llvm libclang-rt-dev
+            libpam0g-dev libpcsclite-dev libssl-dev ninja-build clang llvm libclang-rt-dev
 
       - name: Build the fuzz targets with ASan and UBSan
         run: |
