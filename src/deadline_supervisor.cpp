@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -503,17 +504,21 @@ pid_t detail::waitpid_no_eintr(WaitPidFn fn, pid_t pid, int* wstatus, int option
     return rc;
 }
 
-PosixProcessWorker::PosixProcessWorker(pid_t pid) : pid_(pid)
+PosixProcessWorker::PosixProcessWorker(pid_t pid, detail::WaitPidFn waitpid_fn)
+    : pid_(pid), waitpid_fn_(waitpid_fn)
 {
     require(pid > 0, "Invalid worker process ID");
 }
 
 PosixProcessWorker::~PosixProcessWorker()
 {
-    if (!reaped_) {
-        static_cast<void>(::kill(pid_, SIGKILL));
-        static_cast<void>(detail::waitpid_no_eintr(&::waitpid, pid_, nullptr, 0));
-        reaped_ = true;
+    PosixProcessWorker::stop();
+    // SIGKILL ends a worker at once unless it is stuck in the kernel. Such a worker must not
+    // block the supervisor. It is left behind and collected when the supervisor exits.
+    const auto give_up_at = std::chrono::steady_clock::now() + worker_reap_timeout;
+    while (PosixProcessWorker::poll() == WorkerStatus::running
+           && std::chrono::steady_clock::now() < give_up_at) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 }
 
@@ -523,7 +528,7 @@ WorkerStatus PosixProcessWorker::poll()
         return status_;
     }
     int wstatus = 0;
-    const pid_t rc = detail::waitpid_no_eintr(&::waitpid, pid_, &wstatus, WNOHANG);
+    const pid_t rc = detail::waitpid_no_eintr(waitpid_fn_, pid_, &wstatus, WNOHANG);
     if (rc == 0) {
         return WorkerStatus::running;
     }

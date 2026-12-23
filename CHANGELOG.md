@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `serve-deadline` waits at most one second for a worker that it has killed.
+  Before, a worker stuck in the kernel could block the whole supervisor.
+
 ## [1.3.2] - 2026-12-21
 
 ### Added
