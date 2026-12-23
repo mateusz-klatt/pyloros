@@ -146,7 +146,7 @@ sudo pylorosctl remote check-config --config /etc/pyloros/remote/remote.conf
 sudo pylorosctl remote verify --config /etc/pyloros/remote/remote.conf --key piv-p256:piv-p256.pem
 ```
 
-With `--connect`, `doctor` also checks the connection to the proxy: network, TLS, both certificates, `allow_client` and the Host header. It needs no tap and does not reserve the reader, so it does not test the reader either. For such a check the proxy prints `Rejected before reservation: [<host-alias>] HTTP 426 (Unsupported protocol version).` This line is normal.
+With `--connect`, `doctor` also checks the connection to the proxy: network, TLS, both certificates, `allow_client` and the Host header. It needs no tap and does not reserve the reader, so it does not test the reader either. It does not compare versions. For such a check the proxy prints `Rejected before reservation: [<host-alias>] HTTP 426 (Unsupported protocol version).` This line is normal.
 
 The proxy console shows the client's host alias and the code. The Linux terminal shows the same code and the reader's DNS name. Tap your token only if the two codes match, then hold it on the reader until the result appears. If you lift it too early, the console prints `Tap again` and the request stays open: lift the token and tap it again, or reject the request. To check rejection, type `r` + Enter on the proxy console. The client reports HTTP `403`.
 
