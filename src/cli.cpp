@@ -196,9 +196,6 @@ std::optional<int> dispatch_subcommand(std::span<const std::string_view> args,
                                        std::ostream& out,
                                        std::ostream& err)
 {
-    if (args.empty()) {
-        return std::nullopt;
-    }
     const auto cmd = args.front();
     const auto rest = args.subspan(1);
     if (cmd == "emv") {

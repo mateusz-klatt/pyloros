@@ -17,7 +17,6 @@
 namespace pyloros {
 namespace {
 
-
 struct KeySpec {
     std::string kind_text;
     std::string path;
