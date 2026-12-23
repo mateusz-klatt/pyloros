@@ -826,9 +826,12 @@ int main()
 
         // A JSONL reservation waits for a matching display acknowledgement,
         // then observes a fresh baseline without accepting a card already held.
-        enum class JsonlFlow { approve, reject, early_reject, expire, unplug, bad_output, failed, disconnect };
+        enum class JsonlFlow {
+            approve, reject, early_reject, expire, unplug, bad_output, failed, lifted, disconnect
+        };
         for (const auto flow : {JsonlFlow::approve, JsonlFlow::reject, JsonlFlow::early_reject, JsonlFlow::expire,
-                                JsonlFlow::unplug, JsonlFlow::bad_output, JsonlFlow::failed, JsonlFlow::disconnect}) {
+                                JsonlFlow::unplug, JsonlFlow::bad_output, JsonlFlow::failed, JsonlFlow::lifted,
+                                JsonlFlow::disconnect}) {
             const auto key = generate_p256_key();
             const auto enrolled = pyloros::piv::read_public_key_pem(write_pubkey_pem(key.get()));
             const auto command_stream = std::make_shared<StreamSync>();
@@ -860,6 +863,10 @@ int main()
                     check(polls.load() == 5, "JSONL accepted a tap from before the display acknowledgement");
                     ++sessions;
                     use([&](std::span<const std::uint8_t> cmd) -> Bytes {
+                        if (flow == JsonlFlow::lifted) {
+                            throw pyloros::PcscError(0x80100016U, pyloros::PcscErrorCategory::card_removed,
+                                                     "SENSITIVE_CARD_DATA_MUST_NOT_LEAK");
+                        }
                         if (std::ranges::equal(cmd, pyloros::piv::build_select_command())) {
                             return {0x90, 0x00};
                         }
@@ -962,7 +969,7 @@ int main()
                             push_stream_text(command_stream, R"({"type":"shutdown"})" "\n");
                             return;
                         }
-                        if (flow == JsonlFlow::approve || flow == JsonlFlow::failed) {
+                        if (flow == JsonlFlow::approve || flow == JsonlFlow::failed || flow == JsonlFlow::lifted) {
                             push_stream_text(command_stream, "{ \"type\" : \"displayed\", \"id\":1 }\r\n");
                         } else if (flow == JsonlFlow::reject) {
                             push_stream_text(command_stream, R"({"type":"reject","id":1})" "\n");
@@ -992,6 +999,9 @@ int main()
                         } else if (flow == JsonlFlow::failed) {
                             check(result.http_status == 503 && polls.load() == 2,
                                   "JSONL failed to stop when the reader disappeared after ACK");
+                        } else if (flow == JsonlFlow::lifted) {
+                            check(result.http_status == 502 && polls.load() == 5 && sessions.load() == 1,
+                                  "JSONL repeated or hid the exchange after the token left the reader");
                         } else {
                             check(result.http_status == 403 && polls.load() == 1
                                       && std::chrono::steady_clock::now() - started < 3s,
@@ -1033,6 +1043,18 @@ int main()
                           && res.out.find("{\"type\":\"busy\",\"client\":\"workstation-1\"}") != std::string::npos
                           && res.out.find("\"busy\"") == res.out.rfind("\"busy\""),
                       "JSONL approved/busy events incorrect");
+            }
+            if (flow == JsonlFlow::failed) {
+                check(res.out.find(R"({"type":"failed","client":"workstation-1","id":1,"reason":"reader unavailable"})" "\n")
+                          != std::string::npos,
+                      "JSONL added a PC/SC status to a failure without one");
+            }
+            if (flow == JsonlFlow::lifted) {
+                check(res.out.find(R"({"type":"failed","client":"workstation-1","id":1,)"
+                                   R"("reason":"card removed during exchange","pcsc":"0x80100016"})" "\n")
+                              != std::string::npos
+                          && (res.out + res.err).find("SENSITIVE_CARD_DATA_MUST_NOT_LEAK") == std::string::npos,
+                      "JSONL did not say why the exchange failed");
             }
             if (flow == JsonlFlow::unplug || flow == JsonlFlow::bad_output) {
                 check(polls.load() == 1 && sessions.load() == 0, "Closed JSONL pipe allowed reader polling");

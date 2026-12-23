@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `serve-proxy --approval-mode jsonl` adds the PC/SC status as `pcsc` to a
+  `failed` event when the reader reported one. The Windows tray can then show
+  why a tap failed.
+
+### Changed
+
+- The PAM prompts now ask you to hold the token on the reader until the result
+  appears. Many readers beep as soon as they detect the token, before it has
+  signed. The message after a failed signature says the same.
+
 ### Fixed
 
 - Commands that change account bindings wait at most 10 seconds for another
@@ -14,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   suspended command could block all later ones without a message.
 - `serve-deadline` waits at most one second for a worker that it has killed.
   Before, a worker stuck in the kernel could block the whole supervisor.
+- A token that leaves the reader during the exchange (PC/SC `0x80100016`) is
+  now reported as `card removed during exchange`, no longer as
+  `card exchange error`.
+- The requirements in the README said that the release archives do not include
+  `pam_pyloros.so`. They do since 1.3.0.
 
 ## [1.3.2] - 2026-12-21
 
