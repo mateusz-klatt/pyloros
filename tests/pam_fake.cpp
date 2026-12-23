@@ -404,7 +404,7 @@ void with_card(const std::string& reader, const std::function<void(const ApduExc
             throw std::runtime_error("Unexpected PIV GENERAL AUTHENTICATE APDU length");
         }
         std::ranges::copy(command.subspan(11, 32), last_piv_digest.begin());
-        if (mode == "piv-removed") {
+        if (mode == "piv-removed" || (mode == "piv-lifted-once" && with_card_calls == 1)) {
             throw std::runtime_error("Token removed during GENERAL AUTHENTICATE");
         }
         if (mode == "piv-empty-slot") {

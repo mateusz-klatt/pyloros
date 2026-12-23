@@ -330,6 +330,59 @@ void test_11_card_removed_after_presentation_and_signing_fails()
             "Empty signature buffer was not rejected as signing_failed");
 }
 
+void test_15_to_17_broken_exchange_waits_for_another_presentation()
+{
+    FakeClock clock;
+    ReaderCoordinator coordinator(std::string(kReader), clock.callable());
+    const auto phase = [&] { return coordinator.active_attempt().value().phase; };
+    const auto sign_calls = [&] { return coordinator.active_attempt().value().sign_calls; };
+
+    require(!coordinator.await_next_presentation("req-15"), "An idle reader waited for another presentation");
+    static_cast<void>(coordinator.reserve(make_request("req-15"), ReaderState::empty));
+    require(!coordinator.await_next_presentation("req-15"), "A request that never signed got another presentation");
+    static_cast<void>(coordinator.observe({ReaderState::present_usable, true}));
+    require(!coordinator.await_next_presentation("other") && phase() == Phase::signing,
+            "Another request changed the signing request");
+
+    // The card is still on the reader. Only an empty reader and a new card start the next call.
+    require(coordinator.await_next_presentation("req-15") && phase() == Phase::wait_empty
+                && coordinator.owner() == "req-15" && coordinator.active_attempt()->outcome == Outcome::pending,
+            "A broken exchange did not keep the request waiting");
+    static_cast<void>(coordinator.observe({ReaderState::present_usable, true}));
+    require(phase() == Phase::wait_empty && sign_calls() == 1, "The same presentation started a second call");
+    require(coordinator.reserve(make_request("req-other"), ReaderState::empty).outcome == Outcome::busy,
+            "A waiting request lost its reservation");
+    static_cast<void>(coordinator.observe({ReaderState::empty, true}));
+    static_cast<void>(coordinator.observe({ReaderState::present_usable, true}));
+    require(phase() == Phase::signing && sign_calls() == 2, "Another presentation did not start a second call");
+
+    // The third broken exchange is the last one.
+    require(coordinator.await_next_presentation("req-15"), "The second broken exchange ended the request");
+    static_cast<void>(coordinator.observe({ReaderState::empty, true}));
+    static_cast<void>(coordinator.observe({ReaderState::present_usable, true}));
+    require(sign_calls() == pyloros::presentation::max_sign_calls && !coordinator.await_next_presentation("req-15")
+                && phase() == Phase::signing,
+            "A request got more presentations than allowed");
+    const auto failed = coordinator.complete_signing("req-15", std::nullopt);
+    require(failed.has_value() && failed->outcome == Outcome::signing_failed && failed->sign_calls == 3
+                && !coordinator.owner().has_value(),
+            "The last broken exchange did not end the request");
+
+    // The deadline does not move, and a disconnected request gets no other presentation.
+    static_cast<void>(coordinator.reserve(make_request("req-16"), ReaderState::empty));
+    static_cast<void>(coordinator.observe({ReaderState::present_usable, true}));
+    clock.set(110'000ms);
+    require(!coordinator.await_next_presentation("req-16") && phase() == Phase::cleaning_up
+                && coordinator.active_attempt()->outcome == Outcome::deadline,
+            "An expired request waited for another presentation");
+    require(coordinator.finish_cleanup(true), "Cleanup after the deadline failed");
+    static_cast<void>(coordinator.reserve(make_request("req-17", 120'000ms), ReaderState::empty));
+    static_cast<void>(coordinator.observe({ReaderState::present_usable, true}));
+    require(coordinator.disconnect("req-17") && !coordinator.await_next_presentation("req-17")
+                && coordinator.active_attempt()->outcome == Outcome::disconnected,
+            "A disconnected request waited for another presentation");
+}
+
 void test_12_disconnect_and_expiry_block_until_cleanup()
 {
     FakeClock clock;
@@ -555,6 +608,7 @@ int main()
         test_11_card_removed_after_presentation_and_signing_fails();
         test_12_disconnect_and_expiry_block_until_cleanup();
         test_13_and_14_late_results_and_backend_quarantine();
+        test_15_to_17_broken_exchange_waits_for_another_presentation();
         test_admission_boundaries_errors_and_default_clock();
         test_bounded_history_retention();
         return 0;

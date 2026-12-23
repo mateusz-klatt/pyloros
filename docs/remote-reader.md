@@ -269,6 +269,10 @@ A `failed` event can also have a `reason`, for example
 its PC/SC status, for example `0x80100016`. Both only help to find the cause.
 Show them as text and do not decide anything by them.
 
+If the token leaves the reader too early, the request stays open for another
+tap (see [card presentation](card-presentation.md)). No event reports this.
+The next event for the request is its result.
+
 ## Run the C++20 stateless HTTPS mTLS proxy
 
 The C++20 stack provides:

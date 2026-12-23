@@ -79,6 +79,17 @@ the token stays on the reader. Lift it and present it again: the attempt now
 succeeds.
 `[ ] PASS / [ ] FAIL`
 
+**A1b. Tap that is too short, optional.** Start an attempt, check the code, and
+touch the reader with the PIV token only for a moment. If the proxy prints
+`Approved`, the tap was long enough: repeat the test with a shorter one.
+Expected: proxy prints `Tap again: [<host-alias>] code <XXXX-XXXX> (<reason>) -
+lift the token, then hold it on the reader (<N>s left).`, usually with the
+reason `card removed during exchange`. The client prints nothing and keeps
+waiting. Tap again and hold the token: the same attempt succeeds. Note the
+reason and the PC/SC number, above all on Windows, where they were not measured
+yet.
+`[ ] PASS / [ ] FAIL / [ ] SKIPPED`
+
 **A2. Reject.** Wait until both screens show the same code, then type `r` +
 Enter on the proxy console. Do not tap.
 Expected: proxy prints `Rejected: [<host-alias>] code <XXXX-XXXX>.`; the client

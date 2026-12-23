@@ -11,6 +11,8 @@
 namespace pyloros::presentation {
 
 inline constexpr std::size_t max_retained_history = 64;
+// How many presentations one request may use when the exchange with the card breaks off.
+inline constexpr unsigned int max_sign_calls = 3;
 
 using TimePoint = std::chrono::steady_clock::time_point;
 using Clock = std::function<TimePoint()>;
@@ -102,6 +104,11 @@ public:
     // flag without an explicit empty -> present_usable transition never signs.
     // A baseline-only observation re-arms freshness without signing.
     std::optional<Outcome> observe(const ReaderObservation& observation, bool baseline_only = false);
+
+    // After an exchange that broke off, wait for another fresh presentation in the
+    // same request. The deadline stays the same. Returns false if the request no longer
+    // signs, has expired or has used max_sign_calls; then complete it as failed.
+    [[nodiscard]] bool await_next_presentation(std::string_view request_id);
 
     // Complete or fail an active signing operation. Late results arriving after
     // deadline expiry, disconnect or ownership change are discarded.

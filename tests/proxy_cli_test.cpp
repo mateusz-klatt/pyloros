@@ -819,12 +819,13 @@ int main()
 
         // A JSONL reservation waits for a matching display acknowledgement,
         // then observes a fresh baseline without accepting a card already held.
+        // In the flow "lifted" the first exchange breaks off, in "unreadable" each one does.
         enum class JsonlFlow {
-            approve, reject, early_reject, expire, unplug, bad_output, failed, lifted, disconnect
+            approve, reject, early_reject, expire, unplug, bad_output, failed, lifted, unreadable, disconnect
         };
         for (const auto flow : {JsonlFlow::approve, JsonlFlow::reject, JsonlFlow::early_reject, JsonlFlow::expire,
                                 JsonlFlow::unplug, JsonlFlow::bad_output, JsonlFlow::failed, JsonlFlow::lifted,
-                                JsonlFlow::disconnect}) {
+                                JsonlFlow::unreadable, JsonlFlow::disconnect}) {
             const auto key = generate_p256_key();
             const auto enrolled = pyloros::piv::read_public_key_pem(write_pubkey_pem(key.get()));
             const auto command_stream = std::make_shared<StreamSync>();
@@ -839,7 +840,7 @@ int main()
                 [&](const std::string&, const std::function<void(const pyloros::ReaderStatusPoll&)>& use) {
                     use([&](std::chrono::milliseconds timeout) -> pyloros::ReaderObservation {
                         const int position = ++polls;
-                        if (position == 1 || position == 4) {
+                        if (position % 3 == 1) {
                             return {pyloros::ReaderCardState::empty, false};
                         }
                         if (position == 2) {
@@ -853,10 +854,11 @@ int main()
                 };
             runtime.pilot_deps.with_card_session =
                 [&](const std::string&, const std::function<void(const pyloros::ApduExchange&)>& use) {
-                    check(polls.load() == 5, "JSONL accepted a tap from before the display acknowledgement");
-                    ++sessions;
+                    const int session = ++sessions;
+                    check(polls.load() == 2 + 3 * session,
+                          "JSONL accepted a tap from before the display acknowledgement or the last exchange");
                     use([&](std::span<const std::uint8_t> cmd) -> Bytes {
-                        if (flow == JsonlFlow::lifted) {
+                        if (flow == JsonlFlow::unreadable || (flow == JsonlFlow::lifted && session == 1)) {
                             throw pyloros::PcscError(0x80100016U, pyloros::PcscErrorCategory::card_removed,
                                                      "SENSITIVE_CARD_DATA_MUST_NOT_LEAK");
                         }
@@ -962,7 +964,8 @@ int main()
                             push_stream_text(command_stream, R"({"type":"shutdown"})" "\n");
                             return;
                         }
-                        if (flow == JsonlFlow::approve || flow == JsonlFlow::failed || flow == JsonlFlow::lifted) {
+                        if (flow == JsonlFlow::approve || flow == JsonlFlow::failed || flow == JsonlFlow::lifted
+                            || flow == JsonlFlow::unreadable) {
                             push_stream_text(command_stream, "{ \"type\" : \"displayed\", \"id\":1 }\r\n");
                         } else if (flow == JsonlFlow::reject) {
                             push_stream_text(command_stream, R"({"type":"reject","id":1})" "\n");
@@ -993,8 +996,11 @@ int main()
                             check(result.http_status == 503 && polls.load() == 2,
                                   "JSONL failed to stop when the reader disappeared after ACK");
                         } else if (flow == JsonlFlow::lifted) {
-                            check(result.http_status == 502 && polls.load() == 5 && sessions.load() == 1,
-                                  "JSONL repeated or hid the exchange after the token left the reader");
+                            check(result.verified && polls.load() == 8 && sessions.load() == 2,
+                                  "JSONL did not accept another tap after the token had left the reader");
+                        } else if (flow == JsonlFlow::unreadable) {
+                            check(result.http_status == 502 && polls.load() == 11 && sessions.load() == 3,
+                                  "JSONL did not end the request after the last allowed tap");
                         } else {
                             check(result.http_status == 403 && polls.load() == 1
                                       && std::chrono::steady_clock::now() - started < 3s,
@@ -1042,12 +1048,15 @@ int main()
                           != std::string::npos,
                       "JSONL added a PC/SC status to a failure without one");
             }
-            if (flow == JsonlFlow::lifted) {
-                check(res.out.find(R"({"type":"failed","client":"workstation-1","id":1,)"
-                                   R"("reason":"card removed during exchange","pcsc":"0x80100016"})" "\n")
-                              != std::string::npos
+            if (flow == JsonlFlow::lifted || flow == JsonlFlow::unreadable) {
+                // Programs that read these events know no event for another tap: ready, request, then the result.
+                const std::string_view result_line = flow == JsonlFlow::lifted
+                    ? R"({"type":"approved","client":"workstation-1","id":1})" "\n"
+                    : R"({"type":"failed","client":"workstation-1","id":1,)"
+                      R"("reason":"card removed during exchange","pcsc":"0x80100016"})" "\n";
+                check(res.out.ends_with(result_line) && std::ranges::count(res.out, '\n') == 3
                           && (res.out + res.err).find("SENSITIVE_CARD_DATA_MUST_NOT_LEAK") == std::string::npos,
-                      "JSONL did not say why the exchange failed");
+                      "JSONL did not report the result of the last exchange");
             }
             if (flow == JsonlFlow::unplug || flow == JsonlFlow::bad_output) {
                 check(polls.load() == 1 && sessions.load() == 0, "Closed JSONL pipe allowed reader polling");
@@ -1830,6 +1839,18 @@ int main()
                           && res.out.find(expected_line) != std::string::npos
                           && res.out.find("SENSITIVE_CARD_DATA_MUST_NOT_LEAK") == std::string::npos,
                       "Proxy console 502 failure category output mismatch");
+                // Only a broken exchange asks for another tap, once after each of the first two.
+                const auto reason = entry.expected_suffix.substr(0, entry.expected_suffix.find(')') + 1);
+                const std::string tap_again = "Tap again: [workstation-1] code " + seen_code + std::string(reason)
+                    + " - lift the token, then hold it on the reader (";
+                const auto first = res.out.find(tap_again);
+                const bool broke_off = entry.mode == FailMode::busy || entry.mode == FailMode::removed
+                    || entry.mode == FailMode::reset || entry.mode == FailMode::exchange_with_code
+                    || entry.mode == FailMode::exchange_plain;
+                check(broke_off ? first != std::string::npos && res.out.find(tap_again, first + 1) != std::string::npos
+                                      && res.out.find("s left).\n", first) < res.out.find('\n', first)
+                                : res.out.find("Tap again") == std::string::npos,
+                      "Proxy console asked for another tap at the wrong time");
             }
 
             // Cover FailureCategory::none fallback (client disconnects before tap) and verify hex flags reset.

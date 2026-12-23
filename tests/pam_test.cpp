@@ -325,6 +325,20 @@ void test_piv_stack(const fs::path& directory, const std::string& auth, const st
                              short_timeout, PAM_AUTH_ERR, reader_failure, 0);
     check_local_presentation("Local watch error fails without signing", "local-watch-error",
                              short_timeout, PAM_AUTH_ERR, reader_failure, 0);
+    check_local_presentation("Local lifted token can be tapped again", "piv-lifted-once",
+                             both_accepted, PAM_SUCCESS, {}, 2);
+    check_local_presentation("Local token that is always lifted fails", "piv-removed",
+                             both_accepted, PAM_AUTH_ERR, reader_failure, 3);
+    const std::string tap_prompt =
+        "Pyloros: tap your token on the reader within 15s and hold it there until the result appears.";
+    const std::string tap_again =
+        "Pyloros: the token could not be read. Lift it, tap it again and hold it there until the result appears.";
+    check_messages(directory, "Local mode asks for another tap", "piv-lifted-once", piv_user, required,
+                   PAM_SUCCESS, {}, {tap_prompt, tap_again});
+    check_messages(directory, "Local mode gives up after three taps", "piv-removed", piv_user, required,
+                   PAM_AUTH_ERR, reader_failure, {tap_prompt, tap_again, tap_again},
+                   {"Pyloros: the token could not be read."});
+    take_pam_test_with_card_calls();
     check_messages(directory, "Local mode tells the user to tap", "local-timeout-empty", piv_user, short_timeout,
                    PAM_AUTH_ERR, reader_failure, {"Pyloros: tap your token on the reader within 1s and hold it there until the result appears."},
                    {"Pyloros: no token was presented in time."});

@@ -651,8 +651,15 @@ bool write_approval_event(const remote_transport::ApprovalEvent& event,
     using remote_transport::ApprovalEventKind;
     std::scoped_lock lock(console.mutex);
     auto& out = console.out;
+    const auto seconds = std::max<long long>(1, (event.remaining.count() + 999) / 1000);
+    if (event.kind == ApprovalEventKind::tap_again) {
+        out << "Tap again: [" << event.authorized_client_host << "] code " << event.comparison_code;
+        write_failure_reason(out, event.failure_category, event.pcsc_status);
+        out << " - lift the token, then hold it on the reader (" << seconds << "s left).\n";
+        out.flush();
+        return static_cast<bool>(out);
+    }
     if (event.kind == ApprovalEventKind::requested) {
-        const auto seconds = std::max<long long>(1, (event.remaining.count() + 999) / 1000);
         out << "Approval requested: [" << event.authorized_client_host << "] code "
             << event.comparison_code << " (" << seconds << "s)";
         write_profile_context(out, event.protocol_v3, event.allowed_token_kinds);
@@ -710,6 +717,11 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event,
     std::unique_lock lock(console.mutex);
     if (console.commands_closed) {
         return false;
+    }
+    if (event.kind == tap_again) {
+        // Pyloros.Tray up to 1.3.2 stops the proxy on an event it does not know. Without
+        // one it keeps showing the request, and that is right: the request still waits.
+        return true;
     }
 
     if (event.kind == busy && !rejections.report(event.authorized_client_host, 409).has_value()) {
