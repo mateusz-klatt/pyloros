@@ -11,7 +11,8 @@ execute_process(
 if(NOT help_status EQUAL 0)
     message(FATAL_ERROR "Expected --help exit status 0, got ${help_status}")
 endif()
-if(NOT help_stdout MATCHES "^Usage:")
+# The release scripts also look for this text.
+if(NOT help_stdout MATCHES "^Usage: pylorosctl")
     message(FATAL_ERROR "Expected --help usage text on stdout, got: ${help_stdout}")
 endif()
 if(NOT help_stderr STREQUAL "")

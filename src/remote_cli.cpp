@@ -1,4 +1,5 @@
 #include "remote_cli.hpp"
+#include "input_file.hpp"
 #include "tls_credentials_guard.hpp"
 
 #include "pyloros/piv.hpp"
@@ -8,8 +9,6 @@
 #include "pyloros/token.hpp"
 
 #include <algorithm>
-#include <filesystem>
-#include <fstream>
 #include <ostream>
 #include <stdexcept>
 #include <string>
@@ -17,8 +16,6 @@
 
 namespace pyloros {
 namespace {
-
-constexpr std::size_t max_public_key_file_bytes = 4096;
 
 struct KeySpec {
     std::string kind_text;
@@ -99,29 +96,13 @@ bool parse_verify_options(std::span<const std::string_view> args, RemoteVerifyOp
     return !options.config_path.empty() && !options.keys.empty();
 }
 
-void read_key_pem_file(std::string_view filename, std::string& pem_out)
-{
-    std::ifstream stream(std::filesystem::path(filename), std::ios::binary);
-    if (!stream.is_open()) {
-        throw std::runtime_error("Could not open public key file");
-    }
-    pem_out.assign(max_public_key_file_bytes + 1, '\0');
-    stream.read(pem_out.data(), static_cast<std::streamsize>(pem_out.size()));
-    if (!stream.eof()) {
-        throw std::runtime_error("Public key file exceeds 4096 bytes");
-    }
-    pem_out.resize(static_cast<std::size_t>(stream.gcount()));
-}
-
 void load_enrolled_keys(std::span<const KeySpec> specs, std::vector<token::EnrolledKey>& keys_out)
 {
     keys_out.clear();
     keys_out.reserve(specs.size());
-    std::string pem;
     for (const auto& spec : specs) {
         const auto kind = token::parse_kind(spec.kind_text);
-        read_key_pem_file(spec.path, pem);
-        keys_out.push_back(token::parse_public_key_pem(kind, pem));
+        keys_out.push_back(token::parse_public_key_pem(kind, detail::read_input_file(spec.path, "public key file")));
     }
 }
 

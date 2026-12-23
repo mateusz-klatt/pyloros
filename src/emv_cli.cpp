@@ -1,4 +1,5 @@
 #include "emv_cli.hpp"
+#include "input_file.hpp"
 
 #include "pyloros/diagnostics.hpp"
 #include "pyloros/emv.hpp"
@@ -8,8 +9,6 @@
 
 #include <algorithm>
 #include <charconv>
-#include <filesystem>
-#include <fstream>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -73,17 +72,6 @@ Challenge random_challenge()
     require(RAND_bytes(challenge.data(), static_cast<int>(challenge.size())) == 1,
             "Could not generate an EMV challenge");
     return challenge;
-}
-
-std::string read_input(std::string_view filename)
-{
-    constexpr std::size_t limit = 4096;
-    std::ifstream input(std::filesystem::path(filename), std::ios::binary);
-    require(input.is_open(), "Could not open the EMV input file");
-    std::array<char, limit + 1> buffer{};
-    input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-    require(input.eof(), "Could not read the EMV input file or it exceeds 4096 bytes");
-    return {buffer.data(), static_cast<std::size_t>(input.gcount())};
 }
 
 std::string format_proof(const Proof& proof)
@@ -188,7 +176,8 @@ int run_emv_card_command(bool prove, std::span<const std::string_view> args, std
     }
     emv::AuthorityLookup active_lookup = lookup;
     if (options.ca_key_path.has_value()) {
-        const auto ca_key = emv::read_public_key(read_input(*options.ca_key_path));
+        const auto ca_key =
+            emv::read_public_key(detail::read_input_file(*options.ca_key_path, "EMV CA public key file"));
         active_lookup = [ca_key](Profile, std::span<const std::uint8_t>) { return ca_key; };
     }
     const auto reader = select_reader(list_readers(), options.reader);
@@ -246,9 +235,9 @@ int run_emv_cli(std::span<const std::string_view> args, std::ostream& out, std::
         if (args.size() != 3) {
             return emv_help(err);
         }
-        const auto key = emv::read_public_key(read_input(args[0]));
+        const auto key = emv::read_public_key(detail::read_input_file(args[0], "EMV public key file"));
         const auto challenge = parse_challenge(args[1]);
-        emv::verify_challenge(key, challenge, parse_proof(read_input(args[2])));
+        emv::verify_challenge(key, challenge, parse_proof(detail::read_input_file(args[2], "EMV proof file")));
         out << "EMV challenge signature verified.\n";
         return 0;
     }

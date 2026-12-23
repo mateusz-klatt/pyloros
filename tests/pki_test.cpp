@@ -8,6 +8,7 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 
+#include <cerrno>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -19,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #ifdef _WIN32
@@ -525,7 +527,8 @@ void test_pki_cli()
     expect_usage({"fingerprint", ""}, "fingerprint with empty path accepted");
     expect_usage({"fingerprint", "--help"}, "fingerprint with flag accepted");
     expect_throws([&] { static_cast<void>(run_pki({"fingerprint", (temp.path / "missing.pem").string()})); },
-                  "Could not open", "Missing fingerprint file did not fail");
+                  "Could not open certificate file: " + std::generic_category().message(ENOENT),
+                  "Missing fingerprint file did not fail");
 
     const auto huge_file = temp.path / "huge.pem";
     {
@@ -566,7 +569,8 @@ void test_pki_cli()
                                        "--name", "holzera", "--out-cert", missing_parent.string(),
                                        "--out-key", keep_key.string(), "--force"}));
         },
-        "Could not", "Issuing cert into missing parent directory succeeded");
+        "Could not create output PEM file: " + std::generic_category().message(ENOENT),
+        "Issuing cert into missing parent directory succeeded");
     const std::string preserved_key_contents = [&] {
         std::ifstream f(keep_key, std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());

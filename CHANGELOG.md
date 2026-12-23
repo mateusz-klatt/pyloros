@@ -12,12 +12,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `serve-proxy --approval-mode jsonl` adds the PC/SC status as `pcsc` to a
   `failed` event when the reader reported one. The Windows tray can then show
   why a tap failed.
+- Every command answers `--help` and `-h` with its own usage and exit status 0.
+  Before, only `serve-proxy` did.
 
 ### Changed
 
 - The PAM prompts now ask you to hold the token on the reader until the result
   appears. Many readers beep as soon as they detect the token, before it has
   signed. The message after a failed signature says the same.
+- An unknown command prints the usage of all commands. A wrong option prints
+  only the usage of its command.
+- Errors about files that cannot be opened or created now give the reason, for
+  example `Permission denied`.
 
 ### Fixed
 

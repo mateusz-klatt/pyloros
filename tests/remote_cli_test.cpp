@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -30,6 +31,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #ifndef _WIN32
@@ -504,7 +506,9 @@ int main()
                                        + ", server reader.home.internal, timeout 5000 ms).\n",
                   "check-config valid output mismatch");
             expect_throws([&] { return run({"check-config", "--config", (dir.path / "nope.conf").string()}); },
-                          "Could not open remote client", "Missing remote.conf did not throw");
+                          "Could not open remote client configuration file: "
+                              + std::generic_category().message(ENOENT),
+                          "Missing remote.conf did not throw");
             expect_throws([&] { return run({"check-config", "--config", relative_conf_path}); },
                           "Remote client_key path must be absolute", "Relative client key accepted");
             expect_throws([&] { return run({"verify", "--config", relative_conf_path, "--key", piv_spec}); },
@@ -536,7 +540,8 @@ int main()
         {
             const std::string missing_spec = "piv-p256:" + (dir.path / "no-such-key.pem").string();
             expect_throws([&] { return run({"verify", "--config", conf_path, "--key", missing_spec}); },
-                          "Could not open public key file", "Missing key file did not throw");
+                          "Could not open public key file: " + std::generic_category().message(ENOENT),
+                          "Missing key file did not throw");
             const std::string huge_spec = "piv-p256:" + oversized_pem_path;
             expect_throws([&] { return run({"verify", "--config", conf_path, "--key", huge_spec}); },
                           "exceeds 4096 bytes", "Oversized key file did not throw");

@@ -11,6 +11,7 @@
 #include "bindings.hpp"
 #include "bindings_cli.hpp"
 #include "deadline_cli.hpp"
+#include "input_file.hpp"
 #include "pyloros/piv.hpp"
 #include "pyloros/token.hpp"
 #endif
@@ -18,10 +19,6 @@
 #include <algorithm>
 #include <array>
 #include <exception>
-#ifdef __linux__
-#include <filesystem>
-#include <fstream>
-#endif
 #include <optional>
 #include <ostream>
 #include <string>
@@ -33,16 +30,67 @@ namespace {
 #define PYLOROS_VERSION "0.0.0"
 #endif
 
-constexpr std::string_view usage =
-    "Usage: pylorosctl readers\n"
-    "       pylorosctl uid [--reader <exact PC/SC name>]\n"
+constexpr std::string_view general_usage =
+    "Usage: pylorosctl [<command>] --help\n"
+    "       pylorosctl --version\n";
+constexpr std::string_view readers_usage =
+    "       pylorosctl readers\n";
+constexpr std::string_view uid_usage =
+    "       pylorosctl uid [--reader <exact PC/SC name>]\n";
 #ifdef __linux__
-    "       pylorosctl enroll <user> [--reader <exact PC/SC name>]\n"
-    "       pylorosctl enroll-piv <user> <public-key.pem> [--reader <exact PC/SC name>]\n"
-    "       pylorosctl enroll-key <user> <piv-p256|emv-mastercard-cda|emv-visa-fdda> <public-key.pem> [--add] [--offline | --reader <exact PC/SC name>]\n"
+constexpr std::string_view enroll_usage =
+    "       pylorosctl enroll <user> [--reader <exact PC/SC name>]\n";
+constexpr std::string_view enroll_piv_usage =
+    "       pylorosctl enroll-piv <user> <public-key.pem> [--reader <exact PC/SC name>]\n";
+constexpr std::string_view enroll_key_usage =
+    "       pylorosctl enroll-key <user> <piv-p256|emv-mastercard-cda|emv-visa-fdda> <public-key.pem> [--add] [--offline | --reader <exact PC/SC name>]\n";
 #endif
-    "       pylorosctl --version\n"
-    "       pylorosctl --help\n";
+
+struct CommandUsage {
+    std::string_view command;
+    std::string_view usage;
+};
+
+// Every command, in the order of --help.
+constexpr auto command_usages = std::to_array<CommandUsage>({
+    {"readers", readers_usage},
+    {"uid", uid_usage},
+#ifdef __linux__
+    {"enroll", enroll_usage},
+    {"enroll-piv", enroll_piv_usage},
+    {"enroll-key", enroll_key_usage},
+    {"list-keys", list_keys_usage},
+    {"revoke-key", revoke_key_usage},
+#endif
+    {"doctor", doctor_usage},
+    {"serve-proxy", proxy_usage},
+    {"remote", remote_usage},
+    {"pki", pki_usage},
+#ifdef __linux__
+    {"serve-deadline", deadline_usage},
+#endif
+    {"piv", piv_usage},
+    {"emv", emv_usage},
+});
+
+void show_all_usages(std::ostream& stream)
+{
+    stream << general_usage;
+    for (const auto& entry : command_usages) {
+        stream << entry.usage;
+    }
+}
+
+int usage_error(std::ostream& err, std::string_view usage)
+{
+    err << "Usage:\n" << usage;
+    return 2;
+}
+
+bool is_help(std::string_view argument)
+{
+    return argument == "--help" || argument == "-h";
+}
 
 #ifdef __linux__
 constexpr std::string_view account_name_error =
@@ -66,26 +114,10 @@ void reject_random_uid(std::span<const std::uint8_t> response, const ApduExchang
     }
 }
 
-std::string read_public_key_file(std::string_view filename)
-{
-    constexpr std::size_t limit = 4096;
-    std::ifstream input(std::filesystem::path(filename), std::ios::binary);
-    if (!input.is_open()) {
-        throw std::runtime_error("Could not open the public key file");
-    }
-    std::array<char, limit + 1> buffer{};
-    input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-    if (!input.eof()) {
-        throw std::runtime_error("Could not read the public key file or it exceeds 4096 bytes");
-    }
-    return {buffer.data(), static_cast<std::size_t>(input.gcount())};
-}
-
 int enroll_piv_command(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
 {
     if (args.size() < 2 || args[0].starts_with('-') || args[1].empty() || args[1].starts_with('-')) {
-        err << usage;
-        return 2;
+        return usage_error(err, enroll_piv_usage);
     }
     if (!detail::valid_account_name(args[0])) {
         err << account_name_error;
@@ -99,11 +131,10 @@ int enroll_piv_command(std::span<const std::string_view> args, std::ostream& out
     if (args.size() == 2 && args[0] == "--reader" && !args[1].empty()) {
         requested = args[1];
     } else if (!args.empty()) {
-        err << usage;
-        return 2;
+        return usage_error(err, enroll_piv_usage);
     }
 
-    const auto public_key = piv::read_public_key_pem(read_public_key_file(key_file));
+    const auto public_key = piv::read_public_key_pem(detail::read_input_file(key_file, "public key file"));
     const auto reader = select_reader(list_readers(), requested);
     const auto challenge = piv::generate_challenge();
     with_card(reader, [&](const ApduExchange& exchange) {
@@ -118,8 +149,7 @@ int enroll_key_command(std::span<const std::string_view> args, std::ostream& out
 {
     if (args.size() < 3 || args[0].starts_with('-') || args[1].starts_with('-')
         || args[2].empty() || args[2].starts_with('-')) {
-        err << usage;
-        return 2;
+        return usage_error(err, enroll_key_usage);
     }
     if (!detail::valid_account_name(args[0])) {
         err << account_name_error;
@@ -142,12 +172,11 @@ int enroll_key_command(std::span<const std::string_view> args, std::ostream& out
     } else if (args.size() == 2 && args[0] == "--reader" && !args[1].empty()) {
         requested = args[1];
     } else if (!args.empty()) {
-        err << usage;
-        return 2;
+        return usage_error(err, enroll_key_usage);
     }
 
     const auto kind = token::parse_kind(kind_text);
-    const auto enrolled = token::parse_public_key_pem(kind, read_public_key_file(key_file));
+    const auto enrolled = token::parse_public_key_pem(kind, detail::read_input_file(key_file, "public key file"));
     if (!offline) {
         const auto reader = select_reader(list_readers(), requested);
         const auto challenge = piv::generate_challenge();
@@ -167,9 +196,6 @@ std::optional<int> dispatch_subcommand(std::span<const std::string_view> args,
                                        std::ostream& out,
                                        std::ostream& err)
 {
-    if (args.empty()) {
-        return std::nullopt;
-    }
     const auto cmd = args.front();
     const auto rest = args.subspan(1);
     if (cmd == "emv") {
@@ -214,16 +240,23 @@ std::optional<int> dispatch_subcommand(std::span<const std::string_view> args,
 
 int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
 {
-    if (args.size() == 1 && args.front() == "--help") {
-        out << usage << doctor_usage << proxy_usage << remote_usage << pki_usage
-#ifdef __linux__
-            << deadline_usage << list_keys_usage << revoke_key_usage
-#endif
-            << piv_usage << emv_usage;
+    if (args.size() == 1 && is_help(args.front())) {
+        show_all_usages(out);
         return 0;
     }
     if (args.size() == 1 && (args.front() == "--version" || args.front() == "-V")) {
         out << "pylorosctl " << PYLOROS_VERSION << '\n';
+        return 0;
+    }
+
+    const auto command = std::ranges::find(
+        command_usages, args.empty() ? std::string_view{} : args.front(), &CommandUsage::command);
+    if (command == command_usages.end()) {
+        show_all_usages(err);
+        return 2;
+    }
+    if (args.size() > 1 && is_help(args.back())) {
+        out << "Usage:\n" << command->usage;
         return 0;
     }
 
@@ -245,7 +278,7 @@ int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostr
 #ifdef __linux__
         std::optional<std::string_view> user;
 #endif
-        if (!args.empty() && args[0] == "uid") {
+        if (args[0] == "uid") {
             args = args.subspan(1);
 #ifdef __linux__
         } else if (args.size() >= 2 && args[0] == "enroll" && !args[1].starts_with('-')) {
@@ -257,16 +290,14 @@ int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostr
             args = args.subspan(2);
 #endif
         } else {
-            err << usage;
-            return 2;
+            return usage_error(err, command->usage);
         }
 
         std::optional<std::string> requested;
         if (args.size() == 2 && args[0] == "--reader" && !args[1].empty()) {
             requested = args[1];
         } else if (!args.empty()) {
-            err << usage;
-            return 2;
+            return usage_error(err, command->usage);
         }
 
         const auto reader = select_reader(list_readers(), requested);
