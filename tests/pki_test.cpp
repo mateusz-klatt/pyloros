@@ -502,6 +502,14 @@ void test_pki_cli()
                                        "--out-key", (temp.path / "bad.key").string()}));
         },
         "readable only by its owner", "issue-client accepted 0644 CA private key");
+    expect_throws(
+        [&] {
+            static_cast<void>(run_pki({"issue-client", "--ca-cert", ca_cert.string(),
+                                       "--ca-key", (temp.path / "missing.key").string(), "--name", "holzera",
+                                       "--out-cert", (temp.path / "bad3.pem").string(),
+                                       "--out-key", (temp.path / "bad3.key").string()}));
+        },
+        "Could not open CA private key file: ", "issue-client accepted a missing CA private key");
     const auto key_symlink = temp.path / "ca-key-link.key";
     fs::create_symlink(ca_key, key_symlink);
     expect_throws(
