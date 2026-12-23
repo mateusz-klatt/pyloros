@@ -245,7 +245,7 @@ if(BUILD_TESTING)
     add_test(NAME token_crypto COMMAND token_test)
 
     add_executable(operation_test tests/operation_test.cpp)
-    target_link_libraries(operation_test PRIVATE pyloros_operation)
+    target_link_libraries(operation_test PRIVATE pyloros_operation pyloros_account_name)
     add_test(NAME operation COMMAND operation_test)
 
     add_executable(remote_reader_test tests/remote_reader_test.cpp)

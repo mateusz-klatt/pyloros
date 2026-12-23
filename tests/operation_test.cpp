@@ -1,12 +1,20 @@
+#include "../src/account_name.hpp"
 #include "pyloros/operation.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
 #include <functional>
+#include <initializer_list>
 #include <iostream>
+#include <iterator>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -168,6 +176,17 @@ void test_values()
     check_refused([] { static_cast<void>(encode({"su", ""})); }, missing_value, "A missing account");
 }
 
+void test_account_names()
+{
+    for (const auto& name : {std::string("a"), std::string("_apt"), std::string("Backup-2.old"), std::string(32, 'a')}) {
+        check(pyloros::detail::valid_account_name(name), "A valid account name was refused: " + name);
+    }
+    for (const auto& name : {std::string(), std::string(33, 'a'), std::string("-root"), std::string(".root"),
+                             std::string("ro/ot"), std::string("ro ot")}) {
+        check(!pyloros::detail::valid_account_name(name), "An invalid account name was accepted: " + name);
+    }
+}
+
 // Every rule of the decoder, with one input that breaks it.
 void test_decoder()
 {
@@ -265,6 +284,7 @@ int main()
         test_vectors();
         test_limits();
         test_values();
+        test_account_names();
         test_decoder();
         test_binding();
         std::cout << "Operation tests passed\n";
