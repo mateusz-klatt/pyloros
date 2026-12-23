@@ -9,7 +9,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -580,6 +582,46 @@ void test_binding_concurrency(const BindingDirectory& store, const fs::path& dir
         writer.join();
         check(completed.load() && load_binding(store, "lock-blocked").keys.size() == 1,
               "Blocked enroll_key_binding did not complete after flock release");
+    }
+
+    // 1a. A lock that is never released ends every mutator with a clear message and no change.
+    {
+        enroll_key_binding(store, "lock-timeout", make_piv(0x13), false);
+        const int hold_fd = ::open(store.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        check(hold_fd >= 0 && ::flock(hold_fd, LOCK_EX) == 0, "Failed to hold store flock for the timeout test");
+        const BindingDirectory impatient{store.path, store.owner, store.group, &::flock,
+                                         std::chrono::milliseconds(60)};
+        const auto expect_timeout = [&](const char* label, const auto& change) {
+            const auto started = std::chrono::steady_clock::now();
+            std::string message;
+            try {
+                change();
+            } catch (const std::runtime_error& error) {
+                message = error.what();
+            }
+            check(message.starts_with("Another pylorosctl command is still changing the account bindings."), label);
+            check(std::chrono::steady_clock::now() - started >= impatient.lock_timeout,
+                  "Store flock gave up before its time limit");
+        };
+        const std::array replacement{make_piv(0x14)};
+        expect_timeout("enroll_key_binding ignored the lock limit",
+                       [&] { enroll_key_binding(impatient, "lock-timeout", make_piv(0x14), true); });
+        expect_timeout("replace_key_binding ignored the lock limit",
+                       [&] { replace_key_binding(impatient, "lock-timeout", replacement); });
+        expect_timeout("revoke_key_binding ignored the lock limit", [&] {
+            static_cast<void>(revoke_key_binding(
+                impatient, "lock-timeout", [](std::span<const EnrolledKey>) -> std::size_t { return 0; }));
+        });
+        expect_timeout("remove_binding ignored the lock limit",
+                       [&] { remove_binding(impatient, "lock-timeout"); });
+        const auto unchanged = load_binding(impatient, "lock-timeout");
+        check(unchanged.keys.size() == 1
+                  && unchanged.keys.front().public_key == make_piv(0x13).public_key,
+              "A command that did not get the store flock changed the binding");
+        ::close(hold_fd);
+        enroll_key_binding(impatient, "lock-timeout", make_piv(0x14), true);
+        check(load_binding(store, "lock-timeout").keys.size() == 2,
+              "Store flock stayed unavailable after its owner released it");
     }
 
     // 1b. Verify store directory flock also serializes across separate OS processes.

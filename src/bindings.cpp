@@ -4,12 +4,14 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <fcntl.h>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
 #include <system_error>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 
@@ -244,11 +246,20 @@ struct stat verify(int fd, const detail::BindingDirectory& store, mode_t mode)
 
 void lock_store_directory(int dir_fd, const detail::BindingDirectory& store)
 {
-    while (store.lock_fn(dir_fd, LOCK_EX) < 0) {
+    // flock has no timed form. A suspended command would otherwise block every later one.
+    const auto deadline = std::chrono::steady_clock::now() + store.lock_timeout;
+    while (store.lock_fn(dir_fd, LOCK_EX | LOCK_NB) < 0) {
         if (errno == EINTR) {
             continue;
         }
-        io_error("Lock UID binding directory");
+        if (errno != EWOULDBLOCK) {
+            io_error("Lock UID binding directory");
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw std::runtime_error("Another pylorosctl command is still changing the account bindings. "
+                                     "Nothing was changed. Try again when it has finished.");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 }
 
