@@ -1440,6 +1440,17 @@ void test_protocol_v3_framing()
               == RequestParseStatus::upgrade_required,
           "Protocol v4 did not require upgrade");
 
+    // The probe of doctor --connect: well-formed for every parser since 1.0, so only its version is refused.
+    const auto probe = pyloros::remote_reader::format_probe_request(host);
+    check(pyloros::remote_reader::parse_challenge_request(probe, host) == Challenge{},
+          "Probe request is not well-formed or carries a challenge");
+    check(pyloros::remote_reader::parse_versioned_challenge_request(probe, host).status
+              == RequestParseStatus::upgrade_required,
+          "Probe request did not require upgrade");
+    check(pyloros::remote_reader::parse_versioned_challenge_request(probe, "other.home.internal:8443").status
+              == RequestParseStatus::bad_request,
+          "Probe request with a wrong Host header did not yield bad_request");
+
     // Malformed body/framing -> bad_request (400) before version check, and empty/oversized inputs fail closed.
     check(pyloros::remote_reader::parse_versioned_challenge_request(
               make_raw_request("X-Pyloros-Protocol: 4\r\n", 16), host)

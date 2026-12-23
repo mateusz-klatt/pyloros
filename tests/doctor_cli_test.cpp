@@ -4,6 +4,8 @@
 
 #include "pyloros/pcsc.hpp"
 #include "pyloros/pki.hpp"
+#include "pyloros/remote_client.hpp"
+#include "pyloros/remote_config.hpp"
 #include "pyloros/remote_reader.hpp"
 
 #include <openssl/bio.h>
@@ -12,6 +14,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <chrono>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -34,6 +37,7 @@ namespace {
 namespace fs = std::filesystem;
 namespace pki = pyloros::pki;
 namespace rr = pyloros::remote_reader;
+namespace rt = pyloros::remote_transport;
 
 const std::string picc = "ACS ACR1252 1S CL Reader PICC 0";
 const std::string compatible = "Test Contactless Reader 0";
@@ -195,6 +199,9 @@ int main()
         expect_usage({"--reader"});
         expect_usage({"--reader", ""});
         expect_usage({"--reader", "a", "--reader", "b"});
+        expect_usage({"--connect"});
+        expect_usage({"--proxy-config", "a", "--connect"});
+        expect_usage({"--remote-config", "a", "--connect", "--connect"});
 
         // Default 3-arg overload with stubbed list_readers, default version and default clock.
         stub_readers = {picc};
@@ -328,6 +335,39 @@ int main()
             check(explicit_reader.status == 1 && reader_calls == 1
                       && explicit_reader.out.find("[FAIL] PC/SC reader:") != std::string::npos,
                   "Doctor should still check an explicit reader");
+        }
+        // --connect hands the loaded configuration to the check, and only when asked to.
+        {
+            std::size_t probe_calls = 0;
+            pyloros::DoctorRuntime connect_rt = ok_rt;
+            connect_rt.probe_remote = [&](const rt::ClientEndpoint& endpoint, std::chrono::milliseconds timeout,
+                                          rt::ProbeStep&) {
+                ++probe_calls;
+                check(endpoint.connect_host == "127.0.0.1" && endpoint.port == 8443
+                          && endpoint.server_dns_name == "reader.home.internal"
+                          && endpoint.host_header == "reader.home.internal:8443"
+                          && endpoint.credentials.ca_pem == ca.cert_pem
+                          && endpoint.credentials.cert_pem == client.cert_pem
+                          && endpoint.credentials.key_pem == client.key_pem
+                          && timeout == pyloros::remote_config::default_client_timeout,
+                      "Doctor passed a different configuration to the connection check");
+                return 503;
+            };
+            const auto offline = run_doctor({"--remote-config", remote_ok_cfg.string()}, connect_rt);
+            check(offline.status == 0 && probe_calls == 0
+                      && offline.out.find("Remote connection") == std::string::npos,
+                  "Doctor must stay offline without --connect");
+            const auto unexpected = run_doctor({"--connect", "--remote-config", remote_ok_cfg.string()}, connect_rt);
+            check(unexpected.status == 1 && probe_calls == 1
+                      && unexpected.out.find(
+                             "[FAIL] Remote connection: unexpected answer (HTTP 503). Check that connect_host and "
+                             "port belong to pylorosctl serve-proxy.\nDoctor found 1 error(s)") != std::string::npos,
+                  "An unknown answer must fail the connection check");
+            const auto broken = run_doctor(
+                {"--remote-config", (temp.path / "missing-remote.conf").string(), "--connect"}, connect_rt);
+            check(broken.status == 1 && probe_calls == 1
+                      && broken.out.find("[FAIL] Remote config:") != std::string::npos,
+                  "Doctor must not connect with a configuration that it cannot load");
         }
         const auto remote_relative_key = temp.write(
             "remote_relative.conf",

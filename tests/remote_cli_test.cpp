@@ -1,3 +1,4 @@
+#include "doctor_cli.hpp"
 #include "emv_fixture.hpp"
 #include "emv_vectors.hpp"
 #include "pyloros/piv.hpp"
@@ -354,6 +355,110 @@ void expect_usage(std::initializer_list<std::string_view> args)
           "Invalid remote options must return usage error");
 }
 
+// The connection line of doctor --connect. All other lines are offline checks with their own tests.
+void expect_connection(const std::string& config_path, int status, std::string_view line, const char* message)
+{
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::array<std::string_view, 3> args{"--remote-config", config_path, "--connect"};
+    const int actual = pyloros::run_doctor_cli(args, out, err);
+    if (actual != status || !err.str().empty() || out.str().find(line) == std::string::npos) {
+        throw std::runtime_error(std::string(message) + ", exit status " + std::to_string(actual) + ":\n" + out.str());
+    }
+}
+
+struct ConnectConfig {
+    std::uint16_t port;
+    std::string server_dns_name{"reader.home.internal"};
+    std::string host_header{"reader.home.internal:8443"};
+    int timeout_ms = 5000;
+};
+
+void test_doctor_connect(const TempDir& dir, TestCa& ca, const LeafCert& server_cert)
+{
+    constexpr std::string_view handshake_advice =
+        ". Check ca_cert, server_dns_name and port, and the certificate of the proxy.\n";
+    const auto known = issue_leaf(ca, "doctor", "doctor.home.internal", "clientAuth");
+    const auto unknown = issue_leaf(ca, "guest", "guest.home.internal", "clientAuth");
+    auto other_ca = make_test_ca();
+    const auto foreign = issue_leaf(other_ca, "foreign", "foreign.home.internal", "clientAuth");
+
+    rr::ClientAllowlist allowlist;
+    allowlist.enroll(known.fingerprint, "workstation-2");
+    std::atomic<int> reservations{0};
+    std::mutex rejections_mutex;
+    std::vector<rt::PreReservationRejection> rejections;
+    rt::ServerConfig server_config;
+    server_config.listen_host = "127.0.0.1";
+    server_config.expected_host_header = "reader.home.internal:8443";
+    server_config.credentials = {ca.cert_pem, server_cert.cert_pem, server_cert.key_pem};
+    server_config.accept_poll_interval = 20ms;
+    server_config.on_pre_reservation_rejection = [&](const rt::PreReservationRejection& rejection) {
+        std::scoped_lock lock(rejections_mutex);
+        rejections.push_back(rejection);
+    };
+    const auto make_server = [&] {
+        return std::make_unique<rt::RemoteReaderServer>(
+            server_config, allowlist, rt::with_approval, [&](const rt::ApprovalRequest&) -> rt::ProxyResponse {
+                ++reservations;
+                return {503, "Service Unavailable", std::nullopt};
+            });
+    };
+    const auto ca_path = dir.write("doctor-ca.pem", ca.cert_pem);
+    const auto write_conf = [&](const LeafCert& client, const ConnectConfig& config) {
+        return dir.write("doctor.conf",
+                         "connect_host = 127.0.0.1\nport = " + std::to_string(config.port)
+                             + "\nserver_dns_name = " + config.server_dns_name
+                             + "\nhost_header = " + config.host_header
+                             + "\nca_cert = " + ca_path
+                             + "\nclient_cert = " + dir.write("doctor.pem", client.cert_pem)
+                             + "\nclient_key = " + dir.write("doctor.key", client.key_pem)
+                             + "\ntimeout_ms = " + std::to_string(config.timeout_ms) + "\n");
+    };
+
+    auto server = make_server();
+    // Before start() the port is open but nothing answers, so the handshake times out.
+    expect_connection(write_conf(known, {.port = server->bound_port(), .timeout_ms = 1000}), 1,
+                      "[FAIL] Remote connection: mTLS client handshake failed" + std::string(handshake_advice),
+                      "A proxy that does not answer must fail the handshake");
+
+    server->start();
+    const auto port = server->bound_port();
+    expect_connection(write_conf(known, {port}), 0,
+                      "[OK]   Remote connection: the proxy accepts this host (the reader was not checked)\n",
+                      "A known client must pass the connection check");
+    {
+        std::scoped_lock lock(rejections_mutex);
+        check(rejections.size() == 1 && rejections.front().http_status == 426
+                  && rejections.front().authorized_client_host == "workstation-2",
+              "The proxy must refuse the check once, with HTTP 426 and after it has identified the client");
+    }
+    expect_connection(write_conf(unknown, {port}), 1,
+                      "[FAIL] Remote connection: the proxy does not allow this host's certificate (HTTP 403). "
+                      "Add an allow_client line with the client fingerprint above to the proxy configuration "
+                      "and restart the proxy.\n",
+                      "A client that is not on the allowlist must fail");
+    expect_connection(write_conf(known, {port, "reader.home.internal", "reader.home.internal:9443"}), 1,
+                      "[FAIL] Remote connection: the proxy does not accept the Host header (HTTP 400). Make "
+                      "host_header the same as expected_host_header in the proxy configuration.\n",
+                      "A wrong Host header must fail");
+    expect_connection(write_conf(known, {port, "other.home.internal", "other.home.internal:8443"}), 1,
+                      std::string("[FAIL] Remote connection: mTLS client handshake failed: ")
+                          + X509_verify_cert_error_string(X509_V_ERR_HOSTNAME_MISMATCH) + std::string(handshake_advice),
+                      "A proxy with another name must fail");
+    expect_connection(write_conf(foreign, {port}), 1,
+                      ". The proxy may have refused this host's certificate. Check its allow_client line, that "
+                      "the CA of the proxy issued it, and that it has not expired.\n",
+                      "A client certificate from another CA must fail");
+
+    server.reset();
+    expect_connection(write_conf(known, {port}), 1,
+                      "[FAIL] Remote connection: Could not connect to remote reader. Check connect_host, port and "
+                      "the firewall, and that the proxy is running.\n",
+                      "A stopped proxy must fail");
+    check(reservations.load() == 0, "A connection check must not reserve the reader");
+}
+
 } // namespace
 
 int main()
@@ -658,6 +763,7 @@ int main()
         }
 
         server.stop();
+        test_doctor_connect(dir, ca, server_cert);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

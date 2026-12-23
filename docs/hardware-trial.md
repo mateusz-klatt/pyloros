@@ -34,6 +34,11 @@ the release version). It takes about 15 minutes for the required parts.
   in `/etc/pyloros/remote/` (`0700` directory, `0600` files) with
   `timeout_ms = 22000` in `remote.conf`, so the proxy's `504` arrives before the
   client gives up.
+- Check the connection first. On the Linux client, `sudo pylorosctl doctor
+  --remote-config /etc/pyloros/remote/remote.conf --connect` prints
+  `[OK]   Remote connection: the proxy accepts this host (the reader was not checked)`.
+  The proxy prints `Rejected before reservation: [<host-alias>] HTTP 426 (Unsupported
+  protocol version).` for it. This is expected and not a failure.
 - If a deadline supervisor from an earlier build is running, restart it after
   installing: `sudo systemctl restart pyloros-deadline.service`.
 - The test account `<user>` has enrolled keys: `sudo pylorosctl list-keys <user>`.

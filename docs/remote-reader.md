@@ -91,11 +91,12 @@ and omit the names you want to exclude. Empty lists, duplicate or unknown
 names, out-of-order entries and spaces inside the list fail configuration
 validation. This setting is invalid in the client's `remote.conf`.
 
-The existing PAM and CLI clients use protocol 2. They send no profile list,
-so the proxy enforces its own list. A tap with an excluded profile ends
+The remote mode of `pam_pyloros.so` uses protocol 2. It sends no profile
+list, so the proxy enforces its own list. A tap with an excluded profile ends
 with the existing HTTP 502 signing failure.
 
-The SDKs use [protocol 3](c-abi.md#protocol-3-and-migration) and send a
+The SDKs and, since 1.3, `pylorosctl remote verify` use
+[protocol 3](c-abi.md#protocol-3-and-migration) and send a
 canonical `X-Pyloros-Token-Kinds` list. The proxy accepts only profiles on
 both lists. If the intersection is empty, the proxy returns HTTP 422 before
 reserving the reader. If the reader detects an excluded profile after
@@ -342,6 +343,22 @@ pylorosctl doctor --proxy-config /etc/pyloros/proxy.conf
 pylorosctl serve-proxy --config /etc/pyloros/proxy.conf --check-config
 pylorosctl serve-proxy --config /etc/pyloros/proxy.conf
 ```
+
+Then check the connection from the client, without a tap:
+
+```sh
+sudo pylorosctl doctor --remote-config /etc/pyloros/remote/remote.conf --connect
+```
+
+This connects like a login, verifies the certificate and the name of the proxy,
+and sends a request with `X-Pyloros-Protocol: probe`. No proxy may ever support
+this version. Every proxy since 1.0 refuses it with HTTP 426 before it reserves
+the reader, but only after it has checked the client certificate and the Host
+header. So HTTP 426 means that the proxy accepts this client. HTTP 403 means that
+the client certificate has no `allow_client` line, and HTTP 400 that `host_header`
+differs from `expected_host_header`. The check does not test the reader, and
+nobody sees an approval prompt. The proxy prints one line for it:
+`Rejected before reservation: [<host-alias>] HTTP 426 (Unsupported protocol version).`
 
 All C++20 unit and loopback integration tests (`pki_cli`, `doctor_cli`, `remote_reader_mtls`, `remote_config`, `pilot_reader`, `remote_transport_mtls`, `proxy_cli`, `remote_cli`, `token_crypto`) run under CTest on Linux, Windows and macOS without touching physical readers or host PAM configuration.
 

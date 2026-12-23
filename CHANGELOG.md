@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for example `pylorosctl pki --help` or `pylorosctl remote verify -h`. Before,
   only `serve-proxy` did. Further on in the command line, `-h` is an ordinary
   argument as before.
+- `pylorosctl doctor --remote-config <remote.conf> --connect` checks the
+  connection to the proxy without a tap and without reserving the reader:
+  network, TLS, both certificates, `allow_client` and the Host header. For such
+  a check the proxy prints one line `Rejected before reservation: ... HTTP 426`.
 
 ### Changed
 
@@ -35,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only the usage of its command.
 - Errors about files that cannot be opened or created now give the reason, for
   example `Permission denied`.
+- If `pylorosctl remote verify` does not accept the certificate of the proxy, it
+  now gives the reason, for example `hostname mismatch`.
 
 ### Fixed
 

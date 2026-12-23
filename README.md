@@ -141,10 +141,12 @@ pylorosctl serve-proxy --config /etc/pyloros/proxy.conf
 
 # On the remote Linux host: install remote.conf, validate it, and run a live mTLS 1.3 tap test
 sudo install -o root -g root -m 0600 remote.conf /etc/pyloros/remote/remote.conf
-sudo pylorosctl doctor --remote-config /etc/pyloros/remote/remote.conf
+sudo pylorosctl doctor --remote-config /etc/pyloros/remote/remote.conf --connect
 sudo pylorosctl remote check-config --config /etc/pyloros/remote/remote.conf
 sudo pylorosctl remote verify --config /etc/pyloros/remote/remote.conf --key piv-p256:piv-p256.pem
 ```
+
+With `--connect`, `doctor` also checks the connection to the proxy: network, TLS, both certificates, `allow_client` and the Host header. It needs no tap and does not reserve the reader, so it does not test the reader either. For such a check the proxy prints `Rejected before reservation: [<host-alias>] HTTP 426 (Unsupported protocol version).` This line is normal.
 
 The proxy console shows the client's host alias and the code. The Linux terminal shows the same code and the reader's DNS name. Tap your token only if the two codes match, then hold it on the reader until the result appears. If you lift it too early, the console prints `Tap again` and the request stays open: lift the token and tap it again, or reject the request. To check rejection, type `r` + Enter on the proxy console. The client reports HTTP `403`.
 
@@ -239,7 +241,7 @@ For random-UID Type A cards during legacy UID enrollment, see [ACS reader API §
   | `the reader could not get a signature from the token. Try again and hold the token on the reader until the result appears.` | remote | `Pyloros remote reader could not get a signature from the token` | The token was tapped but did not sign. Usually it left the reader too early each time: a YubiKey needs about 0.6 seconds, and many readers beep as soon as they detect the token. Other causes are an unsupported token or slot. The proxy console and the history of `Pyloros.Tray` show the reason. |
   | `the reader is unavailable.` | remote, `supervisor=` | `Pyloros remote reader is unavailable` / `Pyloros reader supervisor reported reader unavailable` | No usable PC/SC reader on the reader host; check `pylorosctl readers` and `pcscd`. |
   | `the reader returned an error.` | remote | `Cannot contact the Pyloros remote reader` | Any other proxy response. For a refused request the proxy prints `Rejected before reservation: ... HTTP <status>`; an internal error (HTTP 500) prints nothing: restart the proxy and report it if it repeats. |
-  | `cannot reach the reader. Check that the reader service is running.` | remote | `Cannot contact the Pyloros remote reader` | The proxy is not running, the network or firewall blocks it, or the TLS handshake failed (for example an expired certificate). Check `pylorosctl remote verify`. |
+  | `cannot reach the reader. Check that the reader service is running.` | remote | `Cannot contact the Pyloros remote reader` | The proxy is not running, the network or firewall blocks it, or the TLS handshake failed (for example an expired certificate). `sudo pylorosctl doctor --remote-config <remote.conf> --connect` shows the cause without a tap. |
   | `this token is not enrolled for this account.` | remote, local | `Cannot verify the Pyloros token signature` | The tapped token signed, but its key is not enrolled for this account (`sudo pylorosctl list-keys <user>`). |
   | `this account has no usable token enrollment.` | `supervisor=` | `Pyloros reader supervisor found no usable key binding for the user` | No binding, a legacy UID binding, or an unreadable or invalid binding. `sudo pylorosctl list-keys <user>` shows which. |
   | `this account may not use the reader service.` | `supervisor=` | `Pyloros reader supervisor rejected caller authorization` | The calling process may not request this account (see [`docs/pam-binding-access.md`](docs/pam-binding-access.md)), or the supervisor socket is not owned by root. |
@@ -260,7 +262,7 @@ For random-UID Type A cards during legacy UID enrollment, see [ACS reader API §
 | `pylorosctl --help` / `<command> --help` | All | Print the usage of all commands or of one (`-h` does the same) |
 | `pylorosctl --version` / `-V` | All | Print compiled semantic version |
 | `pylorosctl readers` / `uid` | All | List PC/SC readers and run redacted contactless UID diagnostic |
-| `pylorosctl doctor [--proxy-config ...] [--remote-config ...] [--reader ...]` | All | Offline check of PC/SC reader, TLS key permissions, CA chain, expiry, EKU, and exact DNS SAN |
+| `pylorosctl doctor [--proxy-config ...] [--remote-config ... [--connect]] [--reader ...]` | All | Offline check of PC/SC reader, TLS key permissions, CA chain, expiry, EKU, and exact DNS SAN; `--connect` also checks the connection to the proxy without a tap |
 | `pylorosctl pki init-ca \| issue-server \| issue-client \| fingerprint` | All | Native EC P-256 private CA & mTLS certificate generation and SHA-256 fingerprinting |
 | `pylorosctl piv export-key` | All | Export PIV slot `9E` P-256 public key PEM (read-only) |
 | `pylorosctl emv export-key \| challenge \| prove \| verify` | All | Export EMV ICC RSA public key (`--print-kind`) and run offline EMV challenge/verify |

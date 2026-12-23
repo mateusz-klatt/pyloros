@@ -26,6 +26,8 @@ inline constexpr std::string_view content_type{"application/octet-stream"};
 inline constexpr std::string_view protocol_version_header{"X-Pyloros-Protocol"};
 inline constexpr std::string_view protocol_version_v2{"2"};
 inline constexpr std::string_view protocol_version_v3{"3"};
+// Reserved for connection checks: no proxy may ever support it.
+inline constexpr std::string_view protocol_version_probe{"probe"};
 inline constexpr std::string_view token_kinds_header{"X-Pyloros-Token-Kinds"};
 inline constexpr std::string_view reserved_header{"X-Pyloros-Reserved"};
 inline constexpr std::string_view remaining_ms_header{"X-Pyloros-Remaining-Ms"};
@@ -132,6 +134,10 @@ std::chrono::milliseconds parse_processing_response(std::span<const std::uint8_t
 [[nodiscard]] std::chrono::milliseconds parse_processing_response_v3(std::span<const std::uint8_t> raw);
 [[nodiscard]] ParsedErrorResponse parse_error_response(std::span<const std::uint8_t> raw);
 [[nodiscard]] bool is_v3_profile_denied_response(const ParsedErrorResponse& response) noexcept;
+
+// A request with protocol_version_probe and a zero challenge. Every proxy since 1.0 checks the
+// client certificate and the Host header first and then answers HTTP 426 without a reservation.
+[[nodiscard]] piv::Bytes format_probe_request(std::string_view host_header);
 
 // Thread-safe allowlist of enrolled client leaf certificate SHA-256 fingerprints.
 class ClientAllowlist {

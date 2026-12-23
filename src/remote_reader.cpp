@@ -743,6 +743,11 @@ piv::Bytes format_challenge_request_v3(std::string_view host_header,
     return format_challenge_request_impl(host_header, challenge, protocol_version_v3, allowed_token_kinds);
 }
 
+piv::Bytes format_probe_request(std::string_view host_header)
+{
+    return format_challenge_request_impl(host_header, {}, protocol_version_probe, std::nullopt);
+}
+
 VersionedChallengeRequest parse_versioned_challenge_request(View raw, std::string_view expected_host)
 {
     try {
