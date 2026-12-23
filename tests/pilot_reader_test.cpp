@@ -693,11 +693,12 @@ void test_deadlines_disconnect_signing_failure_and_quarantine()
     require(r4.outcome == Outcome::disconnected && pilot.reader_available(),
             "Watch throw after disconnect must still return disconnected");
 
-    // 5. Card removed mid-signing -> signing_failed, 1 sign_call, no retry, reader stays free.
+    // 5. Every exchange breaks off -> signing_failed after the last allowed presentation, reader stays free.
     mode = Mode::signing_throws;
     const auto r5 = pilot.sign_fresh_presentation(make_request("sign-fail", clock() + 1000ms));
-    require(r5.outcome == Outcome::signing_failed && r5.sign_calls == 1 && !r5.proof.has_value(),
-            "APDU error during signing must return signing_failed without retry");
+    require(r5.outcome == Outcome::signing_failed && !r5.proof.has_value()
+                && r5.sign_calls == pyloros::presentation::max_sign_calls,
+            "APDU errors during signing must return signing_failed after the last presentation");
     require(pilot.reader_available() && !pilot.owner().has_value(), "Reader must be free after signing_failed");
 
     // 6. Deadline expires while signing -> late proof discarded, discarded_result_count increments, quarantined.
@@ -939,6 +940,205 @@ void test_on_reserved_hook_and_immediate_cancel()
     }
 }
 
+// One request with several presentations. Each watch reports its own states, then nothing changes.
+struct TapScript {
+    FakeClock clock;
+    PkeyPtr key = make_p256_key();
+    std::vector<std::vector<ReaderCardState>> watches;
+    // So many exchanges break off before one succeeds.
+    unsigned int broken_sessions = 1;
+    std::function<void(std::size_t watch, std::size_t poll)> before_poll;
+    std::function<void()> on_tap_again;
+
+    std::size_t watch_count = 0;
+    unsigned int sessions = 0;
+    unsigned int reservations = 0;
+    std::vector<pyloros::pilot_reader::SignResult> reasons;
+    SignRequest request = make_request("tap-again", clock() + 1000ms);
+    PilotReader pilot{std::string(kReader), dependencies()};
+
+    pyloros::pilot_reader::SignResult run()
+    {
+        request.on_reserved = [this] { ++reservations; };
+        request.on_tap_again = [this](const pyloros::pilot_reader::SignResult& reason) {
+            reasons.push_back(reason);
+            if (on_tap_again) {
+                on_tap_again();
+            }
+        };
+        const auto result = pilot.sign_fresh_presentation(request);
+        require(pilot.reader_available() && !pilot.owner().has_value(), "Reader must be free after the request");
+        require(reservations == 1, "One request must reserve the reader once");
+        return result;
+    }
+
+private:
+    Dependencies dependencies()
+    {
+        Dependencies deps;
+        deps.clock = clock.callable();
+        deps.watch_status = [this](const std::string&, const std::function<void(const ReaderStatusPoll&)>& observe) {
+            const auto watch = watch_count++;
+            std::size_t polls = 0;
+            observe([&, this](std::chrono::milliseconds timeout) -> ReaderObservation {
+                const auto poll = polls++;
+                require((poll == 0) == (timeout == 0ms), "Only the first poll may ask for the current state");
+                if (before_poll) {
+                    before_poll(watch, poll);
+                }
+                if (watch < watches.size() && poll < watches[watch].size()) {
+                    return {watches[watch][poll], false};
+                }
+                clock.advance(timeout);
+                return {ReaderCardState::unchanged, true};
+            });
+        };
+        deps.with_card_session = [this](const std::string&, const std::function<void(const ApduExchange&)>& use) {
+            if (++sessions <= broken_sessions) {
+                throw pyloros::PcscError(0x80100069U, pyloros::PcscErrorCategory::card_removed, "Card removed");
+            }
+            use(make_piv_exchange(key.get()));
+        };
+        return deps;
+    }
+};
+
+void test_another_tap_in_the_same_request()
+{
+    using enum ReaderCardState;
+    using pyloros::pilot_reader::FailureCategory;
+    const std::vector<ReaderCardState> tap{empty, present_usable};
+    const auto broke_off = [](const pyloros::pilot_reader::SignResult& result, unsigned int sign_calls) {
+        return result.outcome == Outcome::signing_failed && !result.proof.has_value()
+            && result.failure_category == FailureCategory::card_removed && result.pcsc_status == 0x80100069U
+            && result.sign_calls == sign_calls;
+    };
+
+    // 1. The token left too early, was lifted and tapped again: the same request succeeds.
+    {
+        TapScript script;
+        script.watches = {tap, {present_usable, empty, present_usable}};
+        // A second request cannot take the reader while the first one waits for the next tap.
+        script.on_tap_again = [&] {
+            require(script.pilot.sign_fresh_presentation(make_request("other", script.clock() + 500ms)).outcome
+                        == Outcome::busy,
+                    "Request lost its reservation while it waited for another tap");
+        };
+        const auto result = script.run();
+        require(result.outcome == Outcome::signed_ok && result.sign_calls == 2 && script.sessions == 2
+                    && result.proof.has_value(),
+                "Another tap in the same request did not succeed");
+        const EnrolledKey enrolled{Kind::piv_p256, pyloros::piv::read_public_key_pem(to_pem(script.key.get()))};
+        require(pyloros::token::verify_any_key(std::vector<EnrolledKey>{enrolled}, script.request.challenge,
+                                               *result.proof),
+                "Another tap signed a different challenge");
+        require(script.reasons.size() == 1 && script.reasons[0].sign_calls == 1
+                    && script.reasons[0].failure_category == FailureCategory::card_removed
+                    && script.reasons[0].pcsc_status == 0x80100069U,
+                "The reason of the failed tap was not reported");
+    }
+
+    // 2. The reader never reports that it is empty, so the token on it is not a new tap.
+    {
+        TapScript script;
+        script.watches = {tap, {present_usable, present_usable}};
+        require(broke_off(script.run(), 1) && script.sessions == 1, "A token that stayed was used again");
+    }
+
+    // 3. The limit counts all taps of the request.
+    {
+        TapScript script;
+        script.watches = {tap, tap, tap, tap};
+        script.broken_sessions = 4;
+        require(broke_off(script.run(), 3) && script.sessions == 3 && script.reasons.size() == 2,
+                "A request got more taps than allowed");
+    }
+
+    // 4. No other tap follows. The answer names the last failed exchange, not a missing token.
+    {
+        TapScript script;
+        script.watches = {tap, {empty}};
+        require(broke_off(script.run(), 1) && script.sessions == 1, "The deadline hid the failed exchange");
+    }
+    {
+        TapScript script;
+        script.watches = {tap, tap, {empty}};
+        script.broken_sessions = 2;
+        require(broke_off(script.run(), 2) && script.sessions == 2, "The deadline hid the second failed exchange");
+    }
+
+    // 5. The next tap comes at the deadline, which has not moved.
+    {
+        TapScript script;
+        script.watches = {tap, tap};
+        script.before_poll = [&](std::size_t watch, std::size_t poll) {
+            if (watch == 1 && poll == 1) {
+                script.clock.advance(1000ms);
+            }
+        };
+        require(broke_off(script.run(), 1) && script.sessions == 1, "A tap at the deadline was accepted");
+    }
+
+    // 6. The client leaves while the request waits for the next tap.
+    {
+        TapScript script;
+        script.watches = {tap, tap};
+        script.before_poll = [&](std::size_t watch, std::size_t poll) {
+            if (watch == 1 && poll == 1) {
+                require(script.pilot.disconnect("tap-again"), "Disconnect while waiting for another tap failed");
+            }
+        };
+        const auto result = script.run();
+        require(result.outcome == Outcome::disconnected && result.failure_category == FailureCategory::none
+                    && result.sign_calls == 1 && script.sessions == 1,
+                "A tap after the client left was accepted");
+    }
+    // The proxy does not call disconnect(). It learns from check_disconnected that the client left.
+    {
+        TapScript script;
+        script.watches = {tap, tap};
+        bool client_left = false;
+        script.request.check_disconnected = [&client_left] { return client_left; };
+        script.on_tap_again = [&client_left] { client_left = true; };
+        const auto result = script.run();
+        require(result.outcome == Outcome::disconnected && result.sign_calls == 1 && script.sessions == 1,
+                "The reader stayed reserved after the client had left");
+    }
+
+    // 7. The reader disappears, or cannot be watched any more.
+    {
+        TapScript script;
+        script.watches = {tap, {empty, unavailable}};
+        const auto result = script.run();
+        require(result.outcome == Outcome::unavailable && result.sign_calls == 1 && !result.pcsc_status.has_value()
+                    && result.failure_category == FailureCategory::reader_unavailable && script.sessions == 1,
+                "A reader that disappeared was used again");
+    }
+    {
+        TapScript script;
+        script.watches = {tap, tap};
+        script.before_poll = [](std::size_t watch, std::size_t) {
+            if (watch == 1) {
+                throw pyloros::PcscError(0x8010001dU, pyloros::PcscErrorCategory::reader_unavailable, "Service down");
+            }
+        };
+        const auto result = script.run();
+        require(result.outcome == Outcome::unavailable && result.sign_calls == 1
+                    && result.pcsc_status == 0x8010001dU && script.sessions == 1,
+                "A failed watch did not end the request");
+    }
+
+    // 8. The caller cannot tell the user to tap again.
+    {
+        TapScript script;
+        script.watches = {tap, tap};
+        script.on_tap_again = [] { throw std::runtime_error("Terminal closed"); };
+        const auto result = script.run();
+        require(result.outcome == Outcome::unavailable && script.sessions == 1 && script.watch_count == 1,
+                "The reader was used after the message had failed");
+    }
+}
+
 void test_failure_category_classification()
 {
     using pyloros::PcscError;
@@ -1021,8 +1221,11 @@ void test_failure_category_classification()
             throw PcscError(entry.status, entry.pcsc_cat, "Synthetic PC/SC failure");
         });
         const auto res = pilot.sign_fresh_presentation(make_request("pcsc-cat", clock() + 1000ms));
+        // Another tap cannot help when the reader itself is gone.
+        const auto expected_calls = entry.expected == FailureCategory::reader_unavailable
+            ? 1U : pyloros::presentation::max_sign_calls;
         require(res.outcome == Outcome::signing_failed && res.failure_category == entry.expected
-                    && res.pcsc_status == entry.status,
+                    && res.pcsc_status == entry.status && res.sign_calls == expected_calls,
                 "PcscError signing classification mismatch");
     }
 
@@ -1079,8 +1282,8 @@ void test_failure_category_classification()
         });
         const auto res = pilot.sign_fresh_presentation(make_request("piv-token-err", clock() + 1000ms));
         require(res.outcome == Outcome::signing_failed && res.failure_category == FailureCategory::token_error
-                    && !res.pcsc_status.has_value(),
-                "PIV signing error must map to token_error");
+                    && !res.pcsc_status.has_value() && res.sign_calls == 1,
+                "PIV signing error must map to token_error without another tap");
     }
 
     // 6. Supported EMV app advertised in PPSE: SELECT AID failure status differentiates token_error vs unsupported_token,
@@ -1616,6 +1819,7 @@ int main()
     test_multithreaded_busy_rejection_and_owner_continuity();
     test_on_reserved_hook_and_immediate_cancel();
     test_failure_category_classification();
+    test_another_tap_in_the_same_request();
     test_mid_exchange_abort_between_apdus();
     test_predicate_throw_after_final_apdu();
     test_cross_attempt_watcher_exception();

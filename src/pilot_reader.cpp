@@ -61,6 +61,15 @@ FailureCategory failure_category_for_pcsc(PcscErrorCategory category) noexcept
     }
 }
 
+// The reader or the card broke the exchange off, so no answer of the token reached the
+// proxy. This is what happens when a token leaves the reader too early. The PC/SC status
+// for it differs between systems, so every failed exchange counts.
+bool exchange_broke_off(FailureCategory category) noexcept
+{
+    return category == FailureCategory::card_removed || category == FailureCategory::card_reset
+        || category == FailureCategory::card_busy || category == FailureCategory::card_exchange_error;
+}
+
 SignResult make_failure(std::string_view request_id,
                         presentation::Outcome outcome,
                         unsigned int sign_calls = 0,
@@ -450,7 +459,8 @@ SignResult PilotReader::handle_watch_exception(const std::string& request_id,
 }
 
 std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignRequest& request,
-                                                                   std::uint64_t attempt_token)
+                                                                   std::uint64_t attempt_token,
+                                                                   const SignResult* broken_off)
 {
     std::optional<SignResult> early_result;
     bool ready_to_sign = false;
@@ -458,18 +468,24 @@ std::optional<SignResult> PilotReader::wait_for_fresh_presentation(const SignReq
     presentation::Outcome cleanup_outcome = presentation::Outcome::deadline;
 
     try {
+        if (broken_off != nullptr && request.on_tap_again) {
+            request.on_tap_again(*broken_off);
+        }
         watch_status_(coordinator_.reader_name(), [&](const ReaderStatusPoll& poll) {
-            const auto initial_state = baseline_to_presentation_state(poll(std::chrono::milliseconds::zero()));
-            const auto reserved = commit_reservation(request, attempt_token, initial_state);
-            if (reserved.outcome != presentation::Outcome::pending) {
-                early_result = make_failure(request.request_id, reserved.outcome);
-                return;
-            }
-            if (request.on_reserved) {
-                request.on_reserved();
+            // While it waits for another tap, the request still holds its reservation.
+            if (broken_off == nullptr) {
+                const auto initial_state = baseline_to_presentation_state(poll(std::chrono::milliseconds::zero()));
+                const auto reserved = commit_reservation(request, attempt_token, initial_state);
+                if (reserved.outcome != presentation::Outcome::pending) {
+                    early_result = make_failure(request.request_id, reserved.outcome);
+                    return;
+                }
+                if (request.on_reserved) {
+                    request.on_reserved();
+                }
             }
 
-            bool refresh_baseline = request.refresh_baseline_after_prompt;
+            bool refresh_baseline = broken_off != nullptr || request.refresh_baseline_after_prompt;
             for (;;) {
                 if (poll_disconnected(request)) {
                     static_cast<void>(disconnect(request.request_id));
@@ -556,6 +572,12 @@ SignResult PilotReader::execute_signing(const SignRequest& request)
     if (request.cancel_flag != nullptr && request.cancel_flag->load()) {
         static_cast<void>(coordinator_.disconnect(request.request_id));
     }
+    if (exchange_broke_off(collected.failure_category)
+        && coordinator_.await_next_presentation(request.request_id)) {
+        return make_failure(request.request_id, presentation::Outcome::pending,
+                            coordinator_.active_attempt().value().sign_calls,
+                            collected.failure_category, collected.pcsc_status);
+    }
     std::optional<presentation::Bytes> signature_bytes;
     if (collected.proof.has_value()) {
         signature_bytes = collected.proof->signature;
@@ -580,10 +602,26 @@ SignResult PilotReader::sign_fresh_presentation(const SignRequest& request)
     if (const auto rejected = begin_reservation(request, attempt_token); rejected.has_value()) {
         return *rejected;
     }
-    if (const auto watch_result = wait_for_fresh_presentation(request, attempt_token); watch_result.has_value()) {
-        return *watch_result;
+    std::optional<SignResult> broken_off;
+    for (;;) {
+        auto waited = wait_for_fresh_presentation(request, attempt_token,
+                                                  broken_off.has_value() ? &*broken_off : nullptr);
+        auto result = waited.has_value() ? *std::move(waited) : execute_signing(request);
+        if (result.outcome == presentation::Outcome::pending) {
+            broken_off = std::move(result);
+            continue;
+        }
+        if (broken_off.has_value()) {
+            result.sign_calls = std::max(result.sign_calls, broken_off->sign_calls);
+            if (result.outcome == presentation::Outcome::deadline) {
+                // A token was presented, so report why it failed and not that none came.
+                result.outcome = presentation::Outcome::signing_failed;
+                result.failure_category = broken_off->failure_category;
+                result.pcsc_status = broken_off->pcsc_status;
+            }
+        }
+        return result;
     }
-    return execute_signing(request);
 }
 
 } // namespace pyloros::pilot_reader

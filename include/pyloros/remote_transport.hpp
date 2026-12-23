@@ -61,6 +61,8 @@ enum class ApprovalEventKind {
     busy,
     expired,
     failed,
+    // The exchange with the card broke off. The same request waits for another tap.
+    tap_again,
 };
 
 struct ApprovalEvent {

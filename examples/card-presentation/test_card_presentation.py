@@ -1,8 +1,9 @@
-"""Acceptance tests for the 14 simulated card-presentation scenarios in docs/card-presentation.md."""
+"""Acceptance tests for the 17 simulated card-presentation scenarios in docs/card-presentation.md."""
 
 import unittest
 
 from card_presentation import (
+    MAX_SIGN_CALLS,
     FakeMonotonicClock,
     Outcome,
     PresentationPhase,
@@ -355,6 +356,57 @@ class CardPresentationAcceptanceTest(unittest.TestCase):
             Outcome.SIGNED,
         )
         self.assertEqual(len(self.coordinator.sign_calls), 2)
+
+    def present_again(self) -> None:
+        self.coordinator.observe(ReaderState.EMPTY)
+        self.coordinator.observe(ReaderState.PRESENT_USABLE)
+
+    def test_15_broken_exchange_then_another_presentation(self):
+        self.assertFalse(self.coordinator.await_next_presentation("req-15"))
+        attempt = self.coordinator.reserve(make_request("req-15"), ReaderState.EMPTY)
+        self.assertFalse(self.coordinator.await_next_presentation("req-15"))
+        self.coordinator.observe(ReaderState.PRESENT_USABLE)
+        self.assertFalse(self.coordinator.await_next_presentation("other"))
+        self.assertTrue(self.coordinator.await_next_presentation("req-15"))
+        self.assertEqual(attempt.outcome, Outcome.PENDING)
+        self.assertEqual(self.coordinator.owner, "req-15")
+
+        self.present_again()
+        self.assertEqual(
+            self.coordinator.complete_signing("req-15", signature=b"sig-15"),
+            Outcome.SIGNED,
+        )
+        self.assertEqual(attempt.sign_calls, 2)
+        first, second = self.coordinator.sign_calls
+        self.assertEqual(first.challenge, second.challenge)
+
+    def test_16_broken_exchange_without_an_empty_reader(self):
+        attempt = self.coordinator.reserve(make_request("req-16"), ReaderState.EMPTY)
+        self.coordinator.observe(ReaderState.PRESENT_USABLE)
+        self.assertTrue(self.coordinator.await_next_presentation("req-16"))
+        self.coordinator.observe(ReaderState.PRESENT_USABLE)
+        self.assertEqual(attempt.sign_calls, 1)
+
+        # The deadline of the request does not move.
+        self.clock.advance(10.0)
+        self.present_again()
+        self.assertEqual(attempt.outcome, Outcome.DEADLINE)
+        self.assertEqual(attempt.sign_calls, 1)
+        self.assertFalse(self.coordinator.await_next_presentation("req-16"))
+
+    def test_17_broken_exchange_on_the_last_allowed_presentation(self):
+        attempt = self.coordinator.reserve(make_request("req-17"), ReaderState.EMPTY)
+        self.coordinator.observe(ReaderState.PRESENT_USABLE)
+        for _ in range(MAX_SIGN_CALLS - 1):
+            self.assertTrue(self.coordinator.await_next_presentation("req-17"))
+            self.present_again()
+        self.assertFalse(self.coordinator.await_next_presentation("req-17"))
+        self.assertEqual(
+            self.coordinator.complete_signing("req-17", failed=True),
+            Outcome.SIGNING_FAILED,
+        )
+        self.assertEqual(attempt.sign_calls, MAX_SIGN_CALLS)
+        self.assertIsNone(self.coordinator.owner)
 
     def test_admission_rejects_invalid_expired_and_disconnected_before_reserving(self):
         invalid = self.coordinator.reserve(

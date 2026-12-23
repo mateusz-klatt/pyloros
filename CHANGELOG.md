@@ -11,7 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `serve-proxy --approval-mode jsonl` adds the PC/SC status as `pcsc` to a
   `failed` event when the reader reported one. The Windows tray can then show
-  why a tap failed.
+  this status next to the reason.
+- `serve-proxy --approval-mode jsonl --jsonl-events 2` adds the event
+  `tap_again`, which says that a tap broke off and the same request waits for
+  another one. Without the option the events are the same as before.
 - Every command answers `--help` and `-h` with its own usage and exit status 0,
   for example `pylorosctl pki --help` or `pylorosctl remote verify -h`. Before,
   only `serve-proxy` did. Further on in the command line, `-h` is an ordinary
@@ -19,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A token that leaves the reader too early no longer ends the request. The same
+  request waits for another tap: at most three in all, and only until its
+  deadline, which does not move. Lift the token before you tap again. The proxy
+  console prints `Tap again`, and direct local PAM shows a message. To end such
+  a request early, reject it at the reader.
 - The PAM prompts now ask you to hold the token on the reader until the result
   appears. Many readers beep as soon as they detect the token, before it has
   signed. In remote mode, the message after a failed signature asks you to try

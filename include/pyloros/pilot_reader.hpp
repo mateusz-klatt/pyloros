@@ -34,25 +34,6 @@ struct Dependencies {
     std::chrono::milliseconds poll_slice{default_poll_slice};
 };
 
-struct SignRequest {
-    std::string request_id;
-    token::Challenge challenge{};
-    presentation::TimePoint deadline{};
-    bool connected{true};
-    // Optional callback invoked once the reader is confirmed available and
-    // reserved for this request, immediately before waiting for a fresh tap.
-    std::function<void()> on_reserved{};
-    // Optional predicate polled between wait slices; returning true cancels the
-    // active reservation as disconnected (e.g. when a remote peer closes TCP).
-    std::function<bool()> check_disconnected{};
-    // Optional lock-free cancellation flag (e.g. operator rejection) read alongside
-    // deadline and reader phase under PilotReader's lock right before each APDU.
-    const std::atomic<bool>* cancel_flag{nullptr};
-    // Effective policy for this attempt, applied before signing or EMV processing.
-    std::uint32_t allowed_token_kinds{token::mask_all};
-    bool refresh_baseline_after_prompt{false};
-};
-
 enum class FailureCategory {
     none,
     reader_unavailable,
@@ -74,6 +55,28 @@ struct SignResult {
     std::optional<std::uint32_t> pcsc_status{};
 };
 
+struct SignRequest {
+    std::string request_id;
+    token::Challenge challenge{};
+    presentation::TimePoint deadline{};
+    bool connected{true};
+    // Optional callback invoked once the reader is confirmed available and
+    // reserved for this request, immediately before waiting for a fresh tap.
+    std::function<void()> on_reserved{};
+    // Optional predicate polled between wait slices; returning true cancels the
+    // active reservation as disconnected (e.g. when a remote peer closes TCP).
+    std::function<bool()> check_disconnected{};
+    // Optional lock-free cancellation flag (e.g. operator rejection) read alongside
+    // deadline and reader phase under PilotReader's lock right before each APDU.
+    const std::atomic<bool>* cancel_flag{nullptr};
+    // Effective policy for this attempt, applied before signing or EMV processing.
+    std::uint32_t allowed_token_kinds{token::mask_all};
+    bool refresh_baseline_after_prompt{false};
+    // Optional callback invoked when the exchange with the card broke off and the
+    // request waits for another presentation. It gets the reason.
+    std::function<void(const SignResult&)> on_tap_again{};
+};
+
 // Bridge presentation::ReaderCoordinator (#17), bounded PC/SC reader status
 // observation (watch_reader_status), exclusive card exchange (with_card), and
 // unified multi-token signing (token::sign_challenge for PIV P-256,
@@ -88,7 +91,9 @@ public:
     [[nodiscard]] std::size_t discarded_result_count() const;
 
     // Reserve the reader, wait for one fresh card presentation within
-    // request.deadline, and collect at most one auto-detected token proof.
+    // request.deadline, and collect at most one auto-detected token proof. If the
+    // exchange breaks off, for example because the token left the reader too early,
+    // wait for another fresh presentation, up to presentation::max_sign_calls in all.
     [[nodiscard]] SignResult sign_fresh_presentation(const SignRequest& request);
 
     // Mark an active or reserving request as disconnected without waiting for
@@ -126,8 +131,10 @@ private:
     [[nodiscard]] SignResult handle_watch_exception(const std::string& request_id,
                                                     std::uint64_t attempt_token,
                                                     std::optional<std::uint32_t> pcsc_status = std::nullopt);
+    // broken_off is the last presentation of this request whose exchange broke off, or null.
     [[nodiscard]] std::optional<SignResult> wait_for_fresh_presentation(const SignRequest& request,
-                                                                        std::uint64_t attempt_token);
+                                                                        std::uint64_t attempt_token,
+                                                                        const SignResult* broken_off);
     [[nodiscard]] bool signing_aborted(const SignRequest& request);
     [[nodiscard]] SignResult execute_signing(const SignRequest& request);
 

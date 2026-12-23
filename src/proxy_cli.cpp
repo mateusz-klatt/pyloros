@@ -651,8 +651,15 @@ bool write_approval_event(const remote_transport::ApprovalEvent& event,
     using remote_transport::ApprovalEventKind;
     std::scoped_lock lock(console.mutex);
     auto& out = console.out;
+    const auto seconds = std::max<long long>(1, (event.remaining.count() + 999) / 1000);
+    if (event.kind == ApprovalEventKind::tap_again) {
+        out << "Tap again: [" << event.authorized_client_host << "] code " << event.comparison_code;
+        write_failure_reason(out, event.failure_category, event.pcsc_status);
+        out << " - lift the token, then hold it on the reader (" << seconds << "s left).\n";
+        out.flush();
+        return static_cast<bool>(out);
+    }
     if (event.kind == ApprovalEventKind::requested) {
-        const auto seconds = std::max<long long>(1, (event.remaining.count() + 999) / 1000);
         out << "Approval requested: [" << event.authorized_client_host << "] code "
             << event.comparison_code << " (" << seconds << "s)";
         write_profile_context(out, event.protocol_v3, event.allowed_token_kinds);
@@ -698,6 +705,7 @@ std::string_view event_name(remote_transport::ApprovalEventKind kind)
     case rejected:  return "rejected";
     case busy:      return "busy";
     case expired:   return "expired";
+    case tap_again: return "tap_again";
     default:        return "failed";
     }
 }
@@ -710,6 +718,11 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event,
     std::unique_lock lock(console.mutex);
     if (console.commands_closed) {
         return false;
+    }
+    if (event.kind == tap_again && !console.tap_again_events) {
+        // Pyloros.Tray up to 1.3.2 stops the proxy on an event it does not know. Without
+        // one it keeps showing the request, and that is right: the request still waits.
+        return true;
     }
 
     if (event.kind == busy && !rejections.report(event.authorized_client_host, 409).has_value()) {
@@ -724,8 +737,12 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event,
     }
     if (event.kind == requested) {
         out << ",\"code\":" << std::quoted(event.comparison_code);
+    }
+    if (event.kind == requested || event.kind == tap_again) {
         out << ",\"remaining_ms\":" << std::to_string(event.remaining.count());
-    } else if (event.kind == failed && event.failure_category != pilot_reader::FailureCategory::none) {
+    }
+    if ((event.kind == failed || event.kind == tap_again)
+        && event.failure_category != pilot_reader::FailureCategory::none) {
         out << ",\"reason\":" << std::quoted(failure_category_label(event.failure_category));
         if (event.pcsc_status.has_value()) {
             out << ",\"pcsc\":" << std::quoted(pcsc_status_text(*event.pcsc_status));
@@ -789,6 +806,7 @@ struct ProxyOptions {
     std::optional<std::string> reader;
     bool check_config{false};
     std::optional<bool> jsonl;
+    std::optional<bool> tap_again_events;
 };
 
 int proxy_help(std::ostream& err)
@@ -819,6 +837,12 @@ bool parse_proxy_options(std::span<const std::string_view> args, ProxyOptions& o
             }
             options.jsonl = args[1] == "jsonl";
             args = args.subspan(2);
+        } else if (flag == "--jsonl-events") {
+            if (options.tap_again_events.has_value() || args.size() < 2 || (args[1] != "1" && args[1] != "2")) {
+                return false;
+            }
+            options.tap_again_events = args[1] == "2";
+            args = args.subspan(2);
         } else if (flag == "--check-config") {
             if (options.check_config) {
                 return false;
@@ -829,7 +853,9 @@ bool parse_proxy_options(std::span<const std::string_view> args, ProxyOptions& o
             return false;
         }
     }
-    return !options.config_path.empty() && !(options.check_config && options.jsonl.value_or(false));
+    const bool jsonl = options.jsonl.value_or(false);
+    return !options.config_path.empty() && !(options.check_config && jsonl)
+        && !(options.tap_again_events.has_value() && !jsonl);
 }
 
 void populate_server_config(const remote_config::ProxyConfig& config,
@@ -910,6 +936,7 @@ static int serve_proxy(std::span<const std::string_view> args,
 
     ProxyConsole console{out};
     console.jsonl = options.jsonl.value_or(false);
+    console.tap_again_events = options.tap_again_events.value_or(false);
     std::optional<LineWriter> events;
     std::optional<LineWriter> diagnostics;
     if (console.jsonl) {

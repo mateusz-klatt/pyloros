@@ -192,9 +192,10 @@ int enroll_key_command(std::span<const std::string_view> args, std::ostream& out
 }
 #endif
 
-// Only the word directly after the command or its subcommand asks for help. Further on it can
-// be a value, such as an account name, and then a command that verifies something must not
-// report success without doing it.
+// Only the word directly after the command or its subcommand asks for help. This also holds
+// where a value belongs there: accounts and challenges never start with '-', and a file named
+// -h can be written as ./-h. Further on, the word can be the value of an option. A command
+// that verifies something must not report success then without doing it.
 bool asks_for_help(std::span<const std::string_view> args)
 {
     constexpr std::array<std::string_view, 4> with_subcommands{"emv", "piv", "pki", "remote"};

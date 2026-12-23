@@ -5,6 +5,10 @@ from enum import Enum
 import time
 
 
+# How many presentations one request may use when the exchange with the card breaks off.
+MAX_SIGN_CALLS = 3
+
+
 class ReaderState(str, Enum):
     EMPTY = "empty"
     PRESENT_USABLE = "present_usable"
@@ -248,6 +252,20 @@ class ReaderCoordinator:
             )
         )
         return attempt.outcome
+
+    def await_next_presentation(self, request_id: str) -> bool:
+        """After a broken exchange, wait for another fresh presentation."""
+        if self._active is None or self._active.request.request_id != request_id:
+            return False
+        self.check_deadline()
+        attempt = self._active
+        if (
+            attempt.phase is not PresentationPhase.SIGNING
+            or attempt.sign_calls >= MAX_SIGN_CALLS
+        ):
+            return False
+        attempt.phase = PresentationPhase.WAIT_EMPTY
+        return True
 
     def complete_signing(
         self,

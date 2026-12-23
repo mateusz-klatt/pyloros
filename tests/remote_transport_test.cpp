@@ -521,7 +521,7 @@ void test_end_to_end_multi_token_pilot_over_mtls_tcp()
     bool block_on_wait = false;
     bool in_wait = false;
     bool release_wait = false;
-    bool fail_card_session = false;
+    unsigned int failing_card_sessions = 0;
 
     Dependencies deps;
     deps.poll_slice = 50ms;
@@ -549,7 +549,8 @@ void test_end_to_end_multi_token_pilot_over_mtls_tcp()
         {
             std::scoped_lock lock(sim_mutex);
             card_copy = active_card;
-            should_fail = fail_card_session;
+            should_fail = failing_card_sessions > 0;
+            failing_card_sessions -= should_fail ? 1U : 0U;
         }
         if (should_fail) {
             throw std::runtime_error("Card removed mid-APDU");
@@ -702,7 +703,8 @@ void test_end_to_end_multi_token_pilot_over_mtls_tcp()
               "First owner request must still succeed after second got 409");
     }
 
-    // 6. Reader unavailable -> 503 (reserved=false); Card removed mid-signing -> 502 (reserved=true).
+    // 6. Reader unavailable -> 503 (reserved=false); Card removed mid-signing on every tap -> 502
+    //    (reserved=true), but only on the first tap -> 200.
     {
         {
             std::scoped_lock lock(sim_mutex);
@@ -713,20 +715,23 @@ void test_end_to_end_multi_token_pilot_over_mtls_tcp()
         check(!res.verified && !res.reserved && res.http_status == 503,
               "Unavailable reader must return 503 without reservation");
     }
-    {
+    for (const unsigned int failing_sessions : {1U, pyloros::presentation::max_sign_calls}) {
         {
             std::scoped_lock lock(sim_mutex);
-            events = {{ReaderCardState::empty, false}, {ReaderCardState::present_usable, false}};
-            fail_card_session = true;
+            events.clear();
+            for (unsigned int tap = 0; tap < pyloros::presentation::max_sign_calls; ++tap) {
+                events.push_back({ReaderCardState::empty, false});
+                events.push_back({ReaderCardState::present_usable, false});
+            }
+            active_card = make_piv_exchange(yubikey_evp.get());
+            failing_card_sessions = failing_sessions;
         }
         PendingAttempt attempt("reader.home.internal", "mateusz", account_keys, pyloros::piv::generate_challenge(), 5s);
         const auto res = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
-        check(!res.verified && res.reserved && res.http_status == 502,
-              "Card APDU error after reservation must return 502 with reserved=true");
-        {
-            std::scoped_lock lock(sim_mutex);
-            fail_card_session = false;
-        }
+        const bool another_tap_helps = failing_sessions == 1;
+        check(res.verified == another_tap_helps && res.reserved
+                  && res.http_status == (another_tap_helps ? 200 : 502),
+              "Card APDU errors after reservation must return 502 only after the last allowed tap");
     }
 
     // 7. Unenrolled client certificate -> 403 Forbidden (reserved=false); certificate rotation works cleanly.
@@ -2984,11 +2989,36 @@ void test_k1_protocol_framing_and_k6_preauth_cap()
                 const auto resp = fail_controller.handle_request(fail_req);
                 check(resp.http_status == 502 && !resp.proof.has_value(),
                       "Signing PcscError must preserve HTTP 502 Bad Gateway");
-                check(events.size() == 2
-                          && events[1].kind == pyloros::remote_transport::ApprovalEventKind::failed
-                          && events[1].failure_category == pyloros::pilot_reader::FailureCategory::card_busy
-                          && events[1].pcsc_status == 0x8010000bU,
-                      "ApprovalEvent must propagate FailureCategory and PC/SC status");
+                check(events.size() == 4 && events[0].kind == ApprovalEventKind::requested
+                          && events[1].kind == ApprovalEventKind::tap_again
+                          && events[2].kind == ApprovalEventKind::tap_again
+                          && events[3].kind == ApprovalEventKind::failed,
+                      "Controller did not ask for another tap after each broken exchange");
+                for (std::size_t i = 1; i < events.size(); ++i) {
+                    check(events[i].failure_category == pyloros::pilot_reader::FailureCategory::card_busy
+                              && events[i].pcsc_status == 0x8010000bU && events[i].request_id == events[0].request_id
+                              && events[i].comparison_code == "ABCD-EFGH"
+                              && events[i].authorized_client_host == "workstation-1" && events[i].remaining > 0ms,
+                          "ApprovalEvent must propagate FailureCategory and PC/SC status");
+                }
+
+                // The operator can still reject the request while it waits for another tap.
+                events.clear();
+                pyloros::remote_transport::ApprovalController* rejecting = nullptr;
+                pyloros::remote_transport::ApprovalController rejecting_controller(
+                    fail_pilot,
+                    [&](const pyloros::remote_transport::ApprovalEvent& ev) {
+                        events.push_back(ev);
+                        if (ev.kind == ApprovalEventKind::tap_again) {
+                            check(rejecting->reject_request(ev.request_id), "Waiting request could not be rejected");
+                        }
+                    },
+                    pyloros::remote_transport::ApprovalControllerOptions{{}, 0ms});
+                rejecting = &rejecting_controller;
+                check(rejecting_controller.handle_request(fail_req).http_status == 403 && events.size() == 3
+                          && events[1].kind == ApprovalEventKind::tap_again
+                          && events[2].kind == ApprovalEventKind::rejected,
+                      "A rejected request accepted another tap");
             }
         }
     }

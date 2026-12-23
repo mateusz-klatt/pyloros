@@ -234,6 +234,58 @@ jobs:
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure --no-tests=error
 
+  fuzz:
+    name: fuzz (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Install Linux dependencies
+        run: |
+          bash .github/scripts/install_ubuntu_dependencies.sh \
+            libpam0g-dev libpcsclite-dev libssl-dev ninja-build clang llvm libclang-rt-dev
+
+      - name: Build the fuzz targets with ASan and UBSan
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++ \
+            -DBUILD_TESTING=OFF -DPYLOROS_BUILD_FUZZERS=ON
+          cmake --build build --parallel --target http_fuzzer config_fuzzer piv_fuzzer supervisor_fuzzer
+
+      - name: Run every target for one minute
+        env:
+          ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer
+        run: |
+          mkdir -p build/findings
+          targets=(http config piv supervisor)
+          pids=()
+          for target in "${targets[@]}"; do
+            mkdir -p "build/new/$target"
+            "build/${target}_fuzzer" -max_total_time=60 -timeout=10 -print_final_stats=1 \
+              -dict="tests/fuzz/$target.dict" -artifact_prefix="build/findings/$target-" \
+              "build/new/$target" "tests/fuzz/corpus/$target" > "build/findings/$target.log" 2>&1 &
+            pids+=("$!")
+          done
+          failed=0
+          for index in "${!targets[@]}"; do
+            wait "${pids[$index]}" || { failed=1; echo "::error::The ${targets[$index]} target found a defect"; }
+            echo "== ${targets[$index]}"
+            tail -n 40 "build/findings/${targets[$index]}.log"
+          done
+          exit "$failed"
+
+      - name: Keep the logs and the inputs that showed a defect
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-findings
+          path: build/findings
+          if-no-files-found: ignore
+          retention-days: 14
+
   sonar:
     name: sonar
     needs: coverage

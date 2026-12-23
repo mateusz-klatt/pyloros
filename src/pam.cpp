@@ -168,6 +168,12 @@ void show_tap_prompt(pam_handle_t* pamh, std::chrono::milliseconds timeout) noex
         whole_seconds(timeout)));
 }
 
+void show_tap_again_prompt(pam_handle_t* pamh) noexcept
+{
+    static_cast<void>(pam_info(pamh, "%s", "Pyloros: the token could not be read. Lift it, tap it again and hold it "
+                                           "there until the result appears."));
+}
+
 void show_result(pam_handle_t* pamh, const char* text) noexcept
 {
     static_cast<void>(pam_error(pamh, "%s", text));
@@ -399,6 +405,7 @@ int authenticate_local_keys(pam_handle_t* pamh,
     pyloros::pilot_reader::SignRequest request;
     request.request_id = "pam-local";
     request.challenge = challenge;
+    request.on_tap_again = [pamh](const pyloros::pilot_reader::SignResult&) { show_tap_again_prompt(pamh); };
     show_tap_prompt(pamh, timeout);
     request.deadline = std::chrono::steady_clock::now() + timeout;
 

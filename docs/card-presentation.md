@@ -26,10 +26,21 @@ public key.
    signing. Wait for another empty observation before accepting a new
    presentation if the first present observation was unusable.
 4. Check that the request is still active immediately before signing. If its
-   deadline expired or its client disconnected, end the attempt. Otherwise
-   sign at most once. A failed operation ends the request. A later request
-   acquires a new reservation and takes its own starting observation.
-5. The same operation deadline applies to observation and signing. At expiry,
+   deadline expired or its client disconnected, end the attempt. Otherwise the
+   presentation starts one signing call.
+   - If the exchange with the card breaks off, for example because the token
+     left the reader too early, the request waits for another presentation as
+     in steps 2 and 3. It keeps its reservation, challenge, and deadline. One
+     request makes at most three signing calls.
+   - Any other failure ends the request: an error that the token returns, an
+     unsupported token, a token profile that the request does not allow, or an
+     unavailable reader.
+
+   A later request acquires a new reservation and takes its own starting
+   observation.
+5. The same operation deadline applies to observation and signing. It does not
+   move when a presentation fails. If the last presentation broke off, the
+   request ends as a failed signature and not as a missing token. At expiry,
    discard any late result. Keep the reader unavailable until the worker has
    finished or has been stopped and the reader is confirmed available again.
    A daemon or driver call can still be active after the PC/SC client process
@@ -60,10 +71,13 @@ Record calls to the simulated signer and the reservation owner.
 | Reader disappears while waiting and returns under the same name | Current request fails. The next request takes a fresh baseline. |
 | A second request arrives while the first is waiting or signing | Second request returns busy. Only the owner can use subsequent observations. |
 | First request completes and the card remains in place when the next request reserves the reader | The next request waits for removal and a fresh presentation. |
-| Card is removed after presentation and signing fails | The current request fails without a second signing attempt. |
+| The reader reports state changes while signing runs, and signing fails | No second signing call. The current request fails. |
 | Client disconnects or its attempt expires before presentation | A later presentation starts zero signing calls. There is no new owner until cleanup completes. |
 | Deadline expires while signing continues | Client receives a timeout. Discard any late result and retain the reservation. |
 | Worker exits after a timeout but the reader backend is still busy | Keep the reader unavailable until backend recovery is confirmed. |
+| The exchange breaks off, then the reader reports empty and a usable card | A second signing call for the same request and challenge. |
+| The exchange breaks off and no empty state follows before the deadline | No second signing call. |
+| The exchange breaks off for the third time | The request fails after three signing calls. |
 
 These cases cover the dedicated-token hardware pilot in
 [the remote reader contract](remote-reader.md)
@@ -73,7 +87,7 @@ These cases cover the dedicated-token hardware pilot in
 
 The C++20 coordinator library (`pyloros_presentation` in
 `include/pyloros/presentation.hpp` and `src/presentation.cpp`) implements all
-fourteen acceptance scenarios above plus admission, deadline-boundary and
+seventeen acceptance scenarios above plus admission, deadline-boundary and
 quarantine checks under CTest (`card_presentation`) on Linux, Windows and
 macOS.
 

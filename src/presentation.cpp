@@ -172,6 +172,19 @@ std::optional<Outcome> ReaderCoordinator::observe(const ReaderObservation& obser
     return active_->snapshot.outcome;
 }
 
+bool ReaderCoordinator::await_next_presentation(std::string_view request_id)
+{
+    if (!active_.has_value() || active_->request.request_id != request_id) {
+        return false;
+    }
+    static_cast<void>(evaluate_deadline());
+    if (active_->snapshot.phase != Phase::signing || active_->snapshot.sign_calls >= max_sign_calls) {
+        return false;
+    }
+    active_->snapshot.phase = Phase::wait_empty;
+    return true;
+}
+
 std::optional<AttemptSnapshot> ReaderCoordinator::complete_signing(std::string_view request_id,
                                                                    std::optional<Bytes> signature)
 {
