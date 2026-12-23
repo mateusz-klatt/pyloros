@@ -36,7 +36,7 @@ the release version). It takes about 15 minutes for the required parts.
   client gives up.
 - Check the connection first. On the Linux client, `sudo pylorosctl doctor
   --remote-config /etc/pyloros/remote/remote.conf --connect` prints
-  `[OK]   Remote connection: the proxy accepts this host (the reader was not checked)`.
+  `[OK]   Remote connection: the proxy accepts this host (its reader and version were not checked)`.
   The proxy prints `Rejected before reservation: [<host-alias>] HTTP 426 (Unsupported
   protocol version).` for it. This is expected and not a failure.
 - If a deadline supervisor from an earlier build is running, restart it after
