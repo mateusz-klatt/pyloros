@@ -1,4 +1,5 @@
 #include "remote_config_internal.hpp"
+#include "input_file.hpp"
 
 #include <algorithm>
 #include <array>
@@ -157,8 +158,9 @@ void read_bounded_file(const std::filesystem::path& path,
 {
     const ScopedFd file{::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | O_NOFOLLOW)};
     if (file.fd < 0) {
-        require(errno != ELOOP, "Refusing to follow symbolic link");
-        throw std::runtime_error(open_error);
+        const auto reason = pyloros::detail::last_errno();
+        require(reason.value() != ELOOP, "Refusing to follow symbolic link");
+        throw std::runtime_error(pyloros::detail::with_reason(open_error, reason));
     }
     struct stat st{};
     require(::fstat(file.fd, &st) == 0, open_error);
@@ -759,7 +761,8 @@ detail::WindowsFileHandle detail::open_windows_file_for_read(const std::filesyst
         const DWORD open_status = ::GetLastError();
         require(open_status != ERROR_SHARING_VIOLATION,
                 (subject + " is open for writing or locked by another process; retry after it is closed").c_str());
-        throw std::runtime_error(open_error);
+        const std::error_code reason{static_cast<int>(open_status), std::system_category()};
+        throw std::runtime_error(pyloros::detail::with_reason(open_error, reason));
     }
     return WindowsFileHandle(raw_handle, [](void* handle) noexcept { ::CloseHandle(handle); });
 }

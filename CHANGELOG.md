@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Every command answers `--help` and `-h` with its own usage and exit status 0.
+  Before, only `serve-proxy` did.
+
+### Changed
+
+- An unknown command prints the usage of all commands. A wrong option prints
+  only the usage of its command.
+- Errors about files that cannot be opened or created now give the reason, for
+  example `Permission denied`.
+
 ## [1.3.2] - 2026-12-21
 
 ### Added

@@ -1,4 +1,5 @@
 #include "pki_cli.hpp"
+#include "input_file.hpp"
 
 #include "pyloros/pki.hpp"
 #include "pyloros/remote_reader.hpp"
@@ -143,9 +144,11 @@ std::string read_bounded_pem_file(const std::filesystem::path& path, const char*
     const SecretBufferGuard wipe_buf{buffer.data(), buffer.size()};
 #ifdef _WIN32
     static_cast<void>(secret);
+    errno = 0;
     std::ifstream input(path, std::ios::binary);
     if (!input.is_open()) {
-        throw std::runtime_error(std::string("Could not open ") + label);
+        const auto reason = detail::last_errno();
+        throw std::runtime_error(detail::with_reason(std::string("Could not open ") + label, reason));
     }
     input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
     if (!input.eof()) {
@@ -156,7 +159,8 @@ std::string read_bounded_pem_file(const std::filesystem::path& path, const char*
     const int open_flags = O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | (secret ? O_NOFOLLOW : 0);
     const int fd = ::open(path.c_str(), open_flags);
     if (fd < 0) {
-        throw std::runtime_error(std::string("Could not open ") + label);
+        const auto reason = detail::last_errno();
+        throw std::runtime_error(detail::with_reason(std::string("Could not open ") + label, reason));
     }
     std::unique_ptr<std::FILE, FileCloser> file(::fdopen(fd, "rb"));
     require(file != nullptr, "Could not open PEM input stream");
@@ -264,7 +268,10 @@ void write_staged_file(const std::filesystem::path& temp_path, std::string_view 
     const HANDLE raw_handle = ::CreateFileW(
         temp_path.c_str(), GENERIC_WRITE, 0, sa_ptr, CREATE_NEW,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    require(raw_handle != INVALID_HANDLE_VALUE, "Could not create output PEM file");
+    if (raw_handle == INVALID_HANDLE_VALUE) {
+        const std::error_code reason{static_cast<int>(::GetLastError()), std::system_category()};
+        throw std::runtime_error(detail::with_reason("Could not create output PEM file", reason));
+    }
     const WinHandle handle(raw_handle);
     DWORD written = 0;
     const auto size = static_cast<DWORD>(content.size());
@@ -275,7 +282,10 @@ void write_staged_file(const std::filesystem::path& temp_path, std::string_view 
 #else
     const mode_t mode = secret ? 0600 : 0644;
     const int fd = ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
-    require(fd >= 0, "Could not create output PEM file");
+    if (fd < 0) {
+        const auto reason = detail::last_errno();
+        throw std::runtime_error(detail::with_reason("Could not create output PEM file", reason));
+    }
     std::unique_ptr<std::FILE, FileCloser> file(::fdopen(fd, "wb"));
     require(file != nullptr, "Could not open output PEM stream");
     require(::fchmod(fd, mode) == 0, "Could not set output PEM permissions");
@@ -402,7 +412,9 @@ int run_init_ca(std::span<const std::string_view> args, std::ostream& out, std::
     const bool dir_existed = std::filesystem::exists(dir, exists_ec);
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    require(!ec, "Could not create CA output directory");
+    if (ec) {
+        throw std::runtime_error(detail::with_reason("Could not create CA output directory", ec));
+    }
 #ifndef _WIN32
     if (!dir_existed) {
         require(::chmod(dir.c_str(), 0700) == 0, "Could not set CA output directory permissions");

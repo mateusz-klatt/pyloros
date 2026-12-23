@@ -256,6 +256,7 @@ For random-UID Type A cards during legacy UID enrollment, see [ACS reader API §
 
 | Command | Platform | Purpose |
 | --- | --- | --- |
+| `pylorosctl --help` / `<command> --help` | All | Print the usage of all commands or of one (`-h` does the same) |
 | `pylorosctl --version` / `-V` | All | Print compiled semantic version |
 | `pylorosctl readers` / `uid` | All | List PC/SC readers and run redacted contactless UID diagnostic |
 | `pylorosctl doctor [--proxy-config ...] [--remote-config ...] [--reader ...]` | All | Offline check of PC/SC reader, TLS key permissions, CA chain, expiry, EKU, and exact DNS SAN |
