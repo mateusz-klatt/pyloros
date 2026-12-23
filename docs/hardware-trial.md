@@ -114,8 +114,9 @@ and `Authentication failure`. Start `serve-proxy` again.
 (it must be able to sign) that is not enrolled for `<user>`. A token that
 cannot sign gives `Failed: [<host-alias>] code <XXXX-XXXX> (<reason>).`
 (for example `(unsupported token)` or `(token returned an error)`) on the proxy
-and `the reader could not get a signature from the token.` on the client:
-correct behaviour, but not this test. The parenthesized reason is a diagnostic
+and `the reader could not get a signature from the token. Try again and hold the
+token on the reader until the result appears.` on the client: correct behaviour,
+but not this test. The parenthesized reason is a diagnostic
 hint for the operator, not an authentication result.
 With only one token, use the temporary account from
 [One token only](#one-token-only) instead of `<user>`, or mark A6 `SKIPPED`.

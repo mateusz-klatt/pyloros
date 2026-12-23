@@ -203,7 +203,7 @@ RemoteStatusText remote_status_text(int http_status, bool reserved) noexcept
     case 502:
         return {"Pyloros remote reader could not get a signature from the token",
                 "Pyloros: the reader could not get a signature from the token. "
-                "Hold the token on the reader until the result appears."};
+                "Try again and hold the token on the reader until the result appears."};
     case 503:
         return {"Pyloros remote reader is unavailable", "Pyloros: the reader is unavailable."};
     case 504:

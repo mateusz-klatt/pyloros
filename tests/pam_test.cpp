@@ -1006,7 +1006,7 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
                                 "Pyloros: this host and the reader run different Pyloros versions. Upgrade both."},
                      StatusCase{502, true, "Pyloros remote reader could not get a signature from the token",
                                 "Pyloros: the reader could not get a signature from the token. "
-                                "Hold the token on the reader until the result appears."},
+                                "Try again and hold the token on the reader until the result appears."},
                      StatusCase{504, true, "Pyloros remote reader timed out waiting for the token",
                                 "Pyloros: no token was presented in time."},
                      StatusCase{400, false, remote_contact_failure, "Pyloros: the reader returned an error."},
