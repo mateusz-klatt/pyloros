@@ -14,6 +14,22 @@ using pyloros::fuzz::check;
 
 constexpr std::string_view host{"reader.example:8443"};
 
+// Whether the message names exactly this protocol version in a header line.
+bool names_version(Input message, std::uint8_t version)
+{
+    const auto header = std::ranges::search(message, std::string_view{"\r\nx-pyloros-protocol:"},
+                                            [](std::uint8_t ch, char lower) { return std::tolower(ch) == lower; });
+    const auto skip_blanks = [message](auto from) {
+        return std::ranges::find_if(from, message.end(), [](std::uint8_t ch) { return ch != ' ' && ch != '\t'; });
+    };
+    const auto value = skip_blanks(header.end());
+    if (value == message.end() || *value != version) {
+        return false;
+    }
+    const auto line_end = skip_blanks(value + 1);
+    return line_end != message.end() && *line_end == '\r';
+}
+
 void fuzz_request(Input input)
 {
     const auto parsed = remote::parse_versioned_challenge_request(input, host);
@@ -23,6 +39,7 @@ void fuzz_request(Input input)
         return;
     }
     const bool v3 = parsed.version == remote::ProtocolVersion::v3;
+    check(names_version(input, v3 ? '3' : '2'), "a request must name its protocol version");
     check(parsed.requested_token_kinds.has_value() == v3, "only a v3 request names token kinds");
     const auto written = v3
         ? remote::format_challenge_request_v3(host, parsed.challenge, parsed.requested_token_kinds.value())
@@ -48,9 +65,7 @@ void fuzz_proof(Input input)
               "a v2 proof must stay the same when it is written and read again");
     }
     if (v3.has_value()) {
-        const auto version = std::ranges::search(input, std::string_view{"\nx-pyloros-protocol:"},
-                                                 [](std::uint8_t ch, char lower) { return std::tolower(ch) == lower; });
-        check(!version.empty(), "a v3 proof must name its protocol version");
+        check(names_version(input, '3'), "a v3 proof must name its protocol version");
         check(v2.has_value() && same_proof(*v2, *v3), "both protocol versions must read the same proof");
         check(same_proof(*v3, remote::parse_proof_response_v3(remote::format_proof_response_v3(*v3))),
               "a v3 proof must stay the same when it is written and read again");
@@ -66,7 +81,8 @@ void fuzz_processing(Input input)
         check(*v2 == remote::parse_processing_response(remote::format_processing_response(*v2)),
               "the remaining time must stay the same when it is written and read again");
     }
-    check(!v3.has_value() || v3 == v2, "both protocol versions must read the same remaining time");
+    check(!v3.has_value() || (v3 == v2 && names_version(input, '3')),
+          "both protocol versions must read the same remaining time, and v3 must name its version");
 }
 
 void fuzz_error(Input input)

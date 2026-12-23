@@ -52,6 +52,8 @@ PcscErrorCategory classify_pcsc_error(PcscStatus status) noexcept
     case static_cast<std::uint32_t>(SCARD_E_SERVICE_STOPPED):
     case static_cast<std::uint32_t>(SCARD_E_READER_UNAVAILABLE):
     case static_cast<std::uint32_t>(SCARD_E_UNKNOWN_READER):
+    // The system refused access (polkit on Linux), so another tap cannot help.
+    case static_cast<std::uint32_t>(SCARD_W_SECURITY_VIOLATION):
         return PcscErrorCategory::reader_unavailable;
     default:
         return PcscErrorCategory::other;
