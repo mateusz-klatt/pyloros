@@ -193,7 +193,7 @@ auth sufficient /usr/local/lib/pyloros/pam_pyloros.so remote=/etc/pyloros/remote
 With this order:
 
 - **Tap (`sudo id`, `sudo -i`):** a verified tap completes `sudo` at once without a password prompt.
-- **Reject, timeout, or busy reader:** rejecting the request at the proxy console or in `Pyloros.Tray`, letting the client `timeout_ms` expire without a tap, or hitting a busy reader while another host holds the reservation (`Pyloros: the reader is busy with another request. Try again.`, with no second approval window in `Pyloros.Tray`) ends the Pyloros step and falls through to `@include common-auth`, so `sudo` asks for the Unix password after the PAM failure delay.
+- **Reject, timeout, or busy reader:** rejecting the request at the proxy console or in `Pyloros.Tray`, letting the client `timeout_ms` expire without a tap, or hitting a busy reader while another host holds the reservation (`Pyloros: the reader is busy with another request. Try again.`, with no second approval window in `Pyloros.Tray`) ends the Pyloros step and falls through to `@include common-auth`, so `sudo` asks for the Unix password at once.
 - **Reader offline or unreachable:** when the proxy is offline or unreachable, `pam_pyloros.so` prints `Pyloros: cannot reach the reader. Check that the reader service is running.` and `sudo` falls back to the Unix password prompt instead of locking you out.
 - **Trade-offs before `common-auth`:** because no password is checked before contacting the reader, any local program running under your account can allocate a pseudoterminal (PTY), invoke `sudo`, start a request at the reader, and read its comparison code — approval still requires a physical tap, so never tap for a prompt you did not initiate. Non-interactive `sudo -n` starts no request: `sudo` 1.9.17p2 and `sudo-rs` 0.2.13 refuse before they call PAM. Only the `sudoers` option `noninteractive_auth` of traditional `sudo` changes that. Before using `sufficient` with EMV tokens (`emv-mastercard-cda`, `emv-visa-fdda`), review the 4-byte challenge bound in [`SECURITY.md`](SECURITY.md).
 
@@ -260,7 +260,7 @@ For random-UID Type A cards during legacy UID enrollment, see [ACS reader API §
   4. Check it on the client host: `sudo pylorosctl doctor --remote-config /etc/pyloros/remote/remote.conf --connect`.
   5. Delete the old `allow_client` line, restart the proxy and repeat step 4.
 
-  For the certificate of the proxy, run `pylorosctl pki issue-server --force`, copy the new `server.pem` and `server.key` to the paths in `proxy.conf`, and restart the proxy. The clients need no change.
+  For the certificate of the proxy, run `pylorosctl pki issue-server --force` with the options of the setup, copy the new `server.pem` and `server.key` to the paths in `proxy.conf`, and restart the proxy. The clients need no change.
 - **Uninstalling:** remove the Pyloros line from every file in `/etc/pam.d/`, then remove `/usr/local/lib/pyloros/`, `/usr/local/bin/pylorosctl`, `/etc/pyloros/`, and, once no PAM service uses them, the bindings in `/etc/security/pyloros/`.
 
 ## CLI reference
