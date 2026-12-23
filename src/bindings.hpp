@@ -1,5 +1,6 @@
 #pragma once
 
+#include "account_name.hpp"
 #include "pyloros/token.hpp"
 
 #include <chrono>
@@ -39,8 +40,6 @@ void remove_binding(std::string_view user);
 uid_t supervisor_owner_uid() noexcept;
 
 namespace detail {
-
-bool valid_account_name(std::string_view user);
 
 struct BindingDirectory {
     const char* path;

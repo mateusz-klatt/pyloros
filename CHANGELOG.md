@@ -60,6 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The README and `docs/prerelease.md` said that you have to build
   `pam_pyloros.so` from source. Since 1.3.0, releases have it in separate
   archives.
+- The README said that `sudo -n` can start a request at the reader. `sudo` and
+  `sudo-rs` refuse before that.
 
 ## [1.3.2] - 2026-12-21
 

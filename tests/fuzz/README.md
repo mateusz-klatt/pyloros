@@ -10,6 +10,7 @@ address and undefined-behavior sanitizers.
 | `http` | Messages between a Linux host and the reader proxy, in both directions |
 | `config` | `remote.conf` and `proxy.conf` |
 | `piv` | Answers of a PIV token |
+| `operation` | The description of a login for the reader proxy (not in use yet) |
 | `supervisor` | Packets on the socket of `serve-deadline` (Linux only) |
 
 The answers of EMV cards are not covered.
