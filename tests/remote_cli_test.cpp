@@ -377,7 +377,7 @@ struct ConnectConfig {
 void test_doctor_connect(const TempDir& dir, TestCa& ca, const LeafCert& server_cert)
 {
     constexpr std::string_view handshake_advice =
-        ". Check ca_cert, server_dns_name and port, and the certificate of the proxy.\n";
+        ". Check that the proxy is running, then ca_cert, server_dns_name, port and the certificate of the proxy.\n";
     const auto known = issue_leaf(ca, "doctor", "doctor.home.internal", "clientAuth");
     const auto unknown = issue_leaf(ca, "guest", "guest.home.internal", "clientAuth");
     auto other_ca = make_test_ca();
@@ -425,7 +425,8 @@ void test_doctor_connect(const TempDir& dir, TestCa& ca, const LeafCert& server_
     server->start();
     const auto port = server->bound_port();
     expect_connection(write_conf(known, {port}), 0,
-                      "[OK]   Remote connection: the proxy accepts this host (the reader was not checked)\n",
+                      "[OK]   Remote connection: the proxy accepts this host (its reader and version were not "
+                      "checked)\n",
                       "A known client must pass the connection check");
     {
         std::scoped_lock lock(rejections_mutex);
@@ -435,8 +436,8 @@ void test_doctor_connect(const TempDir& dir, TestCa& ca, const LeafCert& server_
     }
     expect_connection(write_conf(unknown, {port}), 1,
                       "[FAIL] Remote connection: the proxy does not allow this host's certificate (HTTP 403). "
-                      "Add an allow_client line with the client fingerprint above to the proxy configuration "
-                      "and restart the proxy.\n",
+                      "Add allow_client = <client fingerprint above> <name of this host> to the proxy "
+                      "configuration and restart the proxy.\n",
                       "A client that is not on the allowlist must fail");
     expect_connection(write_conf(known, {port, "reader.home.internal", "reader.home.internal:9443"}), 1,
                       "[FAIL] Remote connection: the proxy does not accept the Host header (HTTP 400). Make "

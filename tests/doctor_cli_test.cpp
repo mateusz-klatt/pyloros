@@ -371,9 +371,21 @@ int main()
                                    "Doctor found 1 error(s)") != std::string::npos,
                       "An unknown answer must fail the connection check");
             }
+            pyloros::DoctorRuntime silent_rt = ok_rt;
+            silent_rt.probe_remote = [](const rt::ClientEndpoint&, std::chrono::milliseconds, rt::ProbeStep&) -> int {
+                throw rt::RemoteTimeoutError("Remote reader operation timed out");
+            };
+            const auto silent = run_doctor({"--connect", "--remote-config", remote_ok_cfg.string()}, silent_rt);
+            check(silent.status == 1
+                      && silent.out.find(
+                             "[FAIL] Remote connection: the proxy accepted the connection but did not answer in time. "
+                             "It may be paused, for example by selected text in its console window, or busy. Try "
+                             "again, then restart it.\nDoctor found 1 error(s)") != std::string::npos,
+                  "A proxy that does not answer must not be blamed on the certificate");
+            probe_calls = 0;
             const auto broken = run_doctor(
                 {"--remote-config", (temp.path / "missing-remote.conf").string(), "--connect"}, connect_rt);
-            check(broken.status == 1 && probe_calls == 1
+            check(broken.status == 1 && probe_calls == 0
                       && broken.out.find("[FAIL] Remote config:") != std::string::npos,
                   "Doctor must not connect with a configuration that it cannot load");
         }
