@@ -3,6 +3,7 @@
 
 #include "pyloros/diagnostics.hpp"
 #include "pyloros/pcsc.hpp"
+#include "pyloros/remote_client.hpp"
 #include "pyloros/remote_config.hpp"
 #include "pyloros/remote_reader.hpp"
 
@@ -14,6 +15,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -34,6 +36,9 @@ namespace {
 #endif
 
 constexpr int expiry_warning_days = 30;
+constexpr int http_bad_request = 400;
+constexpr int http_forbidden = 403;
+constexpr int http_upgrade_required = 426;
 
 template<typename T, auto Free>
 using OpenSslPtr = std::unique_ptr<T, decltype(Free)>;
@@ -42,6 +47,7 @@ struct DoctorOptions {
     std::optional<std::string> proxy_config;
     std::optional<std::string> remote_config;
     std::optional<std::string> reader;
+    bool connect = false;
 };
 
 struct CheckCounters {
@@ -77,16 +83,27 @@ bool take_option(std::span<const std::string_view>& args,
     return true;
 }
 
+bool take_connect_flag(std::span<const std::string_view>& args, bool& connect)
+{
+    if (args.front() != "--connect" || connect) {
+        return false;
+    }
+    connect = true;
+    args = args.subspan(1);
+    return true;
+}
+
 bool parse_doctor_options(std::span<const std::string_view> args, DoctorOptions& opts)
 {
     while (!args.empty()) {
         if (!take_option(args, "--proxy-config", opts.proxy_config)
             && !take_option(args, "--remote-config", opts.remote_config)
-            && !take_option(args, "--reader", opts.reader)) {
+            && !take_option(args, "--reader", opts.reader)
+            && !take_connect_flag(args, opts.connect)) {
             return false;
         }
     }
-    return true;
+    return !opts.connect || opts.remote_config.has_value();
 }
 
 OpenSslPtr<X509, X509_free> parse_x509_pem(std::string_view pem, const char* label)
@@ -309,7 +326,59 @@ std::optional<std::string> check_proxy_config(const std::string& path,
     }
 }
 
+// The proxy refuses the protocol version of the probe with HTTP 426, but only after it has accepted
+// the certificate and the Host header. So this is the good answer.
+void report_probe_status(int status, std::ostream& out, CheckCounters& counts)
+{
+    if (status == http_upgrade_required) {
+        out << "[OK]   Remote connection: the proxy accepts this host (the reader was not checked)\n";
+        return;
+    }
+    ++counts.errors;
+    out << "[FAIL] Remote connection: ";
+    if (status == http_forbidden) {
+        out << "the proxy does not allow this host's certificate (HTTP 403). Add an allow_client line with "
+               "the client fingerprint above to the proxy configuration and restart the proxy.\n";
+    } else if (status == http_bad_request) {
+        out << "the proxy does not accept the Host header (HTTP 400). Make host_header the same as "
+               "expected_host_header in the proxy configuration.\n";
+    } else {
+        out << "unexpected answer (HTTP " << status
+            << "). Check that connect_host and port belong to pylorosctl serve-proxy.\n";
+    }
+}
+
+std::string_view probe_advice(remote_transport::ProbeStep step) noexcept
+{
+    if (step == remote_transport::ProbeStep::connect) {
+        return "Check connect_host, port and the firewall, and that the proxy is running.";
+    }
+    if (step == remote_transport::ProbeStep::handshake) {
+        return "Check ca_cert, server_dns_name and port, and the certificate of the proxy.";
+    }
+    // Proxies before 1.2 can also lose their HTTP 403 here.
+    return "The proxy may have refused this host's certificate. Check its allow_client line, that the CA of "
+           "the proxy issued it, and that it has not expired.";
+}
+
+void check_remote_connection(const remote_transport::ClientEndpoint& endpoint,
+                             std::chrono::milliseconds timeout,
+                             const RemoteProbe& probe,
+                             std::ostream& out,
+                             CheckCounters& counts)
+{
+    auto step = remote_transport::ProbeStep::connect;
+    try {
+        report_probe_status(probe(endpoint, timeout, step), out, counts);
+    } catch (const std::exception& error) {
+        out << "[FAIL] Remote connection: " << error.what() << ". " << probe_advice(step) << '\n';
+        ++counts.errors;
+    }
+}
+
+// Without a probe the check stays offline.
 void check_remote_config(const std::string& path,
+                         const RemoteProbe& probe,
                          std::time_t now_ts,
                          std::ostream& out,
                          CheckCounters& counts)
@@ -317,10 +386,16 @@ void check_remote_config(const std::string& path,
     try {
         const auto config = remote_config::load_client_config(path);
         remote_config::require_absolute_client_paths(config);
-        auto creds = remote_config::load_tls_credentials(
+        remote_transport::ClientEndpoint endpoint;
+        endpoint.connect_host = config.connect_host;
+        endpoint.port = config.port;
+        endpoint.server_dns_name = config.server_dns_name;
+        endpoint.host_header = config.host_header;
+        endpoint.credentials = remote_config::load_tls_credentials(
             config.ca_cert_path, config.client_cert_path, config.client_key_path,
             remote_config::KeyFilePolicy::owner_only);
-        const detail::TlsCredentialsGuard wipe_key{creds};
+        const auto& creds = endpoint.credentials;
+        const detail::TlsCredentialsGuard wipe_key{endpoint.credentials};
         require(host_from_header(config.host_header) == config.server_dns_name,
                 "Remote host_header host does not match server_dns_name");
         const auto fp = remote_reader::fingerprint_hex(remote_reader::certificate_sha256_pem(creds.cert_pem));
@@ -328,6 +403,9 @@ void check_remote_config(const std::string& path,
             << " (server " << config.server_dns_name << ")\n";
         out << "[OK]   Remote client fingerprint: " << fp << '\n';
         check_ca_and_leaf(creds, "Remote", false, std::nullopt, now_ts, out, counts);
+        if (probe) {
+            check_remote_connection(endpoint, config.timeout, probe, out, counts);
+        }
     } catch (const std::exception& error) {
         out << "[FAIL] Remote config: " << error.what() << '\n';
         ++counts.errors;
@@ -349,6 +427,10 @@ int run_doctor_cli(std::span<const std::string_view> args,
     const auto version = runtime.version.empty() ? std::string_view(PYLOROS_VERSION) : runtime.version;
     const auto now_ts = runtime.now ? runtime.now() : std::time(nullptr);
     const auto reader_lister = runtime.list_readers ? runtime.list_readers : pyloros::list_readers;
+    RemoteProbe probe;
+    if (opts.connect) {
+        probe = runtime.probe_remote ? runtime.probe_remote : remote_transport::probe_remote_reader;
+    }
 
     out << "pylorosctl " << version << " (" << OpenSSL_version(OPENSSL_VERSION) << ")\n";
 
@@ -361,7 +443,7 @@ int run_doctor_cli(std::span<const std::string_view> args,
         }
     }
     if (opts.remote_config.has_value()) {
-        check_remote_config(*opts.remote_config, now_ts, out, counts);
+        check_remote_config(*opts.remote_config, probe, now_ts, out, counts);
     }
     if (!opts.remote_config.has_value() || opts.proxy_config.has_value() || opts.reader.has_value()) {
         check_readers(reader_lister, effective_reader, out, counts);

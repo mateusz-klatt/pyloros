@@ -125,12 +125,9 @@ piv::Bytes read_response_message(TlsHttpStream& stream, const BioContext& bio_ct
     }
 }
 
-} // namespace
-
-remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoint,
-                                                   remote_reader::PendingAttempt& attempt)
+// Check the endpoint and return the Host header for its requests.
+std::string checked_host_header(const ClientEndpoint& endpoint)
 {
-    AttemptAbortGuard abort_guard(attempt);
     require_condition(remote_reader::detail::is_clean_header_token(endpoint.connect_host),
                       "Invalid remote reader connect host");
     require_condition(endpoint.port != 0, "Remote reader port must be non-zero");
@@ -141,34 +138,96 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
         : endpoint.host_header;
     require_condition(remote_reader::detail::is_clean_header_token(host_header),
                       "Invalid remote reader Host header");
+    return host_header;
+}
+
+std::string handshake_error(const SSL* ssl)
+{
+    const std::string message = "mTLS client handshake failed";
+    const long verified = SSL_get_verify_result(ssl);
+    // X509_V_OK here means that the certificate of the proxy was not the reason.
+    return verified == X509_V_OK ? message : message + ": " + X509_verify_cert_error_string(verified);
+}
+
+// One mTLS 1.3 connection to the proxy.
+class ProxyConnection {
+public:
+    ProxyConnection(const ClientEndpoint& endpoint, TimePoint deadline)
+        : context_(remote_reader::detail::create_mtls_context(endpoint.credentials, false)),
+          socket_(connect_tcp(endpoint.connect_host, endpoint.port, deadline)),
+          bio_context_{socket_.get(), deadline, nullptr}
+    {
+    }
+    // The session keeps a pointer to bio_context_, so a connection cannot move.
+    ProxyConnection(const ProxyConnection&) = delete;
+    ProxyConnection& operator=(const ProxyConnection&) = delete;
+    ProxyConnection(ProxyConnection&&) = delete;
+    ProxyConnection& operator=(ProxyConnection&&) = delete;
+
+    void handshake(const std::string& server_dns_name)
+    {
+        init_socket_bio_method(bio_method_);
+        ssl_.reset(SSL_new(context_.get()));
+        require_condition(ssl_ != nullptr, "Could not allocate OpenSSL client SSL session");
+        attach_socket_bio(ssl_.get(), bio_method_.get(), bio_context_);
+        remote_reader::detail::configure_client_hostname_check(ssl_.get(), server_dns_name);
+        if (SSL_connect(ssl_.get()) != 1) {
+            throw std::runtime_error(handshake_error(ssl_.get()));
+        }
+        require_condition(SSL_version(ssl_.get()) == TLS1_3_VERSION, "Client did not negotiate TLS 1.3");
+    }
+
+    [[nodiscard]] SSL* session() const noexcept { return ssl_.get(); }
+    [[nodiscard]] const BioContext& bio_context() const noexcept { return bio_context_; }
+
+private:
+    // The session uses all other members, so it is the last one here and the first one to go.
+    remote_reader::detail::SslCtxPtr context_;
+    OpenSslPtr<BIO_METHOD, BIO_meth_free> bio_method_{nullptr, BIO_meth_free};
+    SocketHandle socket_;
+    BioContext bio_context_;
+    OpenSslPtr<SSL, SSL_free> ssl_{nullptr, SSL_free};
+};
+
+} // namespace
+
+int probe_remote_reader(const ClientEndpoint& endpoint, std::chrono::milliseconds timeout, ProbeStep& step)
+{
+    step = ProbeStep::connect;
+    const auto request_bytes = remote_reader::format_probe_request(checked_host_header(endpoint));
+    ProxyConnection connection(endpoint, std::chrono::steady_clock::now() + timeout);
+    step = ProbeStep::handshake;
+    connection.handshake(endpoint.server_dns_name);
+    step = ProbeStep::answer;
+    write_tls_message(connection.session(), request_bytes);
+    TlsHttpStream stream(connection.session());
+    const int status = extract_http_status_code(read_response_message(stream, connection.bio_context()));
+    static_cast<void>(SSL_shutdown(connection.session()));
+    return status;
+}
+
+remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoint,
+                                                   remote_reader::PendingAttempt& attempt)
+{
+    AttemptAbortGuard abort_guard(attempt);
+    const std::string host_header = checked_host_header(endpoint);
     const auto allowed_token_kinds = endpoint.allowed_token_kinds;
     const bool use_v3 = allowed_token_kinds.has_value();
     const auto request_bytes = use_v3
         ? remote_reader::format_challenge_request_v3(host_header, attempt.challenge(), *allowed_token_kinds)
         : remote_reader::format_challenge_request(host_header, attempt.challenge());
 
-    const auto client_ctx = remote_reader::detail::create_mtls_context(endpoint.credentials, false);
-    OpenSslPtr<BIO_METHOD, BIO_meth_free> bio_method(nullptr, BIO_meth_free);
-    init_socket_bio_method(bio_method);
     const auto deadline = attempt.deadline();
-    SocketHandle sock = connect_tcp(endpoint.connect_host, endpoint.port, deadline);
+    ProxyConnection connection(endpoint, deadline);
+    connection.handshake(endpoint.server_dns_name);
+    SSL* const ssl = connection.session();
+    write_tls_message(ssl, request_bytes);
 
-    BioContext bio_ctx{sock.get(), deadline, nullptr};
-    OpenSslPtr<SSL, SSL_free> ssl(SSL_new(client_ctx.get()), SSL_free);
-    require_condition(ssl != nullptr, "Could not allocate OpenSSL client SSL session");
-    attach_socket_bio(ssl.get(), bio_method.get(), bio_ctx);
-    remote_reader::detail::configure_client_hostname_check(ssl.get(), endpoint.server_dns_name);
-
-    require_condition(SSL_connect(ssl.get()) == 1, "mTLS client handshake failed");
-    require_condition(SSL_version(ssl.get()) == TLS1_3_VERSION, "Client did not negotiate TLS 1.3");
-
-    write_tls_message(ssl.get(), request_bytes);
-
-    TlsHttpStream stream(ssl.get());
+    TlsHttpStream stream(ssl);
     bool saw_reserved_102 = false;
     piv::Bytes response_bytes;
     for (;;) {
-        auto message = read_response_message(stream, bio_ctx);
+        auto message = read_response_message(stream, connection.bio_context());
         const int status = extract_http_status_code(message);
         if (status >= 100 && status <= 199) {
             require_condition(status == 102, "Unexpected HTTP 1xx informational response");
@@ -181,7 +240,7 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
                 const auto prompt_remaining = (std::min)(remaining_until(deadline), proxy_remaining);
                 endpoint.on_approval_prompt(ApprovalPrompt{
                     endpoint.server_dns_name,
-                    derive_comparison_code(ssl.get(), attempt.challenge()),
+                    derive_comparison_code(ssl, attempt.challenge()),
                     prompt_remaining,
                     0,
                 });
@@ -191,7 +250,7 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
         response_bytes = std::move(message);
         break;
     }
-    static_cast<void>(SSL_shutdown(ssl.get()));
+    static_cast<void>(SSL_shutdown(ssl));
 
     const int status_code = extract_http_status_code(response_bytes);
     if (status_code != 200) {

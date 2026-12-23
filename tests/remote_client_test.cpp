@@ -535,6 +535,19 @@ int main()
                 "Expected zero port rejection");
         }
 
+        pyloros::remote_transport::ClientEndpoint bad_host_header;
+        bad_host_header.connect_host = "127.0.0.1";
+        bad_host_header.port = 8443;
+        bad_host_header.server_dns_name = "reader.example.internal";
+        bad_host_header.host_header = "reader.example.internal:8443\r\n";
+        {
+            pyloros::remote_reader::PendingAttempt attempt("reader.example.internal", "alice", pub, challenge, 1s);
+            expect_throws(
+                [&] { static_cast<void>(pyloros::remote_transport::request_remote_proof(bad_host_header, attempt)); },
+                "Invalid remote reader Host header",
+                "Expected bad host_header rejection");
+        }
+
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

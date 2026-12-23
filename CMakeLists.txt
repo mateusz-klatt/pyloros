@@ -301,7 +301,8 @@ if(BUILD_TESTING)
     add_executable(doctor_cli_test tests/doctor_cli_test.cpp src/doctor_cli.cpp)
     target_compile_definitions(doctor_cli_test PRIVATE PYLOROS_VERSION="${PROJECT_VERSION}")
     target_include_directories(doctor_cli_test PRIVATE src)
-    target_link_libraries(doctor_cli_test PRIVATE pyloros_diagnostics pyloros_pki pyloros_remote_config OpenSSL::Crypto)
+    target_link_libraries(doctor_cli_test PRIVATE pyloros_diagnostics pyloros_pki pyloros_remote_config
+                                                  pyloros_remote_client OpenSSL::Crypto)
     add_test(NAME doctor_cli COMMAND doctor_cli_test)
 
     add_executable(proxy_cli_test tests/proxy_cli_test.cpp src/proxy_cli.cpp)
@@ -321,9 +322,11 @@ if(BUILD_TESTING)
         add_test(NAME proxy_process COMMAND proxy_process_test)
     endif()
 
-    add_executable(remote_cli_test tests/remote_cli_test.cpp src/remote_cli.cpp)
+    # doctor --connect needs the same proxy and configuration files as remote verify.
+    add_executable(remote_cli_test tests/remote_cli_test.cpp src/remote_cli.cpp src/doctor_cli.cpp)
+    target_compile_definitions(remote_cli_test PRIVATE PYLOROS_VERSION="${PROJECT_VERSION}")
     target_include_directories(remote_cli_test PRIVATE src)
-    target_link_libraries(remote_cli_test PRIVATE pyloros_remote_config pyloros_remote_transport
+    target_link_libraries(remote_cli_test PRIVATE pyloros_diagnostics pyloros_remote_config pyloros_remote_transport
                                                   OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
     if(WIN32)
         target_link_libraries(remote_cli_test PRIVATE ws2_32)

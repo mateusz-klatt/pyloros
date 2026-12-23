@@ -47,4 +47,19 @@ public:
 [[nodiscard]] remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoint,
                                                                  remote_reader::PendingAttempt& attempt);
 
+// The part of a connection check that runs at the moment.
+enum class ProbeStep {
+    connect,
+    handshake,
+    // TLS 1.3 tells the client only here that the proxy refused its certificate.
+    answer,
+};
+
+// Check everything that request_remote_proof needs except the token: connect, make the same mTLS 1.3
+// handshake and send format_probe_request. Returns the HTTP status of the answer; 426 means that the
+// proxy accepts this client. On an exception, step tells where the check stopped.
+[[nodiscard]] int probe_remote_reader(const ClientEndpoint& endpoint,
+                                      std::chrono::milliseconds timeout,
+                                      ProbeStep& step);
+
 } // namespace pyloros::remote_transport
