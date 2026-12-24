@@ -189,9 +189,9 @@ a request with protocol 2 or 3.
 
 | Client | Proxy | Result |
 | --- | --- | --- |
-| 2 or 3 | 1.3.x | As today. |
+| 2 or 3 | 1.3.x or 1.4.x | As today. |
 | 2 or 3 | with protocol 4 | As today. The display says that the operation is not stated. |
-| 4 | 1.3.x | `426` before the reservation (the old parser accepts the 32-byte body and then refuses the version). PAM: "this host and the reader run different Pyloros versions. Upgrade both." |
+| 4 | 1.3.x or 1.4.x | `426` before the reservation (the old parser accepts the 32-byte body and then refuses the version). PAM: "this host and the reader run different Pyloros versions. Upgrade both." |
 | 4 | with protocol 4, console mode | Bound request. |
 | 4 | with protocol 4, JSONL mode with `--jsonl-events 3` | Bound request. |
 | 4 | with protocol 4, JSONL mode without `--jsonl-events 3` | `426` before the reservation: the display cannot show the operation. |
