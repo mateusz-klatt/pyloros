@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - RELEASE DATE
+
 ### Added
 
 - `serve-proxy --approval-mode jsonl` adds the PC/SC status as `pcsc` to a
@@ -61,7 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `pam_pyloros.so` from source. Since 1.3.0, releases have it in separate
   archives.
 - The README said that `sudo -n` can start a request at the reader. `sudo` and
-  `sudo-rs` refuse before that.
+  `sudo-rs` refuse before that, unless the `sudoers` option
+  `noninteractive_auth` of traditional `sudo` is on.
 
 ## [1.3.2] - 2026-12-21
 
