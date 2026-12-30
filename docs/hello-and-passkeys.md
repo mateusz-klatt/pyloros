@@ -9,9 +9,11 @@ Tray and PAM have yet to use it. These proposals leave protocol 4 for
 cards and make no change to deployed authentication.
 
 **First experiment.** Use a disposable Linux verifier, a dedicated HTTPS
-site and a new test passkey in Edge or Chrome with Windows Hello. The
-first success criterion is a single approval that Linux verifies with its
-own copy of the enrolled public key, with the card reader unplugged.
+site on the test network and a new passkey in Edge or Chrome with Windows
+Hello. With the card reader unplugged, Linux should verify a single
+approval using its own copy of the enrolled public key. Repeat without
+internet access to check that local approval can work independently of
+an external service.
 Then compare the native Windows dialog in a separate trial. Tray is the
 natural place to show a request on Windows if it can keep that display
 and the system prompt in the same trusted session.
@@ -92,11 +94,16 @@ between the page and the proxy.
   an allow list. Neither identifier grants access.
 - **Assertion.** Follow [WebAuthn verification](https://www.w3.org/TR/webauthn-3/#sctn-verifying-assertion).
   Check `webauthn.get`, base64url of the expected `W`, the exact allowed
-  origin, `rpIdHash`, UP, UV, backup policy and allowed extensions. Use a
-  single top-level HTTPS origin in the browser trial and exclude embedded
-  and cross-origin requests. Verify the signature over `authenticatorData`
+  origin, `rpIdHash`, UP, UV, backup policy and allowed extensions.
+  Verify the signature over `authenticatorData`
   followed by SHA-256 of the original `clientDataJSON` bytes. Re-encoding
   the JSON changes what is checked.
+- **Browser context.** Use one top-level HTTPS page and forbid framing.
+  At both registration and authentication, Linux must reject
+  `crossOrigin: true` and the presence of `topOrigin` in this trial. Check the original
+  [client data](https://www.w3.org/TR/webauthn-3/#dictdef-collectedclientdata)
+  for duplicate keys and reject them. Allow extra, unfamiliar top-level
+  fields without using them to make the decision.
 - **State.** Recheck revocation and expiry before consuming the attempt
   atomically. Some authenticators always return a zero counter. If either
   counter is nonzero and the new one has not increased, stop the trial
@@ -155,7 +162,8 @@ client has 5 seconds for the attempt. The proxy has 5 seconds for the
 handshake and 15 seconds for the request after that. At reservation the
 [client](../src/remote_client.cpp) reports the smaller remaining budget.
 Measure how much of it is left for a person and for the reply. Showing a
-prompt does not restart the clock.
+prompt does not restart the clock. Compare the defaults with a longer
+test deadline and measure how long each attempt holds the reservation.
 
 ## Isolated test plan and review
 
@@ -174,6 +182,7 @@ reader proxy, signing keys or existing enrollments.
 | Phone via QR and Bluetooth | Measure time and cancellation with and without connectivity. Distinguish using a phone from copying a credential. |
 | External FIDO2 key | Compare discovery and one allowed ID. Reject a touch without required UV. |
 | User intent | Vary the requesting host and account, then the code. Check that the person can decline and that a rejected prompt stays closed. |
+| Browser context | Reject cross-origin client data, an unexpected top origin or duplicate keys. Accept otherwise valid responses with an unknown extra field. |
 | Verification and recovery | Reject a different RP, origin, account, description, expired or reused attempt and revoked key. Cancel on disconnect or session loss. Reject late results, including during re-enrollment. |
 
 Record versions, sizes, flags, timings and outcomes (supported, unsupported
