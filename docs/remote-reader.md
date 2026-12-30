@@ -7,6 +7,24 @@ reader and the remote verifier: it holds no user bindings and makes no
 authentication decisions. The remote client verifies each returned proof
 locally against the public key(s) enrolled for the target Unix account.
 
+## Upgrading remote PAM to protocol 4
+
+**Unreleased.** In 1.4.0, remote PAM uses protocol 2. In this tree it requires
+[protocol 4](operation-binding.md) and never retries with an older protocol.
+
+1. Update the reader host first. Restart `serve-proxy` in console mode or
+   update Pyloros.Tray and its bundled proxy together. A desktop application
+   must support `--jsonl-events 3`. Older PAM clients continue to work.
+2. Update the Linux clients. Before relying on `sudo`, test each client with
+   a private PAM service and keep a separate way to log in. Check that the
+   reader displays the expected service and account and both codes match.
+3. If you have to roll back, restore the older clients first. A 1.4.0 proxy
+   or a view using JSONL events 1 or 2 refuses protocol 4 before reservation
+   with HTTP 426.
+
+Direct local PAM and `supervisor=` are unchanged. The SDKs and
+`pylorosctl remote verify` continue to use protocol 3.
+
 ## Host enrollment
 
 - Configure the reader server's DNS name and a private trust anchor on the
@@ -28,10 +46,17 @@ locally against the public key(s) enrolled for the target Unix account.
 
 ## Proof verification and supported tokens
 
-Each PAM attempt creates a cryptographically random 32-byte challenge with a
-deadline measured by the client's monotonic clock. The client keeps the
-expected reader server, target local account, enrolled public key(s) and
-challenge in the pending attempt.
+Each remote PAM attempt uses a fresh random 32-byte nonce. The client keeps
+the nonce, expected reader server, local account, enrolled public keys and
+monotonic deadline in a single-use pending attempt. The client and proxy
+independently [derive the token challenge](operation-binding.md#hash-construction)
+from the nonce and the digest of the same PAM operation. That challenge is
+also the context for the comparison code.
+
+The module reads the service and account from PAM, plus the requester and
+terminal if present. It checks the [field rules](operation-binding.md#character-and-size-rules)
+before connecting. A missing required value or invalid field ends the
+attempt with `Pyloros: this login cannot be described to the reader.`
 
 A local account may enroll one or more cryptographic public keys across the
 supported NFC token profiles. For example, the same account can use a
@@ -53,8 +78,10 @@ client and the proxy must allow the profile of the token the user presents.
   the proxy, and returns the raw `9F4B` RSA signature (`128..256` bytes) plus
   tag `9F69` Card Authentication Related Data (`5..16` bytes).
 
-On `/v1/pyloros/challenge`, the client posts the 32-byte challenge as
-`application/octet-stream`. The proxy tries `SELECT PIV` first. Once PIV is
+On `/v1/pyloros/challenge`, the client posts 32 bytes as
+`application/octet-stream`. Protocol 4 sends the nonce in the body and
+the canonical description in `X-Pyloros-Operation`. Protocols 2 and 3 send
+the challenge directly. The proxy tries `SELECT PIV` first. Once PIV is
 selected, a slot error or a denied profile ends the attempt. If PIV is absent
 and EMV is allowed, the proxy uses PPSE to identify the EMV profile in the
 same card session. A successful response contains the following fields.
@@ -91,27 +118,22 @@ and omit the names you want to exclude. Empty lists, duplicate or unknown
 names, out-of-order entries and spaces inside the list fail configuration
 validation. This setting is invalid in the client's `remote.conf`.
 
-The remote mode of `pam_pyloros.so` uses protocol 2. It sends no profile
-list, so the proxy enforces its own list. A tap with an excluded profile ends
-with the existing HTTP 502 signing failure.
+Remote PAM in 1.4.0 uses protocol 2 and sends no profile list. The proxy
+enforces its own list and returns HTTP 502 for an excluded profile.
 
-The SDKs and, since 1.3, `pylorosctl remote verify` use
-[protocol 3](c-abi.md#protocol-3-and-migration) and send a
-canonical `X-Pyloros-Token-Kinds` list. The proxy accepts only profiles on
-both lists. If the intersection is empty, the proxy returns HTTP 422 before
-reserving the reader. If the reader detects an excluded profile after
-reservation, the proxy returns HTTP 422 before requesting a PIV signature
-or starting EMV transaction processing. Both denials include
-`X-Pyloros-Protocol: 3`. SDK clients must not retry with protocol 2.
+The new PAM module sends the profiles of the keys enrolled for the account
+in `X-Pyloros-Token-Kinds`. Protocol 4 uses the same canonical profile list as
+[protocol 3](c-abi.md#protocol-3-and-migration). The proxy accepts only
+profiles on both lists. An empty intersection returns HTTP 422 before
+reservation. An excluded profile detected after reservation also returns
+HTTP 422 before requesting a PIV signature or starting EMV transaction
+processing. Both denials identify the request protocol. PAM reports
+`Pyloros: the reader does not allow this token profile.`
 
-The proxy also accepts [protocol 4](operation-binding.md#request). It applies
-the same profile policy and requires a canonical `X-Pyloros-Operation` header.
-Before reserving the reader, it rejects malformed descriptions and protocol
-2 or 3 requests carrying this header with HTTP 400. For protocol 4 the proxy
-binds the description to the request nonce and uses the resulting challenge
-for both the comparison code and the token signature. The interim response,
-the proof and both kinds of profile denial carry `X-Pyloros-Protocol: 4`.
-The shipped PAM module, CLI and SDKs still send their existing requests.
+The proxy rejects a missing or malformed [protocol 4 description](operation-binding.md#request)
+and any operation header on protocol 2 or 3 with HTTP 400 before reservation.
+For protocol 4 the interim response, proof and both kinds of profile denial
+carry `X-Pyloros-Protocol: 4`.
 
 ## Reader behavior
 
@@ -181,6 +203,10 @@ state stay valid for the full lifetime of each worker:
 
 ## Acceptance checks
 
+- Before releasing the remote PAM change, complete independent security
+  review and test with a physical token on both client hosts. Confirm the
+  service and account at the reader, compare the codes and exercise approval
+  and rejection. Loopback and simulated reader tests cover the protocol only.
 - Use two Linux hosts, a private CA, and a private PAM service with synthetic
   account bindings. Keep the enrolled verification key(s) on the client and
   verify the caller's access to them under
@@ -214,8 +240,9 @@ Before presenting a contactless token or hand implant, the operator must be able
   `X-Pyloros-Remaining-Ms`, then the final response. The proxy returns
   `426 Upgrade Required` for a missing or unsupported protocol version and
   `400 Bad Request` for a missing or invalid required profile list. The client
-  rejects a `200 OK` that did not follow a `102`. Upgrade the proxy,
-  `pam_pyloros.so`, and `pylorosctl` on the client hosts together.
+  requires exactly one `102` before a `200 OK`. Remote PAM checks that both
+  responses carry `X-Pyloros-Protocol: 4` and verifies the proof against its
+  own bound challenge.
 - **Client terminal (`remote verify` and `pam_pyloros.so`):** Displays the reader's DNS
   name, the comparison code, and the remaining TTL only after the `102` response, so a
   busy reader (`409`), a pre-reservation rejection (`403`), or a pre-reservation timeout
@@ -248,23 +275,23 @@ Before presenting a contactless token or hand implant, the operator must be able
 
 ## Supervise the proxy with a desktop application
 
-Pyloros.Tray starts the proxy through redirected pipes using
-`pylorosctl serve-proxy --config <proxy.conf> --approval-mode jsonl --jsonl-events 2`.
+[The updated Tray](https://github.com/mateusz-klatt/pyloros-dotnet/pull/54)
+starts its bundled proxy through redirected pipes using
+`pylorosctl serve-proxy --config <proxy.conf> --approval-mode jsonl --jsonl-events 3`.
+Tray 1.4.0 uses `--jsonl-events 2`.
 In this mode, stdout carries UTF-8 JSON Lines and startup and connection
 diagnostics go to stderr. The default `--approval-mode console` keeps the
 interactive operator prompt.
 
 The proxy emits `ready` with `listen`, then `requested` with `id`, `client`,
-`code` and `remaining_ms` for each reservation. Send
+`code` and `remaining_ms` for each reservation. For protocols 2 and 3, send
 `{"type":"displayed","id":1}` only after displaying that request's
 comparison code, substituting the current request ID. The proxy checks the
 reader again after this acknowledgement. A token already present at that
 point must be lifted and tapped again.
 
-A view that can verify and show the operation may select `--jsonl-events 3`.
-With events 1 or 2 the proxy refuses protocol 4 with HTTP 426 before
-reservation. With events 3 every `requested` event includes `protocol`.
-Protocols 2 and 3 still use the plain `displayed` acknowledgement above.
+With `--jsonl-events 3` every `requested` event includes `protocol`.
+For protocols 2 and 3 the display indicates that the operation is not stated.
 For protocol 4, check the `op` fields and recompute `op_digest` as described
 in the [display contract](operation-binding.md#jsonl-mode). Only after a
 match, show the fields and send the digest you computed in

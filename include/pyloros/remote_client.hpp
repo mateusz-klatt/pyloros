@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pyloros/operation.hpp"
 #include "pyloros/remote_reader.hpp"
 
 #include <chrono>
@@ -29,9 +30,10 @@ struct ClientEndpoint {
     std::string host_header;
     remote_reader::TlsCredentials credentials;
     ApprovalPromptObserver on_approval_prompt{};
-    // Optional Protocol v3 allowed token profile mask (bitmask of remote_reader::token_kind_bit).
-    // When set, request_remote_proof negotiates Protocol v3 and rejects proofs outside this mask.
+    // A profile mask selects protocol 3 unless an operation is supplied.
     std::optional<remote_reader::TokenKindMask> allowed_token_kinds{};
+    // A PAM operation requires a profile mask and protocol 4. No fallback.
+    std::optional<operation::PamOperation> operation{};
 };
 
 // Thrown when the client deadline expires while waiting for a response over mTLS.

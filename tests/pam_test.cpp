@@ -13,6 +13,7 @@
 #include <openssl/x509v3.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <security/pam_appl.h>
 #include <security/pam_modules.h>
 #include <sys/socket.h>
@@ -190,16 +191,27 @@ int throw_on_second_message(int num_msg, const pam_message** msg, pam_response**
     throw std::runtime_error("The conversation of the application failed");
 }
 
-int run_pam_conversation(const fs::path& directory, const char* user, int flags, const pam_conv& conversation)
+struct PamItems {
+    const char* service = "pyloros-test";
+    const char* requester = nullptr;
+    const char* tty = nullptr;
+};
+
+int run_pam_conversation(const fs::path& directory, const char* user, int flags, const pam_conv& conversation,
+                         PamItems items = {})
 {
     pam_handle_t* handle = nullptr;
-    const int start = pam_start_confdir("pyloros-test", user, &conversation, directory.c_str(), &handle);
+    const int start = pam_start_confdir(items.service, user, &conversation, directory.c_str(), &handle);
     if (start != PAM_SUCCESS) {
         throw std::runtime_error("pam_start_confdir failed with code " + std::to_string(start));
     }
     void (*delay_function)(int, unsigned int, void*) = record_fail_delay;
     if (pam_set_item(handle, PAM_FAIL_DELAY, reinterpret_cast<const void*>(delay_function)) != PAM_SUCCESS) {
         throw std::runtime_error("Cannot install the test fail-delay function");
+    }
+    if ((items.requester && pam_set_item(handle, PAM_RUSER, items.requester) != PAM_SUCCESS)
+        || (items.tty && pam_set_item(handle, PAM_TTY, items.tty) != PAM_SUCCESS)) {
+        throw std::runtime_error("Cannot set PAM operation fields");
     }
     int status = pam_authenticate(handle, flags);
     if (status == PAM_SUCCESS) {
@@ -222,11 +234,12 @@ int authenticate(const fs::path& directory, const char* user, int flags)
     return status;
 }
 
-void write_policy_and_case(const fs::path& directory, const char* scenario, const std::string& stack)
+void write_policy_and_case(const fs::path& directory, const char* scenario, const std::string& stack,
+                           const char* service = "pyloros-test")
 {
     std::ofstream policy;
     policy.exceptions(std::ios::badbit | std::ios::failbit);
-    policy.open(directory / "pyloros-test");
+    policy.open(directory / service);
     policy << stack;
     policy.close();
     if (setenv("PYLOROS_PAM_TEST_CASE", scenario, 1) != 0) {
@@ -267,12 +280,12 @@ void check(const fs::path& directory, const char* label, const char* scenario, c
 void check_messages(const fs::path& directory, const char* label, const char* scenario, const char* user,
                     const std::string& stack, int expected, std::string_view expected_log,
                     const std::vector<std::string>& expected_info,
-                    const std::vector<std::string>& expected_errors = {}, int flags = 0)
+                    const std::vector<std::string>& expected_errors = {}, int flags = 0, PamItems items = {})
 {
-    write_policy_and_case(directory, scenario, stack);
+    write_policy_and_case(directory, scenario, stack, items.service);
     CapturedInfo captured;
     const pam_conv conversation{capture_info_prompt, &captured};
-    const int actual = run_pam_conversation(directory, user, flags, conversation);
+    const int actual = run_pam_conversation(directory, user, flags, conversation, items);
     verify_pam_outcome(label, actual, expected, expected_log, -1);
     if (captured.saw_unexpected_style || captured.errors != expected_errors || captured.messages != expected_info) {
         throw std::runtime_error(std::string(label) + " showed unexpected PAM conversation messages");
@@ -692,6 +705,8 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
     constexpr auto rejected_text = "Pyloros: the request was rejected at the reader.";
     constexpr auto host_refused_log = "Pyloros remote reader refused this host's certificate";
     constexpr auto host_refused_text = "Pyloros: this host is not allowed to use the reader.";
+    constexpr auto profile_denied_log = "Pyloros remote reader refused the token profile";
+    constexpr auto profile_denied_text = "Pyloros: the reader does not allow this token profile.";
     constexpr auto unavailable_log = "Pyloros remote reader is unavailable";
     constexpr auto unavailable_text = "Pyloros: the reader is unavailable.";
     constexpr auto expired_log = "The Pyloros client certificate of this host has expired";
@@ -821,6 +836,7 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
         srv_cfg.expected_host_header = "reader.home.internal:8443";
         srv_cfg.credentials = {pki.ca_pem, pki.server_cert_pem, pki.server_key_pem};
         srv_cfg.accept_poll_interval = 20ms;
+        srv_cfg.supports_operation_binding = true;
 
         pyloros::remote_transport::RemoteReaderServer server(
             srv_cfg, allowlist, pyloros::remote_transport::with_approval,
@@ -845,17 +861,31 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
             std::scoped_lock lock(approval_mutex);
             approval_events.clear();
         };
+        auto require_operation = [&](const pyloros::operation::PamOperation& operation,
+                                     pyloros::remote_reader::TokenKindMask profiles) {
+            std::scoped_lock lock(approval_mutex);
+            if (approval_events.size() != 2
+                || approval_events.front().kind != pyloros::remote_transport::ApprovalEventKind::requested
+                || approval_events.front().authorized_client_host != "sudo-host"
+                || approval_events.front().protocol != pyloros::remote_reader::ProtocolVersion::v4
+                || approval_events.front().allowed_token_kinds != profiles
+                || approval_events.front().operation != operation
+                || approval_events.back().operation.has_value()) {
+                throw std::runtime_error("Proxy did not receive the exact PAM operation and enrolled profiles");
+            }
+        };
         auto check_remote_info = [&](const char* label, const char* user, const std::string& stack,
                                      int expected, std::string_view expected_log = {},
                                      bool expect_prompt = true,
                                      std::string_view expected_error = {},
                                      int flags = 0,
-                                     std::string_view expected_notice = {}) -> std::vector<std::string> {
+                                     std::string_view expected_notice = {},
+                                     PamItems items = {}) -> std::vector<std::string> {
             take_pam_test_uid_calls();
-            write_policy_and_case(directory, "present", stack);
+            write_policy_and_case(directory, "present", stack, items.service);
             CapturedInfo captured;
             const pam_conv conversation{capture_info_prompt, &captured};
-            const int actual = run_pam_conversation(directory, user, flags, conversation);
+            const int actual = run_pam_conversation(directory, user, flags, conversation, items);
             verify_pam_outcome(label, actual, expected, expected_log, 0);
             if (take_pam_test_uid_calls() != 0) {
                 throw std::runtime_error(std::string(label) + " fell back to UID lookup in remote mode");
@@ -913,22 +943,27 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
         const auto mc_prompts = check_remote_info(
             "Remote PAM Walletmor Mastercard CDA", multi_user, remote_both, PAM_SUCCESS);
         require_matching_server_code("Remote PAM Walletmor Mastercard CDA", mc_prompts.front());
+        require_operation({"pyloros-test", multi_user}, pyloros::remote_reader::token_kind_mask_all);
 
         // 2. YubiKey PIV P-256 over real mTLS 1.3 TCP through libpam.
         clear_approval_events();
         arm_tap("piv-valid", {{pyloros::ReaderCardState::empty, false},
                               {pyloros::ReaderCardState::present_usable, false}});
         const auto piv_prompts = check_remote_info(
-            "Remote PAM YubiKey PIV", multi_user, remote_both, PAM_SUCCESS);
+            "Remote PAM YubiKey PIV", multi_user, remote_both, PAM_SUCCESS, {}, true, {}, 0, {},
+            {"pyloros-test", "", ""});
         require_matching_server_code("Remote PAM YubiKey PIV", piv_prompts.front());
+        require_operation({"pyloros-test", multi_user}, pyloros::remote_reader::token_kind_mask_all);
 
         // 3. Old Visa fDDA (tag 9F69) over real mTLS 1.3 TCP through libpam.
         clear_approval_events();
         arm_tap("emv-visa-valid", {{pyloros::ReaderCardState::empty, false},
                                    {pyloros::ReaderCardState::present_usable, false}});
         const auto visa_prompts = check_remote_info(
-            "Remote PAM Visa fDDA", multi_user, remote_both, PAM_SUCCESS);
+            "Remote PAM Visa fDDA", multi_user, remote_both, PAM_SUCCESS, {}, true, {}, 0, {},
+            {"su", "alice", nullptr});
         require_matching_server_code("Remote PAM Visa fDDA", visa_prompts.front());
+        require_operation({"su", multi_user, "alice"}, pyloros::remote_reader::token_kind_mask_all);
 
         auto take_remote_sign_calls = [&] {
             std::scoped_lock lock(sim_mutex);
@@ -942,8 +977,11 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
         static_cast<void>(take_remote_sign_calls());
         arm_tap("piv-valid", {{pyloros::ReaderCardState::empty, false},
                               {pyloros::ReaderCardState::present_usable, false}});
-        static_cast<void>(check_remote_info("Remote PAM shows the code under PAM_SILENT", multi_user, remote_both,
-                                            PAM_SUCCESS, {}, true, {}, PAM_SILENT));
+        const auto sudo_prompts = check_remote_info(
+            "Remote sudo PAM_SILENT", piv_user, remote_both, PAM_SUCCESS, {}, true, {}, PAM_SILENT, {},
+            {"sudo", piv_user, "/dev/pts/3"});
+        require_matching_server_code("Remote sudo PAM_SILENT", sudo_prompts.front());
+        require_operation({"sudo", piv_user, piv_user, "/dev/pts/3"}, pyloros::remote_reader::token_kind_mask_piv_p256);
         if (take_remote_sign_calls() != 1) {
             throw std::runtime_error("Remote PAM under PAM_SILENT did not sign exactly once");
         }
@@ -1075,11 +1113,13 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
             static_cast<void>(check_remote_info(rogue_mode, multi_user, remote_both,
                                                 PAM_AUTH_ERR, token_verify_failure, true, wrong_token_text));
         }
+        clear_approval_events();
         arm_tap("emv-mc-valid", {{pyloros::ReaderCardState::empty, false},
                                  {pyloros::ReaderCardState::present_usable, false}});
         static_cast<void>(check_remote_info("Remote PAM PIV-only account rejects Mastercard", piv_user,
-                                            remote_both, PAM_AUTH_ERR, token_verify_failure, true,
-                                            wrong_token_text));
+                                            remote_both, PAM_AUTH_ERR, profile_denied_log, true,
+                                            profile_denied_text));
+        require_operation({"pyloros-test", piv_user}, pyloros::remote_reader::token_kind_mask_piv_p256);
 
         // 6. Proxy returns non-200: 403 Forbidden (unenrolled client cert) and 503 Unavailable.
         static_cast<void>(check_remote_info("Remote PAM unenrolled client cert 403", multi_user,
@@ -1118,6 +1158,7 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
             status_cfg.expected_host_header = "reader.home.internal:8443";
             status_cfg.credentials = {pki.ca_pem, pki.server_cert_pem, pki.server_key_pem};
             status_cfg.accept_poll_interval = 20ms;
+            status_cfg.supports_operation_binding = true;
             pyloros::remote_transport::RemoteReaderServer status_server(
                 status_cfg, allowlist, pyloros::remote_transport::with_approval,
                 [&](const pyloros::remote_transport::ApprovalRequest& request) {
@@ -1144,6 +1185,7 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
                                 "Pyloros: the reader is busy with another request. Try again."},
                      StatusCase{403, false, host_refused_log, host_refused_text},
                      StatusCase{403, true, rejected_log, rejected_text},
+                     StatusCase{422, false, profile_denied_log, profile_denied_text},
                      StatusCase{426, false, "Pyloros remote reader requires a different protocol version",
                                 "Pyloros: this host and the reader run different Pyloros versions. Upgrade both."},
                      StatusCase{502, true, "Pyloros remote reader could not get a signature from the token",
@@ -1175,6 +1217,7 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
             hold_cfg.credentials = {pki.ca_pem, pki.server_cert_pem, pki.server_key_pem};
             hold_cfg.request_timeout = 5000ms;
             hold_cfg.accept_poll_interval = 20ms;
+            hold_cfg.supports_operation_binding = true;
             pyloros::remote_transport::RemoteReaderServer hold_server(
                 hold_cfg, allowlist, pyloros::remote_transport::with_approval,
                 [&](const pyloros::remote_transport::ApprovalRequest& request) {
@@ -1254,6 +1297,14 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
 
                 std::uint16_t port() const noexcept { return port_; }
 
+                void require_no_connection() const
+                {
+                    pollfd incoming{listener_, POLLIN, 0};
+                    if (::poll(&incoming, 1, 0) != 0) {
+                        throw std::runtime_error("Invalid PAM operation reached the network");
+                    }
+                }
+
                 void start(bool send_102, bool hold_until_stop)
                 {
                     worker_ = std::thread([this, send_102, hold_until_stop] {
@@ -1290,7 +1341,8 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
                                 }
                             }
                             if (send_102) {
-                                const auto processing = pyloros::remote_reader::format_processing_response(5s);
+                                const auto processing = pyloros::remote_reader::format_processing_response(
+                                    5s, pyloros::remote_reader::ProtocolVersion::v4);
                                 static_cast<void>(SSL_write(
                                     ssl.get(), processing.data(), static_cast<int>(processing.size())));
                             }
@@ -1343,6 +1395,30 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
             const pyloros::remote_reader::TlsCredentials stub_creds{
                 pki.ca_pem, pki.server_cert_pem, pki.server_key_pem};
             const auto stub_ctx = pyloros::remote_reader::detail::create_mtls_context(stub_creds, true);
+
+            // Leave the listener idle. A rejected operation must never queue a connection.
+            {
+                RawTlsStub idle(stub_ctx.get());
+                const auto invalid_conf = directory / "remote-invalid-operation.conf";
+                write_remote_conf(invalid_conf, idle.port(), cli_cert_path, cli_key_path, 250);
+                const std::string invalid_stack = auth + " remote=" + invalid_conf.string() + "\n";
+                auto reject_operation = [&](const char* label, const char* scenario, const char* user,
+                                            PamItems items = {}) {
+                    check_messages(directory, label, scenario, user, invalid_stack, PAM_AUTH_ERR,
+                                   "Cannot describe the PAM operation for the Pyloros reader", {},
+                                   {"Pyloros: this login cannot be described to the reader."}, PAM_SILENT, items);
+                    idle.require_no_connection();
+                };
+                reject_operation("Missing PAM service", "missing-service", multi_user);
+                reject_operation("Unreadable PAM requester", "item-read-error", multi_user);
+                reject_operation("Missing PAM account", "missing-user-on-success", multi_user);
+                reject_operation("Invalid PAM account", "present", "two words");
+                reject_operation("Invalid PAM requester", "present", multi_user, {.requester = "DOMAIN\\alice"});
+                reject_operation("Invalid PAM tty", "present", multi_user, {.tty = "pts 4"});
+                const std::string oversized(65, 'm');
+                reject_operation("Oversized PAM requester", "present", multi_user, {.requester = oversized.c_str()});
+            }
+
             // The stub ignores the dates of the client certificate, as if the clock of this host were wrong.
             X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(stub_ctx.get()), X509_V_FLAG_NO_CHECK_TIME);
             struct StubCase {

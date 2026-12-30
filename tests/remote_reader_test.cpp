@@ -789,6 +789,23 @@ void test_pending_attempt()
     check(default_attempt.verify(valid_sig, "reader.home.internal"), "Default attempt failed verification");
     check(!default_attempt.verify(valid_sig, "reader.home.internal"), "Replayed attempt was accepted");
 
+    // Protocol 4 signs C but the pending attempt retains the original wire nonce N.
+    const auto binding = pyloros::operation::digest(pyloros::operation::encode({"sudo", "alice"}));
+    const auto bound = pyloros::operation::bind_challenge(challenge, binding);
+    const Proof bound_proof{Kind::piv_p256, sign_piv_challenge(token_key.get(), bound), {}};
+    PendingAttempt bound_attempt("reader.home.internal", "alice", enrolled_pub, challenge);
+    check(bound_attempt.verify(bound_proof, "reader.home.internal", binding), "Bound proof failed verification");
+    check(bound_attempt.challenge() == challenge && !bound_attempt.verify(valid_sig, "reader.home.internal"),
+          "Bound verification changed the nonce or left the attempt reusable");
+    PendingAttempt unbound("reader.home.internal", "alice", enrolled_pub, challenge);
+    check(!unbound.verify(Proof{Kind::piv_p256, valid_sig, {}}, "reader.home.internal", binding)
+              && !unbound.verify(bound_proof, "reader.home.internal", binding),
+          "Proof over the nonce was accepted or failed to consume the attempt");
+    PendingAttempt other("reader.home.internal", "alice", enrolled_pub, challenge);
+    const auto other_binding = pyloros::operation::digest(pyloros::operation::encode({"su", "alice"}));
+    check(!other.verify(bound_proof, "reader.home.internal", other_binding),
+          "Proof for a different operation was accepted");
+
     // Constructor validation.
     const auto base = std::chrono::steady_clock::time_point{100s};
     auto fixed_clock = [&] { return base; };
@@ -1712,6 +1729,19 @@ void test_protocol_v4_requests()
               && parsed.operation == PamOperation{"sudo", "alice", "alice", "/dev/pts/3"},
           "Protocol 4 lost the nonce, profiles or operation from the first test vector");
 
+    const auto written = reader::format_challenge_request_v4("reader", nonce, mask, *parsed.operation);
+    auto expected = to_bytes("POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader\r\n" + v4 + kinds + op
+                             + "Content-Type: application/octet-stream\r\nContent-Length: 32\r\nConnection: close\r\n\r\n");
+    expected.insert(expected.end(), nonce.begin(), nonce.end());
+    check(written.bytes == expected, "Protocol 4 must send the canonical description and the original nonce");
+    check(reader::fingerprint_hex(written.digest.bytes)
+              == "348cfed938fa6eab6401596be7f8301c378936801d6e1517f7220159c3c353b7",
+          "Protocol 4 request digest does not match the first published vector");
+    expect_rejection([&] { static_cast<void>(reader::format_challenge_request_v4("reader", nonce, 0, *parsed.operation)); },
+                     "must not be empty", "Protocol 4 request omitted the profile list");
+    expect_rejection([&] { static_cast<void>(reader::format_challenge_request_v4("reader", nonce, mask, {"", "alice"})); },
+                     "no service", "Protocol 4 request omitted the service");
+
     // At the minimum and maximum lengths, normal HTTP field-name casing and OWS rules still apply.
     const auto minimum = request(v4 + kinds + "x-pyloros-operation:\t0101010161020162 \t\r\n");
     check(reader::parse_versioned_challenge_request(minimum, "reader").operation == PamOperation{"a", "b"},
@@ -1782,6 +1812,28 @@ void test_protocol_v4_responses()
     check(denied == to_bytes("HTTP/1.1 422 Unprocessable Content\r\nX-Pyloros-Protocol: 4\r\n"
                              "Content-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"),
           "Unexpected protocol 4 profile denial");
+    check(reader::parse_processing_response(processing, v4) == 500ms, "Protocol 4 lost the reservation time");
+    const auto parsed_proof = reader::parse_proof_response(success, v4);
+    check(parsed_proof.kind == proof.kind && parsed_proof.signature == proof.signature,
+          "Protocol 4 proof did not round-trip");
+    check(reader::parse_error_response(denied).protocol_v4_confirmed,
+          "Protocol 4 profile denial was not confirmed");
+    for (const auto older : {ProtocolVersion::v2, ProtocolVersion::v3}) {
+        const auto old_processing = reader::format_processing_response(500ms, older);
+        const auto old_proof = reader::format_proof_response(proof, older);
+        const auto old_denial = reader::format_error_response(422, "Unprocessable Content", older);
+        expect_rejection([&] { static_cast<void>(reader::parse_processing_response(old_processing, v4)); },
+                         "X-Pyloros-Protocol v4", "Protocol 4 accepted an older reservation");
+        expect_rejection([&] { static_cast<void>(reader::parse_proof_response(old_proof, v4)); },
+                         "X-Pyloros-Protocol v4", "Protocol 4 accepted an older proof");
+        check(!reader::parse_error_response(old_denial).protocol_v4_confirmed,
+              "An older profile denial confirmed protocol 4");
+    }
+    constexpr auto unknown = static_cast<ProtocolVersion>(5);
+    expect_rejection([&] { static_cast<void>(reader::parse_proof_response(success, unknown)); },
+                     "Unknown protocol version", "Unknown proof version implicitly downgraded");
+    expect_rejection([&] { static_cast<void>(reader::parse_processing_response(processing, unknown)); },
+                     "Unknown protocol version", "Unknown reservation version implicitly downgraded");
     expect_rejection([&] { static_cast<void>(reader::parse_processing_response_v3(processing)); },
                      "X-Pyloros-Protocol v3", "Protocol 3 accepted protocol 4 reservation");
     expect_rejection([&] { static_cast<void>(reader::parse_proof_response_v3(success)); },

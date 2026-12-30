@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Remote `pam_pyloros.so` now requires [protocol 4](docs/operation-binding.md).
+  The comparison code and token proof bind the PAM service, account and
+  optional requester and terminal. The module sends the profiles enrolled
+  for the account and refuses invalid fields before connecting.
+- **Upgrade the reader host first.** Restart the new console proxy or
+  update Windows Tray with its bundled proxy before upgrading remote PAM.
+  A 1.4.0 proxy or a display without `--jsonl-events 3` refuses the new
+  module with HTTP 426. There is no protocol fallback. Direct local PAM,
+  `supervisor=`, the SDKs and `pylorosctl remote verify` are unchanged.
+
+### Added
+
+- `serve-proxy` shows the PAM operation for protocol 4 and marks requests
+  from protocols 2 and 3 as `[operation not stated]`. JSONL events version 3
+  lets the display confirm the operation digest before a tap is accepted.
+
 ## [1.4.0] - 2026-12-24
 
 ### Added

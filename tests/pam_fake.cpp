@@ -24,6 +24,7 @@
 #include <vector>
 
 extern "C" int __real_pam_get_user(pam_handle_t*, const char**, const char*);
+extern "C" int __real_pam_get_item(const pam_handle_t*, int, const void**);
 
 namespace {
 
@@ -287,6 +288,21 @@ extern "C" int __wrap_pam_get_user(pam_handle_t* handle, const char** user, cons
         return PAM_SYSTEM_ERR;
     }
     return __real_pam_get_user(handle, user, prompt);
+}
+
+// A service name is required to start the real libpam stack, so only the
+// module's view of it can be absent. Other cases use actual PAM items.
+extern "C" int __wrap_pam_get_item(const pam_handle_t* handle, int type, const void** value)
+{
+    const char* mode = std::getenv("PYLOROS_PAM_TEST_CASE");
+    if (mode && type == PAM_SERVICE && std::string_view(mode) == "missing-service") {
+        *value = nullptr;
+        return PAM_SUCCESS;
+    }
+    if (mode && type == PAM_RUSER && std::string_view(mode) == "item-read-error") {
+        return PAM_SYSTEM_ERR;
+    }
+    return __real_pam_get_item(handle, type, value);
 }
 
 namespace pyloros {

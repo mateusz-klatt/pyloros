@@ -390,7 +390,8 @@ if(BUILD_TESTING)
         target_link_libraries(pam_test_module PRIVATE
             pyloros_diagnostics pyloros_account_name pyloros_pilot_reader pyloros_deadline pyloros_token
             pyloros_remote_config pyloros_remote_client OpenSSL::Crypto "${PAM_LIBRARY}")
-        target_link_options(pam_test_module PRIVATE "LINKER:-z,nodelete" "LINKER:--wrap=pam_get_user" "LINKER:--wrap=pam_syslog")
+        target_link_options(pam_test_module PRIVATE "LINKER:-z,nodelete" "LINKER:--wrap=pam_get_user"
+                            "LINKER:--wrap=pam_get_item" "LINKER:--wrap=pam_syslog")
         add_executable(pam_test tests/pam_test.cpp)
         target_include_directories(pam_test PRIVATE src "${PAM_INCLUDE_DIR}")
         target_link_libraries(pam_test PRIVATE pam_test_module pyloros_deadline pyloros_remote_transport

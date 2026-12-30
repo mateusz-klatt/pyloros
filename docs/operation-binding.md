@@ -1,23 +1,23 @@
 # Operation-bound approval (protocol 4)
 
-**The library and the proxy implement steps 1–3.** No shipped client sends
-protocol 4 yet. The Tray and PAM sections below describe the next steps.
+**Unreleased.** The proxy, Windows Tray and remote PAM client now support
+protocol 4. In the published 1.4.0 release, remote PAM still uses protocol 2.
+[Upgrade the reader host first](#peers-of-different-versions).
 
 This design answers the five open items of
 [`pyl6-approval-binding.md`](pyl6-approval-binding.md) for Linux-PAM requests.
-Decisions P1A and P2A stay as they are. The code comes in the steps listed
-under [Steps](#steps). Before a release, the owner of the project has to
-confirm the points under [To confirm](#to-confirm-before-a-release), and the
-client step needs a security review and a test with a real token.
+Decisions P1A and P2A stay as they are. Before release, the project owner must
+[confirm the migration and its limits](#to-confirm-before-a-release). The
+client also needs independent security review and a physical token trial on
+both client hosts.
 
 ## What it does
 
-Today the person at the reader sees the name of the requesting host and a
-comparison code. With protocol 4 they also see **which PAM service asks, which
-account is authenticated, who started it and on which terminal**. The same
-description is mixed into the challenge that the token signs and into the
-comparison code. If the client and the reader host do not hold the same
-description, the codes differ and the signature does not verify.
+For remote PAM requests, the person at the reader sees the authenticated
+host alias, a comparison code, the **PAM service and account**, and, when
+provided, **who started the request and on which terminal**. The client
+and proxy each bind that description to the challenge used for the code
+and the token proof. Check the fields as well as both codes before tapping.
 
 ## Scope
 
@@ -181,7 +181,7 @@ Connection: close
 ### Responses
 
 As in protocol 3, with `X-Pyloros-Protocol: 4` on the `102`, on the `200` and
-on a `422`. The client requires this header on `102` and `200`. Exactly one
+on a `422`. The client requires this header on all three responses. Exactly one
 `102` precedes a `200`.
 
 ### Peers of different versions
@@ -191,15 +191,19 @@ a request with protocol 2 or 3.
 
 | Client | Proxy | Result |
 | --- | --- | --- |
-| 2 or 3 | 1.3.x or 1.4.x | As today. |
-| 2 or 3 | with protocol 4 | As today. The display says that the operation is not stated. |
-| 4 | 1.3.x or 1.4.x | `426` before the reservation (the old parser accepts the 32-byte body and then refuses the version). PAM: "this host and the reader run different Pyloros versions. Upgrade both." |
+| 2 or 3 | 1.3.x or 1.4.0 | Existing behavior. |
+| 2 or 3 | with protocol 4 | Accepted. The display says that the operation is not stated. |
+| 4 | 1.3.x or 1.4.0 | `426` before reservation. PAM reports a version mismatch. |
 | 4 | with protocol 4, console mode | Bound request. |
 | 4 | with protocol 4, JSONL mode with `--jsonl-events 3` | Bound request. |
 | 4 | with protocol 4, JSONL mode without `--jsonl-events 3` | `426` before the reservation: the display cannot show the operation. |
 
-Upgrade the reader host first, then the clients. A new proxy serves old and
-new clients. A new PAM module needs a new proxy.
+**Upgrade the reader host first.** Restart the new proxy in console mode
+or update Tray and its bundled proxy together. Confirm the display can
+show operations before upgrading remote PAM clients. Test with a private
+PAM service and a recovery path on each client before using it for `sudo`.
+A successful `doctor --connect` or `remote verify` does not test protocol 4.
+If you need to roll back, restore the older clients before the reader host.
 
 A later step can add `require_operation = yes` to `proxy.conf`. Then the proxy
 answers `426` to protocols 2 and 3. It is off by default, because the SDKs
@@ -277,10 +281,11 @@ Code:          7K3M-9QXA
 ```
 
 For protocol 2 or 3 it shows `Operation: not stated (older client)` in place
-of the four lines. The tray must show the values as plain text (in Windows
-Forms: `UseMnemonic = false`). Whether the tray keeps the fields in its
-recent activity is decided in the tray step; the proxy writes them only to the
-request line and the `requested` event.
+of the four lines. Tray displays plain text (`UseMnemonic = false`). It
+verifies the actual labels before showing the window and again before
+acknowledging the request. It clears the fields on close and omits the
+operation and comparison code from Recent Activity. The proxy writes the
+fields only to the console prompt or the `requested` event.
 
 ## What the user sees when the check fails
 
@@ -288,6 +293,7 @@ request line and the `requested` event.
 | --- | --- | --- |
 | The module cannot build the description (item missing, too long, bad character) | Nothing; no connection is made | `Pyloros: this login cannot be described to the reader.` Syslog: `Cannot describe the PAM operation for the Pyloros reader` |
 | Proxy older than protocol 4, or tray without `--jsonl-events 3` | A `426` line in the proxy diagnostics | `Pyloros: this host and the reader run different Pyloros versions. Upgrade both.` |
+| The profiles do not overlap or the token's profile is excluded | HTTP `422` | `Pyloros: the reader does not allow this token profile.` |
 | The proxy cannot decode the description | A `400` line in the proxy diagnostics | `Pyloros: the reader returned an error.` |
 | The view computes another digest | The tray shows `Request from <host> rejected: the operation could not be checked.` | `Pyloros: the request was rejected at the reader.` |
 | Client and reader host hold different descriptions in spite of all checks | The codes differ; the user should not tap | After a tap: `Pyloros: this token is not enrolled for this account.` The proof cannot verify, and the client cannot tell this case from a wrong token. |
@@ -347,8 +353,6 @@ Not covered:
 
 ## Steps
 
-Each step leaves `master` releasable.
-
 1. **This document.** Done.
 2. **Library.** Done: `include/pyloros/operation.hpp` and `src/operation.cpp`, the
    description type, `encode`, `decode`, `digest` and `bind_challenge`. Tests:
@@ -360,17 +364,14 @@ Each step leaves `master` releasable.
    line, `--jsonl-events 3` with `protocol`, `op`, `op_digest` and the
    checked `displayed` command, and `426` for protocol 4 in JSONL mode
    without the option. Protocols 2 and 3 behave as before apart from the
-   `[operation not stated]` bracket. No shipped client sends protocol 4 yet.
-4. **Tray** (`pyloros-dotnet`). Start the proxy with `--jsonl-events 3`, parse
-   the new members, run the five steps above, show the fields. The tray and
-   the bundled `pylorosctl.exe` ship together, so the option is always
-   understood.
-5. **Client.** `request_remote_proof` sends protocol 4 when the endpoint has
-   a description; `pam_pyloros.so` builds the description, sends the kinds of
-   the enrolled keys and uses `C`. README, `remote-reader.md`, `SECURITY.md`
-   and CHANGELOG with the upgrade order. This step changes what every remote
-   `sudo` does. It needs an independent security review and a test with a
-   real token on both client hosts before it is released.
+   `[operation not stated]` bracket.
+4. **Tray.** [Merged in pyloros-dotnet #54](https://github.com/mateusz-klatt/pyloros-dotnet/pull/54).
+   Tray starts its bundled proxy with `--jsonl-events 3`, checks the digest
+   and shows the fields.
+5. **Client.** In this tree, `pam_pyloros.so` builds the description and
+   selects the profiles of the enrolled keys. `request_remote_proof` sends
+   protocol 4 when the endpoint has a description. It sends `N` on the wire
+   and uses `C` for the comparison code and local verification.
 6. **Later.** `require_operation` in `proxy.conf`, an operation for
    `pylorosctl remote verify`, the C ABI and the SDKs, and publication
    approval with its own `kind`.
