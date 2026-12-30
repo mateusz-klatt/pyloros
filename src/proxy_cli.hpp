@@ -20,9 +20,11 @@ namespace pyloros {
 
 inline constexpr std::string_view proxy_usage =
     "       pylorosctl serve-proxy --config <proxy.conf> [--reader <exact PC/SC name>] [--check-config]\n"
-    "                              [--approval-mode console|jsonl] [--jsonl-events 1|2]\n";
+    "                              [--approval-mode console|jsonl] [--jsonl-events 1|2|3]\n";
 
 class LineWriter;
+
+enum class JsonlEvents { basic, tap_again, operation };
 
 struct ProxyConsole {
     std::ostream& out;
@@ -30,8 +32,9 @@ struct ProxyConsole {
     // Protected by mutex, together with the output that tells the operator what they can reject.
     std::optional<std::uint64_t> displayed_request_id{};
     bool jsonl{false};
-    // The program that reads the JSON Lines knows the event "tap_again" (--jsonl-events 2).
-    bool tap_again_events{false};
+    JsonlEvents events{JsonlEvents::basic};
+    // Absent for older requests, which must also be acknowledged without a digest.
+    std::optional<std::string> displayed_operation_digest{};
     bool commands_closed{false};
     std::optional<std::uint64_t> acknowledged_request_id{};
     // Set only for a request that was active. The rejection can arrive before the request is displayed.
@@ -40,6 +43,7 @@ struct ProxyConsole {
     // JSONL mode only. Lines are written on the writer's own thread under output_mutex,
     // so a supervisor that stops reading never holds `mutex`.
     LineWriter* output{nullptr};
+    LineWriter* diagnostics{nullptr};
     std::shared_ptr<std::mutex> output_mutex{};
 };
 

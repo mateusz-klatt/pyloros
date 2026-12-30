@@ -257,6 +257,65 @@ Bytes sign_p256_digest(EVP_PKEY* key, std::span<const std::uint8_t> digest)
     return sig;
 }
 
+Bytes piv_reply(EVP_PKEY* key, std::span<const std::uint8_t> cmd)
+{
+    if (std::ranges::equal(cmd, pyloros::piv::build_select_command())) {
+        return {0x90, 0x00};
+    }
+    const auto signature = sign_p256_digest(key, cmd.subspan(11, 32));
+    Bytes reply{0x7c, static_cast<std::uint8_t>(signature.size() + 2), 0x82,
+                static_cast<std::uint8_t>(signature.size())};
+    reply.insert(reply.end(), signature.begin(), signature.end());
+    reply.insert(reply.end(), {0x90, 0x00});
+    return reply;
+}
+
+Bytes send_request(const rt::ClientEndpoint& ep, const Bytes& request, bool expect_reservation)
+{
+    const auto tls = rr::detail::create_mtls_context(ep.credentials, false);
+    const std::string address = ep.connect_host + ":" + std::to_string(ep.port);
+    OpenSslPtr<SSL, SSL_free> ssl(SSL_new(tls.get()), SSL_free);
+    OpenSslPtr<BIO, BIO_free> connection(BIO_new_connect(address.c_str()), BIO_free);
+    check(ssl && connection, "Could not create test TLS client");
+    BIO* socket = connection.release();
+    SSL_set_bio(ssl.get(), socket, socket);
+    rr::detail::configure_client_hostname_check(ssl.get(), ep.server_dns_name);
+    check(SSL_connect(ssl.get()) == 1, "Could not connect to test proxy");
+    rt::detail::write_tls_message(ssl.get(), request);
+    rt::detail::TlsHttpStream stream(ssl.get());
+    if (expect_reservation) {
+        const auto first = stream.read_message();
+        check(std::string(first.begin(), first.end()).starts_with("HTTP/1.1 102 "),
+              "Missing reservation for a display test");
+    }
+    return stream.read_message();
+}
+
+// Protocol 4 has no shipped client yet. Use the two examples from docs/operation-binding.md.
+constexpr std::string_view sudo_description = "010101047375646f0205616c6963650305616c696365040a2f6465762f7074732f33";
+constexpr std::string_view sshd_description = "01010104737368640204726f6f74";
+constexpr std::string_view sudo_digest = "348cfed938fa6eab6401596be7f8301c378936801d6e1517f7220159c3c353b7";
+constexpr std::string_view sshd_digest = "41dde3da5557b2db3acb9a32b4192ca428950be3606e354808cc82f7d75d79f0";
+
+void check_display_request(const rt::ClientEndpoint& ep, int protocol, std::string_view description, int status)
+{
+    std::string header = "POST /v1/pyloros/challenge HTTP/1.1\r\nHost: " + ep.host_header
+        + "\r\nX-Pyloros-Protocol: " + std::to_string(protocol) + "\r\n";
+    if (protocol >= 3) {
+        header += "X-Pyloros-Token-Kinds: piv-p256\r\n";
+    }
+    if (protocol == 4) {
+        header += "X-Pyloros-Operation: " + std::string(description) + "\r\n";
+    }
+    header += "Content-Type: application/octet-stream\r\nContent-Length: 32\r\nConnection: close\r\n\r\n";
+    Bytes request(header.begin(), header.end());
+    const auto nonce = pyloros::piv::generate_challenge();
+    request.insert(request.end(), nonce.begin(), nonce.end());
+    const auto response = send_request(ep, request, status != 426);
+    check(std::string(response.begin(), response.end()).starts_with("HTTP/1.1 " + std::to_string(status) + " "),
+          "Unexpected status after displaying a request");
+}
+
 struct SyntheticEmvCard {
     OpenSslPtr<EVP_PKEY, EVP_PKEY_free> rsa_key;
     pyloros::emv::RsaPublicKey public_key;
@@ -467,6 +526,125 @@ void close_stream(const std::shared_ptr<StreamSync>& sync)
     sync->cv.notify_all();
 }
 
+void test_jsonl_operation_display(std::string_view config, const rr::TlsCredentials& credentials)
+{
+    struct DisplayCase {
+        std::string_view events;
+        int protocol;
+        std::string_view description;
+        std::optional<std::string_view> acknowledgement;
+        int status;
+    };
+    const auto key = generate_p256_key();
+    for (const DisplayCase test : {
+             DisplayCase{"1", 4, sudo_description, {}, 426},
+             DisplayCase{"2", 4, sudo_description, {}, 426},
+             DisplayCase{"2", 3, {}, {}, 200},
+             DisplayCase{"3", 2, {}, {}, 200},
+             DisplayCase{"3", 3, {}, {}, 200},
+             DisplayCase{"3", 4, sudo_description, sudo_digest, 200},
+             DisplayCase{"3", 4, sshd_description, sshd_digest, 200},
+             DisplayCase{"3", 4, sudo_description, {}, 403},
+             DisplayCase{"3", 4, sudo_description, sshd_digest, 403},
+             DisplayCase{"3", 3, {}, sudo_digest, 403},
+             DisplayCase{"3", 2, {}, sudo_digest, 403},
+             DisplayCase{"1", 2, {}, "", 403},
+         }) {
+        const auto commands = std::make_shared<StreamSync>();
+        std::atomic<int> polls{0};
+        std::atomic<int> sessions{0};
+        pyloros::ProxyRuntime runtime;
+        runtime.override_listen_port = static_cast<std::uint16_t>(0);
+        runtime.list_readers = [] { return std::vector<std::string>{kReaderA}; };
+        runtime.pilot_deps.watch_status =
+            [&](const std::string&, const std::function<void(const pyloros::ReaderStatusPoll&)>& use) {
+                use([&](std::chrono::milliseconds) -> pyloros::ReaderObservation {
+                    return {++polls <= 2 ? pyloros::ReaderCardState::empty
+                                         : pyloros::ReaderCardState::present_usable, false};
+                });
+            };
+        runtime.pilot_deps.with_card_session =
+            [&](const std::string&, const std::function<void(const pyloros::ApduExchange&)>& use) {
+                ++sessions;
+                use([&](std::span<const std::uint8_t> cmd) { return piv_reply(key.get(), cmd); });
+            };
+        runtime.wait_until_stop = [&](const rt::RemoteReaderServer& server,
+                                      rt::ApprovalController& approval,
+                                      pyloros::ProxyConsole& console) {
+            rt::ClientEndpoint ep;
+            ep.connect_host = "127.0.0.1";
+            ep.port = server.bound_port();
+            ep.server_dns_name = "reader.home.internal";
+            ep.host_header = "reader.home.internal:8443";
+            ep.credentials = credentials;
+            auto driver = std::async(std::launch::async, [&] {
+                try {
+                    auto response = std::async(std::launch::async, [&] {
+                        check_display_request(ep, test.protocol, test.description, test.status);
+                    });
+                    if (test.status != 426) {
+                        const auto deadline = std::chrono::steady_clock::now() + 2s;
+                        for (;;) {
+                            {
+                                std::scoped_lock lock(*console.output_mutex);
+                                const auto& out = static_cast<const std::ostringstream&>(console.out);
+                                if (out.str().find(R"({"type":"requested",)") != std::string::npos) {
+                                    break;
+                                }
+                            }
+                            check(std::chrono::steady_clock::now() < deadline, "Missing JSONL operation prompt");
+                            std::this_thread::sleep_for(2ms);
+                        }
+                        check(polls.load() == 1 && sessions.load() == 0, "Proxy polled before display check");
+                        std::string ack = R"({"type":"displayed","id":1)";
+                        if (test.acknowledgement) {
+                            ack += R"(,"op_digest":")" + std::string(*test.acknowledgement) + '"';
+                        }
+                        push_stream_text(commands, R"({"type":"displayed","id":2,"op_digest":"stale"})" "\n"
+                                                   R"({"type":"shutdown","op_digest":"invalid"})" "\n" + ack + "}\n");
+                    }
+                    response.get();
+                } catch (...) {
+                    close_stream(commands);
+                    throw;
+                }
+                close_stream(commands);
+            });
+            pyloros::wait_for_proxy_shutdown(server, approval, console, std::make_shared<SyncInputStream>(commands));
+            driver.get();
+        };
+        const auto result = run_with_runtime({"--config", config, "--approval-mode", "jsonl",
+                                              "--jsonl-events", test.events}, std::move(runtime));
+        check(result.status == 0 && result.err.find("alice") == std::string::npos,
+              "Unexpected exit or leaked operation on stderr");
+        if (test.status == 426) {
+            check(polls.load() == 0 && sessions.load() == 0 && std::ranges::count(result.out, '\n') == 1,
+                  "Incompatible JSONL view reserved the reader or saw a request");
+            continue;
+        }
+        std::string suffix;
+        if (test.events == "3") {
+            suffix = ",\"protocol\":" + std::to_string(test.protocol);
+        }
+        if (test.description == sudo_description) {
+            suffix += R"(,"op":{"kind":"pam","service":"sudo","account":"alice","requester":"alice","tty":"/dev/pts/3"},)"
+                      R"("op_digest":")" + std::string(sudo_digest) + '"';
+        } else if (test.description == sshd_description) {
+            suffix += R"(,"op":{"kind":"pam","service":"sshd","account":"root"},"op_digest":")"
+                + std::string(sshd_digest) + '"';
+        }
+        const bool approved = test.status == 200;
+        suffix += approved ? "}\n" R"({"type":"approved","client":"workstation-1","id":1})" "\n"
+                           : "}\n" R"({"type":"rejected","client":"workstation-1","id":1})" "\n";
+        check(std::ranges::count(result.out, '\n') == 3 && result.out.ends_with(suffix)
+                  && (result.out.find("\"protocol\"") != std::string::npos) == (test.events == "3"),
+              "JSONL display fields or terminal event did not match the request");
+        check(approved ? sessions.load() == 1 && result.err.empty()
+                       : sessions.load() == 0 && polls.load() == 1 && result.err == "operation display check failed\n",
+              "JSONL display check did not gate the reader");
+    }
+}
+
 #ifndef _WIN32
 class ScopedStdinPipe {
 public:
@@ -567,7 +745,7 @@ int main()
         expect_usage({"--config", conf_path, "--approval-mode", "console", "--approval-mode", "jsonl"});
         expect_usage({"--config", conf_path, "--approval-mode", "jsonl", "--check-config"});
         expect_usage({"--config", conf_path, "--approval-mode", "jsonl", "--jsonl-events"});
-        expect_usage({"--config", conf_path, "--approval-mode", "jsonl", "--jsonl-events", "3"});
+        expect_usage({"--config", conf_path, "--approval-mode", "jsonl", "--jsonl-events", "4"});
         expect_usage({"--config", conf_path, "--approval-mode", "jsonl", "--jsonl-events", "2", "--jsonl-events", "2"});
         expect_usage({"--config", conf_path, "--jsonl-events", "2"});
         expect_usage({"--config", conf_path, "--approval-mode", "console", "--jsonl-events", "1"});
@@ -726,6 +904,11 @@ int main()
                           "serve-proxy mTLS round-trip failed for enrolled token");
                 }
 
+                active_token.store(0);
+                check_display_request(endpoint, 3, {}, 200);
+                check_display_request(endpoint, 4, sudo_description, 200);
+                check_display_request(endpoint, 4, sshd_description, 200);
+
                 // A prompt that cannot be displayed cancels the reservation before any card session.
                 const auto sessions_before = card_sessions.load();
                 auto hidden_endpoint = endpoint;
@@ -776,13 +959,20 @@ int main()
             const std::string_view forbidden_repeat_prefix =
                 "Rejected before reservation: [unidentified client] HTTP 403 (Client certificate not allowlisted)";
             const auto forbidden_line = res.out.find(forbidden_log);
-            check(res.status == 0 && card_sessions.load() == 3 && res.err.empty()
+            check(res.status == 0 && card_sessions.load() == 6 && res.err.empty()
                       && observed_codes.size() == 3
                       && res.out.find("Listening on 127.0.0.1:") != std::string::npos
                       && res.out.find("for reader '" + kReaderB + "'") != std::string::npos
                       && res.out.find("Approval requested: [workstation-1] code " + observed_codes[0])
                              != std::string::npos
-                      && res.out.find("[protocol v2, profiles piv-p256,emv-mastercard-cda,emv-visa-fdda] - tap token")
+                      && res.out.find("[protocol v2, profiles piv-p256,emv-mastercard-cda,emv-visa-fdda] "
+                                      "[operation not stated] - tap token") != std::string::npos
+                      && res.out.find("[protocol v3, profiles piv-p256] [operation not stated] - tap token")
+                             != std::string::npos
+                      && res.out.find("[protocol v4, profiles piv-p256] "
+                                      "[service sudo, account alice, requester alice, tty /dev/pts/3] - tap token")
+                             != std::string::npos
+                      && res.out.find("[protocol v4, profiles piv-p256] [service sshd, account root] - tap token")
                              != std::string::npos
                       && res.out.find("Approved: [workstation-1] code " + observed_codes[2] + ".\n")
                              != std::string::npos
@@ -821,6 +1011,8 @@ int main()
             const auto backlog = run_with_runtime({"--config", conf_path, "--approval-mode", "jsonl"}, runtime);
             check(backlog.status == 0, "Excessive JSONL command backlog did not stop the proxy");
         }
+
+        test_jsonl_operation_display(conf_two_hosts, {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem});
 
         // A JSONL reservation waits for a matching display acknowledgement,
         // then observes a fresh baseline without accepting a card already held.
@@ -869,15 +1061,7 @@ int main()
                             throw pyloros::PcscError(0x80100016U, pyloros::PcscErrorCategory::card_removed,
                                                      "SENSITIVE_CARD_DATA_MUST_NOT_LEAK");
                         }
-                        if (std::ranges::equal(cmd, pyloros::piv::build_select_command())) {
-                            return {0x90, 0x00};
-                        }
-                        const auto signature = sign_p256_digest(key.get(), cmd.subspan(11, 32));
-                        Bytes reply{0x7c, static_cast<std::uint8_t>(signature.size() + 2), 0x82,
-                                    static_cast<std::uint8_t>(signature.size())};
-                        reply.insert(reply.end(), signature.begin(), signature.end());
-                        reply.insert(reply.end(), {0x90, 0x00});
-                        return reply;
+                        return piv_reply(key.get(), cmd);
                     });
                 };
 
@@ -1361,7 +1545,7 @@ int main()
                     unavailable_v3.authorized_client_host = "workstation-1";
                     unavailable_v3.comparison_code = "ABCD-5678";
                     unavailable_v3.deadline = std::chrono::steady_clock::now() + 5s;
-                    unavailable_v3.protocol_v3 = true;
+                    unavailable_v3.protocol = rr::ProtocolVersion::v3;
                     check(approval.handle_request(unavailable_v3).http_status == 503,
                           "Unavailable reader must return 503 for v3");
 
@@ -1419,12 +1603,12 @@ int main()
                     restricted_busy.authorized_client_host = "workstation-2";
                     restricted_busy.comparison_code = "ABCD-1234";
                     restricted_busy.deadline = std::chrono::steady_clock::now() + 5s;
-                    restricted_busy.protocol_v3 = true;
+                    restricted_busy.protocol = rr::ProtocolVersion::v3;
                     restricted_busy.allowed_token_kinds = rr::token_kind_mask_piv_p256;
                     check(approval.handle_request(restricted_busy).http_status == 409, "Expected busy v3 request");
 
                     rejection_time_ms.store(15000);
-                    restricted_busy.protocol_v3 = false;
+                    restricted_busy.protocol = rr::ProtocolVersion::v2;
                     check(approval.handle_request(restricted_busy).http_status == 409, "Expected restricted busy v2 request");
 
                     const auto active = approval.active_request();
@@ -1814,19 +1998,9 @@ int main()
                     ep.host_header = "reader.home.internal:8443";
                     ep.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
                     if (denied) {
-                        const auto tls = rr::detail::create_mtls_context(ep.credentials, false);
-                        const std::string address = ep.connect_host + ":" + std::to_string(ep.port);
-                        OpenSslPtr<SSL, SSL_free> ssl(SSL_new(tls.get()), SSL_free);
-                        OpenSslPtr<BIO, BIO_free> connection(BIO_new_connect(address.c_str()), BIO_free);
-                        check(ssl && connection, "Could not create test TLS client");
-                        BIO* socket = connection.release();
-                        SSL_set_bio(ssl.get(), socket, socket);
-                        rr::detail::configure_client_hostname_check(ssl.get(), ep.server_dns_name);
-                        check(SSL_connect(ssl.get()) == 1, "Could not connect to restricted proxy");
                         const auto request = rr::format_challenge_request_v3(
                             ep.host_header, pyloros::piv::generate_challenge(), rr::token_kind_mask_piv_p256);
-                        rt::detail::write_tls_message(ssl.get(), request);
-                        check(rt::detail::TlsHttpStream(ssl.get()).read_message() == rr::format_profile_denied_response(),
+                        check(send_request(ep, request, false) == rr::format_profile_denied_response(),
                               "Disjoint v3 policy must return 422 before reservation");
                         check(card_commands.load() == 0, "Proxy contacted reader for a disjoint v3 policy");
                     }
@@ -1842,7 +2016,8 @@ int main()
                 const auto res = run_with_runtime({"--config", denied ? emv_only : conf_path}, std::move(rt_fail));
                 if (denied) {
                     check(card_commands.load() == 1, "Proxy contacted excluded PIV token after SELECT");
-                    check(res.out.find("[protocol v2, profiles emv-mastercard-cda] - tap token") != std::string::npos,
+                    check(res.out.find("[protocol v2, profiles emv-mastercard-cda] [operation not stated] - tap token")
+                              != std::string::npos,
                           "Proxy prompt omitted the restricted profile list");
                     check(res.out.find("Rejected before reservation: [workstation-1] HTTP 422 (No permitted token profile)"
                                        " [protocol v3, profiles none].\n") != std::string::npos,

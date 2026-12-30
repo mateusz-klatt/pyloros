@@ -1,3 +1,4 @@
+#include "../src/remote_socket_internal.hpp"
 #include "emv_fixture.hpp"
 #include "pyloros/remote_transport.hpp"
 
@@ -33,6 +34,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -378,7 +380,8 @@ std::string raw_mtls_exchange(std::uint16_t port,
                               const TlsCredentials& creds,
                               const std::vector<std::string>& chunks,
                               const std::atomic<bool>* hold_open = nullptr,
-                              bool trickle = false)
+                              bool trickle = false,
+                              const std::function<void(SSL*)>& on_connected = {})
 {
     OpenSslPtr<SSL_CTX, SSL_CTX_free> ctx(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
     check(ctx != nullptr && SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION) == 1,
@@ -414,6 +417,9 @@ std::string raw_mtls_exchange(std::uint16_t port,
         return "";
     }
 
+    if (on_connected) {
+        on_connected(ssl.get());
+    }
     for (std::size_t i = 0; i < chunks.size(); ++i) {
         if (!chunks[i].empty()) {
             const int rc = SSL_write(ssl.get(), chunks[i].data(), static_cast<int>(chunks[i].size()));
@@ -842,8 +848,8 @@ void test_proxy_profile_negotiation(ServerConfig cfg, const ClientAllowlist& all
     std::atomic<Reply> reply{Reply::proof};
     std::atomic<bool> observed_denial{false};
     cfg.on_pre_reservation_rejection = [&](const PreReservationRejection& rejection) {
-        if (rejection.http_status == 422 && rejection.protocol_v3 && rejection.allowed_token_kinds == 0U
-            && rejection.authorized_client_host == "workstation-sec") {
+        if (rejection.http_status == 422 && rejection.protocol == rr::ProtocolVersion::v3
+            && rejection.allowed_token_kinds == 0U && rejection.authorized_client_host == "workstation-sec") {
             observed_denial = true;
         }
     };
@@ -851,7 +857,7 @@ void test_proxy_profile_negotiation(ServerConfig cfg, const ClientAllowlist& all
         [&](const ApprovalRequest& req) -> ProxyResponse {
             ++calls;
             check(req.challenge == challenge, "Proxy changed the challenge");
-            check(req.allowed_token_kinds == (req.protocol_v3 ? piv : cfg.allowed_token_kinds),
+            check(req.allowed_token_kinds == (req.protocol == rr::ProtocolVersion::v3 ? piv : cfg.allowed_token_kinds),
                   "Proxy did not apply the intersection");
             const auto mode = reply.load();
             if (mode == Reply::busy) {
@@ -916,6 +922,78 @@ void test_proxy_profile_negotiation(ServerConfig cfg, const ClientAllowlist& all
     check(exchange(server, v2) == wire_text(rr::format_processing_response(2000ms))
               + wire_text(rr::format_error_response(502, "Bad Gateway")),
           "v2 request widened restricted policy or leaked a proof");
+}
+
+void test_proxy_bound_operation(ServerConfig cfg, const ClientAllowlist& allowlist,
+                                const TlsCredentials& client_creds, EVP_PKEY* key)
+{
+    using pyloros::remote_transport::detail::derive_comparison_code;
+    constexpr auto v4 = rr::ProtocolVersion::v4;
+    cfg.expected_host_header = "reader.home.internal:8443";
+    cfg.allowed_token_kinds = rr::token_kind_mask_piv_p256;
+    cfg.on_pre_reservation_rejection = {};
+    cfg.supports_operation_binding = true;
+
+    // First published vector. The client knows the expected result independently of proxy code.
+    Challenge nonce{};
+    for (std::size_t i = 0; i < nonce.size(); ++i) {
+        nonce[i] = static_cast<std::uint8_t>(i);
+    }
+    constexpr Challenge bound{
+        0x9c, 0xd1, 0xab, 0xdc, 0x6f, 0x1a, 0x87, 0xe4, 0x5c, 0x24, 0xb6, 0xf0, 0x93, 0x21, 0x20, 0x85,
+        0xf8, 0x61, 0x88, 0x16, 0xb6, 0x79, 0xaa, 0x79, 0xa1, 0x8a, 0xe4, 0x45, 0x19, 0xe6, 0x00, 0xfc};
+    const std::string operation_header =
+        "X-Pyloros-Operation: 010101047375646f0205616c6963650305616c696365040a2f6465762f7074732f33\r\n";
+    const auto request = [&](std::string_view profiles, const std::string& header) {
+        return "POST /v1/pyloros/challenge HTTP/1.1\r\nHost: " + cfg.expected_host_header
+            + "\r\nX-Pyloros-Protocol: 4\r\nX-Pyloros-Token-Kinds: " + std::string(profiles) + "\r\n" + header
+            + "Content-Type: application/octet-stream\r\nContent-Length: 32\r\nConnection: close\r\n\r\n"
+            + std::string(nonce.begin(), nonce.end());
+    };
+    std::atomic<unsigned> calls{0};
+    std::mutex code_mutex;
+    std::string server_code;
+    RemoteReaderServer server(cfg, allowlist, pyloros::remote_transport::with_approval,
+        [&](const ApprovalRequest& req) -> ProxyResponse {
+            ++calls;
+            check(req.protocol == v4 && req.challenge == bound && req.allowed_token_kinds == cfg.allowed_token_kinds
+                      && req.operation == pyloros::operation::PamOperation{"sudo", "alice", "alice", "/dev/pts/3"},
+                  "Wrong operation, protocol, policy or signing challenge");
+            {
+                std::scoped_lock lock(code_mutex);
+                server_code = req.comparison_code;
+            }
+            check(req.on_reserved(2000ms), "v4 reservation failed");
+            return {200, "OK", pyloros::token::sign_challenge(make_piv_exchange(key), req.challenge)};
+        });
+    server.start();
+    for (const auto& invalid : {request("piv-p256", ""),
+                                request("piv-p256", operation_header + operation_header),
+                                request("piv-p256", "X-Pyloros-Operation: 010101016102014A\r\n"),
+                                request("piv-p256", "X-Pyloros-Operation: 0101010161020100\r\n")}) {
+        check(raw_mtls_exchange(server.bound_port(), client_creds, {invalid})
+                  == wire_text(rr::format_error_response(400, "Bad Request")),
+              "Malformed operation reached reservation");
+    }
+    check(raw_mtls_exchange(server.bound_port(), client_creds, {request("emv-visa-fdda", operation_header)})
+              == wire_text(rr::format_error_response(422, "Unprocessable Content", v4)) && calls.load() == 0,
+          "v4 profile denial must precede reservation");
+    std::string bound_code;
+    std::string nonce_code;
+    const auto valid = request("piv-p256", operation_header);
+    const auto response = raw_mtls_exchange(server.bound_port(), client_creds, {valid}, nullptr, false, [&](SSL* ssl) {
+        bound_code = derive_comparison_code(ssl, bound);
+        nonce_code = derive_comparison_code(ssl, nonce);
+    });
+    const auto processing = wire_text(rr::format_processing_response(2000ms, v4));
+    check(response.starts_with(processing + "HTTP/1.1 200 OK\r\nX-Pyloros-Protocol: 4\r\n") && calls.load() == 1,
+          "Expected one v4 reservation and a v4 proof");
+    const auto proof = rr::parse_proof_response(
+        Bytes(response.begin() + static_cast<std::ptrdiff_t>(processing.size()), response.end()));
+    pyloros::token::verify_proof(pyloros::token::parse_public_key_pem(Kind::piv_p256, write_pubkey_pem(key)),
+                                 bound, proof);
+    std::scoped_lock lock(code_mutex);
+    check(server_code == bound_code && server_code != nonce_code, "v4 comparison must use the bound challenge");
 }
 
 void test_security_framing_validation_and_connection_cap()
@@ -1002,6 +1080,7 @@ void test_security_framing_validation_and_connection_cap()
     };
 
     test_proxy_profile_negotiation(cfg, allowlist, client_creds, token_key.get());
+    test_proxy_bound_operation(cfg, allowlist, client_creds, token_key.get());
 
     std::atomic<unsigned int> handler_calls{0};
     std::uint16_t closed_port = 0;
@@ -2197,7 +2276,8 @@ void test_dos_hardening_and_client_disconnect()
                 allow_tap = false;
             }
             const auto matches = [v3](const ApprovalEvent& ev, ApprovalEventKind kind) {
-                return ev.kind == kind && ev.authorized_client_host == "host-a" && ev.protocol_v3 == v3
+                return ev.kind == kind && ev.authorized_client_host == "host-a"
+                    && ev.protocol == (v3 ? rr::ProtocolVersion::v3 : rr::ProtocolVersion::v2)
                     && ev.allowed_token_kinds == (v3 ? rr::token_kind_mask_piv_p256 : rr::token_kind_mask_all);
             };
             auto [ctx, ssl, fd] = connect_and_send(host_a_creds, v3);
@@ -2273,7 +2353,7 @@ void test_dos_hardening_and_client_disconnect()
                 check(events.size() == 2U && events.front().kind == ApprovalEventKind::requested
                           && events.back().kind == ApprovalEventKind::failed
                           && events.back().failure_category == pyloros::pilot_reader::FailureCategory::profile_denied
-                          && events.back().protocol_v3
+                          && events.back().protocol == rr::ProtocolVersion::v3
                           && events.back().allowed_token_kinds == rr::token_kind_mask_emv_visa_fdda,
                       "Controller lost the profile denial or negotiated policy");
                 events.clear();

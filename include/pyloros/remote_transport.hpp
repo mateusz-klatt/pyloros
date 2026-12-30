@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pyloros/operation.hpp"
 #include "pyloros/pilot_reader.hpp"
 #include "pyloros/remote_client.hpp"
 #include "pyloros/remote_reader.hpp"
@@ -34,6 +35,7 @@ struct ProxyResponse {
 };
 
 struct ApprovalRequest {
+    // The value to sign and compare. For v4 this is bound to the operation, never the wire nonce.
     token::Challenge challenge{};
     std::string authorized_client_host;
     std::string comparison_code;
@@ -45,7 +47,8 @@ struct ApprovalRequest {
     std::function<bool(std::chrono::milliseconds)> on_reserved{};
     // Effective policy for this attempt. Handlers must apply it before using the token.
     remote_reader::TokenKindMask allowed_token_kinds{remote_reader::token_kind_mask_all};
-    bool protocol_v3{false};
+    remote_reader::ProtocolVersion protocol{remote_reader::ProtocolVersion::v2};
+    std::optional<operation::PamOperation> operation{};
 };
 
 using ChallengeHandler = std::function<ProxyResponse(const token::Challenge& challenge,
@@ -74,10 +77,12 @@ struct ApprovalEvent {
     pilot_reader::FailureCategory failure_category{pilot_reader::FailureCategory::none};
     std::optional<std::uint32_t> pcsc_status{};
     remote_reader::TokenKindMask allowed_token_kinds{remote_reader::token_kind_mask_all};
-    bool protocol_v3{false};
+    remote_reader::ProtocolVersion protocol{remote_reader::ProtocolVersion::v2};
     presentation::TimePoint deadline{};
     // Set for requested events. Once it reports true it stays true for the attempt.
     std::function<bool()> check_disconnected{};
+    // Only the requested event carries the fields shown to the user.
+    std::optional<operation::PamOperation> operation{};
 };
 
 using ApprovalEventObserver = std::function<void(const ApprovalEvent&)>;
@@ -87,7 +92,7 @@ struct PreReservationRejection {
     std::string reason;
     std::string authorized_client_host;
     remote_reader::TokenKindMask allowed_token_kinds{0};
-    bool protocol_v3{false};
+    remote_reader::ProtocolVersion protocol{remote_reader::ProtocolVersion::v2};
 };
 
 using PreReservationRejectionObserver = std::function<void(const PreReservationRejection&)>;
@@ -174,6 +179,8 @@ struct ServerConfig {
     std::size_t max_preauth_connections_per_peer{default_max_preauth_connections_per_peer};
     PreReservationRejectionObserver on_pre_reservation_rejection{};
     remote_reader::TokenKindMask allowed_token_kinds{remote_reader::token_kind_mask_all};
+    // Opt in only when the view can show and confirm bound operations.
+    bool supports_operation_binding{false};
 };
 
 // Stateless HTTPS mTLS 1.3 reader proxy server over TCP. Holds no user account
@@ -184,7 +191,7 @@ struct ServerConfig {
 class RemoteReaderServer {
 public:
     // The legacy callback cannot enforce a per-request mask or signal reservation.
-    // Use with_approval for v3 or a restricted proxy policy.
+    // Use with_approval for v3, v4 or a restricted proxy policy.
     RemoteReaderServer(ServerConfig config,
                        const remote_reader::ClientAllowlist& allowlist,
                        ChallengeHandler handler);

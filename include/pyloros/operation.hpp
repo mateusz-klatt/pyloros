@@ -8,7 +8,7 @@
 #include <string>
 
 // What a login is for, as the person at the reader sees it, and its binding to the challenge.
-// docs/operation-binding.md describes the format. Nothing uses it yet.
+// docs/operation-binding.md describes the format used by the protocol 4 proxy.
 namespace pyloros::operation {
 
 using token::Bytes;

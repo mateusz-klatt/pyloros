@@ -390,75 +390,24 @@ piv::Bytes format_challenge_request_impl(std::string_view host_header,
     return ascii_to_bytes(header, challenge);
 }
 
-piv::Bytes format_proof_response_impl(const token::Proof& proof, bool include_protocol_v3)
+operation::PamOperation parse_operation_header(std::string_view value)
 {
-    validate_proof_shape(proof.kind, proof.signature.size(), proof.card_authentication_data.size());
-    std::string header = "HTTP/1.1 200 OK\r\n";
-    if (include_protocol_v3) {
-        header += protocol_version_header;
-        header += ": ";
-        header += protocol_version_v3;
-        header += "\r\n";
-    }
-    header += "Content-Type: ";
-    header += content_type;
-    header += "\r\n";
-    header += token_kind_header;
-    header += ": ";
-    header += token::kind_name(proof.kind);
-    if (proof.kind == token::Kind::emv_visa_fdda) {
-        header += "\r\n";
-        header += card_auth_data_header;
-        header += ": ";
-        header += encode_hex(proof.card_authentication_data);
-    }
-    header += "\r\nContent-Length: ";
-    header += std::to_string(proof.signature.size());
-    header += "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
-
-    return ascii_to_bytes(header, proof.signature);
+    require(value.size() >= 16 && value.size() <= 468, "Invalid operation header length");
+    require(value.find_first_not_of("0123456789abcdef") == std::string_view::npos,
+            "Expected lowercase hexadecimal operation");
+    return operation::decode(parse_hex_bytes(value));
 }
 
-piv::Bytes format_processing_response_impl(std::chrono::milliseconds remaining, bool include_protocol_v3)
+void append_response_protocol(std::string& response, ProtocolVersion version)
 {
-    require(remaining.count() >= 0, "Processing remaining time must be non-negative");
-    require(remaining <= max_processing_remaining, "Processing remaining time exceeds limit");
-    std::string response = "HTTP/1.1 102 Processing\r\n";
-    if (include_protocol_v3) {
-        response += protocol_version_header;
-        response += ": ";
-        response += protocol_version_v3;
-        response += "\r\n";
+    if (version == ProtocolVersion::v2) {
+        return;
     }
-    response += reserved_header;
-    response += ": 1\r\n";
-    response += remaining_ms_header;
+    require(version == ProtocolVersion::v3 || version == ProtocolVersion::v4, "Unknown protocol version");
+    response += protocol_version_header;
     response += ": ";
-    response += std::to_string(remaining.count());
-    response += "\r\n\r\n";
-
-    return ascii_to_bytes(response);
-}
-
-piv::Bytes format_error_response_impl(int status_code, std::string_view reason, bool include_protocol_v3)
-{
-    require(status_code >= 400, "HTTP error status code must be >= 400");
-    require(status_code <= 599, "HTTP error status code must be <= 599");
-    require(is_clean_reason_phrase(reason), "Invalid HTTP error reason phrase");
-    std::string response = "HTTP/1.1 ";
-    response += std::to_string(status_code);
-    response += ' ';
-    response += reason;
+    response += version == ProtocolVersion::v4 ? protocol_version_v4 : protocol_version_v3;
     response += "\r\n";
-    if (include_protocol_v3) {
-        response += protocol_version_header;
-        response += ": ";
-        response += protocol_version_v3;
-        response += "\r\n";
-    }
-    response += "Content-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
-
-    return ascii_to_bytes(response);
 }
 
 token::Proof parse_proof_response_impl(View raw, bool require_protocol_v3)
@@ -745,7 +694,13 @@ piv::Bytes format_challenge_request(std::string_view host_header, const piv::Cha
 
 piv::Challenge parse_challenge_request(View raw, std::string_view expected_host)
 {
-    return parse_challenge_request_http(raw, expected_host).challenge;
+    const auto validated = parse_challenge_request_http(raw, expected_host);
+    const auto& headers = validated.http.headers;
+    const auto proto = headers.find("x-pyloros-protocol");
+    // This legacy interface cannot tell its caller to bind the nonce.
+    require(proto == headers.end() || proto->second != protocol_version_v4, "Expected unbound challenge");
+    require(!headers.contains("x-pyloros-operation"), "Unexpected operation header");
+    return validated.challenge;
 }
 
 piv::Bytes format_challenge_request_v3(std::string_view host_header,
@@ -764,27 +719,31 @@ VersionedChallengeRequest parse_versioned_challenge_request(View raw, std::strin
 {
     try {
         const auto validated = parse_challenge_request_http(raw, expected_host, true);
-        const auto proto_it = validated.http.headers.find("x-pyloros-protocol");
-        if (proto_it == validated.http.headers.end()) {
+        const auto& headers = validated.http.headers;
+        const auto proto = headers.find("x-pyloros-protocol");
+        const bool has_operation = headers.contains("x-pyloros-operation");
+        if (proto == headers.end()) {
+            require(!has_operation, "Missing protocol for operation");
             return {RequestParseStatus::upgrade_required, ProtocolVersion::v2, {}, std::nullopt};
         }
-        const auto kinds_it = validated.http.headers.find("x-pyloros-token-kinds");
-        if (proto_it->second == protocol_version_v2) {
-            if (kinds_it != validated.http.headers.end()) {
-                return {RequestParseStatus::bad_request, ProtocolVersion::v2, {}, std::nullopt};
-            }
+        if (proto->second == protocol_version_v2) {
+            require(!has_operation, "Unexpected operation header");
+            require(!headers.contains("x-pyloros-token-kinds"), "Unexpected token kinds header");
             return {RequestParseStatus::ok, ProtocolVersion::v2, validated.challenge, std::nullopt};
         }
-        if (proto_it->second == protocol_version_v3) {
-            if (kinds_it == validated.http.headers.end()) {
-                return {RequestParseStatus::bad_request, ProtocolVersion::v2, {}, std::nullopt};
+        if (proto->second == protocol_version_v3 || proto->second == protocol_version_v4) {
+            const auto requested = parse_token_kinds_header(require_header(validated.http, "x-pyloros-token-kinds"));
+            if (proto->second == protocol_version_v4) {
+                const auto description = require_header(validated.http, "x-pyloros-operation");
+                return {RequestParseStatus::ok, ProtocolVersion::v4, validated.challenge, requested,
+                        parse_operation_header(description)};
             }
-            const auto requested = parse_token_kinds_header(kinds_it->second);
+            require(!has_operation, "Unexpected operation header");
             return {RequestParseStatus::ok, ProtocolVersion::v3, validated.challenge, requested};
         }
         return {RequestParseStatus::upgrade_required, ProtocolVersion::v2, {}, std::nullopt};
     } catch (const std::runtime_error&) {
-        return {RequestParseStatus::bad_request, ProtocolVersion::v2, {}, std::nullopt};
+        return {};
     }
 }
 
@@ -801,34 +760,90 @@ piv::Bytes format_challenge_response(View der_signature)
     return ascii_to_bytes(header, der_signature);
 }
 
+piv::Bytes format_proof_response(const token::Proof& proof, ProtocolVersion version)
+{
+    validate_proof_shape(proof.kind, proof.signature.size(), proof.card_authentication_data.size());
+    std::string header = "HTTP/1.1 200 OK\r\n";
+    append_response_protocol(header, version);
+    header += "Content-Type: ";
+    header += content_type;
+    header += "\r\n";
+    header += token_kind_header;
+    header += ": ";
+    header += token::kind_name(proof.kind);
+    if (proof.kind == token::Kind::emv_visa_fdda) {
+        header += "\r\n";
+        header += card_auth_data_header;
+        header += ": ";
+        header += encode_hex(proof.card_authentication_data);
+    }
+    header += "\r\nContent-Length: ";
+    header += std::to_string(proof.signature.size());
+    header += "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+
+    return ascii_to_bytes(header, proof.signature);
+}
+
+piv::Bytes format_processing_response(std::chrono::milliseconds remaining, ProtocolVersion version)
+{
+    require(remaining.count() >= 0, "Processing remaining time must be non-negative");
+    require(remaining <= max_processing_remaining, "Processing remaining time exceeds limit");
+    std::string response = "HTTP/1.1 102 Processing\r\n";
+    append_response_protocol(response, version);
+    response += reserved_header;
+    response += ": 1\r\n";
+    response += remaining_ms_header;
+    response += ": ";
+    response += std::to_string(remaining.count());
+    response += "\r\n\r\n";
+
+    return ascii_to_bytes(response);
+}
+
+piv::Bytes format_error_response(int status_code, std::string_view reason, ProtocolVersion version)
+{
+    require(status_code >= 400, "HTTP error status code must be >= 400");
+    require(status_code <= 599, "HTTP error status code must be <= 599");
+    require(is_clean_reason_phrase(reason), "Invalid HTTP error reason phrase");
+    std::string response = "HTTP/1.1 ";
+    response += std::to_string(status_code);
+    response += ' ';
+    response += reason;
+    response += "\r\n";
+    append_response_protocol(response, version);
+    response += "Content-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+
+    return ascii_to_bytes(response);
+}
+
 piv::Bytes format_proof_response(const token::Proof& proof)
 {
-    return format_proof_response_impl(proof, false);
+    return format_proof_response(proof, ProtocolVersion::v2);
 }
 
 piv::Bytes format_proof_response_v3(const token::Proof& proof)
 {
-    return format_proof_response_impl(proof, true);
+    return format_proof_response(proof, ProtocolVersion::v3);
 }
 
 piv::Bytes format_processing_response(std::chrono::milliseconds remaining)
 {
-    return format_processing_response_impl(remaining, false);
+    return format_processing_response(remaining, ProtocolVersion::v2);
 }
 
 piv::Bytes format_processing_response_v3(std::chrono::milliseconds remaining)
 {
-    return format_processing_response_impl(remaining, true);
+    return format_processing_response(remaining, ProtocolVersion::v3);
 }
 
 piv::Bytes format_error_response(int status_code, std::string_view reason)
 {
-    return format_error_response_impl(status_code, reason, false);
+    return format_error_response(status_code, reason, ProtocolVersion::v2);
 }
 
 piv::Bytes format_error_response_v3(int status_code, std::string_view reason)
 {
-    return format_error_response_impl(status_code, reason, true);
+    return format_error_response(status_code, reason, ProtocolVersion::v3);
 }
 
 piv::Bytes format_profile_denied_response()

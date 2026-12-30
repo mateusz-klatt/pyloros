@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pyloros/operation.hpp"
 #include "pyloros/token.hpp"
 
 #include <array>
@@ -26,6 +27,7 @@ inline constexpr std::string_view content_type{"application/octet-stream"};
 inline constexpr std::string_view protocol_version_header{"X-Pyloros-Protocol"};
 inline constexpr std::string_view protocol_version_v2{"2"};
 inline constexpr std::string_view protocol_version_v3{"3"};
+inline constexpr std::string_view protocol_version_v4{"4"};
 // Reserved for connection checks: no proxy may ever support it.
 inline constexpr std::string_view protocol_version_probe{"probe"};
 inline constexpr std::string_view token_kinds_header{"X-Pyloros-Token-Kinds"};
@@ -81,6 +83,7 @@ Fingerprint parse_fingerprint_hex(std::string_view hex);
 enum class ProtocolVersion {
     v2 = 2,
     v3 = 3,
+    v4 = 4,
 };
 
 enum class RequestParseStatus {
@@ -89,15 +92,14 @@ enum class RequestParseStatus {
     upgrade_required,
 };
 
-// Callers must check status == RequestParseStatus::ok before reading version,
-// challenge, or requested_token_kinds. On bad_request or upgrade_required,
-// version is always ProtocolVersion::v2, challenge is zeroed, and
-// requested_token_kinds is empty.
+// Check status == RequestParseStatus::ok before reading any other field.
+// On failure all other fields retain their default values.
 struct VersionedChallengeRequest {
     RequestParseStatus status{RequestParseStatus::bad_request};
     ProtocolVersion version{ProtocolVersion::v2};
-    piv::Challenge challenge{};
+    piv::Challenge challenge{}; // Protocol 4 carries the nonce N here. Bind it to operation before signing.
     std::optional<TokenKindMask> requested_token_kinds;
+    std::optional<operation::PamOperation> operation{};
 };
 
 struct ParsedErrorResponse {
@@ -123,7 +125,7 @@ piv::Bytes parse_challenge_response(std::span<const std::uint8_t> raw);
 token::Proof parse_proof_response(std::span<const std::uint8_t> raw);
 std::chrono::milliseconds parse_processing_response(std::span<const std::uint8_t> raw);
 
-// Protocol v3 strict HTTP/1.1 framing and version-aware parsing.
+// Strict HTTP/1.1 framing and version-aware parsing.
 // parse_versioned_challenge_request maps all data/framing validation failures
 // (std::runtime_error) to RequestParseStatus::bad_request and lets non-data
 // exceptions (e.g., std::bad_alloc) propagate to the caller.
@@ -132,6 +134,9 @@ std::chrono::milliseconds parse_processing_response(std::span<const std::uint8_t
                                                      TokenKindMask allowed_token_kinds);
 [[nodiscard]] VersionedChallengeRequest parse_versioned_challenge_request(
     std::span<const std::uint8_t> raw, std::string_view expected_host);
+[[nodiscard]] piv::Bytes format_proof_response(const token::Proof& proof, ProtocolVersion version);
+[[nodiscard]] piv::Bytes format_processing_response(std::chrono::milliseconds remaining, ProtocolVersion version);
+[[nodiscard]] piv::Bytes format_error_response(int status_code, std::string_view reason, ProtocolVersion version);
 [[nodiscard]] piv::Bytes format_proof_response_v3(const token::Proof& proof);
 [[nodiscard]] piv::Bytes format_processing_response_v3(std::chrono::milliseconds remaining);
 [[nodiscard]] piv::Bytes format_error_response_v3(int status_code, std::string_view reason);

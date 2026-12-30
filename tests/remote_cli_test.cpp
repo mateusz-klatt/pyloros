@@ -525,7 +525,7 @@ int main()
                 const int m = mode.load();
                 {
                     std::scoped_lock lock(server_code_mutex);
-                    last_protocol_v3 = request.protocol_v3;
+                    last_protocol_v3 = request.protocol == rr::ProtocolVersion::v3;
                     last_allowed_kinds = request.allowed_token_kinds;
                 }
                 if (m == 4) {
