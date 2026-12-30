@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pyloros · Passkey lab</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true">
+      <path d="M3 29V15a13 13 0 0 1 26 0v14M9 29V15a7 7 0 0 1 14 0v14M16 28V18" />
+    </svg>
+    <b>Pyloros</b><span>Passkey lab</span>
+    <small>Local test</small>
+  </header>
+  <main data-state="loading">
+    <section class="request" aria-label="Request details">
+      <div class="topline">Linux request <time id="timer">–:–</time></div>
+      <dl>
+        <dt>Host</dt><dd id="host">—</dd>
+        <dt>Service</dt><dd id="service">—</dd>
+        <dt>Account</dt><dd id="account">—</dd>
+      </dl>
+      <div class="ticket">
+        <span>Comparison code</span>
+        <strong id="code">••• •••</strong>
+        <p id="compare">Check the host and account. Match this code with the one in your terminal.</p>
+      </div>
+    </section>
+    <section class="action">
+      <svg viewBox="0 0 64 64" width="60" height="60" aria-hidden="true">
+        <g id="finger">
+          <path d="M14 11Q31-1 48 10M5 29C10 6 46 2 56 26M6 43C11 37 6 19 29 18Q44 16 50 31T59 46"/>
+          <path d="M10 50C19 40 12 26 29 25Q41 23 44 37T56 53M16 55Q24 47 23 38C23 31 34 29 36 37Q39 50 49 57"/>
+          <path d="M23 58Q31 50 30 39M33 53L40 61"/>
+        </g>
+        <path id="check" d="M6 32L24 50L58 13"/>
+      </svg>
+      <div id="step" class="topline">Preparing</div>
+      <div aria-live="polite">
+        <h1 id="title">Connecting to Linux</h1>
+        <p id="hint">Keep your terminal open.</p>
+      </div>
+      <p class="identity" id="identity" hidden>Test passkey <b id="user"></b></p>
+      <div class="buttons">
+        <button id="enroll" disabled hidden>Create test passkey</button>
+        <button id="approve" disabled hidden>Approve with passkey</button>
+        <button id="deny" disabled hidden>Decline</button>
+      </div>
+      <noscript>Enable JavaScript in a WebAuthn browser for this test.</noscript>
+    </section>
+  </main>
+  <footer>One local request. No system access is granted. Remove the test passkey from your device after the trial.</footer>
+</body>
+</html>

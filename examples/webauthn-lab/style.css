@@ -1,0 +1,58 @@
+* { box-sizing: border-box }
+:root { color-scheme: light; font: 16px/1.5 "Segoe UI", system-ui, sans-serif; color: #112e37 }
+body {
+  margin: 0; min-height: 100vh; display: grid; align-content: center; justify-items: center;
+  background: radial-gradient(ellipse at 18% 0, #174451, transparent 65%), #091c27;
+  padding: clamp(16px, 5vw, 64px);
+}
+header, main, footer { width: min(100%, 890px); min-width: 0 }
+header { display: flex; align-items: center; gap: 12px; color: #fff; margin-bottom: 24px }
+header b { font-size: 24px; letter-spacing: -.8px }
+header span { border-left: 1px solid #61858d; padding-left: 14px; color: #bed6d9 }
+header small { margin-left: auto; color: #b7f4e3; border: 1px solid #4f7c7b; border-radius: 40px; padding: 5px 14px }
+svg { fill: none; stroke: currentColor; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round }
+header svg { color: #72edd1 }
+main {
+  display: grid; grid-template-columns: 44% 56%; border-radius: 22px;
+  overflow: hidden; box-shadow: 0 18px 64px #00131e55; background: #fff;
+}
+section { padding: clamp(24px, 4vw, 48px); min-width: 0 }
+.request { background: #e4f2ef; display: flex; flex-direction: column }
+.topline, .ticket span { text-transform: uppercase; letter-spacing: .12em; font-weight: 700; font-size: 12px; color: #146656 }
+time { float: right; letter-spacing: normal; font-size: 14px; font-variant-numeric: tabular-nums }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 15px; margin: 29px 0 34px }
+dt, p { color: #49626a }
+dd { font-weight: 600; margin: 0; text-align: right; overflow-wrap: anywhere }
+.ticket { margin-top: auto; border-top: 1px dashed #8cb4ad; padding-top: 23px }
+strong {
+  display: block; font-size: clamp(34px, 5vw, 52px); font-weight: 650;
+  letter-spacing: .04em; font-variant-numeric: tabular-nums; white-space: pre;
+}
+p { margin: 0 }
+.ticket p, .identity { font-size: 14px }
+.action { display: flex; flex-direction: column; align-items: flex-start }
+.action svg { color: #057666; margin-bottom: 21px }
+#check, [data-state=verified] #finger, [hidden] { display: none }
+[data-state=verified] #check { display: block }
+[data-state=denied] .action svg, [data-state=denied] #step { color: #973b24 }
+h1 { margin: 7px 0 12px; font-size: clamp(26px, 3.2vw, 36px); letter-spacing: -.04em; line-height: 1.15 }
+.identity { margin: 14px 0 0; overflow-wrap: anywhere }
+.identity b { color: #103c47; margin-left: 6px }
+.buttons { display: flex; gap: 12px; flex-wrap: wrap; margin-top: auto; padding-top: 26px; width: 100% }
+button {
+  background: #07695d; color: white; border: 1px solid transparent; border-radius: 10px;
+  font: inherit; font-weight: 600; padding: 13px 15px; flex: auto; cursor: pointer;
+}
+button:hover { background: #075448 }
+button:focus-visible { outline: 3px solid #c47713; outline-offset: 3px }
+button:disabled { opacity: .6; cursor: wait }
+#deny { color: #193744; background: white; border-color: #b7cccd }
+#deny:hover { background: #f0f5f5 }
+footer { color: #abc2c8; font-size: 14px; margin-top: 20px; text-align: center }
+@media (max-width: 730px) {
+  main { grid-template-columns: 100% }
+  .action svg { display: none }
+  header span { display: none }
+  dl { gap: 5px 14px; margin: 15px 0 }
+  .ticket { padding-top: 12px }
+}
