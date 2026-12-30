@@ -34,13 +34,23 @@ void fuzz_request(Input input)
 {
     const auto parsed = remote::parse_versioned_challenge_request(input, host);
     if (parsed.status != remote::RequestParseStatus::ok) {
-        check(parsed.challenge == pyloros::piv::Challenge{} && !parsed.requested_token_kinds.has_value(),
+        check(parsed.challenge == pyloros::piv::Challenge{} && !parsed.requested_token_kinds.has_value()
+                  && !parsed.operation.has_value(),
               "a refused request must carry no data");
         return;
     }
+    if (parsed.version == remote::ProtocolVersion::v4) {
+        check(names_version(input, '4') && parsed.requested_token_kinds && parsed.operation,
+              "a v4 request must name its version, token kinds and operation");
+        // There is no protocol 4 client writer yet. Round-trip the description itself.
+        const auto description = pyloros::operation::encode(*parsed.operation);
+        check(pyloros::operation::decode(description) == *parsed.operation, "the operation must round-trip");
+        return;
+    }
+    check(!parsed.operation, "an older request cannot carry an operation");
     const bool v3 = parsed.version == remote::ProtocolVersion::v3;
     check(names_version(input, v3 ? '3' : '2'), "a request must name its protocol version");
-    check(parsed.requested_token_kinds.has_value() == v3, "only a v3 request names token kinds");
+    check(parsed.requested_token_kinds.has_value() == v3, "v3 names token kinds and v2 omits them");
     const auto written = v3
         ? remote::format_challenge_request_v3(host, parsed.challenge, parsed.requested_token_kinds.value())
         : remote::format_challenge_request(host, parsed.challenge);

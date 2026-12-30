@@ -269,9 +269,12 @@ For protocol 4, check the `op` fields and recompute `op_digest` as described
 in the [display contract](operation-binding.md#jsonl-mode). Only after a
 match, show the fields and send the digest you computed in
 `{"type":"displayed","id":1,"op_digest":"<64 lowercase hex characters>"}`.
-On a mismatch, reject the request without showing its fields. A missing,
-unexpected or incorrect digest in a `displayed` command cancels the request
-with HTTP 403 before the token can sign.
+Keep the command fields in the order shown (`type`, `id`, then `op_digest`
+when required). The proxy ignores malformed commands and other field orders
+and keeps waiting until the deadline. On a mismatch, reject the request
+without showing its fields. A missing, unexpected or incorrect digest in a
+`displayed` command cancels the request with HTTP 403 before the token can
+sign.
 
 Send `{"type":"reject","id":1}` to cancel the matching request, or
 `{"type":"shutdown"}` to stop the proxy. A request cancelled before it is
