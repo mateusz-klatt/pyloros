@@ -1,6 +1,7 @@
 #include "bindings.hpp"
 #include "deadline_supervisor.hpp"
 #include "pyloros/diagnostics.hpp"
+#include "pyloros/operation.hpp"
 #include "pyloros/pcsc.hpp"
 #include "pyloros/pilot_reader.hpp"
 #include "pyloros/piv.hpp"
@@ -174,7 +175,9 @@ void show_tap_again_prompt(pam_handle_t* pamh) noexcept
                                            "there until the result appears."));
 }
 
-void show_result(pam_handle_t* pamh, const char* text) noexcept
+// A throwing application conversation must reach pam_sm_authenticate's
+// exception handler. Every caller already selected the failure to log.
+void show_result(pam_handle_t* pamh, const char* text)
 {
     static_cast<void>(pam_error(pamh, "%s", text));
 }
@@ -231,6 +234,9 @@ RemoteStatusText remote_status_text(int http_status, bool reserved) noexcept
     case 409:
         return {"Pyloros remote reader is busy with another request",
                 "Pyloros: the reader is busy with another request. Try again."};
+    case pyloros::remote_reader::http_status_profile_denied:
+        return {"Pyloros remote reader refused the token profile",
+                "Pyloros: the reader does not allow this token profile."};
     case 502:
         return {"Pyloros remote reader could not get a signature from the token",
                 "Pyloros: the reader could not get a signature from the token. "
@@ -245,12 +251,47 @@ RemoteStatusText remote_status_text(int http_status, bool reserved) noexcept
     }
 }
 
+[[noreturn]] void reject_undescribed_login(pam_handle_t* pamh, const char*& failure_message)
+{
+    failure_message = "Cannot describe the PAM operation for the Pyloros reader";
+    show_result(pamh, "Pyloros: this login cannot be described to the reader.");
+    throw std::runtime_error("Invalid PAM operation");
+}
+
+std::string operation_item(pam_handle_t* pamh, int type)
+{
+    const void* value = nullptr;
+    if (pam_get_item(pamh, type, &value) != PAM_SUCCESS) {
+        throw std::runtime_error("Cannot retrieve a PAM item");
+    }
+    return value == nullptr ? std::string{} : std::string(static_cast<const char*>(value));
+}
+
 int authenticate_remote_keys(pam_handle_t* pamh,
                              std::string_view user,
                              std::span<const pyloros::token::EnrolledKey> keys,
                              const std::string& config_path,
                              const char*& failure_message)
 {
+    pyloros::remote_transport::ClientEndpoint endpoint;
+    try {
+        // Use exactly the account whose enrollment was looked up. Validate all
+        // fields before loading credentials or connecting to the reader.
+        auto& operation = endpoint.operation.emplace();
+        operation.account = user;
+        operation.service = operation_item(pamh, PAM_SERVICE);
+        operation.requester = operation_item(pamh, PAM_RUSER);
+        operation.tty = operation_item(pamh, PAM_TTY);
+        static_cast<void>(pyloros::operation::encode(operation));
+    } catch (const std::runtime_error&) {
+        reject_undescribed_login(pamh, failure_message);
+    }
+    pyloros::remote_reader::TokenKindMask profiles = 0;
+    for (const auto& key : keys) {
+        profiles |= pyloros::remote_reader::token_kind_bit(key.kind);
+    }
+    endpoint.allowed_token_kinds = profiles;
+
     failure_message = "Cannot load the Pyloros remote reader configuration";
     const auto config = pyloros::remote_config::load_client_config(config_path);
     pyloros::remote_config::require_absolute_client_paths(config);
@@ -258,7 +299,6 @@ int authenticate_remote_keys(pam_handle_t* pamh,
         config.ca_cert_path, config.client_cert_path, config.client_key_path,
         pyloros::remote_config::KeyFilePolicy::owner_only);
 
-    pyloros::remote_transport::ClientEndpoint endpoint;
     endpoint.connect_host = config.connect_host;
     endpoint.port = config.port;
     endpoint.server_dns_name = config.server_dns_name;
@@ -289,11 +329,10 @@ int authenticate_remote_keys(pam_handle_t* pamh,
         prompt_state.prompt_shown = true;
     };
 
-    const auto challenge = pyloros::piv::generate_challenge();
-    const std::string target_user(user);
+    const auto nonce = pyloros::piv::generate_challenge();
     const std::vector<pyloros::token::EnrolledKey> enrolled_keys(keys.begin(), keys.end());
     pyloros::remote_reader::PendingAttempt attempt(
-        config.server_dns_name, target_user, enrolled_keys, challenge, config.timeout);
+        config.server_dns_name, endpoint.operation->account, enrolled_keys, nonce, config.timeout);
 
     constexpr auto contact_failure = "Cannot contact the Pyloros remote reader";
     failure_message = contact_failure;
@@ -474,6 +513,9 @@ extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int, int argc, const char
         const char* user = nullptr;
         if (pam_get_user(pamh, &user, nullptr) != PAM_SUCCESS || user == nullptr
             || !pyloros::detail::valid_account_name(user)) {
+            if (options.remote_config_path.has_value()) {
+                reject_undescribed_login(pamh, failure_message);
+            }
             return PAM_AUTH_ERR;
         }
         if (options.supervisor_socket_path.has_value()) {

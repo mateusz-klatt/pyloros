@@ -35,6 +35,7 @@ using detail::resolve_tcp_addresses;
 using detail::set_socket_nonblocking;
 using detail::wait_socket_ready;
 using detail::write_tls_message;
+using remote_reader::ProtocolVersion;
 
 class AttemptAbortGuard {
 public:
@@ -141,6 +142,31 @@ std::string checked_host_header(const ClientEndpoint& endpoint)
     return host_header;
 }
 
+// Freeze the protocol and the description before connecting. A prompt callback can
+// change the caller's endpoint, but it cannot change the outstanding request.
+struct ProofRequest {
+    ProtocolVersion protocol;
+    piv::Bytes bytes;
+    std::optional<operation::Digest> binding{};
+};
+
+ProofRequest prepare_request(std::string_view host, const remote_reader::PendingAttempt& attempt,
+                             std::optional<remote_reader::TokenKindMask> kinds,
+                             const std::optional<operation::PamOperation>& operation)
+{
+    const auto& nonce = attempt.challenge();
+    if (operation) {
+        require_condition(kinds.has_value(), "Operation requires token profiles");
+        require_condition(operation->account == attempt.target_account(), "Operation account mismatch");
+        auto bound = remote_reader::format_challenge_request_v4(host, nonce, *kinds, *operation);
+        return {ProtocolVersion::v4, std::move(bound.bytes), bound.digest};
+    }
+    if (kinds) {
+        return {ProtocolVersion::v3, remote_reader::format_challenge_request_v3(host, nonce, *kinds)};
+    }
+    return {ProtocolVersion::v2, remote_reader::format_challenge_request(host, nonce)};
+}
+
 std::string handshake_error(const SSL* ssl, bool timed_out)
 {
     if (timed_out) {
@@ -215,16 +241,14 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
     AttemptAbortGuard abort_guard(attempt);
     const std::string host_header = checked_host_header(endpoint);
     const auto allowed_token_kinds = endpoint.allowed_token_kinds;
-    const bool use_v3 = allowed_token_kinds.has_value();
-    const auto request_bytes = use_v3
-        ? remote_reader::format_challenge_request_v3(host_header, attempt.challenge(), *allowed_token_kinds)
-        : remote_reader::format_challenge_request(host_header, attempt.challenge());
+    const auto request = prepare_request(host_header, attempt, allowed_token_kinds, endpoint.operation);
+    const auto server_dns = endpoint.server_dns_name;
 
     const auto deadline = attempt.deadline();
     ProxyConnection connection(endpoint, deadline);
-    connection.handshake(endpoint.server_dns_name);
+    connection.handshake(server_dns);
     SSL* const ssl = connection.session();
-    write_tls_message(ssl, request_bytes);
+    write_tls_message(ssl, request.bytes);
 
     TlsHttpStream stream(ssl);
     bool saw_reserved_102 = false;
@@ -235,15 +259,16 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
         if (status >= 100 && status <= 199) {
             require_condition(status == 102, "Unexpected HTTP 1xx informational response");
             require_condition(!saw_reserved_102, "Duplicate HTTP 102 Processing response");
-            const auto proxy_remaining = use_v3
-                ? remote_reader::parse_processing_response_v3(message)
-                : remote_reader::parse_processing_response(message);
+            const auto proxy_remaining = remote_reader::parse_processing_response(message, request.protocol);
             saw_reserved_102 = true;
             if (endpoint.on_approval_prompt) {
                 const auto prompt_remaining = (std::min)(remaining_until(deadline), proxy_remaining);
+                const auto challenge = request.binding
+                    ? operation::bind_challenge(attempt.challenge(), *request.binding)
+                    : attempt.challenge();
                 endpoint.on_approval_prompt(ApprovalPrompt{
-                    endpoint.server_dns_name,
-                    derive_comparison_code(ssl, attempt.challenge()),
+                    server_dns,
+                    derive_comparison_code(ssl, challenge),
                     prompt_remaining,
                     0,
                 });
@@ -257,19 +282,21 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
 
     const int status_code = extract_http_status_code(response_bytes);
     if (status_code != 200) {
+        if (request.protocol == ProtocolVersion::v4 && status_code == remote_reader::http_status_profile_denied) {
+            require_condition(remote_reader::parse_error_response(response_bytes).protocol_v4_confirmed,
+                              "Missing or invalid X-Pyloros-Protocol v4 header");
+        }
         return remote_reader::ExchangeResult{false, status_code, {}, std::nullopt, saw_reserved_102};
     }
 
     require_condition(saw_reserved_102, "Remote reader returned HTTP 200 without reservation confirmation");
-    const auto proof = use_v3
-        ? remote_reader::parse_proof_response_v3(response_bytes)
-        : remote_reader::parse_proof_response(response_bytes);
+    const auto proof = remote_reader::parse_proof_response(response_bytes, request.protocol);
     require_condition(
-        !use_v3 || (*allowed_token_kinds & remote_reader::token_kind_bit(proof.kind)) != 0U,
+        !allowed_token_kinds || (*allowed_token_kinds & remote_reader::token_kind_bit(proof.kind)) != 0U,
         "Remote reader returned a token kind not permitted by the request");
     abort_guard.release();
     return remote_reader::ExchangeResult{
-        attempt.verify(proof, endpoint.server_dns_name),
+        attempt.verify(proof, server_dns, request.binding),
         200,
         {},
         proof.kind,

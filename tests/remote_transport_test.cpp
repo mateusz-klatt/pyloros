@@ -992,8 +992,30 @@ void test_proxy_bound_operation(ServerConfig cfg, const ClientAllowlist& allowli
         Bytes(response.begin() + static_cast<std::ptrdiff_t>(processing.size()), response.end()));
     pyloros::token::verify_proof(pyloros::token::parse_public_key_pem(Kind::piv_p256, write_pubkey_pem(key)),
                                  bound, proof);
+    {
+        std::scoped_lock lock(code_mutex);
+        check(server_code == bound_code && server_code != nonce_code, "v4 comparison must use the bound challenge");
+    }
+
+    // Both ends must use the published signing challenge. The callback runs
+    // between the reservation and proof and must not change this attempt.
+    const auto enrolled = pyloros::token::parse_public_key_pem(Kind::piv_p256, write_pubkey_pem(key));
+    ClientEndpoint endpoint{kLoopback, server.bound_port(), "reader.home.internal", cfg.expected_host_header,
+                            client_creds};
+    endpoint.operation = pyloros::operation::PamOperation{"sudo", "alice", "alice", "/dev/pts/3"};
+    endpoint.allowed_token_kinds = rr::token_kind_mask_piv_p256;
+    std::string client_code;
+    endpoint.on_approval_prompt = [&](const ApprovalPrompt& prompt) {
+        client_code = prompt.comparison_code;
+        endpoint.operation.reset();
+        endpoint.allowed_token_kinds.reset();
+    };
+    PendingAttempt attempt(endpoint.server_dns_name, "alice", {enrolled}, nonce, 5s);
+    const auto result = pyloros::remote_transport::request_remote_proof(endpoint, attempt);
+    check(result.verified && result.reserved && result.http_status == 200 && calls.load() == 2,
+          "The v4 client did not verify a bound proof");
     std::scoped_lock lock(code_mutex);
-    check(server_code == bound_code && server_code != nonce_code, "v4 comparison must use the bound challenge");
+    check(!client_code.empty() && server_code == client_code, "v4 comparison codes differ");
 }
 
 void test_security_framing_validation_and_connection_cap()
@@ -2480,6 +2502,61 @@ void run_scripted_mtls_server(const TlsCredentials& server_creds,
     server_thread.join();
 }
 
+void test_protocol_4_client_responses(const TlsCredentials& server_creds, const TlsCredentials& client_creds,
+                                      EVP_PKEY* key, const std::vector<EnrolledKey>& keys)
+{
+    using pyloros::remote_transport::request_remote_proof;
+    constexpr auto v4 = rr::ProtocolVersion::v4;
+    const auto nonce = pyloros::piv::generate_challenge();
+    const auto processing = wire_text(rr::format_processing_response(2s, v4));
+    const auto unbound_proof = pyloros::token::sign_challenge(make_piv_exchange(key), nonce);
+    const auto other_operation = pyloros::operation::encode({"su", "alice"});
+    const auto other_challenge = pyloros::operation::bind_challenge(nonce, pyloros::operation::digest(other_operation));
+    const auto other_proof = pyloros::token::sign_challenge(make_piv_exchange(key), other_challenge);
+
+    int prompts = 0;
+    const auto exchange = [&](const std::string& response) {
+        prompts = 0;
+        rr::ExchangeResult result;
+        run_scripted_mtls_server(server_creds,
+            [&](const Challenge& received) {
+                check(received == nonce, "A v4 client must send only the nonce in the request body");
+                return std::vector<std::string>{response};
+            },
+            [&](std::uint16_t port) {
+                ClientEndpoint endpoint{kLoopback, port, "reader.home.internal", "reader.home.internal:8443",
+                                        client_creds};
+                endpoint.operation = pyloros::operation::PamOperation{"sudo", "alice"};
+                endpoint.allowed_token_kinds = rr::token_kind_mask_piv_p256;
+                endpoint.on_approval_prompt = [&](const ApprovalPrompt&) { ++prompts; };
+                PendingAttempt attempt(endpoint.server_dns_name, "alice", keys, nonce, 5s);
+                result = request_remote_proof(endpoint, attempt);
+            });
+        return result;
+    };
+
+    const auto old_proxy = exchange(wire_text(rr::format_error_response(426, "Upgrade Required")));
+    check(old_proxy.http_status == 426 && !old_proxy.verified && !old_proxy.reserved && prompts == 0,
+          "The client must stop after the older proxy asks for an upgrade");
+    const auto denied = exchange(wire_text(rr::format_error_response(422, "Unprocessable Content", v4)));
+    check(denied.http_status == 422 && !denied.reserved && prompts == 0, "Invalid profile denial");
+    expect_throws([&] { exchange(wire_text(rr::format_profile_denied_response())); },
+                  "X-Pyloros-Protocol", "A v4 client accepted a v3 profile denial");
+    expect_throws([&] { exchange(wire_text(rr::format_processing_response_v3(2s))); },
+                  "X-Pyloros-Protocol", "A v4 client accepted a v3 reservation");
+    check(prompts == 0, "An incompatible reservation must not display a prompt");
+    expect_throws([&] { exchange(processing + processing); },
+                  "Duplicate HTTP 102", "A v4 client accepted a second reservation");
+    check(prompts == 1, "The client displayed a second prompt");
+    expect_throws([&] { exchange(processing + wire_text(rr::format_proof_response(unbound_proof))); },
+                  "X-Pyloros-Protocol", "A v4 client accepted a proof without a version");
+    for (const auto& proof : {unbound_proof, other_proof}) {
+        const auto result = exchange(processing + wire_text(rr::format_proof_response(proof, v4)));
+        check(result.http_status == 200 && result.reserved && !result.verified && prompts == 1,
+              "A proof over the nonce or a different operation verified");
+    }
+}
+
 void test_k1_protocol_framing_and_k6_preauth_cap()
 {
     auto ca = make_test_ca("Pyloros K1 CA");
@@ -2492,6 +2569,7 @@ void test_k1_protocol_framing_and_k6_preauth_cap()
     const std::vector<EnrolledKey> keys{
         pyloros::token::parse_public_key_pem(Kind::piv_p256, write_pubkey_pem(yubikey_evp.get())),
     };
+    test_protocol_4_client_responses(server_creds, client_creds, yubikey_evp.get(), keys);
     auto format_valid_200 = [&](const Challenge& ch) -> std::string {
         const auto ex = make_piv_exchange(yubikey_evp.get());
         const auto bytes = pyloros::remote_reader::format_proof_response(pyloros::token::sign_challenge(ex, ch));

@@ -334,10 +334,21 @@ ParsedHttp parse_ok_octet_response(View raw, bool strict_field_names = false)
     return http;
 }
 
-bool has_protocol_v3(const ParsedHttp& http)
+std::string_view response_protocol(const ParsedHttp& http)
 {
     const auto it = http.headers.find("x-pyloros-protocol");
-    return it != http.headers.end() && it->second == protocol_version_v3;
+    return it == http.headers.end() ? std::string_view{} : std::string_view{it->second};
+}
+
+void check_response_protocol(const ParsedHttp& http, ProtocolVersion version)
+{
+    if (version == ProtocolVersion::v3) {
+        require(response_protocol(http) == protocol_version_v3, "Missing or invalid X-Pyloros-Protocol v3 header");
+    } else if (version == ProtocolVersion::v4) {
+        require(response_protocol(http) == protocol_version_v4, "Missing or invalid X-Pyloros-Protocol v4 header");
+    } else {
+        require(version == ProtocolVersion::v2, "Unknown protocol version");
+    }
 }
 
 struct ValidatedChallengeHttp {
@@ -366,7 +377,8 @@ ValidatedChallengeHttp parse_challenge_request_http(View raw,
 piv::Bytes format_challenge_request_impl(std::string_view host_header,
                                          const piv::Challenge& challenge,
                                          std::string_view protocol_version,
-                                         std::optional<TokenKindMask> allowed_token_kinds)
+                                         std::optional<TokenKindMask> allowed_token_kinds,
+                                         View description = {})
 {
     require(detail::is_clean_header_token(host_header), "Invalid Host header");
     std::string header = "POST ";
@@ -382,6 +394,12 @@ piv::Bytes format_challenge_request_impl(std::string_view host_header,
         header += token_kinds_header;
         header += ": ";
         header += format_token_kinds_header(*allowed_token_kinds);
+    }
+    if (!description.empty()) {
+        header += "\r\n";
+        header += operation_header;
+        header += ": ";
+        header += encode_hex(description);
     }
     header += "\r\nContent-Type: ";
     header += content_type;
@@ -410,12 +428,12 @@ void append_response_protocol(std::string& response, ProtocolVersion version)
     response += "\r\n";
 }
 
-token::Proof parse_proof_response_impl(View raw, bool require_protocol_v3)
+} // namespace
+
+token::Proof parse_proof_response(View raw, ProtocolVersion version)
 {
-    const auto http = parse_ok_octet_response(raw, require_protocol_v3);
-    if (require_protocol_v3) {
-        require(has_protocol_v3(http), "Missing or invalid X-Pyloros-Protocol v3 header");
-    }
+    const auto http = parse_ok_octet_response(raw, version != ProtocolVersion::v2);
+    check_response_protocol(http, version);
     const auto kind = token::parse_kind(require_header(http, "x-pyloros-token-kind"));
     piv::Bytes card_auth_data;
     const auto auth_it = http.headers.find("x-pyloros-card-auth-data");
@@ -436,14 +454,12 @@ token::Proof parse_proof_response_impl(View raw, bool require_protocol_v3)
     return proof;
 }
 
-std::chrono::milliseconds parse_processing_response_impl(View raw, bool require_protocol_v3)
+std::chrono::milliseconds parse_processing_response(View raw, ProtocolVersion version)
 {
-    const auto http = split_http_message(raw, require_protocol_v3);
+    const auto http = split_http_message(raw, version != ProtocolVersion::v2);
     require(detail::parse_http_status_code(http.start_line) == 102,
             "Unexpected HTTP informational status");
-    if (require_protocol_v3) {
-        require(has_protocol_v3(http), "Missing or invalid X-Pyloros-Protocol v3 header");
-    }
+    check_response_protocol(http, version);
     require(!http.headers.contains("transfer-encoding"),
             "Informational Transfer-Encoding is not permitted");
     require(!http.headers.contains("content-length"),
@@ -460,8 +476,6 @@ std::chrono::milliseconds parse_processing_response_impl(View raw, bool require_
             "Processing remaining time exceeds limit");
     return std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(remaining_ms));
 }
-
-} // namespace
 
 namespace detail {
 
@@ -710,6 +724,16 @@ piv::Bytes format_challenge_request_v3(std::string_view host_header,
     return format_challenge_request_impl(host_header, challenge, protocol_version_v3, allowed_token_kinds);
 }
 
+BoundChallengeRequest format_challenge_request_v4(std::string_view host_header,
+                                                  const piv::Challenge& nonce,
+                                                  TokenKindMask allowed_token_kinds,
+                                                  const operation::PamOperation& fields)
+{
+    const auto description = operation::encode(fields);
+    return {format_challenge_request_impl(host_header, nonce, protocol_version_v4, allowed_token_kinds, description),
+            operation::digest(description)};
+}
+
 piv::Bytes format_probe_request(std::string_view host_header)
 {
     return format_challenge_request_impl(host_header, {}, protocol_version_probe, std::nullopt);
@@ -863,22 +887,22 @@ piv::Bytes parse_challenge_response(View raw)
 
 token::Proof parse_proof_response(View raw)
 {
-    return parse_proof_response_impl(raw, false);
+    return parse_proof_response(raw, ProtocolVersion::v2);
 }
 
 token::Proof parse_proof_response_v3(View raw)
 {
-    return parse_proof_response_impl(raw, true);
+    return parse_proof_response(raw, ProtocolVersion::v3);
 }
 
 std::chrono::milliseconds parse_processing_response(View raw)
 {
-    return parse_processing_response_impl(raw, false);
+    return parse_processing_response(raw, ProtocolVersion::v2);
 }
 
 std::chrono::milliseconds parse_processing_response_v3(View raw)
 {
-    return parse_processing_response_impl(raw, true);
+    return parse_processing_response(raw, ProtocolVersion::v3);
 }
 
 ParsedErrorResponse parse_error_response(View raw)
@@ -893,7 +917,8 @@ ParsedErrorResponse parse_error_response(View raw)
     } else {
         require(http.body.empty(), "Unexpected response body without Content-Length");
     }
-    return ParsedErrorResponse{status, has_protocol_v3(http)};
+    const auto version = response_protocol(http);
+    return ParsedErrorResponse{status, version == protocol_version_v3, version == protocol_version_v4};
 }
 
 bool is_v3_profile_denied_response(const ParsedErrorResponse& response) noexcept
@@ -1059,7 +1084,8 @@ bool PendingAttempt::verify(View der_signature, std::string_view verified_server
     return verify(proof, verified_server_dns);
 }
 
-bool PendingAttempt::verify(const token::Proof& proof, std::string_view verified_server_dns)
+bool PendingAttempt::verify(const token::Proof& proof, std::string_view verified_server_dns,
+                            std::optional<operation::Digest> binding)
 {
     std::scoped_lock lock(mutex_);
     if (consumed_) {
@@ -1072,7 +1098,8 @@ bool PendingAttempt::verify(const token::Proof& proof, std::string_view verified
     if (clock_() >= deadline_) {
         return false;
     }
-    if (!token::verify_any_key(enrolled_keys_, challenge_, proof)) {
+    const auto signed_challenge = binding ? operation::bind_challenge(challenge_, *binding) : challenge_;
+    if (!token::verify_any_key(enrolled_keys_, signed_challenge, proof)) {
         return false;
     }
     return clock_() < deadline_;

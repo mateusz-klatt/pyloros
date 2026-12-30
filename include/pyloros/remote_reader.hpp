@@ -31,6 +31,7 @@ inline constexpr std::string_view protocol_version_v4{"4"};
 // Reserved for connection checks: no proxy may ever support it.
 inline constexpr std::string_view protocol_version_probe{"probe"};
 inline constexpr std::string_view token_kinds_header{"X-Pyloros-Token-Kinds"};
+inline constexpr std::string_view operation_header{"X-Pyloros-Operation"};
 inline constexpr std::string_view reserved_header{"X-Pyloros-Reserved"};
 inline constexpr std::string_view remaining_ms_header{"X-Pyloros-Remaining-Ms"};
 inline constexpr std::string_view token_kind_header{"X-Pyloros-Token-Kind"};
@@ -105,9 +106,16 @@ struct VersionedChallengeRequest {
 struct ParsedErrorResponse {
     int status_code{0};
     bool protocol_v3_confirmed{false};
+    bool protocol_v4_confirmed{false};
 };
 
-// Canonical bitmask helpers for Protocol v3 profile negotiation (bits 1, 2, 4).
+// The digest comes from exactly the bytes encoded in X-Pyloros-Operation.
+struct BoundChallengeRequest {
+    piv::Bytes bytes;
+    operation::Digest digest;
+};
+
+// Canonical bitmask helpers for protocol 3 and 4 profile negotiation (bits 1, 2, 4).
 [[nodiscard]] TokenKindMask token_kind_bit(token::Kind kind) noexcept;
 [[nodiscard]] std::string format_token_kinds_header(TokenKindMask mask);
 [[nodiscard]] TokenKindMask parse_token_kinds_header(std::string_view value);
@@ -132,6 +140,10 @@ std::chrono::milliseconds parse_processing_response(std::span<const std::uint8_t
 [[nodiscard]] piv::Bytes format_challenge_request_v3(std::string_view host_header,
                                                      const piv::Challenge& challenge,
                                                      TokenKindMask allowed_token_kinds);
+[[nodiscard]] BoundChallengeRequest format_challenge_request_v4(std::string_view host_header,
+                                                               const piv::Challenge& nonce,
+                                                               TokenKindMask allowed_token_kinds,
+                                                               const operation::PamOperation& fields);
 [[nodiscard]] VersionedChallengeRequest parse_versioned_challenge_request(
     std::span<const std::uint8_t> raw, std::string_view expected_host);
 [[nodiscard]] piv::Bytes format_proof_response(const token::Proof& proof, ProtocolVersion version);
@@ -143,6 +155,9 @@ std::chrono::milliseconds parse_processing_response(std::span<const std::uint8_t
 [[nodiscard]] piv::Bytes format_profile_denied_response();
 [[nodiscard]] token::Proof parse_proof_response_v3(std::span<const std::uint8_t> raw);
 [[nodiscard]] std::chrono::milliseconds parse_processing_response_v3(std::span<const std::uint8_t> raw);
+[[nodiscard]] token::Proof parse_proof_response(std::span<const std::uint8_t> raw, ProtocolVersion version);
+[[nodiscard]] std::chrono::milliseconds parse_processing_response(std::span<const std::uint8_t> raw,
+                                                                  ProtocolVersion version);
 [[nodiscard]] ParsedErrorResponse parse_error_response(std::span<const std::uint8_t> raw);
 [[nodiscard]] bool is_v3_profile_denied_response(const ParsedErrorResponse& response) noexcept;
 
@@ -204,7 +219,9 @@ public:
 
     void abort() noexcept;
     bool verify(std::span<const std::uint8_t> der_signature, std::string_view verified_server_dns);
-    bool verify(const token::Proof& proof, std::string_view verified_server_dns);
+    // For protocol 4 the attempt holds the wire nonce, and binding is the local request digest.
+    bool verify(const token::Proof& proof, std::string_view verified_server_dns,
+                std::optional<operation::Digest> binding = std::nullopt);
 
 private:
     std::string expected_server_dns_;

@@ -16,9 +16,11 @@
 
 ## Architecture
 
-A stateless HTTPS mTLS 1.3 reader proxy (`pylorosctl serve-proxy`) runs on the workstation attached to your USB PC/SC contactless reader (Windows, macOS, or Linux). Remote Linux hosts running `pam_pyloros.so` generate a fresh 32-byte random challenge per attempt, verify the returned hardware signature locally against `/etc/security/pyloros/<user>`, and never fall back to card UID matching in remote mode.
+A stateless HTTPS mTLS 1.3 reader proxy (`pylorosctl serve-proxy`) runs on the workstation attached to your USB PC/SC contactless reader (Windows, macOS, or Linux). The remote Linux host verifies each hardware signature locally against `/etc/security/pyloros/<user>`. Remote mode never falls back to card UID matching.
 
-Both ends derive an identical 40-bit Crockford Base32 comparison code (`XXXX-XXXX`) from the negotiated TLS 1.3 session (`SSL_export_keying_material`, RFC 8446 §7.5) bound to the full 32-byte challenge. The proxy console shows **which enrolled host** is asking. The Linux terminal shows the same code and the reader's DNS name, but only after the proxy has reserved the reader for this request. Compare the two codes before you tap, or reject the request on the proxy console.
+**Unreleased change to remote PAM.** The published 1.4.0 module uses protocol 2. In this tree, `pam_pyloros.so remote=` requires [protocol 4](docs/operation-binding.md). The client and proxy each derive the 32-byte challenge from a fresh random nonce and the PAM operation. They use that challenge for the token proof and the TLS comparison code.
+
+Before tapping, check the requesting host, service, account and any requester and terminal shown at the reader. Compare the code (`XXXX-XXXX`) with the one in the Linux terminal. Reject unexpected requests even if the codes match. For `sudo`, the account is normally the invoking user. The approval covers authentication only. It does not identify a command or the target account.
 
 ```mermaid
 sequenceDiagram
@@ -29,13 +31,13 @@ sequenceDiagram
     participant Token as NFC Token (YubiKey PIV / Walletmor / Visa)
 
     Linux->>Proxy: TLS 1.3 mTLS handshake (private CA, RFC 9525 exact DNS SAN, leaf SHA-256 allowlist)
-    Linux->>Proxy: POST /v1/pyloros/challenge (32-byte CSPRNG challenge)
-    Note over Linux,Proxy: Both derive identical code XXXX-XXXX via RFC 8446 §7.5 EKM + challenge_32
+    Linux->>Proxy: POST /v1/pyloros/challenge (protocol 4, profiles, PAM operation, 32-byte nonce)
+    Note over Linux,Proxy: Both derive the bound challenge and the TLS comparison code
     Proxy->>Proxy: Reserve the reader (busy reader: HTTP 409, no prompt anywhere)
-    Proxy-->>User: Console prompt: [host-alias] code XXXX-XXXX (TTL) - tap token or type 'r' to reject
     Proxy-->>Linux: HTTP 102 Processing (reader reserved)
+    Proxy-->>User: Host alias, PAM operation, code XXXX-XXXX and time left
     Linux-->>User: PAM prompt: request code XXXX-XXXX via reader <server DNS name> (TTL)
-    User->>Token: Compares both codes, taps the NFC token (or types 'r' on the proxy: HTTP 403)
+    User->>Token: Checks the operation and both codes, then taps the NFC token
     Proxy->>Token: Exclusive PC/SC session (auto-detects PIV P-256, Mastercard CDA, or Visa fDDA)
     Token-->>Proxy: Hardware signature (DER ECDSA or EMV 9F4B RSA, zero PAN/cardholder data)
     Proxy-->>Linux: HTTP 200 (X-Pyloros-Token-Kind + raw signature)
@@ -56,7 +58,7 @@ sequenceDiagram
 
 | Profile (`enroll-key` kind) | Hardware examples | Cryptographic primitive | Challenge binding | Notes |
 | --- | --- | --- | --- | --- |
-| `piv-p256` | YubiKey 5 (slot `9E`), PIV tokens | ECDSA P-256 + SHA-256 | Full 32-byte CSPRNG challenge (`"Pyloros PIV authentication v1\0" \|\| challenge_32`) | Preferred, especially in remote mode. Use YubiKey firmware `>= 5.7.0` (unaffected by EUCLEAK CVE-2024-45678 / [YSA-2024-03](https://www.yubico.com/support/security-advisories/ysa-2024-03/)). |
+| `piv-p256` | YubiKey 5 (slot `9E`), PIV tokens | ECDSA P-256 + SHA-256 | Full 32-byte challenge (`"Pyloros PIV authentication v1\0" \|\| challenge_32`) | Preferred, especially in remote mode. Use YubiKey firmware `>= 5.7.0` (unaffected by EUCLEAK CVE-2024-45678 / [YSA-2024-03](https://www.yubico.com/support/security-advisories/ysa-2024-03/)). |
 | `emv-mastercard-cda` | Walletmor implant, Mastercard contactless cards | EMV CDA RSA (`>= 1024`-bit) + SHA-1 recovery | Deterministic 4-byte UN (`SHA-256("Pyloros EMV authentication v1\0" \|\| challenge_32)[0..4]`) | Zero-amount local CDA `GENERATE AC`; increments on-card `9F36` counter; no CA keys required on proxy. Only 4 bytes of the challenge are bound; see [SECURITY.md](SECURITY.md#known-limitations). Always pair with the account password. |
 | `emv-visa-fdda` | Visa qVSDC contactless cards | EMV fDDA v1 RSA (`>= 1024`-bit) + SHA-1 recovery | Deterministic 4-byte UN + tag `9F69` Card Auth Data | Zero-amount local exchange; no CA keys required on proxy. Same 4-byte limit as above. Always pair with the account password. |
 
@@ -71,7 +73,7 @@ sequenceDiagram
 - **Release archives** contain `pylorosctl` and the license files. The Linux archives require glibc 2.38 or newer, `libstdc++.so.6` providing `GLIBCXX_3.4.32`, and `libpcsclite.so.1`. Ubuntu 24.04 provides these dependencies. Build from source on Ubuntu 22.04, Debian 12, or RHEL 9. macOS archives need macOS 15 or newer. See [release requirements](docs/release.md#runtime-requirements).
 - **PAM module:** since 1.3.0, `pam_pyloros.so` comes in separate archives for `linux_amd64` and `linux_arm64`; see [Official signed releases](#official-signed-releases). They need Ubuntu 24.04, Debian 13 or newer. On other Linux hosts that authenticate, [build it from source](#build-and-install-from-source).
 - **Displaying the code:** the module cannot tell whether the PAM application actually showed the code. It fails closed only when there is no conversation function or the conversation reports an error, not when the application queues or drops the message (some screen lockers, older `sshd`; see below).
-- **Upgrades:** Upgrade `pam_pyloros.so` together with the reader proxy (`serve-proxy`) and the deadline supervisor (`serve-deadline`), then restart those services. Mixed versions fail closed with an error. A `remote=` client older than the proxy may still show the code and tap prompt before the proxy rejects it with `426`.
+- **[Upgrade the reader host first](docs/remote-reader.md#upgrading-remote-pam-to-protocol-4).** Restart the new proxy in console mode or update Windows Tray with its bundled proxy. Then upgrade the remote PAM clients. A 1.4.0 proxy or a desktop view without `--jsonl-events 3` returns HTTP 426 before reservation. PAM never retries with an older protocol. Direct local PAM and `supervisor=` are unchanged. Keep the local PAM module and its deadline supervisor on the same version.
 - **Pilot installations:** If your installed `/etc/pam.d/pyloros-test` has a `remote=` option from the pilot, follow the [pilot migration instructions](docs/release.md#upgrading-from-a-pilot-installation).
 
 ## Quickstart: remote Linux `sudo` via Windows, macOS, or Linux reader proxy
@@ -148,6 +150,8 @@ sudo pylorosctl remote verify --config /etc/pyloros/remote/remote.conf --key piv
 
 With `--connect`, `doctor` also checks the connection to the proxy: network, TLS, both certificates, `allow_client` and the Host header. It needs no tap and does not reserve the reader, so it does not test the reader either. It does not compare versions. For such a check the proxy prints `Rejected before reservation: [<host-alias>] HTTP 426 (Unsupported protocol version).` This line is normal.
 
+The CLI and SDKs still use protocol 3. A successful `remote verify` checks the token but does not test protocol 4. The new proxy shows `[operation not stated]` for these clients.
+
 The proxy console shows the client's host alias and the code. The Linux terminal shows the same code and the reader's DNS name. Tap your token only if the two codes match, then hold it on the reader until the result appears. If you lift it too early, the console prints `Tap again` and the request stays open: lift the token and tap it again, or reject the request. To check rejection, type `r` + Enter on the proxy console. The client reports HTTP `403`.
 
 ### 5. Enable on a dedicated test PAM service
@@ -156,6 +160,8 @@ The proxy console shows the client's host alias and the code. The Linux terminal
 sudo install -o root -g root -m 0644 examples/pam.d/pyloros-remote-test /etc/pam.d/pyloros-remote-test
 sudo pamtester pyloros-remote-test "$(id -un)" authenticate
 ```
+
+With the new PAM module, the reader should show `service pyloros-remote-test` and your account. Check those fields and the codes before tapping.
 
 The example service asks for the Unix password first (`auth requisite pam_unix.so`). A wrong password ends the attempt before any request reaches the reader. See [`examples/pam.d/pyloros-remote-test`](examples/pam.d/pyloros-remote-test) and [`docs/remote-reader.md`](docs/remote-reader.md) for full details.
 
@@ -201,7 +207,7 @@ Plan for these cases before relying on `sudo` integration:
 
 - **Proxy down or unreachable:** with `auth required`, `sudo` fails with `Pyloros: cannot reach the reader. Check that the reader service is running.` (keep the root shell, the console, or `wsl -u root` available); with `auth sufficient`, `sudo` falls back to the Unix password prompt.
 - **Expired certificate:** with an expired client certificate, `sudo` prints `Pyloros: this host's certificate has expired. Renew it.`; with an expired server certificate, it prints the same message as for an unreachable proxy. In both cases `sudo` fails closed when the tap is `required`, or falls back to the Unix password prompt when the tap is `sufficient`. Renew before the 365-day default runs out: in the last 30 days, each successful tap also shows the end date of the client certificate, and `pylorosctl doctor` warns about every certificate.
-- **`sudo-rs` (default `sudo` on Ubuntu 26.04):** tested with `sudo-rs` `0.2.13` locally on WSL and over SSH on Ubuntu 26.04 using `auth sufficient` before `@include common-auth`. Both PIV (`YubiKey`) and Mastercard CDA taps work, `sudo -i` works with a tap, the terminal shows the same request code as `Pyloros.Tray`, and a rejection, a busy reader on a second host, or a client timeout without a tap leads to the Unix password prompt and succeeds once the password is entered. Note one difference from traditional `sudo`: entering a **wrong** password after a rejected or timed-out tap causes `sudo-rs` to run the entire PAM stack again for the retry, opening a new request at the reader before asking for the password again (up to three attempts in total before `sudo-rs` refuses). When the proxy is off, `cannot reach the reader` and the password prompt appear at once. When the DNS server does not answer, they appear after `timeout_ms`.
+- **`sudo-rs` (default `sudo` on Ubuntu 26.04):** earlier protocol 2 trials used `sudo-rs` `0.2.13` locally on WSL and over SSH on Ubuntu 26.04 using `auth sufficient` before `@include common-auth`. Both PIV (`YubiKey`) and Mastercard CDA taps work, `sudo -i` works with a tap, the terminal shows the same request code as `Pyloros.Tray`, and a rejection, a busy reader on a second host, or a client timeout without a tap leads to the Unix password prompt and succeeds once the password is entered. Note one difference from traditional `sudo`: entering a **wrong** password after a rejected or timed-out tap causes `sudo-rs` to run the entire PAM stack again for the retry, opening a new request at the reader before asking for the password again (up to three attempts in total before `sudo-rs` refuses). When the proxy is off, `cannot reach the reader` and the password prompt appear at once. When the DNS server does not answer, they appear after `timeout_ms`.
 - **Lockout protection:** `pam_pyloros.so` does not count failed attempts. With EMV tokens you need a lockout that counts failed taps. A `pam_faillock` `authfail` line after a `required` module also runs after a successful tap and records a failure, so a naive placement locks the account after a few good logins; a tested recipe is planned after 1.0.
 - **`ssh`:** with password authentication, `sshd` shows PAM messages only after login. With keyboard-interactive authentication (`KbdInteractiveAuthentication yes`, `UsePAM yes`), OpenSSH before 10.3 holds them until the next prompt or the end of authentication, so the code is not shown before the tap; OpenSSH 10.3 and newer show it at once (check `sshd -V`). Where the code is not shown, do not use the remote reader for `sshd` logins.
 
@@ -233,9 +239,11 @@ For random-UID Type A cards during legacy UID enrollment, see [ACS reader API §
 
   | Message to the user | Mode | Log line | Meaning and what to check |
   | --- | --- | --- | --- |
-  | `the request was rejected at the reader.` | remote | `Pyloros remote reader rejected the request after reserving the reader` | The operator typed `r` on the proxy console, or the proxy could not print the code on its console. Check the reader server's output. |
+  | `this login cannot be described to the reader.` | remote | `Cannot describe the PAM operation for the Pyloros reader` | Check the [PAM items and permitted characters](docs/operation-binding.md#character-and-size-rules). The module made no connection. |
+  | `the reader does not allow this token profile.` | remote | `Pyloros remote reader refused the token profile` | Check that the presented token's profile is enrolled for the account and permitted by the proxy. |
+  | `the request was rejected at the reader.` | remote | `Pyloros remote reader rejected the request after reserving the reader` | The operator rejected the request, or the reader could not display or verify it. Check the proxy diagnostics. |
   | `this host is not allowed to use the reader.` | remote | `Pyloros remote reader refused this host's certificate` | This host's client certificate is not on the proxy's `allow_client` list. |
-  | `this host and the reader run different Pyloros versions. Upgrade both.` | remote | `Pyloros remote reader requires a different protocol version` | Upgrade the PAM module, `pylorosctl`, and the proxy to the same version. |
+  | `this host and the reader run different Pyloros versions. Upgrade both.` | remote | `Pyloros remote reader requires a different protocol version` | Upgrade the proxy and its display first, then the remote PAM clients. |
   | `the reader is busy with another request. Try again.` | remote, `supervisor=` | `Pyloros remote reader is busy with another request` / `Pyloros reader supervisor is busy` | Another request holds the reader, or less than 2 seconds have passed since a reservation that gave no signature (remote) or an attempt that did not succeed (`supervisor=`). Retry. |
   | `no token was presented in time.` | all | `Pyloros remote reader timed out waiting for the token` / `Pyloros reader supervisor deadline expired` / `Cannot read a card using the configured PC/SC readers` (direct local) | The deadline expired before a tap. With `supervisor=`, the message is the same after one or two taps that were too short. In every mode, a token already on the reader must be lifted and presented again. |
   | `the reader could not get a signature from the token. Try again and hold the token on the reader until the result appears.` | remote | `Pyloros remote reader could not get a signature from the token` | The token was tapped but did not sign. Usually it left the reader too early each time: a YubiKey needs about 0.6 seconds, and many readers beep as soon as they detect the token. Other causes are an unsupported token or slot. The proxy console and the history of `Pyloros.Tray` show the reason. |
@@ -345,7 +353,7 @@ All CTest suites run as an unprivileged user without physical readers or host PA
 - [Linux-PAM Deadline Supervisor](docs/pcsc-deadline.md)
 - [PAM Binding-Store Access Model](docs/pam-binding-access.md)
 - [Hardware Trial Checklist](docs/hardware-trial.md)
-- [Operation-Bound Approval, a Proposal](docs/operation-binding.md)
+- [Operation-Bound Approval (Protocol 4)](docs/operation-binding.md)
 - [Signed Release Pipeline & Verification](docs/release.md)
 - [Third-Party Notices](THIRD_PARTY_NOTICES.md)
 

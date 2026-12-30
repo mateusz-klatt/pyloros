@@ -511,6 +511,27 @@ int main()
         test_bounded_dns_resolution(pub, challenge);
 #endif
 
+        // A description cannot implicitly select an older protocol or a
+        // different account. Neither failure needs credentials or a socket.
+        pyloros::remote_transport::ClientEndpoint bound;
+        bound.connect_host = "127.0.0.1";
+        bound.port = 8443;
+        bound.server_dns_name = "reader.example.internal";
+        bound.operation = pyloros::operation::PamOperation{"sudo", "alice"};
+        const auto invalid_operation = [&](std::string_view expected) {
+            pyloros::remote_reader::PendingAttempt attempt(bound.server_dns_name, "alice", pub, challenge, 1s);
+            expect_throws(
+                [&] { static_cast<void>(pyloros::remote_transport::request_remote_proof(bound, attempt)); },
+                expected, "Invalid operation reached the network");
+        };
+        invalid_operation("Operation requires token profiles");
+        bound.allowed_token_kinds = pyloros::remote_reader::token_kind_mask_piv_p256;
+        bound.operation->account = "bob";
+        invalid_operation("Operation account mismatch");
+        bound.operation->account = "alice";
+        bound.operation->service.clear();
+        invalid_operation("no service");
+
         pyloros::remote_transport::ClientEndpoint bad_host;
         bad_host.connect_host = "bad host\r\n";
         bad_host.port = 8443;
