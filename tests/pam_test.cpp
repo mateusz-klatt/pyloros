@@ -180,15 +180,29 @@ int fail_second_message(int num_msg, const pam_message** msg, pam_response** res
     return PAM_CONV_ERR;
 }
 
+[[noreturn]] void throw_conversation_error(const pam_message** msg)
+{
+    // libpam is written in C. It cannot free its text when an exception passes through it.
+    std::free(const_cast<char*>(msg[0]->msg));
+    throw std::runtime_error("The conversation of the application failed");
+}
+
 // Shows the first message and throws on every later one.
 int throw_on_second_message(int num_msg, const pam_message** msg, pam_response** resp, void* context)
 {
     if (fail_second_message(num_msg, msg, resp, context) == PAM_SUCCESS) {
         return PAM_SUCCESS;
     }
-    // libpam is written in C. It cannot free its text when an exception passes through it.
-    std::free(const_cast<char*>(msg[0]->msg));
-    throw std::runtime_error("The conversation of the application failed");
+    throw_conversation_error(msg);
+}
+
+int throw_on_error(int num_msg, const pam_message** msg, pam_response** resp, void* context)
+{
+    if (num_msg == 1 && msg[0]->msg_style == PAM_ERROR_MSG) {
+        static_cast<CapturedInfo*>(context)->errors.emplace_back(msg[0]->msg);
+        throw_conversation_error(msg);
+    }
+    return capture_info_prompt(num_msg, msg, resp, context);
 }
 
 struct PamItems {
@@ -689,10 +703,11 @@ PamTestPki build_pam_test_pki()
     return pki;
 }
 
-void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
+void test_remote_proxy_stack(const fs::path& directory, const fs::path& module,
                              std::string_view options_failure, std::string_view binding_failure)
 {
     using namespace std::chrono_literals;
+    const std::string auth = "auth required " + module.string();
     constexpr auto multi_user = "multi-user";
     constexpr auto piv_user = "piv-user";
     constexpr auto remote_uid_failure = "Remote Pyloros mode requires a cryptographic key binding";
@@ -910,6 +925,19 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
                 throw std::runtime_error(std::string(label) + " showed an unexpected PAM_ERROR_MSG");
             }
             return captured.messages;
+        };
+        // Stand in for both outcomes of the next authentication module. A
+        // sufficient Pyloros failure must neither grant nor veto that decision.
+        auto sufficient_stack = [&](const fs::path& config) {
+            return "auth sufficient " + module.string() + " remote=" + config.string() + "\n";
+        };
+        auto check_next_module = [&](const fs::path& config, std::string_view log,
+                                     std::string_view error, PamItems items) {
+            const auto stack = sufficient_stack(config);
+            check_remote_info("Next PAM module accepts", multi_user, stack + "auth required pam_permit.so\n",
+                              PAM_SUCCESS, log, false, error, 0, {}, items);
+            check_remote_info("Next PAM module denies", multi_user, stack + "auth required pam_deny.so\n",
+                              PAM_AUTH_ERR, log, false, error, 0, {}, items);
         };
         auto require_matching_server_code = [&](const char* label, const std::string& pam_prompt) {
             std::string server_code;
@@ -1201,6 +1229,9 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
                                           + (c.reserved ? " after reservation" : " before reservation");
                 static_cast<void>(check_remote_info(label.c_str(), multi_user, status_stack, PAM_AUTH_ERR,
                                                     c.log, c.reserved, c.text));
+                if (c.status == 426) {
+                    check_next_module(status_conf_path, c.log, c.text, {.service = "sudo"});
+                }
             }
             status_server.stop();
         }
@@ -1416,7 +1447,28 @@ void test_remote_proxy_stack(const fs::path& directory, const std::string& auth,
                 reject_operation("Invalid PAM requester", "present", multi_user, {.requester = "DOMAIN\\alice"});
                 reject_operation("Invalid PAM tty", "present", multi_user, {.tty = "pts 4"});
                 const std::string oversized(65, 'm');
+                reject_operation("Oversized PAM service", "present", multi_user, {.service = oversized.c_str()});
+                reject_operation("Invalid PAM service", "present", multi_user, {.service = "two words"});
                 reject_operation("Oversized PAM requester", "present", multi_user, {.requester = oversized.c_str()});
+                constexpr auto invalid_log = "Cannot describe the PAM operation for the Pyloros reader";
+                constexpr auto invalid_text = "Pyloros: this login cannot be described to the reader.";
+                check_next_module(invalid_conf, invalid_log, invalid_text,
+                                  {.service = "sudo", .requester = "DOMAIN\\alice"});
+                auto check_broken_conversation = [&](const std::string& stack, int expected) {
+                    write_policy_and_case(directory, "present", stack);
+                    CapturedInfo shown;
+                    const pam_conv conversation{throw_on_error, &shown};
+                    const int status = run_pam_conversation(directory, "two words", 0, conversation);
+                    verify_pam_outcome("Throwing PAM conversation on invalid account", status, expected,
+                                       invalid_log, 0);
+                    if (shown.errors.size() != 1 || shown.errors.front() != invalid_text) {
+                        throw std::runtime_error("PAM did not report the invalid account once");
+                    }
+                };
+                check_broken_conversation(invalid_stack, PAM_AUTH_ERR);
+                check_broken_conversation(sufficient_stack(invalid_conf) + "auth required pam_permit.so\n",
+                                          PAM_SUCCESS);
+                idle.require_no_connection();
             }
 
             // The stub ignores the dates of the client certificate, as if the clock of this host were wrong.
@@ -1923,7 +1975,7 @@ int main(int argc, char** argv)
         check(directory, "second factor required", "present", enrolled,
               legacy + "auth required pam_deny.so\n", PAM_AUTH_ERR);
         test_piv_stack(directory, auth, required, reader_failure, binding_failure);
-        test_remote_proxy_stack(directory, auth, options_failure, binding_failure);
+        test_remote_proxy_stack(directory, module, options_failure, binding_failure);
         test_supervised_stack(directory, auth, options_failure);
         return 0;
     } catch (const std::exception& e) {

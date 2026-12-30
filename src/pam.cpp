@@ -175,7 +175,9 @@ void show_tap_again_prompt(pam_handle_t* pamh) noexcept
                                            "there until the result appears."));
 }
 
-void show_result(pam_handle_t* pamh, const char* text) noexcept
+// A throwing application conversation must reach pam_sm_authenticate's
+// exception handler. Every caller already selected the failure to log.
+void show_result(pam_handle_t* pamh, const char* text)
 {
     static_cast<void>(pam_error(pamh, "%s", text));
 }
