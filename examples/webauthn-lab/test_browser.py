@@ -33,7 +33,7 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(executable_path=chrome, headless=True)
             try:
-                for decision in ("deny", "approve"):
+                for decision in ("deny", "approve", "delayed"):
                     with self.subTest(decision=decision):
                         await self.exercise(browser, decision)
             finally:
@@ -61,6 +61,16 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
         )
         try:
             url, code = await asyncio.wait_for(startup(process.stdout), timeout=10)
+            if decision == "delayed":
+                await page.clock.install()
+
+                async def delay_delivery(route):
+                    # The browser clock passes its deadline with the POST in
+                    # flight. The verifier still receives the assertion on time.
+                    await page.clock.fast_forward(6_000)
+                    await route.continue_()
+
+                await page.route(url + "approve", delay_delivery)
             await page.goto(url)
             self.assertTrue(await page.evaluate("window.isSecureContext"))
             await page.locator("#enroll:enabled").wait_for()
@@ -74,6 +84,9 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
                 await page.locator("#approve:enabled").wait_for()
                 self.assertEqual(events, ["created"])
                 self.assertFalse(await page.locator("#approve").evaluate("el => el === document.activeElement"))
+                if decision == "delayed":
+                    # Near the end of the session, still inside the HTTP timeout.
+                    await page.clock.fast_forward(115_000)
                 await page.locator("#approve").click()
                 await page.locator('[data-state="verified"]').wait_for()
                 expected_exit, expected_result = 0, b"VERIFIED"

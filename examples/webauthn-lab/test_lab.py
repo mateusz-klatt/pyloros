@@ -5,6 +5,7 @@ from http.client import HTTPConnection
 import json
 import threading
 import unittest
+from unittest.mock import patch
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -100,8 +101,29 @@ class CeremonyTests(unittest.TestCase):
                     self.assertEqual(trial.phase, "denied")
 
     def test_backup_policy(self):
-        with self.assertRaises(BackupPolicyError):
-            self.enroll(flags=VERIFIED | FLAGS.BE)
+        for step in ("enroll", "approve"):
+            for backup in (FLAGS.BE, FLAGS.BS, FLAGS.BE | FLAGS.BS):
+                with self.subTest(step=step, backup=backup):
+                    trial = Trial(ORIGIN, "lab", 60)
+                    trial.start()
+                    if step == "approve":
+                        trial.complete("enroll", self.device.reply(trial, "enroll"))
+                    reply = self.device.reply(trial, step, flags=VERIFIED | backup)
+                    with self.assertRaises(BackupPolicyError):
+                        trial.complete(step, reply)
+
+    def test_device_selection(self):
+        reply = self.device.reply(self.trial, "enroll")
+        reply["authenticatorAttachment"] = "cross-platform"
+        with self.assertRaises(ValueError):
+            self.trial.complete("enroll", reply)
+
+    def test_no_reenrollment(self):
+        reply = self.device.reply(self.trial, "enroll")
+        self.trial.complete("enroll", reply)
+        with self.assertRaises(ValueError):
+            self.trial.complete("enroll", reply)
+        self.assertEqual(self.trial.phase, "denied")
 
     def test_counter(self):
         self.enroll(counter=3)
@@ -129,9 +151,10 @@ class CeremonyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.trial.complete("approve", reply)
 
-    def test_duplicate_fields(self):
-        with self.assertRaises(ValueError):
-            json_object(b'{"origin":"a","origin":"a"}')
+    def test_invalid_json(self):
+        for raw in (b'{"origin":"a","origin":"a"}', b'{"value":NaN}', b'{"bad":"\xff"}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                json_object(raw)
 
 
 class LoopbackTests(unittest.TestCase):
@@ -165,6 +188,21 @@ class LoopbackTests(unittest.TestCase):
         self.assertEqual(self.post("/deny")[0], 403)
         self.assertEqual(self.post("/deny", **{"X-Lab-Key": body["key"]})[0], 200)
         self.assertEqual(self.server.trial.phase, "denied")
+
+    def test_expired_before_request(self):
+        self.server.trial.deadline = 0
+        self.assertEqual(self.server.wait_for_result(), "expired")
+        self.assertEqual(self.post("/start")[0], 409)
+
+    def test_verification_finished_as_wait_timed_out(self):
+        def finish_during_timeout(_):
+            # The handler completed between the wait timeout and taking the lock.
+            self.server.trial.phase = "verified"
+            self.server.done.set()
+            return False
+
+        with patch.object(self.server.done, "wait", side_effect=finish_during_timeout):
+            self.assertEqual(self.server.wait_for_result(), "verified")
 
 
 if __name__ == "__main__":

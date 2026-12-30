@@ -103,7 +103,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 self.reply(status, dict(result, state=trial.phase, remaining=trial.remaining()))
             except OSError:
-                trial.phase = "denied"
+                if trial.phase != "verified":
+                    trial.phase = "denied"
             finally:
                 if trial.phase in ("verified", "denied"):
                     if trial.phase == "verified":
@@ -118,6 +119,19 @@ class Lab(ThreadingHTTPServer):
         self.trial = Trial("http://" + self.authority, socket.gethostname(), timeout)
         self.lock = threading.Lock()
         self.done = threading.Event()
+
+    def wait_for_result(self):
+        try:
+            self.done.wait(self.trial.remaining() / 1000)
+        except KeyboardInterrupt:
+            pass
+        # A handler that verified the assertion on time may still be writing
+        # the response. Resolve the deadline under the same lock as its decision.
+        with self.lock:
+            if not self.done.is_set():
+                self.trial.phase = "expired"
+                self.done.set()
+            return self.trial.phase
 
 
 def main():
@@ -136,15 +150,13 @@ def main():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            finished = server.done.wait(trial.remaining() / 1000)
-        except KeyboardInterrupt:
-            finished = False
+            result = server.wait_for_result()
         finally:
             server.shutdown()
-        if finished and trial.phase == "verified":
+        if result == "verified":
             print("VERIFIED by Linux (ES256, UP=1 UV=1 BE=0 BS=0). No access granted.")
             return 0
-        print("DENIED" if finished else "EXPIRED OR CANCELLED")
+        print("DENIED" if result == "denied" else "EXPIRED OR CANCELLED")
         return 1
 
 

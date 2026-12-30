@@ -34,7 +34,8 @@ python3 -m venv .venv
    the exact `demo-…` name printed by this run. The two prompts are
    independent. Enrollment alone never reports success.
 5. Check the terminal. Only `VERIFIED by Linux` with exit code 0 means the
-   signature passed. Declining, expiry or cancellation ends the run.
+   signature passed. Linux makes the final decision even if the browser
+   loses the reply. Declining, expiry or cancellation ends the run.
    Use Ctrl+C if the browser closed. Start a new process for a new attempt.
 6. Delete just this run's test passkey for `pyloros-lab.localhost` from
    [Windows Settings → Accounts → Passkeys](https://support.microsoft.com/en-us/accounts-billing/security/manage-your-saved-passkeys)
@@ -87,7 +88,8 @@ The optional browser test uses an isolated headless Chrome or Chromium
 with a virtual CTAP2 authenticator. Set `PYLOROS_CHROME` to an installed
 browser executable if needed, or install the Playwright browser with
 `.venv/bin/python -m playwright install chromium`. The test checks explicit
-approval, refusal before credential creation and matching comparison codes.
+approval, refusal before credential creation, comparison codes and a
+reply that arrives after the browser countdown.
 It does not exercise Windows Hello.
 
 In one manual Edge trial on Windows 11 with the verifier in WSL, both
