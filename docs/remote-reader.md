@@ -9,7 +9,7 @@ locally against the public key(s) enrolled for the target Unix account.
 
 ## Upgrading remote PAM to protocol 4
 
-**Unreleased.** In 1.4.0, remote PAM uses protocol 2. In this tree it requires
+Remote PAM in 1.4.0 uses protocol 2. Starting with 1.5.0 it requires
 [protocol 4](operation-binding.md) and never retries with an older protocol.
 
 1. Update the reader host first. Restart `serve-proxy` in console mode or
