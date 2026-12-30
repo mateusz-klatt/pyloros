@@ -2860,7 +2860,7 @@ void test_real_mtls_v3_transport(const KeyBundle& keys, const PkiFixtures& pki)
         rt::RemoteReaderServer server(srv_cfg, allowlist, rt::with_approval,
             [&](const rt::ApprovalRequest& request) -> rt::ProxyResponse {
                 ++handler_calls;
-                check(request.protocol_v3 && request.authorized_client_host == "sdk-client"
+                check(request.protocol == rr::ProtocolVersion::v3 && request.authorized_client_host == "sdk-client"
                           && request.allowed_token_kinds == rr::token_kind_mask_piv_p256,
                       "unexpected SDK request at proxy");
                 {

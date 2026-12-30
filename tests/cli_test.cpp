@@ -118,6 +118,8 @@ void expect_command_help(std::initializer_list<std::string_view> args, std::stri
 
 void test_command_help()
 {
+    require(pyloros::proxy_usage.find("--jsonl-events 1|2|3") != std::string_view::npos,
+            "The tray checks serve-proxy --help for the supported JSONL event versions");
     constexpr std::string_view uid_usage = "       pylorosctl uid [--reader <exact PC/SC name>]\n";
     for (const std::string_view flag : {"--help", "-h"}) {
         expect_command_help({"readers", flag}, "       pylorosctl readers\n");

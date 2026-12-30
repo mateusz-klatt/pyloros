@@ -104,6 +104,15 @@ reservation, the proxy returns HTTP 422 before requesting a PIV signature
 or starting EMV transaction processing. Both denials include
 `X-Pyloros-Protocol: 3`. SDK clients must not retry with protocol 2.
 
+The proxy also accepts [protocol 4](operation-binding.md#request). It applies
+the same profile policy and requires a canonical `X-Pyloros-Operation` header.
+Before reserving the reader, it rejects malformed descriptions and protocol
+2 or 3 requests carrying this header with HTTP 400. For protocol 4 the proxy
+binds the description to the request nonce and uses the resulting challenge
+for both the comparison code and the token signature. The interim response,
+the proof and both kinds of profile denial carry `X-Pyloros-Protocol: 4`.
+The shipped PAM module, CLI and SDKs still send their existing requests.
+
 ## Reader behavior
 
 Allow one operation per physical reader and return a busy result for a
@@ -198,13 +207,13 @@ Before presenting a contactless token or hand implant, the operator must be able
   exporter context (`use_context = 1`), formatting the 40 bits as Crockford Base32
   `XXXX-XXXX`. The code is derived from the negotiated TLS 1.3 session and the
   challenge; it is never sent over the wire.
-- **Reservation confirmation:** The client sends `X-Pyloros-Protocol: 2` or
-  `X-Pyloros-Protocol: 3`. Protocol 3 also requires the token profile list.
+- **Reservation confirmation:** The client sets `X-Pyloros-Protocol` to `2`,
+  `3` or `4`. Protocols 3 and 4 also require the token profile list.
   Once the request has reserved the reader, the proxy sends an interim
   `HTTP/1.1 102 Processing` response with `X-Pyloros-Reserved: 1` and
   `X-Pyloros-Remaining-Ms`, then the final response. The proxy returns
   `426 Upgrade Required` for a missing or unsupported protocol version and
-  `400 Bad Request` for a missing or invalid protocol 3 profile list. The client
+  `400 Bad Request` for a missing or invalid required profile list. The client
   rejects a `200 OK` that did not follow a `102`. Upgrade the proxy,
   `pam_pyloros.so`, and `pylorosctl` on the client hosts together.
 - **Client terminal (`remote verify` and `pam_pyloros.so`):** Displays the reader's DNS
@@ -219,6 +228,10 @@ Before presenting a contactless token or hand implant, the operator must be able
   the authorized host, comparison code, remaining time, protocol version and
   effective profile list. A PIV-only SDK prompt begins with
   `Approval requested: [<authorized_host>] code XXXX-XXXX (<N>s) [protocol v3, profiles piv-p256]`.
+  The next bracket shows the service and account for protocol 4, plus
+  the requester and terminal when provided. Protocols 2 and 3 show
+  `[operation not stated]`. A `sudo` request identifies the authentication
+  step only. It does not describe the command or its target account.
   A parallel request from another host receives HTTP `409 Conflict` (`busy`) without
   disturbing the active prompt. Typing `r` or `reject` (+ Enter) cancels the reservation
   of the request on the console and always ends it with fail-closed HTTP `403 Forbidden`.
@@ -248,6 +261,18 @@ comparison code, substituting the current request ID. The proxy checks the
 reader again after this acknowledgement. A token already present at that
 point must be lifted and tapped again.
 
+A view that can verify and show the operation may select `--jsonl-events 3`.
+With events 1 or 2 the proxy refuses protocol 4 with HTTP 426 before
+reservation. With events 3 every `requested` event includes `protocol`.
+Protocols 2 and 3 still use the plain `displayed` acknowledgement above.
+For protocol 4, check the `op` fields and recompute `op_digest` as described
+in the [display contract](operation-binding.md#jsonl-mode). Only after a
+match, show the fields and send the digest you computed in
+`{"type":"displayed","id":1,"op_digest":"<64 lowercase hex characters>"}`.
+On a mismatch, reject the request without showing its fields. A missing,
+unexpected or incorrect digest in a `displayed` command cancels the request
+with HTTP 403 before the token can sign.
+
 Send `{"type":"reject","id":1}` to cancel the matching request, or
 `{"type":"shutdown"}` to stop the proxy. A request cancelled before it is
 displayed still produces `requested`, followed by `rejected`. Use one object per line, up to 4096
@@ -271,7 +296,7 @@ its PC/SC status, for example `0x80100016`. Both only help to find the cause.
 Show them as text and do not decide anything by them.
 
 If the token leaves the reader too early, the request stays open for another
-tap (see [card presentation](card-presentation.md)). With `--jsonl-events 2`
+tap (see [card presentation](card-presentation.md)). With `--jsonl-events 2` or `3`
 the proxy reports this as `tap_again`, with `id`, `client`, `remaining_ms` and,
 if known, `reason` and `pcsc`. The view can then ask the user to lift the token
 and tap it again. It sends no command for this event. Without the option the

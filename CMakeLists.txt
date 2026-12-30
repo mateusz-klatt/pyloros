@@ -105,7 +105,7 @@ target_link_libraries(pyloros_operation PRIVATE pyloros_account_name OpenSSL::Cr
 
 add_library(pyloros_remote_reader STATIC src/remote_reader.cpp)
 target_include_directories(pyloros_remote_reader PUBLIC include)
-target_link_libraries(pyloros_remote_reader PUBLIC pyloros_token PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+target_link_libraries(pyloros_remote_reader PUBLIC pyloros_token pyloros_operation PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 
 add_library(pyloros_remote_config STATIC src/remote_config.cpp)
 target_include_directories(pyloros_remote_config PUBLIC include)

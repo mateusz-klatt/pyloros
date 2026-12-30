@@ -2,6 +2,7 @@
 #include "tls_credentials_guard.hpp"
 
 #include "pyloros/diagnostics.hpp"
+#include "pyloros/operation.hpp"
 #include "pyloros/remote_config.hpp"
 
 #include <algorithm>
@@ -447,12 +448,17 @@ bool handle_jsonl_command(std::string_view line,
                           ProxyConsole& console)
 {
     static const std::regex command_pattern(
-        R"json(\{[ \t\r]*"type"[ \t\r]*:[ \t\r]*"(shutdown|reject|displayed)"(?:[ \t\r]*,[ \t\r]*"id"[ \t\r]*:[ \t\r]*([1-9][0-9]{0,19}))?[ \t\r]*\})json");
+        R"json(\{[ \t\r]*"type"[ \t\r]*:[ \t\r]*"(shutdown|reject|displayed)")json"
+        R"json((?:[ \t\r]*,[ \t\r]*"id"[ \t\r]*:[ \t\r]*([1-9][0-9]{0,19}))?)json"
+        R"json((?:[ \t\r]*,[ \t\r]*"op_digest"[ \t\r]*:[ \t\r]*"([^"]*)")?[ \t\r]*\})json");
     std::match_results<std::string_view::const_iterator> match;
     if (!std::regex_match(line.begin(), line.end(), match, command_pattern)) {
         return false;
     }
     const auto type = match[1].str();
+    if (match[3].matched && type != "displayed") {
+        return false;
+    }
     if (type == "shutdown") {
         return !match[2].matched;
     }
@@ -473,7 +479,15 @@ bool handle_jsonl_command(std::string_view line,
         console.rejected_request_id = id;
         console.displayed_request_id.reset(); // A later `displayed` must not acknowledge it.
     } else if (type == "displayed" && console.displayed_request_id == id) {
-        console.acknowledged_request_id = id;
+        const auto digest = match[3].matched ? std::optional{match[3].str()} : std::nullopt;
+        if (digest == console.displayed_operation_digest) {
+            console.acknowledged_request_id = id;
+        } else {
+            // The reservation callback cancels before polling, outside the console lock.
+            console.rejected_request_id = id;
+            console.displayed_request_id.reset();
+            console.diagnostics->post("operation display check failed\n");
+        }
     }
     console.approval_ready.notify_all();
     return false;
@@ -540,11 +554,11 @@ void wait_for_console_commands(remote_transport::ApprovalController& approval,
 }
 
 void write_profile_context(std::ostream& out,
-                           bool protocol_v3,
+                           remote_reader::ProtocolVersion protocol,
                            remote_reader::TokenKindMask allowed_token_kinds)
 {
     // Render only the validated effective mask, never the incoming header text.
-    out << " [protocol " << (protocol_v3 ? "v3" : "v2") << ", profiles "
+    out << " [protocol v" << static_cast<int>(protocol) << ", profiles "
         << (allowed_token_kinds == 0 ? "none" : remote_reader::format_token_kinds_header(allowed_token_kinds))
         << ']';
 }
@@ -574,7 +588,7 @@ struct RejectionLog {
     }
 
     void write(std::ostream& out, const std::string& authorized_host, int status, std::string_view reason,
-               bool protocol_v3, remote_reader::TokenKindMask allowed_token_kinds)
+               remote_reader::ProtocolVersion protocol, remote_reader::TokenKindMask allowed_token_kinds)
     {
         const auto suppressed = report(authorized_host, status);
         if (!suppressed.has_value()) {
@@ -587,8 +601,9 @@ struct RejectionLog {
             out << "Rejected before reservation: [" << host << "] HTTP " << status << " (" << reason << ')';
         }
         // A rejection before parsing the request has no protocol or profile information.
-        if (protocol_v3 || (allowed_token_kinds != 0 && allowed_token_kinds != remote_reader::token_kind_mask_all)) {
-            write_profile_context(out, protocol_v3, allowed_token_kinds);
+        if (protocol != remote_reader::ProtocolVersion::v2
+            || (allowed_token_kinds != 0 && allowed_token_kinds != remote_reader::token_kind_mask_all)) {
+            write_profile_context(out, protocol, allowed_token_kinds);
         }
         if (*suppressed > 0) {
             out << " (" << *suppressed << " suppressed)";
@@ -644,6 +659,23 @@ void write_failure_reason(std::ostream& out,
     out << ')';
 }
 
+void write_operation_context(std::ostream& out, const remote_transport::ApprovalEvent& event)
+{
+    if (event.protocol != remote_reader::ProtocolVersion::v4) {
+        out << " [operation not stated]";
+        return;
+    }
+    const auto& op = event.operation.value();
+    out << " [service " << op.service << ", account " << op.account;
+    if (!op.requester.empty()) {
+        out << ", requester " << op.requester;
+    }
+    if (!op.tty.empty()) {
+        out << ", tty " << op.tty;
+    }
+    out << ']';
+}
+
 bool write_approval_event(const remote_transport::ApprovalEvent& event,
                           ProxyConsole& console,
                           RejectionLog& rejections)
@@ -662,7 +694,8 @@ bool write_approval_event(const remote_transport::ApprovalEvent& event,
     if (event.kind == ApprovalEventKind::requested) {
         out << "Approval requested: [" << event.authorized_client_host << "] code "
             << event.comparison_code << " (" << seconds << "s)";
-        write_profile_context(out, event.protocol_v3, event.allowed_token_kinds);
+        write_profile_context(out, event.protocol, event.allowed_token_kinds);
+        write_operation_context(out, event);
         out << " - tap token to approve, or type 'r' + Enter to reject.\n";
         out.flush();
         if (out) {
@@ -671,7 +704,7 @@ bool write_approval_event(const remote_transport::ApprovalEvent& event,
         return static_cast<bool>(out);
     }
     if (event.kind == ApprovalEventKind::busy) {
-        rejections.write(out, event.authorized_client_host, 409, {}, event.protocol_v3, event.allowed_token_kinds);
+        rejections.write(out, event.authorized_client_host, 409, {}, event.protocol, event.allowed_token_kinds);
         return static_cast<bool>(out);
     }
     if (console.displayed_request_id == event.request_id) {
@@ -688,8 +721,9 @@ bool write_approval_event(const remote_transport::ApprovalEvent& event,
             << event.comparison_code;
         write_failure_reason(out, event.failure_category, event.pcsc_status);
     }
-    if (event.protocol_v3 || event.allowed_token_kinds != remote_reader::token_kind_mask_all) {
-        write_profile_context(out, event.protocol_v3, event.allowed_token_kinds);
+    if (event.protocol != remote_reader::ProtocolVersion::v2
+        || event.allowed_token_kinds != remote_reader::token_kind_mask_all) {
+        write_profile_context(out, event.protocol, event.allowed_token_kinds);
     }
     out << ".\n";
     out.flush();
@@ -710,6 +744,26 @@ std::string_view event_name(remote_transport::ApprovalEventKind kind)
     }
 }
 
+std::optional<std::string> write_jsonl_operation(std::ostream& out, const remote_transport::ApprovalEvent& event)
+{
+    out << ",\"protocol\":" << std::to_string(static_cast<int>(event.protocol));
+    if (event.protocol != remote_reader::ProtocolVersion::v4) {
+        return std::nullopt;
+    }
+    const auto& op = event.operation.value();
+    const auto digest = remote_reader::fingerprint_hex(operation::digest(operation::encode(op)).bytes);
+    out << ",\"op\":{\"kind\":\"pam\",\"service\":" << std::quoted(op.service);
+    out << ",\"account\":" << std::quoted(op.account);
+    if (!op.requester.empty()) {
+        out << ",\"requester\":" << std::quoted(op.requester);
+    }
+    if (!op.tty.empty()) {
+        out << ",\"tty\":" << std::quoted(op.tty);
+    }
+    out << "},\"op_digest\":" << std::quoted(digest);
+    return digest;
+}
+
 bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event,
                                 ProxyConsole& console,
                                 RejectionLog& rejections)
@@ -719,7 +773,7 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event,
     if (console.commands_closed) {
         return false;
     }
-    if (event.kind == tap_again && !console.tap_again_events) {
+    if (event.kind == tap_again && console.events == JsonlEvents::basic) {
         // Pyloros.Tray up to 1.3.2 stops the proxy on an event it does not know. Without
         // one it keeps showing the request, and that is right: the request still waits.
         return true;
@@ -740,6 +794,9 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event,
     }
     if (event.kind == requested || event.kind == tap_again) {
         out << ",\"remaining_ms\":" << std::to_string(event.remaining.count());
+    }
+    if (event.kind == requested && console.events == JsonlEvents::operation) {
+        console.displayed_operation_digest = write_jsonl_operation(out, event);
     }
     if ((event.kind == failed || event.kind == tap_again)
         && event.failure_category != pilot_reader::FailureCategory::none) {
@@ -774,6 +831,7 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event,
     }
     const bool was_rejected = console.rejected_request_id == event.request_id;
     console.displayed_request_id.reset();
+    console.displayed_operation_digest.reset();
     console.acknowledged_request_id.reset();
     // Otherwise the loop ended with an acknowledgement, the real deadline or a lost client.
     // The reader checks the last two itself and ends the attempt before it can poll.
@@ -806,7 +864,7 @@ struct ProxyOptions {
     std::optional<std::string> reader;
     bool check_config{false};
     std::optional<bool> jsonl;
-    std::optional<bool> tap_again_events;
+    std::optional<JsonlEvents> events;
 };
 
 int proxy_help(std::ostream& err)
@@ -838,10 +896,18 @@ bool parse_proxy_options(std::span<const std::string_view> args, ProxyOptions& o
             options.jsonl = args[1] == "jsonl";
             args = args.subspan(2);
         } else if (flag == "--jsonl-events") {
-            if (options.tap_again_events.has_value() || args.size() < 2 || (args[1] != "1" && args[1] != "2")) {
+            if (options.events.has_value() || args.size() < 2) {
                 return false;
             }
-            options.tap_again_events = args[1] == "2";
+            if (args[1] == "1") {
+                options.events = JsonlEvents::basic;
+            } else if (args[1] == "2") {
+                options.events = JsonlEvents::tap_again;
+            } else if (args[1] == "3") {
+                options.events = JsonlEvents::operation;
+            } else {
+                return false;
+            }
             args = args.subspan(2);
         } else if (flag == "--check-config") {
             if (options.check_config) {
@@ -855,7 +921,7 @@ bool parse_proxy_options(std::span<const std::string_view> args, ProxyOptions& o
     }
     const bool jsonl = options.jsonl.value_or(false);
     return !options.config_path.empty() && !(options.check_config && jsonl)
-        && !(options.tap_again_events.has_value() && !jsonl);
+        && !(options.events.has_value() && !jsonl);
 }
 
 void populate_server_config(const remote_config::ProxyConfig& config,
@@ -936,13 +1002,14 @@ static int serve_proxy(std::span<const std::string_view> args,
 
     ProxyConsole console{out};
     console.jsonl = options.jsonl.value_or(false);
-    console.tap_again_events = options.tap_again_events.value_or(false);
+    console.events = options.events.value_or(JsonlEvents::basic);
     std::optional<LineWriter> events;
     std::optional<LineWriter> diagnostics;
     if (console.jsonl) {
         events.emplace(out, runtime.jsonl_write_timeout, stalled);
         diagnostics.emplace(err, runtime.jsonl_write_timeout, stalled);
         console.output = &*events;
+        console.diagnostics = &*diagnostics;
         console.output_mutex = events->output_mutex();
     }
     RejectionLog rejections{runtime.rejection_log_clock};
@@ -952,12 +1019,13 @@ static int serve_proxy(std::span<const std::string_view> args,
 
     remote_transport::ServerConfig server_config;
     populate_server_config(config, runtime.override_listen_port, server_config);
+    server_config.supports_operation_binding = !console.jsonl || console.events == JsonlEvents::operation;
     const auto log_rejection = [&console, &rejections, &diagnostics](
                                    const remote_transport::PreReservationRejection& rejection) {
         std::scoped_lock lock(console.mutex);
         std::ostringstream line;
         rejections.write(console.jsonl ? line : console.out, rejection.authorized_client_host,
-                         rejection.http_status, rejection.reason, rejection.protocol_v3,
+                         rejection.http_status, rejection.reason, rejection.protocol,
                          rejection.allowed_token_kinds);
         if (console.jsonl && line.tellp() > 0) {
             diagnostics->post(std::move(line).str());

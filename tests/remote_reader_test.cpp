@@ -1379,7 +1379,7 @@ void test_protocol_v3_framing()
     {
         const auto parsed_v2 = pyloros::remote_reader::parse_versioned_challenge_request(v2_req, host);
         check(parsed_v2.status == RequestParseStatus::ok && parsed_v2.version == ProtocolVersion::v2
-                  && parsed_v2.challenge == challenge && !parsed_v2.requested_token_kinds.has_value(),
+                  && parsed_v2.challenge == challenge && !parsed_v2.requested_token_kinds && !parsed_v2.operation,
               "Valid v2 request failed versioned parse");
     }
 
@@ -1398,7 +1398,7 @@ void test_protocol_v3_framing()
 
         const auto parsed_v3 = pyloros::remote_reader::parse_versioned_challenge_request(v3_req, host);
         check(parsed_v3.status == RequestParseStatus::ok && parsed_v3.version == ProtocolVersion::v3
-                  && parsed_v3.challenge == challenge && parsed_v3.requested_token_kinds == mask,
+                  && parsed_v3.challenge == challenge && parsed_v3.requested_token_kinds == mask && !parsed_v3.operation,
               "Valid v3 request failed versioned parse");
     }
 
@@ -1435,10 +1435,10 @@ void test_protocol_v3_framing()
               == RequestParseStatus::upgrade_required,
           "Protocol v1 did not require upgrade");
     check(pyloros::remote_reader::parse_versioned_challenge_request(
-              make_raw_request("X-Pyloros-Protocol: 4\r\n", 32), host)
+              make_raw_request("X-Pyloros-Protocol: 5\r\n", 32), host)
                   .status
               == RequestParseStatus::upgrade_required,
-          "Protocol v4 did not require upgrade");
+          "Protocol v5 did not require upgrade");
 
     // The probe of doctor --connect: well-formed for every parser since 1.0, so only its version is refused.
     const auto probe = pyloros::remote_reader::format_probe_request(host);
@@ -1453,7 +1453,7 @@ void test_protocol_v3_framing()
 
     // Malformed body/framing -> bad_request (400) before version check, and empty/oversized inputs fail closed.
     check(pyloros::remote_reader::parse_versioned_challenge_request(
-              make_raw_request("X-Pyloros-Protocol: 4\r\n", 16), host)
+              make_raw_request("X-Pyloros-Protocol: 5\r\n", 16), host)
                   .status
               == RequestParseStatus::bad_request,
           "Short challenge body with unknown version did not yield bad_request");
@@ -1682,6 +1682,116 @@ void test_protocol_v3_framing()
     }
 }
 
+void test_protocol_v4_requests()
+{
+    namespace reader = pyloros::remote_reader;
+    using pyloros::operation::PamOperation;
+    using reader::ProtocolVersion;
+    using reader::RequestParseStatus;
+
+    Challenge nonce{};
+    for (std::size_t i = 0; i < nonce.size(); ++i) {
+        nonce[i] = static_cast<std::uint8_t>(i);
+    }
+    const auto request = [&](const std::string& headers) {
+        auto raw = to_bytes("POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader\r\n" + headers
+                            + "Content-Type: application/octet-stream\r\nContent-Length: 32\r\n\r\n");
+        raw.insert(raw.end(), nonce.begin(), nonce.end());
+        return raw;
+    };
+    const std::string v4 = "X-Pyloros-Protocol: 4\r\n";
+    const std::string kinds = "X-Pyloros-Token-Kinds: piv-p256,emv-visa-fdda\r\n";
+    const std::string operation = "X-Pyloros-Operation: ";
+    const std::string description = "010101047375646f0205616c6963650305616c696365040a2f6465762f7074732f33";
+    const auto op = operation + description + "\r\n";
+    const auto valid = request(v4 + kinds + op);
+    const auto parsed = reader::parse_versioned_challenge_request(valid, "reader");
+    const auto mask = reader::token_kind_mask_piv_p256 | reader::token_kind_mask_emv_visa_fdda;
+    check(parsed.status == RequestParseStatus::ok && parsed.version == ProtocolVersion::v4
+              && parsed.challenge == nonce && parsed.requested_token_kinds == mask
+              && parsed.operation == PamOperation{"sudo", "alice", "alice", "/dev/pts/3"},
+          "Protocol 4 lost the nonce, profiles or operation from the first test vector");
+
+    // At the minimum and maximum lengths, normal HTTP field-name casing and OWS rules still apply.
+    const auto minimum = request(v4 + kinds + "x-pyloros-operation:\t0101010161020162 \t\r\n");
+    check(reader::parse_versioned_challenge_request(minimum, "reader").operation == PamOperation{"a", "b"},
+          "Protocol 4 rejected the shortest operation");
+    const auto longest = "01010140" + std::string(128, '6') + "0220" + std::string(64, '6') + "0340"
+        + std::string(128, '6') + "0440" + std::string(128, '6');
+    const auto maximum = request(v4 + kinds + operation + longest + "\r\n");
+    const std::string field(64, 'f');
+    check(reader::parse_versioned_challenge_request(maximum, "reader").operation
+              == PamOperation{field, std::string(32, 'f'), field, field},
+          "Protocol 4 rejected the longest operation");
+
+    const auto reject = [&](const std::string& headers) {
+        const auto result = reader::parse_versioned_challenge_request(request(headers), "reader");
+        check(result.status == RequestParseStatus::bad_request && result.version == ProtocolVersion::v2
+                  && result.challenge == Challenge{} && !result.requested_token_kinds && !result.operation,
+              "Malformed operation request did not fail with an empty bad_request");
+    };
+    reject(op);
+    reject("X-Pyloros-Protocol: 2\r\n" + op);
+    reject("X-Pyloros-Protocol: 3\r\n" + kinds + op);
+    reject(v4 + kinds);
+    reject(v4 + op);
+    reject(v4 + kinds + op + "x-pyloros-operation: " + description + "\r\n");
+    reject(v4 + kinds + op + kinds);
+    reject(v4 + kinds + op + v4);
+    reject(v4 + "X-Pyloros-Token-Kinds: emv-visa-fdda,piv-p256\r\n" + op);
+    reject(v4 + kinds + "X-Pyloros-Operation : " + description + "\r\n");
+    reject(v4 + kinds + operation + longest + "00\r\n");
+    // Both headers fit on the wire, but the service and account exceed their own limits.
+    reject(v4 + kinds + operation + "01010141" + std::string(130, '6') + "020162\r\n");
+    reject(v4 + kinds + operation + "01010101610221" + std::string(66, '6') + "\r\n");
+    for (const auto* invalid : {
+             "", "01010101610201", "01010101610201620", // empty value, too short, odd
+             "010101016F020162", "010101016g020162", "01010101 6020162", // uppercase, non-hex, space
+             "0201010161020162", "0102010161020162", // unknown format or kind
+             "0101010161020262", "010101016102016200", // truncation and trailing data
+             "0101010161020162050163", "01010101610201620300", // unknown or empty optional field
+             "0101010161020162020162", "0101020162010161", // duplicate or out of order
+             "0101010461616161", "0101020461616161", // missing account or service
+             "010101010a020162", "010101016102012e", // control character or invalid account
+         }) {
+        reject(v4 + kinds + operation + invalid + "\r\n");
+    }
+    expect_rejection([&] { static_cast<void>(reader::parse_challenge_request(valid, "reader")); },
+                     "unbound challenge", "Legacy parser exposed an unbound protocol 4 nonce");
+    expect_rejection([&] { static_cast<void>(reader::parse_challenge_request(request(op), "reader")); },
+                     "operation header", "Legacy parser ignored the operation");
+}
+
+void test_protocol_v4_responses()
+{
+    namespace reader = pyloros::remote_reader;
+    using reader::ProtocolVersion;
+    const auto v4 = ProtocolVersion::v4;
+    const Proof proof{Kind::piv_p256, Bytes{0x30, 0x02, 0x01, 0x01}, {}};
+    const auto processing = reader::format_processing_response(500ms, v4);
+    const auto success = reader::format_proof_response(proof, v4);
+    const auto denied = reader::format_error_response(422, "Unprocessable Content", v4);
+    check(processing == to_bytes("HTTP/1.1 102 Processing\r\nX-Pyloros-Protocol: 4\r\n"
+                                 "X-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: 500\r\n\r\n"),
+          "Unexpected protocol 4 processing response");
+    check(success == to_bytes("HTTP/1.1 200 OK\r\nX-Pyloros-Protocol: 4\r\n"
+                              "Content-Type: application/octet-stream\r\nX-Pyloros-Token-Kind: piv-p256\r\n"
+                              "Content-Length: 4\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                              "\x30\x02\x01\x01"),
+          "Unexpected protocol 4 proof response");
+    check(denied == to_bytes("HTTP/1.1 422 Unprocessable Content\r\nX-Pyloros-Protocol: 4\r\n"
+                             "Content-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"),
+          "Unexpected protocol 4 profile denial");
+    expect_rejection([&] { static_cast<void>(reader::parse_processing_response_v3(processing)); },
+                     "X-Pyloros-Protocol v3", "Protocol 3 accepted protocol 4 reservation");
+    expect_rejection([&] { static_cast<void>(reader::parse_proof_response_v3(success)); },
+                     "X-Pyloros-Protocol v3", "Protocol 3 accepted protocol 4 proof");
+    check(!reader::is_v3_profile_denied_response(reader::parse_error_response(denied)),
+          "Protocol 3 accepted protocol 4 profile denial");
+    expect_rejection([&] { static_cast<void>(reader::format_proof_response(proof, static_cast<ProtocolVersion>(5))); },
+                     "Unknown protocol version", "Unknown response version implicitly downgraded");
+}
+
 } // namespace
 
 int main()
@@ -1690,6 +1800,8 @@ int main()
         test_fingerprints_and_allowlist();
         test_http_framing();
         test_protocol_v3_framing();
+        test_protocol_v4_requests();
+        test_protocol_v4_responses();
         test_pending_attempt();
         test_mtls_exchange();
         return 0;
