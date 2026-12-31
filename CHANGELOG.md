@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-31
+
 ### Changed
 
 - Remote `pam_pyloros.so` now requires [protocol 4](docs/operation-binding.md).

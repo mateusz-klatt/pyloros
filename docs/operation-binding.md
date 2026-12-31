@@ -1,15 +1,15 @@
 # Operation-bound approval (protocol 4)
 
-**Unreleased.** The proxy, Windows Tray and remote PAM client now support
-protocol 4. In the published 1.4.0 release, remote PAM still uses protocol 2.
+**New in 1.5.0.** The proxy, Windows Tray and remote PAM client support
+protocol 4. Remote PAM in 1.4.0 uses protocol 2.
 [Upgrade the reader host first](#peers-of-different-versions).
 
 This design answers the five open items of
 [`pyl6-approval-binding.md`](pyl6-approval-binding.md) for Linux-PAM requests.
-Decisions P1A and P2A stay as they are. Before release, the project owner must
-[confirm the migration and its limits](#to-confirm-before-a-release). The
-client also needs independent security review and a physical token trial on
-both client hosts.
+Decisions P1A and P2A stay as they are. Before deploying, review the
+[migration and its limits](#to-confirm-before-a-release). Release acceptance
+requires independent security review and a physical token trial on both
+client hosts.
 
 ## What it does
 
@@ -368,7 +368,7 @@ Not covered:
 4. **Tray.** [Merged in pyloros-dotnet #54](https://github.com/mateusz-klatt/pyloros-dotnet/pull/54).
    Tray starts its bundled proxy with `--jsonl-events 3`, checks the digest
    and shows the fields.
-5. **Client.** In this tree, `pam_pyloros.so` builds the description and
+5. **Client.** In 1.5.0, `pam_pyloros.so` builds the description and
    selects the profiles of the enrolled keys. `request_remote_proof` sends
    protocol 4 when the endpoint has a description. It sends `N` on the wire
    and uses `C` for the comparison code and local verification.

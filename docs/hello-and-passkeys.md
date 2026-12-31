@@ -2,11 +2,11 @@
 
 **Research for [#175](https://github.com/mateusz-klatt/pyloros/issues/175)
 and [#176](https://github.com/mateusz-klatt/pyloros/issues/176).** Pyloros
-1.4.0 supports [PIV and two EMV profiles](../include/pyloros/token.hpp).
-It has no Hello or passkey enrollment or verification. The
-[operation binding library](operation-binding.md) exists, but the proxy,
-Tray and PAM have yet to use it. These proposals leave protocol 4 for
-cards and make no change to deployed authentication.
+1.5.0 supports [PIV and two EMV profiles](../include/pyloros/token.hpp).
+The proxy, Tray and remote PAM now use [operation binding](operation-binding.md)
+for cards. The released client has no Hello or passkey enrollment or verification.
+These proposals leave protocol 4 for cards and make no change to deployed
+authentication.
 
 **First experiment.** Use a disposable Linux verifier, a dedicated HTTPS
 site on the test network and a new passkey in Edge or Chrome with Windows

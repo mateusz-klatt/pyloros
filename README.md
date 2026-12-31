@@ -18,7 +18,7 @@
 
 A stateless HTTPS mTLS 1.3 reader proxy (`pylorosctl serve-proxy`) runs on the workstation attached to your USB PC/SC contactless reader (Windows, macOS, or Linux). The remote Linux host verifies each hardware signature locally against `/etc/security/pyloros/<user>`. Remote mode never falls back to card UID matching.
 
-**Unreleased change to remote PAM.** The published 1.4.0 module uses protocol 2. In this tree, `pam_pyloros.so remote=` requires [protocol 4](docs/operation-binding.md). The client and proxy each derive the 32-byte challenge from a fresh random nonce and the PAM operation. They use that challenge for the token proof and the TLS comparison code.
+**Upgrade the reader host first.** The 1.4.0 module uses protocol 2. Starting with 1.5.0, `pam_pyloros.so remote=` requires [protocol 4](docs/operation-binding.md). The client and proxy each derive the 32-byte challenge from a fresh random nonce and the PAM operation. They use that challenge for the token proof and the TLS comparison code.
 
 Before tapping, check the requesting host, service, account and any requester and terminal shown at the reader. Compare the code (`XXXX-XXXX`) with the one in the Linux terminal. Reject unexpected requests even if the codes match. For `sudo`, the account is normally the invoking user. The approval covers authentication only. It does not identify a command or the target account.
 
