@@ -418,13 +418,15 @@ void test_piv_stack(const fs::path& directory, const std::string& auth, const st
         }
     }
     for (const auto broken_conversation : {&fail_second_message, &throw_on_second_message}) {
+        // The fake reader lifts the token only on its first call in each case.
+        take_pam_test_with_card_calls();
         write_policy_and_case(directory, "piv-lifted-once", required);
         CapturedInfo shown;
         const pam_conv conversation{broken_conversation, &shown};
         const int status = run_pam_conversation(directory, piv_user, 0, conversation);
         verify_pam_outcome("Local PAM ignores a broken conversation on the second prompt", status, PAM_SUCCESS, {}, -1);
-        if (shown.messages != std::vector{tap_prompt, tap_again}) {
-            throw std::runtime_error("Local PAM did not try to ask for another tap once");
+        if (take_pam_test_with_card_calls() != 2 || shown.messages != std::vector{tap_prompt, tap_again}) {
+            throw std::runtime_error("Expected exactly two card exchanges and one request to tap again");
         }
     }
     // The prompt and then the result message throw: the login still fails with its own reason.
