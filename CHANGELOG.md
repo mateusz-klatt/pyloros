@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.2] - 2027-01-02
+
+Update Pyloros on Windows. The code is the same as in 1.5.1, so Linux and macOS
+do not need this update.
+
 ### Security
 
 - The Windows CLI and C library now contain OpenSSL 3.5 LTS (3.5.10), built
@@ -14,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   GitHub runner, and OpenSSL no longer supports the 3.6 series. A release now
   requires the newest patch release of the LTS series for Windows. See
   [Updating OpenSSL for Windows](docs/release.md#updating-openssl-for-windows).
+- A .NET program on Windows brings its own `pyloros.dll`. Replace this file
+  together with the SHA-256 that the program expects. The NuGet package stays
+  at 1.5.1, because it contains no OpenSSL.
 
 ## [1.5.1] - 2027-01-01
 
