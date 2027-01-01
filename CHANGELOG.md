@@ -7,11 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.1] - 2027-01-01
+
 ### Fixed
 
-- A PAM conversation that throws a C++ exception while it shows a tap prompt of
-  direct local mode or `supervisor=` no longer ends the calling program. As with
-  any other prompt that cannot be shown, the token still decides the login.
+- In local and `supervisor=` modes, a C++ exception from the application's
+  PAM conversation while asking the user to tap a token no longer terminates
+  the application. The module continues to check the token. Remote PAM still
+  stops the attempt if it cannot display the comparison code.
 
 ## [1.5.0] - 2026-12-31
 
