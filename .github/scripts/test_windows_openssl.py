@@ -191,7 +191,7 @@ class BuildTest(unittest.TestCase):
         self.installed = ("include/openssl/ssl.h", "lib/libcrypto.lib", "lib/libssl.lib")
         for patch in (
             mock.patch.object(wo, "download", side_effect=self.fake_download),
-            mock.patch.object(wo, "msvc_environment", return_value={"PATH": "msvc-tools"}),
+            mock.patch.object(wo, "msvc_environment", return_value={"PATH": "msvc-tools", "_CL_": "/MD"}),
             mock.patch.object(wo.shutil, "which", return_value="nmake.exe"),
             mock.patch.object(wo.subprocess, "run", side_effect=self.fake_run),
         ):
@@ -239,6 +239,7 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(build_libs, ["nmake.exe", "/nologo", "/s", "build_libs"])
         self.assertEqual(install[:4], ["nmake.exe", "/nologo", "/s", "install_dev"])
         for _, env in self.steps:
+            self.assertNotIn("_CL_", env)
             self.assertRegex(env["PATH"], rf"nasm-{re.escape(wo.NASM_VERSION)}.msvc-tools$")
             self.assertRegex(
                 env["CL"], rf'^/experimental:deterministic /pathmap:".*openssl-{re.escape(wo.OPENSSL_VERSION)}"=\.$'
