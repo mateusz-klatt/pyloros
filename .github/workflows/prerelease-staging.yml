@@ -25,6 +25,8 @@ on:
       - .github/scripts/test_release_assets.py
       - .github/scripts/check_release_ci.py
       - .github/scripts/test_check_release_ci.py
+      - .github/scripts/windows_openssl.py
+      - .github/scripts/test_windows_openssl.py
       - .github/scripts/install_ubuntu_dependencies.sh
       - .github/workflows/prerelease-staging.yml
       - .github/workflows/release.yml
@@ -73,6 +75,7 @@ jobs:
           ${{ matrix.python }} -B .github/scripts/test_stage_prerelease.py -v
           ${{ matrix.python }} -B .github/scripts/test_release_assets.py -v
           ${{ matrix.python }} -B .github/scripts/test_check_release_ci.py -v
+          ${{ matrix.python }} -B .github/scripts/test_windows_openssl.py -v
 
       - name: Install Linux build dependencies
         if: matrix.target_os == 'linux'
@@ -162,11 +165,37 @@ jobs:
           echo "BINARY_PATH=$bin" >> "$GITHUB_ENV"
           echo "SDK_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
 
-      - name: Build unsigned Release CLI and verify Windows DLL (Windows)
+      - name: Warn if the pinned OpenSSL is not the newest patch release (Windows)
         if: matrix.target_os == 'windows'
         shell: bash
         env:
-          OPENSSL_ROOT_DIR: C:/Program Files/OpenSSL
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python -I .github/scripts/windows_openssl.py check-pin --warn-only
+
+      - name: Build the pinned OpenSSL (Windows)
+        if: matrix.target_os == 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I .github/scripts/windows_openssl.py build "$RUNNER_TEMP/openssl"
+          echo "OPENSSL_ROOT_DIR=$RUNNER_TEMP/openssl" >> "$GITHUB_ENV"
+
+      # ci.yml tests with the OpenSSL of the runner. Only this step uses the one that ships.
+      - name: Run all tests with the pinned OpenSSL (Windows)
+        if: matrix.target_os == 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_dir="$RUNNER_TEMP/pyloros-tests"
+          cmake -S . -B "$build_dir" -G "Visual Studio 17 2022" -A x64 \
+            -DOPENSSL_USE_STATIC_LIBS=ON -DOPENSSL_MSVC_STATIC_RT=ON \
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          cmake --build "$build_dir" --config Release --parallel
+          ctest --test-dir "$build_dir" -C Release --output-on-failure --no-tests=error
+
+      - name: Build unsigned Release CLI and verify Windows DLL (Windows)
+        if: matrix.target_os == 'windows'
+        shell: bash
         run: |
           set -euo pipefail
           build_dir="$RUNNER_TEMP/pyloros-release"
@@ -210,6 +239,7 @@ jobs:
             -ExpectedVersion "$base_version" \
             -ExpectedConfig Release \
             -TargetKind Dll
+          python -I .github/scripts/windows_openssl.py verify "$bin" "$dll"
           echo "BINARY_PATH=$bin" >> "$GITHUB_ENV"
           echo "SDK_LIBRARY_PATH=$dll" >> "$GITHUB_ENV"
 
@@ -260,7 +290,6 @@ jobs:
             cmp -s "$BINARY_PATH" "$alt_build/pylorosctl"
             cmp -s "$SDK_LIBRARY_PATH" "$alt_build/libpyloros.dylib"
           elif [[ "$TARGET_OS" == "windows" ]]; then
-            export OPENSSL_ROOT_DIR="C:/Program Files/OpenSSL"
             cmake -S "$alt_root" -B "$alt_build" -G "Visual Studio 17 2022" -A x64 \
               -DBUILD_TESTING=OFF -DOPENSSL_USE_STATIC_LIBS=ON \
               -DOPENSSL_MSVC_STATIC_RT=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded

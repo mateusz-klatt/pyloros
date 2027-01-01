@@ -128,6 +128,10 @@ follows the same isolated draft-release model used by Proxenos and Iris:
   digests between jobs. Signing jobs verify every incoming binary and library digest
   before signing. `verify-macos` checks the signed macOS files before `sign-windows`
   runs.
+- **OpenSSL for Windows from source:** `build-windows` builds a pinned OpenSSL LTS
+  release instead of using the copy on the runner. `check-release` requires the newest
+  patch release of that series, and `verify-windows-archive` checks the version in the
+  signed files. See [Updating OpenSSL for Windows](#updating-openssl-for-windows).
 - **Native verification on final archives:** `verify-linux-archive`,
   `verify-linux-arm64-archive`, `verify-macos-archive`, and
   `verify-windows-archive` independently check the packaged release bundle
@@ -165,7 +169,9 @@ unchanged:
   `ZERO_AR_DATE=1`.
 - **MSVC (Windows):** `/Brepro`, `/experimental:deterministic`, and `/pathmap`
   normalize compiler outputs, and `/BREPRO` normalizes static archives and linked
-  PE images before Authenticode timestamped signing.
+  PE images before Authenticode timestamped signing. The OpenSSL build for Windows
+  uses `/experimental:deterministic` and `/pathmap` too, because OpenSSL puts the
+  names of its source files into error messages.
 - **Archive packaging:** `.github/scripts/stage_prerelease.py` writes deterministic
   PAX tarballs (`mtime=1704067200`, `uid=0`, `gid=0`, gzip `mtime=0`) and ZIP
   archives (fixed timestamp and sorted member order), and `.github/workflows/prerelease-staging.yml`
@@ -284,6 +290,36 @@ binaries they redistribute.
 
 For `CERTUM_EMAIL` and `CERTUM_OTP`, update the protected signing environments
 in all three repositories if the configured account or its credentials change.
+
+## Updating OpenSSL for Windows
+
+The Windows files contain a static copy of OpenSSL that
+[`.github/scripts/windows_openssl.py`](../.github/scripts/windows_openssl.py) builds
+from source. A release stops if OpenSSL has a newer patch release of the same series,
+or if the script cannot read the list of OpenSSL releases. To update the copy:
+
+1. Download `openssl-<version>.tar.gz` and its `.asc` signature from the
+   [OpenSSL releases](https://github.com/openssl/openssl/releases).
+2. Import [`pubkeys.asc`](https://openssl-library.org/source/pubkeys.asc) and check the
+   signature. The primary key must have the fingerprint shown on the
+   [OpenSSL download page](https://openssl-library.org/source/).
+
+   ```sh
+   version=3.5.10 # Use the new version.
+   gpg --import pubkeys.asc
+   gpg --verify "openssl-${version}.tar.gz.asc" "openssl-${version}.tar.gz"
+   sha256sum "openssl-${version}.tar.gz"
+   ```
+
+3. Change `OPENSSL_VERSION`, `OPENSSL_DATE` (the release date) and `OPENSSL_SHA256`
+   in the script.
+4. Open a pull request. The staging workflow builds this OpenSSL, runs all tests with
+   it and checks the Windows files. The reviewer repeats step 2 and compares the
+   SHA-256.
+
+Support for OpenSSL 3.5 ends on 8 April 2030. Move to a newer LTS series before that
+day. This also changes `OPENSSL_SUPPORT_END` and the series in
+`test_windows_openssl.py`.
 
 ## Verifying downloaded release assets
 
