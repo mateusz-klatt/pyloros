@@ -39,7 +39,8 @@ TODO(names): the command.
 
 1. Run the command as root on the Linux host. It shows a comparison code.
 2. The tray shows that this is an **enrollment**, with the host, the account
-   and the code. Compare the code, then select **Approve**.
+   and the code. Compare the code, then select **Approve**. Reject an
+   enrollment that you did not start.
 3. Windows asks for your PIN, fingerprint or face. Windows Hello creates a new
    key on the reader host, only for Pyloros.
 4. Windows asks a second time. This tests the new key. Linux saves the key
@@ -56,7 +57,8 @@ Linux host.
 
 1. The Linux terminal and the tray show the same code. Check the code, the
    host, the service and the account.
-2. Select **Approve** in the tray.
+2. Select **Approve** in the tray. TODO(owner): is one click enough, or does
+   the person also type the code from the terminal?
 3. Windows asks for your PIN, fingerprint or face.
 
 TODO(test): does Windows wait for a click after it recognizes your face? In any
@@ -86,7 +88,14 @@ stays in Windows is then useless. You can delete it there too.
   each account and each Linux host, then remove the old keys.
 - **Lost or stolen computer:** remove its keys on every Linux host at once. Then
   stop trusting that reader host, as for cards: issue new certificates from a
-  new CA.
+  new CA. Your other reader hosts get new certificates too, so read the next
+  point.
+- **New certificates for a reader host:** TODO(V16), not decided yet. The
+  proposal: a saved key belongs to the private key of the reader host's
+  certificate. If you renew the certificate and keep that private key, nothing
+  changes. With a new private key, Linux refuses Hello for this reader host and
+  does not ask for a card instead. Remove the saved key on each Linux host, then
+  enroll again. Cards work as soon as the saved key is removed.
 - **New PIN:** TODO(test): does the key survive a changed PIN and a PIN that was
   reset because it was forgotten? Have your other way in ready before you try.
 
