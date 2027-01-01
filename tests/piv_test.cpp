@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -359,6 +360,60 @@ void test_simulated_token_authentication()
     check(removed_calls == 2, "Mid-exchange removal did not occur on second APDU");
 }
 
+Bytes from_hex(const std::string& digits)
+{
+    Bytes bytes;
+    for (std::size_t at = 0; at < digits.size(); at += 2) {
+        bytes.push_back(static_cast<std::uint8_t>(std::stoi(digits.substr(at, 2), nullptr, 16)));
+    }
+    return bytes;
+}
+
+// A change of the OpenSSL version must not change which signatures pass.
+void test_signature_limits()
+{
+    // The key was computed from a signature: r = 5 and s = 1 are valid for it and this challenge.
+    const auto key = pyloros::piv::read_public_key_bytes(from_hex(
+        "04334164f92f7a648efef2c7922ba586ba2f7ca622794e4e6f6483f082c65fecbb"
+        "a4ddb82c22e7bcf2708a2cb7707c30f4da4319abc433cb27b188c3acc3d22bd2"));
+    Challenge challenge{};
+    std::iota(challenge.begin(), challenge.end(), std::uint8_t{0});
+    const auto verify = [&](const std::string& signature) {
+        pyloros::piv::verify_signature(key, challenge, from_hex(signature));
+    };
+    // The order of the group without its last byte, 51, as the start of a DER integer.
+    const std::string order = "022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc6325";
+
+    verify("3006" "020105" "020101");
+    verify("3026" "020105" + order + "50"); // s and order - s are both valid
+
+    const auto refuse = [&](const std::string& signature, const char* message) {
+        expect_rejection([&] { verify(signature); }, "verification failed", message);
+    };
+    refuse("3006" "020100" "020101", "r = 0 was accepted");
+    refuse("3006" "020105" "020100", "s = 0 was accepted");
+    refuse("3026" + order + "51" "020101", "r = order was accepted");
+    refuse("3026" + order + "56" "020101", "r + order was accepted");
+    refuse("3026" "020105" + order + "51", "s = order was accepted");
+    refuse("3026" "020105" + order + "52", "s + order was accepted");
+    refuse("3006" "0201fb" "020101", "A negative r was accepted");
+    refuse("3006" "020105" "0201ff", "A negative s was accepted");
+
+    // The right numbers, but not in DER.
+    refuse("3007" "02020005" "020101", "A needless zero byte in r was accepted");
+    refuse("3007" "020105" "02020001", "A needless zero byte in s was accepted");
+    refuse("308106" "020105" "020101", "A needless long length was accepted");
+    refuse("3007" "02810105" "020101", "A needless long length of r was accepted");
+    refuse("3080" "020105" "020101" "0000", "An indefinite length was accepted");
+    refuse("3106" "020105" "020101", "A set was accepted in place of a sequence");
+    refuse("3006" "0a0105" "020101", "An enumerated value was accepted in place of r");
+    refuse("3003" "020105", "A signature without s was accepted");
+    refuse("3009" "020105" "020101" "020101", "A third number was accepted");
+    refuse("3006" "020105" "020101" "00", "A byte after the signature was accepted");
+    refuse("3006" "020105" "0201", "A signature without its last byte was accepted");
+    refuse(std::string(62, '0') + "05" + std::string(62, '0') + "01", "r and s without DER were accepted");
+}
+
 Bytes make_ber_tlv(std::uint8_t tag, std::span<const std::uint8_t> value)
 {
     Bytes out{tag};
@@ -614,6 +669,7 @@ int main()
         test_public_key_parsing();
         test_response_parsing();
         test_simulated_token_authentication();
+        test_signature_limits();
         test_read_only_key_export();
         return 0;
     } catch (const std::exception& error) {
