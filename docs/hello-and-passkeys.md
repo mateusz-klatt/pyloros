@@ -8,6 +8,9 @@ for cards. The released client has no Hello or passkey enrollment or verificatio
 These proposals leave protocol 4 for cards and make no change to deployed
 authentication.
 
+See the [native Windows approval proposal](hello-approval.md) for the
+separate Hello and TPM acceptance criteria and the interoperability vectors.
+
 **Local experiment.** In one [Windows 11 trial](../examples/webauthn-lab/README.md#reproduce-the-checks),
 the operator created a test passkey in Edge and approved a request.
 Linux in WSL verified the assertion over HTTP on loopback. The lab grants
