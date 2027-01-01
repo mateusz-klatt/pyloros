@@ -178,6 +178,9 @@ def build(out_dir: Path) -> None:
             raise ValueError("nmake was not found in the Visual Studio environment")
 
         source = work / f"openssl-{OPENSSL_VERSION}"
+        # Error messages name the source file. Keep the build directory out of them, so that
+        # every build gives the same files. OpenSSL records the flags of Configure, but not these.
+        env["CL"] = f'/experimental:deterministic /pathmap:"{source}"=.'
         stage = work / "stage"
         run_step(
             [PERL, "Configure", *CONFIGURE_OPTIONS, f"--prefix={PREFIX}", f"--openssldir={OPENSSLDIR}"],
@@ -282,7 +285,13 @@ def main(argv: list[str] | None = None) -> int:
             check_pin(
                 datetime.datetime.now(datetime.timezone.utc).date(), os.environ.get("GITHUB_TOKEN", "")
             )
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as err:
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        http.client.HTTPException,
+        subprocess.CalledProcessError,
+    ) as err:
         if args.command == "check-pin" and args.warn_only:
             print(f"::warning title=OpenSSL for Windows::{err}")
             return 0

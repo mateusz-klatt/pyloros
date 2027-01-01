@@ -3,6 +3,7 @@
 import contextlib
 import datetime
 import hashlib
+import http.client
 import io
 from pathlib import Path
 import re
@@ -99,6 +100,7 @@ class PinTest(unittest.TestCase):
         problems = (
             {"return_value": [release(NEXT_VERSION), release(wo.OPENSSL_VERSION)]},
             {"side_effect": OSError("no network")},
+            {"side_effect": http.client.IncompleteRead(b"[")},
         )
         for problem in problems:
             with self.subTest(problem=problem), mock.patch.object(wo, "fetch_releases", **problem):
@@ -238,6 +240,9 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(install[:4], ["nmake.exe", "/nologo", "/s", "install_dev"])
         for _, env in self.steps:
             self.assertRegex(env["PATH"], rf"nasm-{re.escape(wo.NASM_VERSION)}.msvc-tools$")
+            self.assertRegex(
+                env["CL"], rf'^/experimental:deterministic /pathmap:".*openssl-{re.escape(wo.OPENSSL_VERSION)}"=\.$'
+            )
             self.assertEqual(
                 datetime.datetime.fromtimestamp(int(env["SOURCE_DATE_EPOCH"]), datetime.timezone.utc),
                 datetime.datetime.combine(

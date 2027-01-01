@@ -169,7 +169,9 @@ unchanged:
   `ZERO_AR_DATE=1`.
 - **MSVC (Windows):** `/Brepro`, `/experimental:deterministic`, and `/pathmap`
   normalize compiler outputs, and `/BREPRO` normalizes static archives and linked
-  PE images before Authenticode timestamped signing.
+  PE images before Authenticode timestamped signing. The OpenSSL build for Windows
+  uses `/experimental:deterministic` and `/pathmap` too, because OpenSSL puts the
+  names of its source files into error messages.
 - **Archive packaging:** `.github/scripts/stage_prerelease.py` writes deterministic
   PAX tarballs (`mtime=1704067200`, `uid=0`, `gid=0`, gzip `mtime=0`) and ZIP
   archives (fixed timestamp and sorted member order), and `.github/workflows/prerelease-staging.yml`
@@ -303,9 +305,10 @@ or if the script cannot read the list of OpenSSL releases. To update the copy:
    [OpenSSL download page](https://openssl-library.org/source/).
 
    ```sh
+   version=3.5.10 # Use the new version.
    gpg --import pubkeys.asc
-   gpg --verify openssl-<version>.tar.gz.asc openssl-<version>.tar.gz
-   sha256sum openssl-<version>.tar.gz
+   gpg --verify "openssl-${version}.tar.gz.asc" "openssl-${version}.tar.gz"
+   sha256sum "openssl-${version}.tar.gz"
    ```
 
 3. Change `OPENSSL_VERSION`, `OPENSSL_DATE` (the release date) and `OPENSSL_SHA256`
