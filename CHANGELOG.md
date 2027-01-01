@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- The Windows CLI and C library now contain OpenSSL 3.5 LTS (3.5.10), built
+  from the official source archive. Version 1.5.1 contains 3.6.5 from the
+  GitHub runner, and OpenSSL no longer supports the 3.6 series. A release now
+  requires the newest patch release of the LTS series for Windows. See
+  [Updating OpenSSL for Windows](docs/release.md#updating-openssl-for-windows).
+
 ## [1.5.1] - 2027-01-01
 
 ### Fixed

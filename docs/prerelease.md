@@ -50,9 +50,11 @@ extracted binary (`--help` and `emv challenge`):
   `libc++.1.dylib`, `libSystem.B.dylib`) with no Homebrew dylib dependency.
   Verification fails if `otool -L` reports any library outside
   `/System/Library/` or `/usr/lib/`.
-- **Windows (`windows_amd64`)**: configure Visual Studio 2022 (`x64`, Release)
-  with static OpenSSL and static MSVC runtime (`-DOPENSSL_USE_STATIC_LIBS=ON`,
-  `-DOPENSSL_MSVC_STATIC_RT=ON`, `-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`).
+- **Windows (`windows_amd64`)**: build the pinned OpenSSL with
+  `.github/scripts/windows_openssl.py`, run all tests with it, and configure Visual
+  Studio 2022 (`x64`, Release) with static OpenSSL and static MSVC runtime
+  (`-DOPENSSL_USE_STATIC_LIBS=ON`, `-DOPENSSL_MSVC_STATIC_RT=ON`,
+  `-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`).
   Verification parses the PE32+ import table to reject dynamic OpenSSL or
   VC++/UCRT runtime DLL imports (`libcrypto*`, `vcruntime*`, `msvcp*`,
   `ucrtbase*`) and executes the extracted binary with a sanitized `PATH`

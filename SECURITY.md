@@ -101,14 +101,20 @@ All prebuilt CLI and C SDK release binaries embed OpenSSL 3 statically (`-DOPENS
 
 Because OpenSSL is linked statically into those artifacts, operating-system OpenSSL updates on end-user machines do **not** patch them. By contrast, `pam_pyloros.so` — both in the prebuilt `pyloros-pam_<version>_linux_amd64.tar.gz` / `pyloros-pam_<version>_linux_arm64.tar.gz` archives and when built from source against the host distribution's shared OpenSSL (the default when `-DOPENSSL_USE_STATIC_LIBS=ON` is not set) — links dynamically against `libssl.so.3` and `libcrypto.so.3`, so it receives distro OpenSSL updates automatically without rebuilding Pyloros.
 
-Release builds take static OpenSSL 3 from Ubuntu 24.04 apt `libssl-dev` (`linux_amd64` and `linux_arm64`), Homebrew `openssl@3` (`darwin_arm64` and `darwin_amd64`), and the GitHub-hosted Windows runner's OpenSSL 3 static `/MT` libraries (`windows_amd64`), enforced by `.github/scripts/stage_prerelease.py` and attested in release provenance.
+Release builds take static OpenSSL 3 from these sources:
 
-When an OpenSSL security advisory is published, Pyloros follows this triage and rebuild policy (using OpenSSL's official severity scale):
+- **`linux_amd64` and `linux_arm64`:** Ubuntu 24.04 apt `libssl-dev`, which Ubuntu maintains.
+- **`darwin_arm64` and `darwin_amd64`:** Homebrew `openssl@3`.
+- **`windows_amd64`:** the official source archive of an OpenSSL LTS release, pinned by SHA-256 and built in the release workflow by `.github/scripts/windows_openssl.py`. A release stops before signing if OpenSSL has published a newer patch release of that series, or if support for the series has ended. The signed files must contain exactly the pinned version. See [Updating OpenSSL for Windows](docs/release.md#updating-openssl-for-windows).
 
-- **Critical severity** affecting TLS 1.3, X.509 certificate/chain verification, ECDSA/RSA, or `libcrypto`/`libssl` code paths used by Pyloros: publish a synchronized patch release (`1.x.(y+1)`) across `pyloros`, `pyloros-java`, and `pyloros-dotnet` (including the Windows Tray installer) as soon as patched OpenSSL 3 packages are available on the GitHub-hosted release runners — target within **72 hours** of runner package availability.
-- **High severity** affecting used code paths: publish a synchronized patch release across all three repositories within **7 days** of runner package availability.
-- **Moderate severity** affecting used code paths: include in the next scheduled patch or minor release, or within **30 days** of runner package availability.
-- **Low severity, or advisories affecting only unused subsystems** (for example CMS, DTLS, QUIC, SM2, or the FIPS provider): assess and record non-applicability in release notes or a security advisory; pick up the updated OpenSSL build automatically on the next regular release.
+`.github/scripts/stage_prerelease.py` rejects files that need a separate OpenSSL library, and the release provenance covers every archive.
+
+When an OpenSSL security advisory is published, Pyloros follows this triage and rebuild policy (using OpenSSL's official severity scale). A fix is *available* when the OpenSSL project has published it in the pinned LTS series (Windows) or when the GitHub-hosted release runners can install the patched package (Linux and macOS):
+
+- **Critical severity** affecting TLS 1.3, X.509 certificate/chain verification, ECDSA/RSA, or `libcrypto`/`libssl` code paths used by Pyloros: publish a synchronized patch release (`1.x.(y+1)`) across `pyloros`, `pyloros-java`, and `pyloros-dotnet` (including the Windows Tray installer) as soon as the fix is available — target within **72 hours**.
+- **High severity** affecting used code paths: publish a synchronized patch release across all three repositories within **7 days** after the fix is available.
+- **Moderate severity** affecting used code paths: include in the next scheduled patch or minor release, or within **30 days** after the fix is available.
+- **Low severity, or advisories affecting only unused subsystems** (for example CMS, DTLS, QUIC, SM2, or the FIPS provider): assess and record non-applicability in release notes or a security advisory. The next regular release contains the updated OpenSSL: Linux and macOS builds install the current package, and Windows releases require the newest patch release.
 
 Every security rebuild goes through the full signed release pipeline without bypassing controls: confirm the updated OpenSSL package version in the release runner logs, keep full platform signatures (Apple Developer ID + notarization, Certum Authenticode, Sigstore Cosign, GPG) and build provenance attestations intact, and list the addressed OpenSSL CVE identifiers in `CHANGELOG.md` and the GitHub release notes across all affected repositories.
 
