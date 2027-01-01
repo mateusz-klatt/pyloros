@@ -99,8 +99,9 @@ Windows prompt as a reason to cancel.
    even if the gesture completes successfully. Measure whether Windows
    closes the prompt separately from whether the verifier rejects its
    result. Compare the default five-second client timeout with a separate
-   test using `timeout_ms=30000` and `request_timeout_ms=30000` on the
-   client and proxy respectively.
+   test using client `timeout_ms=40000`, proxy `handshake_timeout_ms=5000`
+   and proxy `request_timeout_ms=30000`. The client needs time for the
+   handshake and the final reply as well as the prompt.
 5. Linux performs [assertion verification](https://www.w3.org/TR/webauthn-3/#sctn-verifying-assertion)
    using the stored key. Check the exact ID, any returned handle and the RP
    ID hash. Restrict this trial to 37 bytes of authenticator data with flags
@@ -110,8 +111,8 @@ Windows prompt as a reason to cancel.
    the challenge. Verify interoperability with the fixture below before
    integration. Keep incoming JSON, CBOR and attestation parsing outside
    PAM. Browser verification still needs the original client bytes.
-6. Re-read the authorized record, check its generation and expiry, and
-   reject a revoked or replaced key. Serialize the final decision against
+6. Re-read the authorized record. Check its generation and the attempt
+   deadline, then reject a revoked or replaced key. Serialize the decision against
    revocation and consume the pending attempt exactly once, including
    cancellation or refusal. PAM keeps attempt state in memory and writes
    no persistent signature counter in 1.6.0. A new nonce and the TLS
@@ -122,8 +123,10 @@ Windows prompt as a reason to cancel.
 ### Candidate challenge and test vectors
 
 This proposal is for cross-implementation tests. Transport framing and
-registration use separate reviews. Never use an assertion as registration
-evidence. Keep the existing comparison code derivation for `C`.
+registration use separate reviews. A login assertion cannot enroll a
+credential. A test assertion proves possession of a newly registered key
+and cannot replace TPM attestation. Keep the existing comparison code
+derivation for `C`.
 
 * `P` is one byte, `01` for a native assertion. Reject every other value,
   including `02`. A TPM requirement is a local Linux check against trusted
@@ -165,6 +168,22 @@ processes and bind the local exchange of `W` and the proof to one pending
 request in the same Windows session. Match the request, displayed digest
 and policy before calling Windows. Reject messages from a replaced process
 or a previous session. Never use the displayed code as a request ID.
+
+### Enrollment fixtures
+
+For the isolated native trial, encode enrollment as version `01`, operation
+kind `02`, then just the account field with its existing tag, length and
+validation rules. For `alice` the bytes of `D` are `01020205616c696365`.
+The operation kind and field tag occupy different positions. This kind
+is specific to the proposed native exchange. Protocol 4 continues to
+accept only its existing PAM kind.
+
+Derive the registration challenge from this `D` using the construction
+above with the label `Pyloros native WebAuthn create v1` and client data
+type `webauthn.create`. Use the same enrollment description and connection
+for the possession test with a fresh nonce and the `get` construction.
+Recompute `C` and the exporter context for each step. Test that neither
+result can satisfy a login or enroll a key for another account.
 
 ## Native trial on Windows 11
 
