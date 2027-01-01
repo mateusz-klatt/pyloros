@@ -33,6 +33,8 @@ says why.
 | V12 | 1.6.0, a PAM service whose `remote=` file does not enable Hello | any | As V2. | CI |
 | V13 | 1.6.0, account that requires Hello but has no Hello key, or only one for another reader host | any | Refuse, also if the account has a card. | CI |
 | V14 | approval of a publication | 1.6.0 | `piv-p256` only, as before. | CI |
+| V15 | 1.6.0, Hello enabled, the record of the Hello key cannot be read, is damaged or is revoked during the request | any | Refuse, also if the account has a card. Only an account without a record for this reader host uses the card. | CI |
+| V16 | 1.6.0, Hello enabled, the reader host has a new identity | any | Never a silent change from Hello to the card. The steps for a new identity are still to be designed. | CI |
 
 ## The proof on Linux
 
@@ -146,18 +148,18 @@ it.
 
 | # | Case | Expected | Test |
 | --- | --- | --- | --- |
-| K1 | an EK that `root` has confirmed on Linux by its fingerprint | accept | CI, person |
+| K1 | an EK that `root` has confirmed on Linux by its fingerprint | The EK is trusted. The checks from K5 on follow. | CI, person |
 | K2 | an EK that nobody has confirmed, also at the first registration | Refuse. The tool shows the fingerprint and asks. | CI |
-| K3 | a certificate is required as well, and it leads from this EK to a pinned TPM manufacturer | accept | vector |
+| K3 | a certificate is required as well, and it leads from this EK to a pinned TPM manufacturer | as K1 | vector |
 | K4 | a certificate is required, but it is missing, belongs to another EK or leads to another root | refuse, also with a confirmed fingerprint | vector |
 | K5 | the AIK is not `restricted`, everything else is right | Refuse before any secret is sent. Such a key also signs false statements. | vector |
 | K6 | the AIK lacks `sign`, `fixedTPM`, `fixedParent` or `sensitiveDataOrigin`, has `decrypt`, or does not sign with RSASSA and SHA-256 | refuse | vector |
-| K7 | the name of the AIK, as sent by Windows, does not fit its public area | Linux calculates the name itself and never uses the one that was sent | CI |
+| K7 | the message from Windows also has a name for the AIK | Refuse. Linux calculates the name from the public area that it has checked, and the format has no field for another one. | CI |
 | K8 | the secret is wrong, late, used before or from another connection | refuse | CI |
 | K9 | evidence for another Pyloros key or another registration, or signed by another AIK | refuse | vector |
 | K10 | the Pyloros key breaks a rule of T8, or is the AIK itself | refuse | vector |
-| K11 | a login with both signatures, for the same operation | accept | CI, person |
-| K12 | one of the two signatures is missing, wrong or for another operation | refuse | CI |
+| K11 | a login with both signatures, for the same attempt on the same connection, by the two keys that are stored together for the account | accept | CI, person |
+| K12 | one of the two signatures is missing or wrong, or belongs to another attempt, connection or pair of keys | refuse | CI |
 | K13 | a signature of the Pyloros key without the label for approvals | refuse | vector |
 | K14 | the reader host supports Hello only | Refuse. The Hello proof alone is never enough. | CI |
 
