@@ -4,8 +4,9 @@ Approve a remote `sudo` or login with your Windows PIN, fingerprint or face
 instead of a card. This is optional and off by default. Cards keep working.
 
 Read [what Hello does not protect against](../SECURITY.md#known-limitations)
-first. The key stays on the Windows computer, so anyone who can use your
-Windows account and your PIN can approve. A separate token protects better.
+first. The key is always available on the Windows computer, so anyone who can
+use your Windows account and your PIN can approve. A separate token protects
+better.
 
 ## What you need
 
@@ -24,9 +25,10 @@ Hello must be turned on at both ends:
 - **On the Linux host,** for each PAM service, in the remote configuration file
   that the service names. A service with another file is not affected.
   TODO(names): the setting. It has two levels. With the first, an account that
-  has a Hello key uses Hello, and the other accounts use their cards. With the
-  second, every account needs a Hello key, and an account without one is
-  refused even if it has a card.
+  has a Hello key for this reader host uses Hello, and the other accounts use
+  their cards. With the second, every account needs a Hello key, and an account
+  without one is refused even if it has a card. Linux also refuses the request
+  if it cannot read the saved key. It does not use the card instead.
 
 Give that file a longer time limit too. The default of 5 seconds is too short
 to compare the code and enter a PIN. TODO(names): the tested values.
@@ -38,12 +40,14 @@ TODO(names): the command.
 1. Run the command as root on the Linux host. It shows a comparison code.
 2. The tray shows that this is an **enrollment**, with the host, the account
    and the code. Compare the code, then select **Approve**.
-3. Windows asks for your PIN, fingerprint or face, and creates a new key that
-   only Pyloros uses.
+3. Windows asks for your PIN, fingerprint or face. Windows Hello creates a new
+   key on the reader host, only for Pyloros.
 4. Windows asks a second time. This tests the new key. Linux saves the key
    only if the test succeeds.
 
-If anything fails or you cancel, nothing is saved. Start again.
+If anything fails or you cancel, Linux saves nothing. Start again. Windows may
+keep the new key, which is useless without the Linux side.
+TODO(names): how to delete it in the tray.
 
 Each account has one key for each reader host. Enroll separately on every
 Linux host.
@@ -55,8 +59,8 @@ Linux host.
 2. Select **Approve** in the tray.
 3. Windows asks for your PIN, fingerprint or face.
 
-With a camera, Windows can recognize you at once. Your decision is the click
-on **Approve**, so check everything before it.
+TODO(test): does Windows wait for a click after it recognizes your face? In any
+case, your decision is the click on **Approve**, so check everything before it.
 
 Select **Reject** or cancel the Windows prompt if anything is wrong. Linux
 then refuses the request. It does not ask for a card instead.
@@ -78,8 +82,8 @@ stays in Windows is then useless. You can delete it there too.
 
 ## Replace, lose or reset the computer
 
-- **New computer:** a key cannot be moved. Enroll on the new computer for each
-  account and each Linux host, then remove the old keys.
+- **New computer:** Pyloros does not move keys. Enroll on the new computer for
+  each account and each Linux host, then remove the old keys.
 - **Lost or stolen computer:** remove its keys on every Linux host at once. Then
   stop trusting that reader host, as for cards: issue new certificates from a
   new CA.
