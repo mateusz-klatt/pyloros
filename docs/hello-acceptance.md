@@ -110,6 +110,15 @@ over the changed bytes, so that only the check in question can refuse it.
 
 ## TPM policy, 1.7.0
 
+There are two ways to do this. The owner has not decided yet.
+
+- **The Hello key has TPM evidence of its own** (T1 to T11). In the trial Windows signed this
+  evidence with SHA-1, which is refused, so no computer is known where this works.
+- **A separate Pyloros key in the TPM** signs every approval in addition to the Hello key
+  (K1 to K14). This is the preferred candidate. The design document does not have it yet.
+
+### Evidence for the Hello key
+
 | # | Case | Expected | Test |
 | --- | --- | --- | --- |
 | T1 | a TPM key with trusted evidence for exactly this key | accept | vector, person |
@@ -121,13 +130,43 @@ over the changed bytes, so that only the check in question can refuse it.
 | T7 | a valid proof after the key was removed | refuse | CI |
 | T8 | `fixedTPM`, `fixedParent`, `sensitiveDataOrigin` or `sign` missing, `restricted` or `decrypt` set | refuse | vector |
 | T9 | a chain to a root that is not pinned here, although the system trusts it | refuse | vector |
-| T10 | evidence signed with SHA-1 | Refuse. The trial on Windows 11 gave such evidence, so this policy has no supported platform yet. | vector |
+| T10 | evidence signed with SHA-1 | refuse | vector |
 | T11 | another version than `2.0`, too many or too large certificates | refuse, and nothing is cut off | vector |
+
+### A separate key in the TPM
+
+Three keys of the TPM take part, and Linux checks each of them on its own:
+
+- the **endorsement key** (EK), which belongs to the TPM itself
+- the **attestation key** (AIK), which signs what the TPM says about its other keys
+- the **Pyloros key**, which signs approvals
+
+Linux encrypts a secret for the EK and the AIK together. Only a TPM that has both can return
+it.
+
+| # | Case | Expected | Test |
+| --- | --- | --- | --- |
+| K1 | an EK that `root` has confirmed on Linux by its fingerprint | accept | CI, person |
+| K2 | an EK that nobody has confirmed, also at the first registration | Refuse. The tool shows the fingerprint and asks. | CI |
+| K3 | a certificate is required as well, and it leads from this EK to a pinned TPM manufacturer | accept | vector |
+| K4 | a certificate is required, but it is missing, belongs to another EK or leads to another root | refuse, also with a confirmed fingerprint | vector |
+| K5 | the AIK is not `restricted`, everything else is right | Refuse before any secret is sent. Such a key also signs false statements. | vector |
+| K6 | the AIK lacks `sign`, `fixedTPM`, `fixedParent` or `sensitiveDataOrigin`, has `decrypt`, or does not sign with RSASSA and SHA-256 | refuse | vector |
+| K7 | the name of the AIK, as sent by Windows, does not fit its public area | Linux calculates the name itself and never uses the one that was sent | CI |
+| K8 | the secret is wrong, late, used before or from another connection | refuse | CI |
+| K9 | evidence for another Pyloros key or another registration, or signed by another AIK | refuse | vector |
+| K10 | the Pyloros key breaks a rule of T8, or is the AIK itself | refuse | vector |
+| K11 | a login with both signatures, for the same operation | accept | CI, person |
+| K12 | one of the two signatures is missing, wrong or for another operation | refuse | CI |
+| K13 | a signature of the Pyloros key without the label for approvals | refuse | vector |
+| K14 | the reader host supports Hello only | Refuse. The Hello proof alone is never enough. | CI |
 
 ## Before a release
 
 - **D1:** documents, windows and logs of 1.6.0 never say "TPM", "hardware-bound" or
   "device-bound" about a Hello key. Linux cannot check it.
+- **D2:** with a separate TPM key, 1.7.0 may say that the approval came from the registered
+  computer. It never says that the Hello key is in the TPM, or that the TPM saw a person.
 - **F1:** the check of the proof and the parser of the attestation are fuzz targets.
 - **One session with a person:** register, approve with the PIN, approve with biometrics,
   **Reject**, cancel in the prompt, let the time run out, approve with the card reader
