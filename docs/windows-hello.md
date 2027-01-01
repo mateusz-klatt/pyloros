@@ -1,5 +1,7 @@
 # Approve with Windows Hello
 
+> **Planned for 1.6.0.** Pyloros 1.5 does not have these settings and commands.
+
 Approve a remote `sudo` or login with your Windows PIN, fingerprint or face
 instead of a card. This is optional and off by default. Cards keep working.
 
@@ -85,11 +87,13 @@ stays in Windows is then useless. You can delete it there too.
 ## Replace, lose or reset the computer
 
 - **New computer:** Pyloros does not move keys. Enroll on the new computer for
-  each account and each Linux host, then remove the old keys.
+  each account and each Linux host, then remove the old keys. If the new
+  computer takes over the name of the old one, remove the old keys first, as
+  for a new private key below.
 - **Lost or stolen computer:** remove its keys on every Linux host at once. Then
   stop trusting that reader host, as for cards: issue new certificates from a
-  new CA. Your other reader hosts then get new certificates and private keys
-  too, so read the next point.
+  new CA, also for your other reader hosts. If you replace their private keys
+  too, follow the next point.
 - **New certificate for a reader host:** Linux saves a Hello key together with
   the name of the reader host and the public key of its certificate.
   - **Same name and same private key:** nothing changes, also with a new CA that
