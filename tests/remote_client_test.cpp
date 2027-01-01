@@ -502,7 +502,8 @@ void test_sockets_stay_in_this_process()
         return ::GetHandleInformation(reinterpret_cast<HANDLE>(fd), &flags) != 0
             && (flags & HANDLE_FLAG_INHERIT) == 0;
 #else
-        return (::fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0;
+        const int flags = ::fcntl(fd, F_GETFD);
+        return flags >= 0 && (flags & FD_CLOEXEC) != 0;
 #endif
     };
 
@@ -523,6 +524,7 @@ void test_sockets_stay_in_this_process()
                 && ::getsockname(listener.get(), raw, &length) == 0,
             "Could not start the listener");
     const SocketHandle client(create_stream_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    require(is_private(client.get()), "A child process can inherit an outgoing socket");
     require(::connect(client.get(), raw, length) == 0, "Could not connect to the listener");
     const SocketHandle accepted(::accept(listener.get(), nullptr, nullptr));
     require(accepted.get() != invalid_socket, "Could not accept the connection");
