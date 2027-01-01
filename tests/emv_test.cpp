@@ -138,7 +138,24 @@ void test_proofs()
         rejected([&] { verify_challenge(key, expected, bad); }, "signature length");
         const auto wrong_key = ca_key();
         rejected([&] { verify_challenge(wrong_key, expected, baseline); }, "signature");
+        auto bad_key = key;
+        bad_key.exponent = {5};
+        rejected([&] { verify_challenge(bad_key, expected, baseline); }, "RSA exponent");
+        bad_key = key;
+        bad_key.modulus.back() ^= 1;
+        rejected([&] { verify_challenge(bad_key, expected, baseline); }, "RSA modulus");
     }
+
+    // For RSA the signature plus the modulus gives the same block. A card never sends such a number.
+    auto too_large = proof(Profile::mastercard_cda);
+    unsigned carry = 0;
+    for (std::size_t at = too_large.signature.size(); at-- > 0;) {
+        carry += unsigned{too_large.signature[at]} + key.modulus[at];
+        too_large.signature[at] = static_cast<std::uint8_t>(carry & 0xff);
+        carry >>= 8;
+    }
+    check(carry == 0, "The signature plus the modulus must fit into the signature field");
+    rejected([&] { verify_challenge(key, expected, too_large); }, "Invalid EMV RSA signature");
 
     auto visa = proof(Profile::visa_fdda);
     visa.card_authentication_data.back() ^= 1;

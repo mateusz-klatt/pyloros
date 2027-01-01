@@ -11,9 +11,10 @@ address and undefined-behavior sanitizers.
 | `config` | `remote.conf` and `proxy.conf` |
 | `piv` | Answers of a PIV token |
 | `operation` | The login description carried by protocol 4 |
+| `proof` | Signatures of PIV tokens and EMV cards, for keys that nobody can sign with |
 | `supervisor` | Packets on the socket of `serve-deadline` (Linux only) |
 
-The answers of EMV cards are not covered.
+The other answers of EMV cards are not covered.
 
 `corpus/` has correct samples and samples that are almost correct. The fuzzer
 starts from them. All keys and certificates in them were made up for these
