@@ -8,7 +8,12 @@ for cards. The released client has no Hello or passkey enrollment or verificatio
 These proposals leave protocol 4 for cards and make no change to deployed
 authentication.
 
-**First experiment.** Use a disposable Linux verifier, a dedicated HTTPS
+**Local experiment.** In one [Windows 11 trial](../examples/webauthn-lab/README.md#reproduce-the-checks),
+the operator created a test passkey in Edge and approved a request.
+Linux in WSL verified the assertion over HTTP on loopback. The lab grants
+no access and runs independently of PAM, Tray and the reader proxy.
+
+**Next experiment.** Use a disposable Linux verifier, a dedicated HTTPS
 site on the test network and a new passkey in Edge or Chrome with Windows
 Hello. With the card reader unplugged, Linux should verify a single
 approval using its own copy of the enrolled public key. Repeat without
@@ -133,7 +138,9 @@ Never retry with an older protocol or a weaker profile.
 The [HTTP limit](../include/pyloros/remote_reader.hpp) is 4,096 bytes
 including headers. The following ES256 example is an estimate. It assumes
 no extra fields and imposes trial limits of 1,024 bytes each on authenticator
-data and client JSON. Actual sizes remain unmeasured.
+data and client JSON. The [local lab](../examples/webauthn-lab/README.md#reproduce-the-checks)
+records the field sizes from one assertion. The proposed wire format
+remains untested.
 
 | Component | Bytes |
 | --- | ---: |
@@ -167,9 +174,12 @@ test deadline and measure how long each attempt holds the reservation.
 
 ## Isolated test plan and review
 
-No test credential has been created for this study. A Windows 11 capability
-check reported an [available platform authenticator](https://learn.microsoft.com/en-us/windows/win32/api/webauthn/nf-webauthn-webauthnisuserverifyingplatformauthenticatoravailable)
-and TPM 2.0 ready for attestation. All flows below remain **untested**.
+A Windows 11 capability check reported an
+[available platform authenticator](https://learn.microsoft.com/en-us/windows/win32/api/webauthn/nf-webauthn-webauthnisuserverifyingplatformauthenticatoravailable)
+and TPM 2.0 ready for attestation. The local Edge trial requested no
+attestation, so it did not establish TPM protection for that credential.
+The following checks remain for the remote experiment.
+
 Use dedicated test accounts and a separate RP, with no live PAM stack,
 reader proxy, signing keys or existing enrollments.
 
