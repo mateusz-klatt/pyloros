@@ -24,14 +24,14 @@ says why.
 | V3 | 1.6.0, Hello enabled | 1.5.1 | `426` before the reader is reserved. One connection, no prompt, no retry with protocol 4. | CI |
 | V4 | 1.6.0, Hello enabled | 1.6.0 with the console view or `--jsonl-events` 1 to 3 | As V3. | CI |
 | V5 | 1.6.0, account with a card and a Hello key | 1.6.0 | Linux chooses the method before it connects. After a refusal the request ends. | CI |
-| V6 | 1.6.0, account with a Hello key only | 1.6.0 without a card reader | Hello works. A card request gets an error of its own. | CI |
+| V6 | 1.6.0, account with a Hello key only | 1.6.0 without a card reader | Hello works. A card request gets an error of its own. The proxy of 1.5.1 does not start without a reader, so this needs a change. | CI |
 | V7 | C ABI, Java, .NET, `remote verify` | 1.6.0 | Protocol 3 as before, never a result from Hello. | CI |
-| V8 | 1.5.1 after a rollback, Hello keys still on disk | any | Cards work as before the upgrade. | CI |
+| V8 | 1.5.1 after a rollback, with its old configuration and the Hello keys still on disk | any | Cards work as before the upgrade. | CI |
 | V9 | local PAM or `supervisor=`, account with a Hello key only | none | As an account without a key. | CI |
 | V10 | 1.6.0, Hello enabled | 1.6.0 with the default policy | `422` before the reader is reserved. Each side has to enable Hello. | CI |
 | V11 | 1.6.0, Hello enabled, account with a card only | any | As V2. | CI |
 | V12 | 1.6.0, a PAM service whose `remote=` file does not enable Hello | any | As V2. | CI |
-| V13 | 1.6.0, account that requires Hello but has no Hello key | any | Refuse, also if the account has a card. | CI |
+| V13 | 1.6.0, account that requires Hello but has no Hello key, or only one for another reader host | any | Refuse, also if the account has a card. | CI |
 | V14 | approval of a publication | 1.6.0 | `piv-p256` only, as before. | CI |
 
 ## The proof on Linux
@@ -51,9 +51,9 @@ over the changed bytes, so that only the check in question can refuse it.
 | A7 | client data for a registration, with another origin, cross-origin, or with one more space | refuse | vector |
 | A8 | signed by another key | refuse | vector |
 | | an unknown credential ID, or the one of another account | refuse | CI |
-| A9 | the user handle of another account | refuse | CI |
+| A9 | the user handle of another account, or one that is empty or has more than 64 bytes | refuse | CI |
 | A10 | a signature that is not strict DER, or with `r` or `s` out of range | refuse | vector |
-| A11 | high `s`, or an `r` or `s` with leading zeros | accept | vector |
+| A11 | high `s`, or a small `r` or `s`, which makes its DER integer shorter | accept | vector |
 | A12 | any value of the counter | accept in 1.6.0 | vector |
 | A13 | the same response twice, the response of an earlier attempt | refuse | CI |
 | | two responses at the same time | accept one at most | CI |
@@ -72,12 +72,14 @@ over the changed bytes, so that only the check in question can refuse it.
 | E1 | a valid registration and a valid test approval | The key is saved, without attestation. | vector, CI |
 | E2 | flags other than `0x45`, another RP ID | refuse | vector |
 | E3 | another algorithm, a COSE key other than the canonical 77 bytes, a point that is not on the curve | refuse | vector |
-| E4 | a credential ID that is empty or does not fit its length | refuse | vector |
+| E4 | a credential ID that is empty, has more than 1023 bytes or does not fit its length | refuse | vector |
 | | a credential ID that is known for any account | refuse | CI |
 | E5 | a registration that is unknown, expired or used | refuse | CI |
 | E6 | add and remove a Hello key | The card binding file does not change by a single byte. | CI |
 | E7 | the file has another owner or mode, or a write is interrupted | Refuse, and the old or the new file is complete. | CI |
 | E8 | a second key for the same account and reader host | refuse until the first one is removed | CI |
+| E9 | any AAGUID, any counter | Accept. They prove nothing. | vector |
+| E10 | a credential ID of 1 or of 1023 bytes | accept | vector |
 
 ## Person and display
 
@@ -97,6 +99,14 @@ over the changed bytes, so that only the check in question can refuse it.
 | U12 | the person cancels, or Tray closes the prompt | Windows gives the same error for both. Tray remembers the reason and shows the right one. | CI |
 | U13 | a passkey manager is installed as a plug-in | The prompt is the built-in Windows Hello. | person |
 | U14 | PIN and biometrics within the time limit for Hello | There is enough time. The trial needed about 6 seconds for the PIN alone. | person |
+
+## Tray and the proxy on one computer
+
+| # | Case | Expected | Test |
+| --- | --- | --- | --- |
+| L1 | a proof or a command from any process but the Tray that started the proxy | refuse | CI |
+| L2 | a proof with the number of another request | refuse | CI |
+| L3 | Tray starts again while a request is open | The request ends. | CI |
 
 ## TPM policy, 1.7.0
 

@@ -139,6 +139,7 @@ TEST_W = challenge(REGISTRATION, NEXT_NONCE)
 TEST_CLIENT_DATA = client_data(TEST_W)
 
 CREDENTIAL_ID = sha256(b"Pyloros test credential 1")
+LONGEST_CREDENTIAL_ID = (CREDENTIAL_ID * 32)[:1023]
 AAGUID = sha256(b"Pyloros test authenticator")[:16]
 
 
@@ -246,9 +247,10 @@ def test_approvals():
 
 def registrations():
     """Yields name, accepted and authenticator data. Nothing signs them without an attestation."""
-    def data(key=cose_key(), flags=GOOD | ATTESTED_DATA, credential=CREDENTIAL_ID, size=None, rest=b"", **others):
+    def data(key=cose_key(), flags=GOOD | ATTESTED_DATA, credential=CREDENTIAL_ID, size=None, aaguid=AAGUID,
+             rest=b"", **others):
         length = len(credential) if size is None else size
-        return authenticator_data(flags=flags, rest=AAGUID + length.to_bytes(2, "big") + credential + key + rest,
+        return authenticator_data(flags=flags, rest=aaguid + length.to_bytes(2, "big") + credential + key + rest,
                                   **others)
 
     def damaged(old, new):
@@ -258,6 +260,9 @@ def registrations():
 
     yield "valid", True, data()
     yield "another counter", True, data(counter=5)
+    yield "AAGUID of zeros", True, data(aaguid=bytes(16))
+    yield "shortest credential ID", True, data(credential=CREDENTIAL_ID[:1])
+    yield "longest credential ID", True, data(credential=LONGEST_CREDENTIAL_ID)
     yield "another RP ID", False, data(rp_id_hash=sha256(b"example.invalid"))
 
     with_data = GOOD | ATTESTED_DATA
@@ -274,6 +279,7 @@ def registrations():
     yield "flag without data", False, authenticator_data(flags=with_data)
 
     yield "no credential ID", False, data(credential=b"")
+    yield "credential ID over the limit", False, data(credential=LONGEST_CREDENTIAL_ID + b"\x00")
     yield "credential ID one byte too short", False, data(size=len(CREDENTIAL_ID) - 1)
     yield "credential ID one byte too long", False, data(size=len(CREDENTIAL_ID) + 1)
     yield "credential ID past the end", False, data(size=0xFFFF)
