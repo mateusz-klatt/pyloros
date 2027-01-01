@@ -148,16 +148,17 @@ it.
 
 | # | Case | Expected | Test |
 | --- | --- | --- | --- |
-| K1 | an EK that `root` has confirmed on Linux by its fingerprint | The EK is trusted. The checks from K5 on follow. | CI, person |
-| K2 | an EK that nobody has confirmed, also at the first registration | Refuse. The tool shows the fingerprint and asks. | CI |
+| K1 | an EK whose fingerprint `root` has confirmed on Linux | The EK is trusted. The checks from K5 on follow. | CI, person |
+| K2 | an EK that nobody has confirmed, also at the first registration | Refuse. The tool shows the fingerprint and asks `root` to compare it with the one that Windows shows on the computer itself. | CI, person |
 | K3 | a certificate is required as well, and it leads from this EK to a pinned TPM manufacturer | as K1 | vector |
 | K4 | a certificate is required, but it is missing, belongs to another EK or leads to another root | refuse, also with a confirmed fingerprint | vector |
 | K5 | the AIK is not `restricted`, everything else is right | Refuse before any secret is sent. Such a key also signs false statements. | vector |
-| K6 | the AIK lacks `sign`, `fixedTPM`, `fixedParent` or `sensitiveDataOrigin`, has `decrypt`, or does not sign with RSASSA and SHA-256 | refuse | vector |
+| K6 | the AIK lacks `sign`, `fixedTPM`, `fixedParent` or `sensitiveDataOrigin`, has `decrypt`, does not sign with RSASSA and SHA-256, or has a name that is not a SHA-256 | refuse | vector |
 | K7 | the message from Windows also has a name for the AIK | Refuse. Linux calculates the name from the public area that it has checked, and the format has no field for another one. | CI |
 | K8 | the secret is wrong, late, used before or from another connection | refuse | CI |
 | K9 | evidence for another Pyloros key or another registration, or signed by another AIK | refuse | vector |
-| K10 | the Pyloros key breaks a rule of T8, or is the AIK itself | refuse | vector |
+| | a statement with a right signature of the AIK, but without the mark `TPM_GENERATED` or of another type than `certify` | Refuse. A restricted key signs foreign data too, unless it starts with this mark. | vector |
+| K10 | the Pyloros key breaks a rule of T8, has a name that is not a SHA-256, or is the AIK itself | refuse | vector |
 | K11 | a login with both signatures, for the same attempt on the same connection, by the two keys that are stored together for the account | accept | CI, person |
 | K12 | one of the two signatures is missing or wrong, or belongs to another attempt, connection or pair of keys | refuse | CI |
 | K13 | a signature of the Pyloros key without the label for approvals | refuse | vector |
@@ -168,7 +169,9 @@ it.
 - **D1:** documents, windows and logs of 1.6.0 never say "TPM", "hardware-bound" or
   "device-bound" about a Hello key. Linux cannot check it.
 - **D2:** with a separate TPM key, 1.7.0 may say that the approval came from the registered
-  computer. It never says that the Hello key is in the TPM, or that the TPM saw a person.
+  computer. It never says that the Hello key is in the TPM, or that the TPM saw a person. The
+  guide explains why `root` reads the fingerprint on the Windows computer: a TPM in software
+  has an EK as well, and the tool shows whatever the connection delivers.
 - **F1:** the check of the proof and the parser of the attestation are fuzz targets.
 - **One session with a person:** register, approve with the PIN, approve with biometrics,
   **Reject**, cancel in the prompt, let the time run out, approve with the card reader
