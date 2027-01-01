@@ -153,12 +153,12 @@ it.
 | K3 | a certificate is required as well, and it leads from this EK to a pinned TPM manufacturer | as K1 | vector |
 | K4 | a certificate is required, but it is missing, belongs to another EK or leads to another root | refuse, also with a confirmed fingerprint | vector |
 | K5 | the AIK is not `restricted`, everything else is right | Refuse before any secret is sent. Such a key also signs false statements. | vector |
-| K6 | the AIK lacks `sign`, `fixedTPM`, `fixedParent` or `sensitiveDataOrigin`, has `decrypt`, does not sign with RSASSA and SHA-256, or has a name that is not a SHA-256 | refuse | vector |
+| K6 | the AIK lacks `sign`, `fixedTPM`, `fixedParent` or `sensitiveDataOrigin`, has `decrypt`, does not sign with RSASSA and SHA-256, or has another `nameAlg` than SHA-256 | refuse | vector |
 | K7 | the message from Windows also has a name for the AIK | Refuse. Linux calculates the name from the public area that it has checked, and the format has no field for another one. | CI |
 | K8 | the secret is wrong, late, used before or from another connection | refuse | CI |
 | K9 | evidence for another Pyloros key or another registration, or signed by another AIK | refuse | vector |
 | | a statement with a right signature of the AIK, but without the mark `TPM_GENERATED` or of another type than `certify` | Refuse. A restricted key signs foreign data too, unless it starts with this mark. | vector |
-| K10 | the Pyloros key breaks a rule of T8, has a name that is not a SHA-256, or is the AIK itself | refuse | vector |
+| K10 | the Pyloros key breaks a rule of T8, has another `nameAlg` than SHA-256, or is the AIK itself | refuse | vector |
 | K11 | a login with both signatures, for the same attempt on the same connection, by the two keys that are stored together for the account | accept | CI, person |
 | K12 | one of the two signatures is missing or wrong, or belongs to another attempt, connection or pair of keys | refuse | CI |
 | K13 | a signature of the Pyloros key without the label for approvals | refuse | vector |
@@ -172,7 +172,8 @@ it.
   computer. It never says that the Hello key is in the TPM, or that the TPM saw a person. The
   guide explains why `root` reads the fingerprint on the Windows computer: a TPM in software
   has an EK as well, and the tool shows whatever the connection delivers.
-- **F1:** the check of the proof and the parser of the attestation are fuzz targets.
+- **F1:** the parsers of the proof and of the attestation are fuzz targets. Malformed data is
+  refused and never stops the program.
 - **One session with a person:** register, approve with the PIN, approve with biometrics,
   **Reject**, cancel in the prompt, let the time run out, approve with the card reader
   unplugged, and one normal login with a card.
