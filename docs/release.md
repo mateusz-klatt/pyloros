@@ -203,8 +203,11 @@ run.
 
 ## Renewing the signing certificates
 
-An expired certificate only stops new releases. Published files keep working,
-because their signatures carry a secure timestamp.
+Renew each signing certificate before its expiry to keep signing new releases.
+Existing macOS Pyloros binaries signed and notarized with a secure timestamp
+remain usable after the old Developer ID authority expires.
+[Apple's guidance](https://developer.apple.com/news/?id=w4atic4c) covers these
+binaries and the separate rules for installer packages.
 
 ### Apple Developer ID
 
@@ -223,9 +226,11 @@ Holder role. Apple describes the replacement in its
    **My Certificates**, select only the new certificate and export it as
    `developer-id.p12`. The old certificate has the same name. If the file
    contains both, `codesign` stops because the name is ambiguous.
-3. Check the file. The count must be 1, the issuer must contain `OU=G2`, and the
-   end date must be about one year ahead. Use the `openssl` of macOS: OpenSSL 3
-   reads such a file only with `-legacy`.
+3. Check the file. The count must be 1. Confirm the expected Developer ID
+   Application identity and Team ID, that the issuer's organizational unit is
+   G2, and that the certificate expires about one year ahead. Use the bundled
+   macOS `openssl`. When reading a PKCS#12 file with legacy encryption in
+   OpenSSL 3, add `-legacy`.
 
    ```sh
    /usr/bin/openssl pkcs12 -in developer-id.p12 -clcerts -nokeys -out developer-id.pem
@@ -233,8 +238,9 @@ Holder role. Apple describes the replacement in its
    /usr/bin/openssl x509 -in developer-id.pem -noout -subject -issuer -enddate
    ```
 
-4. Replace the two secrets in both repositories. `gh` asks for the password of
-   the file:
+4. Replace the two secrets in both repositories. Enter the PKCS#12 password
+   when `gh secret set MACOS_SIGN_PASSWORD` prompts.
+   [GitHub CLI manual](https://cli.github.com/manual/gh_secret_set)
 
    ```sh
    for repo in pyloros pyloros-java; do
@@ -250,10 +256,12 @@ Holder role. Apple describes the replacement in its
    Do not revoke the old certificate: macOS then refuses to install software
    that was signed with it.
 
-The next release uses the new certificate. If signing fails, the run stops
-before anything is published. To find out earlier, start a
-[release candidate](#triggering-a-signed-draft-release) for the current version,
-for example `1.5.0-rc.1`, and delete its draft afterwards.
+To check the new certificate early, run the core
+[signed draft workflow](#triggering-a-signed-draft-release) with an unused
+prerelease version whose base matches `CMakeLists.txt` on `master`. Keep the
+release as a draft and remove it after verifying the results. Java imports its
+own copy of the signing material, so check the Java macOS signing job separately
+before publishing its next release.
 
 ### Certum
 
@@ -265,8 +273,17 @@ thumbprint. Before the first release signed with it, change the thumbprint in:
 - `$PylorosSignerThumbprint` in `scripts/tray_signature.ps1` in `pyloros-dotnet`
 - this document. Keep the old thumbprint for the releases that it signed.
 
-`CERTUM_EMAIL` and `CERTUM_OTP` are the login of the signing account. Replace
-them in all three repositories only if the account changes.
+The Java release also checks the signer chain against pinned Certum
+intermediates. If the certificate renewal changes the chain, update those pins
+and re-run the chain verification before publishing.
+
+Release the core archives signed with the new certificate first. Then update
+the Java core archive pins and the Tray's `core_version` input for the releases
+that use the new thumbprint. Both workflows check the signer of the core
+binaries they redistribute.
+
+For `CERTUM_EMAIL` and `CERTUM_OTP`, update the protected signing environments
+in all three repositories if the configured account or its credentials change.
 
 ## Verifying downloaded release assets
 
