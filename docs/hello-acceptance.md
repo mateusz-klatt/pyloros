@@ -34,7 +34,9 @@ says why.
 | V13 | 1.6.0, account that requires Hello but has no Hello key, or only one for another reader host | any | Refuse, also if the account has a card. | CI |
 | V14 | approval of a publication | 1.6.0 | `piv-p256` only, as before. | CI |
 | V15 | 1.6.0, Hello enabled, the record of the Hello key cannot be read, is damaged or is revoked during the request | any | Refuse, also if the account has a card. Only an account without a record for this reader host uses the card. | CI |
-| V16 | 1.6.0, Hello enabled, the reader host has a new identity | any | Never a silent change from Hello to the card. The steps for a new identity are still to be designed. | CI |
+| V16 | 1.6.0, account with a Hello key, the reader host has the same name but another key | any | Refuse before anything about Hello is sent. No prompt, no card, and the record stays as it is. `root` has to revoke it and register again. | CI |
+| V17 | 1.6.0, account with a Hello key, the reader host has another address, certificate or CA, but the same name and key | 1.6.0 | The registration stays valid if the certificate passes the normal checks. An unknown CA is refused as always. | CI |
+| V18 | 1.6.0, `root` has revoked the Hello key, and a new request starts | any | The account has no record any more: it uses its card, or is refused if it requires Hello. | CI |
 
 ## The proof on Linux
 
@@ -53,7 +55,9 @@ over the changed bytes, so that only the check in question can refuse it.
 | A7 | client data for a registration, with another origin, cross-origin, or with one more space | refuse | vector |
 | A8 | signed by another key | refuse | vector |
 | | an unknown credential ID, or the one of another account | refuse | CI |
-| A9 | the user handle of another account, or one that is empty or has more than 64 bytes | refuse | CI |
+| A9 | the response has the user handle of another account, or one with 0 or more than 64 bytes | refuse | CI |
+| | the response has no user handle, and Linux asked for this credential ID | Accept. Windows may report a missing handle with length 0. Tray then leaves the field out. | CI |
+| | the response has no user handle, and Linux asked for no credential ID | refuse | CI |
 | A10 | a signature that is not strict DER, or with `r` or `s` out of range | refuse | vector |
 | A11 | high `s`, or a small `r` or `s`, which makes its DER integer shorter | accept | vector |
 | A12 | any value of the counter | accept in 1.6.0 | vector |
@@ -79,8 +83,8 @@ over the changed bytes, so that only the check in question can refuse it.
 | E5 | a registration that is unknown, expired or used | refuse | CI |
 | E6 | add and remove a Hello key | The card binding file does not change by a single byte. | CI |
 | E7 | the file has another owner or mode, or a write is interrupted | Refuse, and the old or the new file is complete. | CI |
-| E8 | a second key for the same account and reader host | refuse until the first one is removed | CI |
-| E9 | any AAGUID, any counter | Accept. They prove nothing. | vector |
+| E8 | a second key for the same account and the same name of the reader host, also if that host has a new key | refuse until the first one is revoked | CI |
+| E9 | any AAGUID, any counter | Accept in 1.6.0. They prove nothing. | vector |
 | E10 | a credential ID of 1 or of 1023 bytes | accept | vector |
 
 ## Person and display
@@ -90,7 +94,8 @@ over the changed bytes, so that only the check in question can refuse it.
 | U1 | Enter or Space right after the window opens | Nothing. **Approve** has no initial focus. | CI |
 | U2 | before **Approve**, after **Reject**, after closing the window | no Hello prompt | CI |
 | U3 | cancel in the Hello prompt | The request ends. No second prompt, no wait for a card. | person |
-| U4 | deadline, Ctrl+C or a lost connection while the prompt is open | Tray closes the prompt by its own clock. A late result is refused. | person |
+| U4 | deadline, Ctrl+C or a lost connection while the prompt is open | Tray asks Windows to close the prompt, by its own clock. It always refuses a late result. | CI |
+| | the same at a real computer | Measure whether the prompt disappears. If it stays open, its result is still refused. | person |
 | U5 | locked session, user switch, remote desktop, Tray closed | refuse without a prompt | person |
 | U6 | a card on the reader during a Hello request | Nobody reads the card. | CI |
 | U7 | the digest of the operation does not match | Tray gets no challenge. No prompt. | CI |

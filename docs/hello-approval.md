@@ -68,6 +68,13 @@ Windows prompt as a reason to cancel.
    and protect any evidence needed to re-evaluate trust. Keep native records
    outside the [card binding files](../src/bindings.cpp). Older readers
    reject an entire file containing an unknown profile.
+6. The reader identity has two parts: `server_dns_name` from `remote.conf` in
+   lower case ASCII, and the SHA-256 of the DER SubjectPublicKeyInfo of the
+   proxy certificate. Linux selects the record by account and name. After the
+   normal certificate and name checks, and before it sends the credential ID
+   or the challenge, it compares the public key. Another key ends the attempt
+   without a prompt and without a card. 1.6.0 never updates the stored key by
+   itself: `root` revokes the registration and registers again.
 
 ## One approval
 
@@ -186,7 +193,7 @@ for the possession test with a fresh nonce and the `get` construction.
 Recompute `C` and the exporter context for each step. Test that neither
 result can satisfy a login or enroll a key for another account.
 
-Accept only this form of authenticator data at registration:
+The profile of 1.6.0 accepts only this form of authenticator data at registration:
 
 * The flags are exactly `0x45` (UP, UV and attested credential data).
   Refuse extension data and bytes after the public key.
@@ -194,7 +201,8 @@ Accept only this form of authenticator data at registration:
   1 to 64 bytes.
 * The public key is a point on P-256 in the canonical COSE form of
   77 bytes, `{1: 2, 3: -7, -1: 1, -2: x, -3: y}`.
-* Any counter and any AAGUID are allowed. They prove nothing.
+* Any counter and any AAGUID are allowed. They prove nothing. A later policy
+  with attestation has its own rules for the AAGUID.
 
 The [test vectors](../tests/hello_vectors.hpp) cover a login, a registration
 and the possession test.
