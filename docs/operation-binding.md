@@ -90,6 +90,17 @@ They are not a statement by the kernel.
 
 ### Canonical bytes `D`
 
+Protocol 4 accepts only kind `0x01`. The table distinguishes the existing
+encoding from values reserved for future trials.
+
+| Kind | Purpose | Scope |
+| --- | --- | --- |
+| `0x01` | PAM authentication | Protocol 4, as specified below. |
+| `0x02` | Native credential enrollment | [Proposed native exchange](hello-approval.md#enrollment-fixtures) only. Protocol 4 must reject it. |
+
+Software publication has no assigned kind. Field tags have a separate
+numbering space, so the account field keeps tag `0x02` in both designs.
+
 ```
 D = 0x01              format version
  || 0x01              kind: 1 = PAM authentication
