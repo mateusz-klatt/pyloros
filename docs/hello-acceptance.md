@@ -170,10 +170,12 @@ it.
   "device-bound" about a Hello key. Linux cannot check it.
 - **D2:** with a separate TPM key, 1.7.0 may say that the approval came from the registered
   computer. It never says that the Hello key is in the TPM, or that the TPM saw a person. The
-  guide explains why `root` reads the fingerprint on the Windows computer: a TPM in software
-  has an EK as well, and the tool shows whatever the connection delivers.
-- **F1:** the parsers of the proof and of the attestation are fuzz targets. Malformed data is
-  refused and never stops the program.
+  guide explains what the fingerprint of K1 proves. `root` reads it on the Windows computer
+  itself, so nobody can exchange the EK on the way to Linux. But a Windows that somebody
+  controls already during the registration can show the EK of a TPM in software, and only K3
+  notices that. Without K3 the guide says "the TPM that Windows showed at the registration".
+- **F1:** the parsers of the proof and of the attestation are fuzz targets. Arbitrary bytes
+  never crash them.
 - **One session with a person:** register, approve with the PIN, approve with biometrics,
   **Reject**, cancel in the prompt, let the time run out, approve with the card reader
   unplugged, and one normal login with a card.
