@@ -9,13 +9,15 @@ during the trial.
 
 | Target | What the Linux verifier must establish | What remains outside the claim |
 | --- | --- | --- |
-| 1.6.0, optional Windows Hello | A dedicated enrolled credential signed a fresh request with user presence and verification. | The provider, the particular gesture and hardware protection. |
+| 1.6.0, optional Windows Hello | The enrolled key signed a fresh request and reported presence and verification. | The provider, the particular gesture, the truth of those flags on an untrusted authenticator and hardware protection. |
 | 1.7.0, optional TPM requirement | The same checks plus trusted attestation of this credential's TPM key at enrollment, with the key still authorized at use. | A general statement about device health or the Windows login identity. |
 
 Both additions must preserve the public [C ABI](c-abi.md), existing
 configuration and card flows. Reconsider a major version if an incompatible
 change becomes necessary. Browser credentials remain a
 [separate experiment](hello-and-passkeys.md).
+Software publication is outside this proposal. Keep the existing
+[P2A decision](pyl6-approval-binding.md) unchanged.
 
 ## Trust and enrollment
 
@@ -26,11 +28,24 @@ active, unlocked user session. The user must be able to decline before
 Windows can recognize a face. The verifier cannot infer which fields the
 operator saw from a WebAuthn signature alone.
 
+Enable this method explicitly on both hosts and only for the selected
+PAM service and accounts. Keep it outside the default card mask. Require
+a local Windows session and decline redirected or remote sessions. A key
+may remain available between prompts. Trust in that Windows account,
+the software running in it and its enrollment controls matters even
+when no physical card is present. Neither platform attachment nor an
+authenticator identifier proves the provider. Treat an unexpected
+Windows prompt as a reason to cancel.
+
 1. Authorize enrollment separately for the intended account. Require an
    independent recovery method, a new credential and a fresh, single-use
    registration challenge. Give registration its own purpose label and
    require `webauthn.create`. Reserve a separate label for any future
    browser flow. Never import an existing Windows sign-in key.
+   A privileged Linux enrollment tool starts the operation over mutual
+   TLS. Bind the response to that connection and account. Display the
+   registration purpose, authenticated host alias, account and comparison
+   code in Tray and require explicit confirmation.
 2. Use a dedicated relying party (RP) and exact origin. In the native lab
    try `pyloros-native-lab.invalid` and `https://pyloros-native-lab.invalid`.
    Record refusal as an unsupported combination. Reserve production values
@@ -40,18 +55,27 @@ operator saw from a WebAuthn signature alone.
    on Linux. Start with ES256, user presence (UP) and user verification
    (UV) required. For this trial reject backup eligibility (BE) or backup
    state (BS) at registration and use. These flags cannot establish TPM
-   protection. Require the additional evidence below for the TPM policy.
-4. Bind the credential ID and public key to the RP, origin, native channel,
-   account, opaque user handle, algorithm and approved policy. Reject reuse
-   across accounts. Store a revocable enrollment generation and the evidence
-   needed to re-evaluate trust. Keep native records and mutable counters
+   protection. Request no identifying attestation in the 1.6.0 flow.
+   The TPM policy requires a new enrollment with the evidence below.
+4. Before saving, require a test assertion with the new key on the same
+   authenticated connection. Use a fresh challenge bound to the enrollment
+   operation. The test establishes possession and cannot authorize login.
+   Save nothing on cancellation, failure or expiry.
+5. Bind the credential ID and public key to the RP, origin, native channel,
+   account, authenticated reader identity, opaque user handle, algorithm
+   and approved policy. Start with one active key per account and reader.
+   Reject reuse across accounts. Store a revocable enrollment generation
+   and protect any evidence needed to re-evaluate trust. Keep native records
    outside the [card binding files](../src/bindings.cpp). Older readers
    reject an entire file containing an unknown profile.
 
 ## One approval
 
-1. Linux selects one allowed policy and an enrolled credential for the
-   account before connecting. For the first trial send one allowed ID.
+1. Linux selects the method and an enrolled credential for the account
+   and reader before connecting. A card-only account keeps its card flow.
+   An account that requires Hello or TPM must fail if the required record
+   is missing. Tray may approve or decline the selected method only.
+   For the first trial send one allowed ID.
    The proxy learns this identifier. Keep it out of logs. Test discovery
    separately, requiring a matching user handle if there is no allow list.
 2. Reuse the canonical PAM description `D`, nonce `N` and bound challenge
@@ -72,17 +96,28 @@ operator saw from a WebAuthn signature alone.
    through the dialog and reply. Cancel on rejection, timeout, lock,
    session switch or disconnect. Drop late completions, including a result
    returned after cancellation. A lost connection requires a new attempt
-   even if the gesture completes successfully.
+   even if the gesture completes successfully. Measure whether Windows
+   closes the prompt separately from whether the verifier rejects its
+   result. Compare the default five-second client timeout with a separate
+   test using `timeout_ms=30000` and `request_timeout_ms=30000` on the
+   client and proxy respectively.
 5. Linux performs [assertion verification](https://www.w3.org/TR/webauthn-3/#sctn-verifying-assertion)
-   using the stored key. Check the exact ID, any returned handle, RP ID
-   hash, type `webauthn.get`, origin, challenge, UP, UV, backup policy and
-   permitted extensions. Reject duplicate JSON keys, cross-origin data and
-   any top origin. Verify against the original client data bytes. Apply
-   the [counter and state checks](hello-and-passkeys.md#linux-verification-checklist).
-6. Atomically recheck expiry, enrollment generation, revocation and counter,
-   persist the new state and consume the attempt once. Fail if that update
-   cannot complete. Revocation cancels pending requests. Replacing a device
-   requires a new authorized enrollment on each verifier.
+   using the stored key. Check the exact ID, any returned handle and the RP
+   ID hash. Restrict this trial to 37 bytes of authenticator data with flags
+   exactly `0x05` (UP and UV) and a valid ES256 signature in DER form. Use
+   the same fixed UTF-8 [client data](https://learn.microsoft.com/en-us/windows/win32/api/webauthn/ns-webauthn-webauthn_client_data)
+   on Windows and Linux, including `webauthn.get`, the pinned origin and
+   the challenge. Verify interoperability with the fixture below before
+   integration. Keep incoming JSON, CBOR and attestation parsing outside
+   PAM. Browser verification still needs the original client bytes.
+6. Re-read the authorized record, check its generation and expiry, and
+   reject a revoked or replaced key. Serialize the final decision against
+   revocation and consume the pending attempt exactly once, including
+   cancellation or refusal. PAM keeps attempt state in memory and writes
+   no persistent signature counter in 1.6.0. A new nonce and the TLS
+   binding provide freshness. This design cannot flag a possible credential
+   copy from a counter regression. Replacing a device requires a new
+   authorized enrollment on each verifier.
 
 ### Candidate challenge and test vectors
 
@@ -90,13 +125,14 @@ This proposal is for cross-implementation tests. Transport framing and
 registration use separate reviews. Never use an assertion as registration
 evidence. Keep the existing comparison code derivation for `C`.
 
-* `P` is one byte, `01` for the native UV policy or `02` for the additional
-  TPM requirement. Reject unknown values. Linux determines the expected
-  value from local policy. The selector conveys no evidence about the key.
+* `P` is one byte, `01` for a native assertion. Reject every other value,
+  including `02`. A TPM requirement is a local Linux check against trusted
+  enrollment evidence for the selected key. It uses the same assertion.
 * Linux and the proxy each derive `E` using the regular
   [TLS exporter](https://www.rfc-editor.org/rfc/rfc8446#section-7.5)
-  after the handshake on the connection that carries the request and
-  reply. Use the label `EXPORTER-pyloros-native-webauthn-v1` with the
+  after the TLS 1.3 handshake, without early data, on the connection that
+  carries the request and reply. Use the label
+  `EXPORTER-pyloros-native-webauthn-v1` with the
   32 raw bytes of `C` as context and request 32 bytes of output. Exporter
   failure ends the attempt. Keep the five-byte display value separate.
 * Concatenate raw bytes in the following order. The label is ASCII,
@@ -111,18 +147,41 @@ Use the [first operation vector](operation-binding.md#test-vectors)
 (`sudo`, `alice`, `alice`, `/dev/pts/3`). Substitute the 32 consecutive
 bytes `20` through `3f` (hex) for `E` in this unit test only.
 
-| P (hex) | Expected challenge in client data |
-| --- | --- |
-| `01` | `Egj77CGEEqpbrglmmnvPCRp0GIMaCC6Tk_aE5NHfOeM` |
-| `02` | `0ymjPxQ6ri9Womfbo4H9G-ixgrQTfH7LCf2uZlr4wKY` |
+The native lab fixture uses exactly these 147 UTF-8 bytes, without a BOM
+or terminating newline. Its SHA-256 digest is
+`efa85f81907461286d53d1c7399957d2bb5706b7a5857335977e958a7c7a87c0`.
+
+```json
+{"type":"webauthn.get","challenge":"Egj77CGEEqpbrglmmnvPCRp0GIMaCC6Tk_aE5NHfOeM","origin":"https://pyloros-native-lab.invalid","crossOrigin":false}
+```
+
+For the negative fixture, substituting `02` for `01` gives
+`0ymjPxQ6ri9Womfbo4H9G-ixgrQTfH7LCf2uZlr4wKY`. Reject this challenge.
 
 Test real exporter agreement over loopback mutual TLS separately. A new
-connection, changed description, nonce or policy must invalidate the old
+connection, changed description, nonce or profile must invalidate the old
 assertion. Never transfer the exporter output to Tray. Authenticate both
 processes and bind the local exchange of `W` and the proof to one pending
 request in the same Windows session. Match the request, displayed digest
 and policy before calling Windows. Reject messages from a replaced process
 or a previous session. Never use the displayed code as a request ID.
+
+## Native trial on Windows 11
+
+One isolated local trial used Windows 11, WebAuthn API version 9, the
+lab RP above and a PIN. Registration took 10.5 seconds and two successful
+ES256 assertions took 5.8 and 5.3 seconds. The authenticator reported
+counters of 0, 1 and 2. The assertions had 37 bytes of authenticator data
+and flags `0x05`. The client verified the signatures against the original
+client data. Cancellation closed the prompt. The system prompt could
+outlive the requested timeout, so Tray must enforce its own deadline,
+remember the reason for cancellation and discard any late result.
+
+The test credential was removed. Face recognition, remote PAM and the
+live exporter exchange remain untested. The TPM attestation used RS1
+(SHA-1), which fails the proposed algorithm policy. The successful ES256
+assertions do not change that result. The encoded registration evidence
+also exceeded the 4,096-byte display command budget.
 
 ## Additional gate for the TPM policy
 
@@ -131,9 +190,17 @@ it. Follow the [WebAuthn TPM procedure](https://www.w3.org/TR/webauthn-3/#sctn-t
 at registration. Verify the attestation signature, trust path and
 certificate policy, the binding to the registration challenge and the
 match between the attested public area and the enrolled credential key.
-Require reviewed key attributes, algorithms, trust anchors and revocation
-rules that establish the required hardware protection. Document which
-TPM implementations meet the policy before enabling it.
+The enrollment verifier takes the original registration authenticator
+data, TPM 2.0 evidence (algorithm, signature, chain, `certInfo` and
+`pubArea`), locally computed client data hash, credential public key and
+local trust policy. Bound the number and size of inputs before parsing.
+Return a verification result or a specific refusal. In addition to the
+WebAuthn checks, require `fixedTPM`, `fixedParent`, `sensitiveDataOrigin`
+and signing capability. Exclude restricted and decryption keys. Pin approved
+trust anchors and define validity, revocation and algorithm rules before
+accepting evidence. Refuse unapproved algorithms even if Windows reports
+success. Document which TPM implementations meet the policy before
+enabling it. Restrict access to identifying evidence to the verifier.
 
 Reject missing, untrusted or mismatched evidence. A successful Hello prompt,
 a TPM inventory result or an attestation for a different key is insufficient.
@@ -157,7 +224,9 @@ evidence is unavailable, keep this policy disabled.
 Vary one input at a time in the verifier tests. Reject a different RP,
 account, credential, policy or user handle, missing UP or UV, forbidden
 backup flags, expired attempts, revoked keys, replay and malformed lengths.
-Exercise zero counters, increasing counters, regression and parallel replies.
+Exercise zero, increasing and decreasing counters. Counter changes alone
+must never authorize or reject a request. Race two replies and confirm
+that at most one can succeed.
 
 Use a distinct versioned proof and authenticated local exchange. Keep
 assertions and challenges off the existing JSONL display channel. Measure
