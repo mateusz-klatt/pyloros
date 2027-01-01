@@ -354,6 +354,7 @@ All CTest suites run as an unprivileged user without physical readers or host PA
 - [PAM Binding-Store Access Model](docs/pam-binding-access.md)
 - [Hardware Trial Checklist](docs/hardware-trial.md)
 - [Operation-Bound Approval (Protocol 4)](docs/operation-binding.md)
+- [Windows Hello and passkey research](docs/hello-and-passkeys.md) and [local WebAuthn experiment](examples/webauthn-lab/README.md)
 - [Signed Release Pipeline & Verification](docs/release.md)
 - [Third-Party Notices](THIRD_PARTY_NOTICES.md)
 
