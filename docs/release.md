@@ -103,6 +103,8 @@ follows the same isolated draft-release model used by Proxenos and Iris:
   - Windows Certum Authenticode: `CERTUM_EMAIL`, `CERTUM_OTP` (pinned
     thumbprint `9C837C68415187A72D88612BDF14FCB0D6623D67`, renew before
     `2027-11-10`).
+
+  See [Renewing the signing certificates](#renewing-the-signing-certificates).
 - **Release archives per platform:** `pyloros_<version>_<os>_<arch>` holds the CLI,
   `libpyloros_<version>_<os>_<arch>` holds the C library, `include/pyloros/pyloros.h`,
   and the notices, and on Linux `pyloros-pam_<version>_linux_<arch>.tar.gz` holds
@@ -198,6 +200,73 @@ refuses to continue if an existing asset has a different digest; it never
 overwrites one. A rerun of this job does not sign again. If the artifact has
 expired, or the job reports a mismatch, delete the draft and dispatch a new
 run.
+
+## Renewing the signing certificates
+
+An expired certificate only stops new releases. Published files keep working,
+because their signatures carry a secure timestamp.
+
+### Apple Developer ID
+
+The certificate in use expires on 1 February 2027, together with Apple's old
+Developer ID authority. Certificates from the current authority (G2) are valid
+for one year, so repeat these steps every year. You need a Mac and the Account
+Holder role. Apple describes the replacement in its
+[account help](https://developer.apple.com/help/account/certificates/replace-developer-id-certificates/).
+
+1. Create a certificate signing request in Keychain Access. Add a **Developer ID
+   Application** certificate in the
+   [developer account](https://developer.apple.com/account/resources/certificates/list)
+   and choose **G2 Sub-CA**. With another choice the new certificate can also
+   expire on 1 February 2027.
+2. Double-click the downloaded file to install it. In Keychain Access, open
+   **My Certificates**, select only the new certificate and export it as
+   `developer-id.p12`. The old certificate has the same name. If the file
+   contains both, `codesign` stops because the name is ambiguous.
+3. Check the file. The count must be 1, the issuer must contain `OU=G2`, and the
+   end date must be about one year ahead. Use the `openssl` of macOS: OpenSSL 3
+   reads such a file only with `-legacy`.
+
+   ```sh
+   /usr/bin/openssl pkcs12 -in developer-id.p12 -clcerts -nokeys -out developer-id.pem
+   grep -c 'BEGIN CERTIFICATE' developer-id.pem
+   /usr/bin/openssl x509 -in developer-id.pem -noout -subject -issuer -enddate
+   ```
+
+4. Replace the two secrets in both repositories. `gh` asks for the password of
+   the file:
+
+   ```sh
+   for repo in pyloros pyloros-java; do
+     base64 -i developer-id.p12 | gh secret set MACOS_SIGN_P12 --env release --repo "mateusz-klatt/$repo"
+     gh secret set MACOS_SIGN_PASSWORD --env release --repo "mateusz-klatt/$repo"
+   done
+   ```
+
+   The `MACOS_NOTARY_*` secrets are a separate API key and stay as they are.
+5. Change the expiry date in this document and in `.github/workflows/release.yml`
+   of both repositories. The name and the Team ID stay the same.
+6. Delete `developer-id.p12`, or keep it only where you keep other private keys.
+   Do not revoke the old certificate: macOS then refuses to install software
+   that was signed with it.
+
+The next release uses the new certificate. If signing fails, the run stops
+before anything is published. To find out earlier, start a
+[release candidate](#triggering-a-signed-draft-release) for the current version,
+for example `1.5.0-rc.1`, and delete its draft afterwards.
+
+### Certum
+
+The certificate in use expires on 10 November 2027. A new certificate has a new
+thumbprint. Before the first release signed with it, change the thumbprint in:
+
+- `EXPECTED_WINDOWS_THUMBPRINT` in `.github/workflows/release.yml`, here and in
+  `pyloros-java`
+- `$PylorosSignerThumbprint` in `scripts/tray_signature.ps1` in `pyloros-dotnet`
+- this document. Keep the old thumbprint for the releases that it signed.
+
+`CERTUM_EMAIL` and `CERTUM_OTP` are the login of the signing account. Replace
+them in all three repositories only if the account changes.
 
 ## Verifying downloaded release assets
 
