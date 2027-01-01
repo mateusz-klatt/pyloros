@@ -88,14 +88,16 @@ stays in Windows is then useless. You can delete it there too.
   each account and each Linux host, then remove the old keys.
 - **Lost or stolen computer:** remove its keys on every Linux host at once. Then
   stop trusting that reader host, as for cards: issue new certificates from a
-  new CA. Your other reader hosts get new certificates too, so read the next
-  point.
-- **New certificates for a reader host:** TODO(V16), not decided yet. The
-  proposal: a saved key belongs to the private key of the reader host's
-  certificate. If you renew the certificate and keep that private key, nothing
-  changes. With a new private key, Linux refuses Hello for this reader host and
-  does not ask for a card instead. Remove the saved key on each Linux host, then
-  enroll again. Cards work as soon as the saved key is removed.
+  new CA. Your other reader hosts then get new certificates and private keys
+  too, so read the next point.
+- **New certificate for a reader host:** Linux saves a Hello key together with
+  the name of the reader host and the public key of its certificate.
+  - **Same name and same private key:** nothing changes, also with a new CA that
+    the Linux host trusts.
+  - **New private key:** Linux refuses the request before anything appears in
+    Windows, and it does not ask for a card instead. As root, remove the saved
+    key on each Linux host and enroll again. After the removal, an account with
+    a card uses it again if the setting allows cards.
 - **New PIN:** TODO(test): does the key survive a changed PIN and a PIN that was
   reset because it was forgotten? Have your other way in ready before you try.
 
