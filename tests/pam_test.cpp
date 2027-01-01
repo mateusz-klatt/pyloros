@@ -187,6 +187,13 @@ int fail_second_message(int num_msg, const pam_message** msg, pam_response** res
     throw std::runtime_error("The conversation of the application failed");
 }
 
+// Counts messages and throws on every call.
+int throw_conversation(int num_msg, const pam_message** msg, pam_response** resp, void* context)
+{
+    static_cast<void>(fail_conversation(num_msg, msg, resp, context));
+    throw_conversation_error(msg);
+}
+
 // Shows the first message and throws on every later one.
 int throw_on_second_message(int num_msg, const pam_message** msg, pam_response** resp, void* context)
 {
@@ -399,15 +406,38 @@ void test_piv_stack(const fs::path& directory, const std::string& auth, const st
     // sudo passes PAM_SILENT by default; the tap prompt must still reach the user.
     check_messages(directory, "Local tap prompt under PAM_SILENT", "piv-valid", piv_user, required,
                    PAM_SUCCESS, {}, {"Pyloros: tap your token on the reader within 15s and hold it there until the result appears."}, {}, PAM_SILENT);
-    // The local prompt is informational: a failing conversation does not change the result.
-    {
+    // The local prompts are informational: a conversation that fails or throws does not change the result.
+    for (const auto broken_conversation : {&fail_conversation, &throw_conversation}) {
         write_policy_and_case(directory, "piv-valid", required);
-        RejectedConversation failing_state;
-        const pam_conv failing_conv{fail_conversation, &failing_state};
-        const int status = run_pam_conversation(directory, piv_user, 0, failing_conv);
-        verify_pam_outcome("Local PAM ignores PAM_CONV_ERR on the tap prompt", status, PAM_SUCCESS, {}, -1);
-        if (failing_state.messages != 1 || failing_state.prompted) {
+        RejectedConversation broken_state;
+        const pam_conv conversation{broken_conversation, &broken_state};
+        const int status = run_pam_conversation(directory, piv_user, 0, conversation);
+        verify_pam_outcome("Local PAM ignores a broken conversation on the tap prompt", status, PAM_SUCCESS, {}, -1);
+        if (broken_state.messages != 1 || broken_state.prompted) {
             throw std::runtime_error("Local PAM did not try exactly one tap prompt");
+        }
+    }
+    for (const auto broken_conversation : {&fail_second_message, &throw_on_second_message}) {
+        // The fake reader lifts the token only on its first call in each case.
+        take_pam_test_with_card_calls();
+        write_policy_and_case(directory, "piv-lifted-once", required);
+        CapturedInfo shown;
+        const pam_conv conversation{broken_conversation, &shown};
+        const int status = run_pam_conversation(directory, piv_user, 0, conversation);
+        verify_pam_outcome("Local PAM ignores a broken conversation on the second prompt", status, PAM_SUCCESS, {}, -1);
+        if (take_pam_test_with_card_calls() != 2 || shown.messages != std::vector{tap_prompt, tap_again}) {
+            throw std::runtime_error("Expected exactly two card exchanges and one request to tap again");
+        }
+    }
+    // The prompt and then the result message throw: the login still fails with its own reason.
+    {
+        write_policy_and_case(directory, "local-timeout-empty", short_timeout);
+        RejectedConversation broken_state;
+        const pam_conv conversation{throw_conversation, &broken_state};
+        const int status = run_pam_conversation(directory, piv_user, 0, conversation);
+        verify_pam_outcome("Local PAM timeout with a throwing conversation", status, PAM_AUTH_ERR, reader_failure, -1);
+        if (broken_state.messages != 2 || broken_state.prompted) {
+            throw std::runtime_error("Local timeout did not try the prompt and the result message");
         }
     }
 
@@ -1716,8 +1746,8 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
     }
     check_supervised("Supervised PAM ok right after not_enrolled", "self-user", sup_reversed, PAM_SUCCESS);
 
-    // The supervised prompt is informational, as in local mode: a failing or
-    // missing conversation does not end the attempt, which finishes with the
+    // The supervised prompt is informational, as in local mode: a failing, throwing
+    // or missing conversation does not end the attempt, which finishes with the
     // supervisor's own result and leaves no cooldown or quarantine behind.
     const auto run_with_conversation = [&](const char* label, const pam_conv& conversation, int expected,
                                            std::string_view expected_log) {
@@ -1725,18 +1755,18 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
         const int status = run_pam_conversation(directory, "self-user", 0, conversation);
         verify_pam_outcome(label, status, expected, expected_log, -1);
     };
-    {
-        RejectedConversation failing_state;
-        run_with_conversation("Supervised PAM ignores PAM_CONV_ERR on the prompt",
-                              pam_conv{fail_conversation, &failing_state}, PAM_SUCCESS, {});
-        if (failing_state.messages != 1 || failing_state.prompted) {
+    for (const auto broken_conversation : {&fail_conversation, &throw_conversation}) {
+        RejectedConversation broken_state;
+        run_with_conversation("Supervised PAM ignores a broken conversation on the prompt",
+                              pam_conv{broken_conversation, &broken_state}, PAM_SUCCESS, {});
+        if (broken_state.messages != 1 || broken_state.prompted) {
             throw std::runtime_error("Supervised PAM did not try exactly one tap prompt");
         }
-        run_with_conversation("Supervised PAM without a conversation function", pam_conv{nullptr, nullptr},
-                              PAM_SUCCESS, {});
-        check_supervised("Supervised PAM ok right after a failed prompt", "self-user", sup_reversed,
-                         PAM_SUCCESS);
     }
+    run_with_conversation("Supervised PAM without a conversation function", pam_conv{nullptr, nullptr},
+                          PAM_SUCCESS, {});
+    check_supervised("Supervised PAM ok right after a failed prompt", "self-user", sup_reversed,
+                     PAM_SUCCESS);
 
     // 3. Unavailable and service_error outcomes, verifying the default 2s post-cancel cooldown.
     {
@@ -1779,19 +1809,19 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
     check_supervised("Supervised PAM busy during post-deadline cooldown", "self-user", sup_reversed,
                      PAM_AUTH_ERR, busy_log, false);
     clock_offset_ms.fetch_add(pyloros::deadline::default_post_cancel_cooldown.count());
-    {
+    for (const auto broken_conversation : {&fail_conversation, &throw_conversation}) {
         write_policy_and_case(directory, "binding-error", sup_short);
-        RejectedConversation failing_state;
-        const pam_conv failing_conv{fail_conversation, &failing_state};
-        const int status = run_pam_conversation(directory, "self-user", 0, failing_conv);
-        verify_pam_outcome("Supervised PAM deadline with a failing prompt", status, PAM_AUTH_ERR, deadline_log, -1);
-        if (failing_state.messages != 2 || failing_state.prompted) {
+        RejectedConversation broken_state;
+        const pam_conv conversation{broken_conversation, &broken_state};
+        const int status = run_pam_conversation(directory, "self-user", 0, conversation);
+        verify_pam_outcome("Supervised PAM deadline with a broken prompt", status, PAM_AUTH_ERR, deadline_log, -1);
+        if (broken_state.messages != 2 || broken_state.prompted) {
             throw std::runtime_error("Supervised deadline did not try the prompt and the result message");
         }
+        check_supervised("Supervised PAM busy after a deadline with a broken prompt", "self-user", sup_reversed,
+                         PAM_AUTH_ERR, busy_log, false);
+        clock_offset_ms.fetch_add(pyloros::deadline::default_post_cancel_cooldown.count());
     }
-    check_supervised("Supervised PAM busy after a deadline with a failing prompt", "self-user", sup_reversed,
-                     PAM_AUTH_ERR, busy_log, false);
-    clock_offset_ms.fetch_add(pyloros::deadline::default_post_cancel_cooldown.count());
     {
         write_policy_and_case(directory, "binding-error", sup_short);
         const int status = run_pam_conversation(directory, "self-user", 0, pam_conv{nullptr, nullptr});

@@ -161,18 +161,27 @@ long long whole_seconds(std::chrono::milliseconds duration) noexcept
 
 // Tap prompts and result messages are part of the token protocol, so they are
 // sent even under PAM_SILENT, which sudo sets by default (pam_u2f does the
-// same). A failing conversation does not change the local result.
+// same). The conversation belongs to the application: it can fail or throw,
+// and neither changes the local result.
 void show_tap_prompt(pam_handle_t* pamh, std::chrono::milliseconds timeout) noexcept
 {
-    static_cast<void>(pam_info(
-        pamh, "Pyloros: tap your token on the reader within %llds and hold it there until the result appears.",
-        whole_seconds(timeout)));
+    try {
+        static_cast<void>(pam_info(
+            pamh, "Pyloros: tap your token on the reader within %llds and hold it there until the result appears.",
+            whole_seconds(timeout)));
+    } catch (...) {
+        // The reader waits for a tap with or without the prompt.
+    }
 }
 
 void show_tap_again_prompt(pam_handle_t* pamh) noexcept
 {
-    static_cast<void>(pam_info(pamh, "%s", "Pyloros: the token could not be read. Lift it, tap it again and hold it "
-                                           "there until the result appears."));
+    try {
+        static_cast<void>(pam_info(pamh, "%s", "Pyloros: the token could not be read. Lift it, tap it again and hold "
+                                               "it there until the result appears."));
+    } catch (...) {
+        // As above, the reader waits for another tap anyway.
+    }
 }
 
 // A throwing application conversation must reach pam_sm_authenticate's
