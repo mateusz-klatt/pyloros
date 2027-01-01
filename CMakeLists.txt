@@ -248,6 +248,9 @@ if(BUILD_TESTING)
     target_link_libraries(operation_test PRIVATE pyloros_operation pyloros_account_name)
     add_test(NAME operation COMMAND operation_test)
 
+    add_test(NAME hello_vectors
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/hello_vectors.py" --check)
+
     add_executable(remote_reader_test tests/remote_reader_test.cpp)
     target_link_libraries(remote_reader_test PRIVATE pyloros_remote_reader OpenSSL::SSL OpenSSL::Crypto)
     add_test(NAME remote_reader_mtls COMMAND remote_reader_test)
