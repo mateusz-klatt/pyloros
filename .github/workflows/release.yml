@@ -72,6 +72,7 @@ jobs:
           python3 -B .github/scripts/test_stage_prerelease.py -v
           python3 -B .github/scripts/test_release_assets.py -v
           python3 -B .github/scripts/test_check_release_ci.py -v
+          python3 -B .github/scripts/test_windows_openssl.py -v
 
       - name: Require green CI on the exact release commit
         shell: bash
@@ -82,6 +83,12 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --commit "$GITHUB_SHA" \
             --branch master
+
+      - name: Require the newest OpenSSL patch release for Windows
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -I .github/scripts/windows_openssl.py check-pin
 
       - name: Verify exact master ref, CMakeLists.txt version and no existing tag or release
         id: check
@@ -437,7 +444,7 @@ jobs:
     needs: check-release
     if: github.repository == 'mateusz-klatt/pyloros' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 40 # OpenSSL takes about 7 minutes.
     permissions:
       contents: read
     outputs:
@@ -450,11 +457,15 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Build the pinned OpenSSL
+        shell: bash
+        run: python -I .github/scripts/windows_openssl.py build "$RUNNER_TEMP/openssl"
+
       - name: Build and verify unsigned Windows CLI and library without credentials
         id: build
         shell: bash
         env:
-          OPENSSL_ROOT_DIR: C:/Program Files/OpenSSL
+          OPENSSL_ROOT_DIR: ${{ runner.temp }}/openssl
           RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
         run: |
           set -euo pipefail
@@ -501,6 +512,7 @@ jobs:
             -ExpectedConfig Release \
             -TargetKind Dll
           python -B .github/scripts/stage_prerelease.py verify-library --library "$dll" --os windows
+          python -I .github/scripts/windows_openssl.py verify "$bin" "$dll"
           {
             echo "sha256=$(sha256sum "$bin" | awk '{print $1}')"
             echo "library-sha256=$(sha256sum "$dll" | awk '{print $1}')"
@@ -1204,6 +1216,10 @@ jobs:
           $last = $lines[-1].Trim()
           if (-not $last.StartsWith('checksums_sha256=')) { throw "Unexpected verify-bundle output: $last" }
           $manifestSha = $last.Substring('checksums_sha256='.Length)
+
+          python -I .github/scripts/windows_openssl.py verify `
+            (Join-Path $outDir 'pylorosctl.exe') (Join-Path $outDir 'pyloros.dll')
+          if ($LASTEXITCODE -ne 0) { throw "The OpenSSL version check failed (exit $LASTEXITCODE)." }
 
           $signtool = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/signtool.exe" |
             Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
