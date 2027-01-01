@@ -1,0 +1,404 @@
+#include "pyloros/tpm_attestation.hpp"
+
+#include <openssl/bn.h>
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+#include <openssl/objects.h>
+#include <openssl/param_build.h>
+#include <openssl/x509.h>
+#include <openssl/x509_vfy.h>
+#include <openssl/x509v3.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <memory>
+#include <stdexcept>
+
+namespace pyloros::tpm_attestation {
+namespace {
+
+using Hash = std::array<std::uint8_t, 32>;
+using View = std::span<const std::uint8_t>;
+
+// COSE numbers of RSASSA with SHA-256 and with SHA-1.
+constexpr std::int32_t cose_rs256 = -257;
+constexpr std::int32_t cose_rs1 = -65535;
+
+// Anything longer is refused.
+constexpr std::size_t max_certificates = 4;
+constexpr std::size_t max_certificate_size = 4096;
+constexpr std::size_t max_credential_id_size = 1023;
+constexpr std::size_t max_name_size = 66;
+constexpr std::size_t max_rsa_size = 512;
+
+// Numbers from part 2 of the TPM 2.0 specification.
+constexpr std::uint32_t tpm_generated = 0xff544347;
+constexpr std::uint32_t type_certify = 0x8017;
+constexpr std::uint32_t alg_rsa = 0x0001;
+constexpr std::uint32_t alg_sha256 = 0x000b;
+constexpr std::uint32_t alg_null = 0x0010;
+constexpr std::uint32_t alg_rsassa = 0x0014;
+constexpr std::uint32_t alg_ecc = 0x0023;
+constexpr std::uint32_t curve_p256 = 0x0003;
+
+// fixedTPM, fixedParent and sensitiveDataOrigin: the TPM made the key and never lets it out.
+constexpr std::uint32_t attributes_of_tpm_key = 0x00000002 | 0x00000010 | 0x00000020;
+constexpr std::uint32_t attribute_restricted = 0x00010000;
+constexpr std::uint32_t attribute_sign = 0x00040000;
+// userWithAuth, adminWithPolicy, noDA and encryptedDuplication do not change that.
+constexpr std::uint32_t optional_attributes = 0x00000040 | 0x00000080 | 0x00000400 | 0x00000800;
+
+template<typename T, auto Free>
+using OpenSslPtr = std::unique_ptr<T, decltype(Free)>;
+
+void free_certificates(STACK_OF(X509)* certificates)
+{
+    sk_X509_pop_free(certificates, X509_free);
+}
+
+using Certificate = OpenSslPtr<X509, X509_free>;
+using Certificates = OpenSslPtr<STACK_OF(X509), free_certificates>;
+using ObjectId = OpenSslPtr<ASN1_OBJECT, ASN1_OBJECT_free>;
+using PublicKey = OpenSslPtr<EVP_PKEY, EVP_PKEY_free>;
+
+void require(bool condition, const char* message)
+{
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+// Reads one field after the other. Numbers are big-endian.
+class Reader {
+public:
+    Reader(View data, const char* name) : rest_(data), name_(name) {}
+
+    View bytes(std::size_t size)
+    {
+        require(size <= rest_.size(), " is cut off");
+        const auto field = rest_.first(size);
+        rest_ = rest_.subspan(size);
+        return field;
+    }
+
+    std::uint32_t number(std::size_t size)
+    {
+        std::uint32_t value = 0;
+        for (const auto byte : bytes(size)) {
+            value = value << 8 | byte;
+        }
+        return value;
+    }
+
+    // Two bytes with the size come before the value.
+    View sized(std::size_t max_size)
+    {
+        const auto size = number(2);
+        require(size <= max_size, " has a field that is too long");
+        return bytes(size);
+    }
+
+    void finish() const
+    {
+        require(rest_.empty(), " has data after its end");
+    }
+
+    // The message starts with the name of the data.
+    void require(bool condition, const char* problem) const
+    {
+        if (!condition) {
+            throw std::runtime_error(std::string(name_) + problem);
+        }
+    }
+
+private:
+    View rest_;
+    const char* name_;
+};
+
+Hash sha256(View data)
+{
+    Hash hash{};
+    unsigned int length = 0;
+    require(EVP_Digest(data.data(), data.size(), hash.data(), &length, EVP_sha256(), nullptr) == 1,
+            "Could not hash the attestation");
+    return hash;
+}
+
+Name make_name(View public_area)
+{
+    const auto hash = sha256(public_area);
+    Name name{0x00, alg_sha256};
+    std::ranges::copy(hash, name.begin() + 2);
+    return name;
+}
+
+// The fields that come first in the public area of every key.
+void check_key(Reader& reader, std::uint32_t type, std::uint32_t required_attributes)
+{
+    reader.require(reader.number(2) == type, " has the wrong type");
+    reader.require(reader.number(2) == alg_sha256, " does not have a name with SHA-256");
+    const auto attributes = reader.number(4);
+    const auto missing = required_attributes & ~attributes;
+    reader.require((missing & attribute_restricted) == 0, " is not restricted and would sign any data");
+    reader.require(missing == 0, " lacks a required attribute");
+    reader.require((attributes & ~(required_attributes | optional_attributes)) == 0,
+                   " has an attribute that is not allowed");
+    reader.sized(32); // Policy
+    reader.require(reader.number(2) == alg_null, " has a symmetric algorithm");
+}
+
+PublicKey make_rsa_key(View modulus, unsigned long exponent)
+{
+    constexpr const char* not_prepared = "Could not prepare the attestation key";
+    const OpenSslPtr<BIGNUM, BN_free> number(
+        BN_bin2bn(modulus.data(), static_cast<int>(modulus.size()), nullptr), BN_free);
+    const OpenSslPtr<OSSL_PARAM_BLD, OSSL_PARAM_BLD_free> builder(OSSL_PARAM_BLD_new(), OSSL_PARAM_BLD_free);
+    require(number != nullptr && builder != nullptr
+                && OSSL_PARAM_BLD_push_BN(builder.get(), OSSL_PKEY_PARAM_RSA_N, number.get()) == 1
+                && OSSL_PARAM_BLD_push_ulong(builder.get(), OSSL_PKEY_PARAM_RSA_E, exponent) == 1,
+            not_prepared);
+    const OpenSslPtr<OSSL_PARAM, OSSL_PARAM_free> parameters(OSSL_PARAM_BLD_to_param(builder.get()), OSSL_PARAM_free);
+    const OpenSslPtr<EVP_PKEY_CTX, EVP_PKEY_CTX_free> context(
+        EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr), EVP_PKEY_CTX_free);
+    EVP_PKEY* key = nullptr;
+    require(parameters != nullptr && context != nullptr && EVP_PKEY_fromdata_init(context.get()) == 1
+                && EVP_PKEY_fromdata(context.get(), &key, EVP_PKEY_PUBLIC_KEY, parameters.get()) == 1,
+            not_prepared);
+    return PublicKey(key, EVP_PKEY_free);
+}
+
+// Nobody vouches for this key. Unless it is restricted, it also signs evidence that somebody made up.
+PublicKey read_attestation_key(View public_area)
+{
+    constexpr std::uint32_t default_exponent = 65537;
+    Reader reader{public_area, "The attestation key"};
+    check_key(reader, alg_rsa, attributes_of_tpm_key | attribute_restricted | attribute_sign);
+    reader.require(reader.number(2) == alg_rsassa && reader.number(2) == alg_sha256,
+                   " does not sign with RSASSA and SHA-256");
+    const auto bits = reader.number(2);
+    const auto exponent = reader.number(4);
+    const auto modulus = reader.sized(max_rsa_size);
+    reader.finish();
+    reader.require(bits >= 2048 && modulus.size() * 8 == bits && modulus.front() >= 0x80,
+                   " does not have 2048 to 4096 bits");
+    // Zero stands for the default.
+    reader.require(exponent == 0 || exponent == default_exponent, " has another exponent than 65537");
+    return make_rsa_key(modulus, default_exponent);
+}
+
+void check_public_area(View public_area, const LoginKey& login_key)
+{
+    constexpr const char* not_login_key = " is not the login key";
+    Reader reader{public_area, "The TPM key"};
+    check_key(reader, alg_ecc, attributes_of_tpm_key | attribute_sign);
+    reader.require(reader.number(2) == alg_null, " has a signature scheme");
+    reader.require(reader.number(2) == curve_p256, " is not on the curve P-256");
+    reader.require(reader.number(2) == alg_null, " has a key derivation scheme");
+    reader.require(std::ranges::equal(reader.sized(32), login_key.x), not_login_key);
+    reader.require(std::ranges::equal(reader.sized(32), login_key.y), not_login_key);
+    reader.finish();
+}
+
+void check_certify_info(View certify_info, View public_area, const Hash& extra_data)
+{
+    const auto name = make_name(public_area);
+    Reader reader{certify_info, "The certify info"};
+    reader.require(reader.number(4) == tpm_generated, " was not made by a TPM");
+    reader.require(reader.number(2) == type_certify, " does not certify a key");
+    reader.sized(max_name_size); // Attestation key
+    reader.require(std::ranges::equal(reader.sized(extra_data.size()), extra_data), " is for another registration");
+    reader.bytes(17); // Clock
+    reader.bytes(8); // Firmware version
+    reader.require(std::ranges::equal(reader.sized(name.size()), name), " certifies another key");
+    reader.sized(max_name_size); // Name together with the parents of the key
+    reader.finish();
+}
+
+// Both ways end here. The attestation key is already trusted.
+void check_evidence(const Evidence& evidence, EVP_PKEY* attestation_key, const LoginKey& login_key,
+                    const Hash& extra_data)
+{
+    check_public_area(evidence.public_area, login_key);
+    check_certify_info(evidence.certify_info, evidence.public_area, extra_data);
+    require(!evidence.signature.empty() && evidence.signature.size() <= max_rsa_size,
+            "The signature is empty or too long");
+    const OpenSslPtr<EVP_MD_CTX, EVP_MD_CTX_free> context(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    // An RSA key uses PKCS #1 v1.5 unless another padding is set.
+    require(context != nullptr
+                && EVP_DigestVerifyInit(context.get(), nullptr, EVP_sha256(), nullptr, attestation_key) == 1,
+            "Could not prepare the check of the signature");
+    require(EVP_DigestVerify(context.get(), evidence.signature.data(), evidence.signature.size(),
+                             evidence.certify_info.data(), evidence.certify_info.size()) == 1,
+            "The signature is wrong");
+}
+
+struct Credential {
+    View aaguid;
+    LoginKey key;
+};
+
+Credential read_authenticator_data(View data)
+{
+    constexpr std::uint32_t has_key = 0x40;
+    constexpr std::uint32_t has_extensions = 0x80;
+    // The only form of an ES256 key in COSE, apart from the two coordinates.
+    constexpr std::array<std::uint8_t, 10> before_x{0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20};
+    constexpr std::array<std::uint8_t, 3> before_y{0x22, 0x58, 0x20};
+    constexpr const char* wrong_form = " does not have an ES256 key in its only valid form";
+
+    Reader reader{data, "The authenticator data"};
+    Credential credential;
+    reader.bytes(32); // Hash of the relying party ID
+    const auto flags = reader.number(1);
+    reader.require((flags & has_key) != 0, " has no key");
+    reader.require((flags & has_extensions) == 0, " has extensions");
+    reader.bytes(4); // Counter
+    credential.aaguid = reader.bytes(16);
+    reader.require(!reader.sized(max_credential_id_size).empty(), " has an empty credential ID");
+    reader.require(std::ranges::equal(reader.bytes(before_x.size()), before_x), wrong_form);
+    std::ranges::copy(reader.bytes(credential.key.x.size()), credential.key.x.begin());
+    reader.require(std::ranges::equal(reader.bytes(before_y.size()), before_y), wrong_form);
+    std::ranges::copy(reader.bytes(credential.key.y.size()), credential.key.y.begin());
+    reader.finish();
+    return credential;
+}
+
+Certificate read_certificate(const Bytes& der, const char* message)
+{
+    const auto* cursor = der.data();
+    Certificate certificate(d2i_X509(nullptr, &cursor, static_cast<long>(der.size())), X509_free);
+    require(certificate != nullptr && cursor == der.data() + der.size()
+                && (X509_get_extension_flags(certificate.get()) & EXFLAG_INVALID) == 0,
+            message);
+    return certificate;
+}
+
+Certificates read_certificates(std::span<const Bytes> encoded)
+{
+    constexpr const char* not_stored = "Could not store the certificates";
+    require(!encoded.empty() && encoded.size() <= max_certificates, "There is no certificate or there are too many");
+    Certificates certificates(sk_X509_new_null(), free_certificates);
+    require(certificates != nullptr, not_stored);
+    for (const auto& der : encoded) {
+        require(der.size() <= max_certificate_size, "A certificate is too long");
+        auto certificate = read_certificate(der, "A certificate is malformed");
+        require(sk_X509_push(certificates.get(), certificate.get()) > 0, not_stored);
+        static_cast<void>(certificate.release());
+    }
+    return certificates;
+}
+
+ObjectId object_id(const char* text)
+{
+    ObjectId id(OBJ_txt2obj(text, 1), ASN1_OBJECT_free);
+    require(id != nullptr, "Could not prepare an object identifier");
+    return id;
+}
+
+bool has_attestation_usage(const X509* certificate)
+{
+    const auto wanted = object_id("2.23.133.8.3");
+    const OpenSslPtr<EXTENDED_KEY_USAGE, EXTENDED_KEY_USAGE_free> usages(
+        static_cast<EXTENDED_KEY_USAGE*>(X509_get_ext_d2i(certificate, NID_ext_key_usage, nullptr, nullptr)),
+        EXTENDED_KEY_USAGE_free);
+    for (int index = 0; index < sk_ASN1_OBJECT_num(usages.get()); ++index) {
+        if (OBJ_cmp(sk_ASN1_OBJECT_value(usages.get(), index), wanted.get()) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A certificate can say for which kind of authenticator it is.
+bool has_other_aaguid(const X509* certificate, View aaguid)
+{
+    const auto id = object_id("1.3.6.1.4.1.45724.1.1.4");
+    Bytes expected{V_ASN1_OCTET_STRING, 16};
+    expected.insert(expected.end(), aaguid.begin(), aaguid.end());
+    for (int index = X509_get_ext_by_OBJ(certificate, id.get(), -1); index >= 0;
+         index = X509_get_ext_by_OBJ(certificate, id.get(), index)) {
+        const auto* value = X509_EXTENSION_get_data(X509_get_ext(certificate, index));
+        const View actual{ASN1_STRING_get0_data(value), static_cast<std::size_t>(ASN1_STRING_length(value))};
+        if (!std::ranges::equal(actual, expected)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The rules of WebAuthn for the certificate of an attestation key.
+void check_attestation_certificate(X509* certificate, View aaguid)
+{
+    require(X509_get_version(certificate) == X509_VERSION_3, "The attestation certificate does not have version 3");
+    require(X509_NAME_entry_count(X509_get_subject_name(certificate)) == 0,
+            "The attestation certificate has a subject");
+    const int names = X509_get_ext_by_NID(certificate, NID_subject_alt_name, -1);
+    require(names >= 0 && X509_EXTENSION_get_critical(X509_get_ext(certificate, names)) == 1,
+            "The attestation certificate has no critical subject alternative name");
+    require(has_attestation_usage(certificate), "The attestation certificate is not for an attestation key");
+    require((X509_get_extension_flags(certificate) & (EXFLAG_BCONS | EXFLAG_CA)) == EXFLAG_BCONS,
+            "The attestation certificate does not say that it is not a CA");
+    require(!has_other_aaguid(certificate, aaguid), "The attestation certificate has another AAGUID");
+    const auto* key = X509_get0_pubkey(certificate);
+    require(key != nullptr && EVP_PKEY_is_a(key, "RSA") == 1, "The attestation certificate has no RSA key");
+}
+
+void check_chain(STACK_OF(X509)* certificates, std::span<const Bytes> trusted_roots, std::time_t time)
+{
+    constexpr const char* not_prepared = "Could not prepare the check of the certificates";
+    // A new store is empty and looks nowhere else.
+    const OpenSslPtr<X509_STORE, X509_STORE_free> store(X509_STORE_new(), X509_STORE_free);
+    const OpenSslPtr<X509_STORE_CTX, X509_STORE_CTX_free> context(X509_STORE_CTX_new(), X509_STORE_CTX_free);
+    require(store != nullptr && context != nullptr, not_prepared);
+    for (const auto& der : trusted_roots) {
+        const auto root = read_certificate(der, "A trusted root is malformed");
+        require(X509_STORE_add_cert(store.get(), root.get()) == 1, not_prepared);
+    }
+    require(X509_STORE_CTX_init(context.get(), store.get(), sk_X509_value(certificates, 0), certificates) == 1,
+            not_prepared);
+    auto* parameters = X509_STORE_CTX_get0_param(context.get());
+    X509_VERIFY_PARAM_set_time(parameters, time);
+    X509_VERIFY_PARAM_set_auth_level(parameters, 2); // RSA 2048 or better
+    if (X509_verify_cert(context.get()) != 1) {
+        const int error = X509_STORE_CTX_get_error(context.get());
+        throw std::runtime_error(std::string("The attestation certificate is not trusted: ")
+                                 + X509_verify_cert_error_string(error));
+    }
+    // Level 2 still takes SHA-224. The signature of the root itself does not count.
+    const auto* chain = X509_STORE_CTX_get0_chain(context.get());
+    for (int index = 0; index < sk_X509_num(chain) - 1; ++index) {
+        int security_bits = 0;
+        require(X509_get_signature_info(sk_X509_value(chain, index), nullptr, nullptr, &security_bits, nullptr) == 1
+                    && security_bits >= 128,
+                "A certificate is signed with a weaker hash than SHA-256");
+    }
+}
+
+} // namespace
+
+Name verify_with_key(const Evidence& evidence, View attestation_area, const LoginKey& login_key, const Hash& challenge)
+{
+    check_evidence(evidence, read_attestation_key(attestation_area).get(), login_key, challenge);
+    return make_name(attestation_area);
+}
+
+void verify_with_certificates(const Statement& statement, View authenticator_data, const Hash& client_data_hash,
+                              std::span<const Bytes> trusted_roots, std::time_t time)
+{
+    require(statement.version == "2.0", "The attestation does not have version 2.0");
+    require(statement.algorithm != cose_rs1, "The attestation uses SHA-1 (RS1)");
+    require(statement.algorithm == cose_rs256, "The attestation does not use RS256");
+    const auto credential = read_authenticator_data(authenticator_data);
+
+    const auto certificates = read_certificates(statement.certificates);
+    X509* certificate = sk_X509_value(certificates.get(), 0);
+    check_attestation_certificate(certificate, credential.aaguid);
+    check_chain(certificates.get(), trusted_roots, time);
+
+    Bytes registration(authenticator_data.begin(), authenticator_data.end());
+    registration.insert(registration.end(), client_data_hash.begin(), client_data_hash.end());
+    check_evidence(statement.evidence, X509_get0_pubkey(certificate), credential.key, sha256(registration));
+}
+
+} // namespace pyloros::tpm_attestation
