@@ -5,6 +5,7 @@
 
 #ifndef _WIN32
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #endif
 
@@ -491,6 +492,44 @@ void test_winsock_runtime_is_immortal()
 }
 #endif
 
+// A child process must not get the sockets, or the connection stays open after a cancel.
+void test_sockets_stay_in_this_process()
+{
+    using namespace pyloros::remote_transport::detail;
+    const auto is_private = [](NativeSocket fd) {
+#ifdef _WIN32
+        DWORD flags = HANDLE_FLAG_INHERIT;
+        return ::GetHandleInformation(reinterpret_cast<HANDLE>(fd), &flags) != 0
+            && (flags & HANDLE_FLAG_INHERIT) == 0;
+#else
+        return (::fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0;
+#endif
+    };
+
+    ensure_socket_runtime();
+    const SocketHandle listener(create_stream_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    require(listener.get() != invalid_socket, "Could not create a listener");
+    configure_socket_cloexec(listener.get());
+    require(is_private(listener.get()), "A child process can inherit a socket");
+
+#ifdef _WIN32
+    // On other systems the server sets the flag for each connection.
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    SockLen length = sizeof(address);
+    auto* const raw = reinterpret_cast<sockaddr*>(&address);
+    require(::bind(listener.get(), raw, length) == 0 && ::listen(listener.get(), 1) == 0
+                && ::getsockname(listener.get(), raw, &length) == 0,
+            "Could not start the listener");
+    const SocketHandle client(create_stream_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    require(::connect(client.get(), raw, length) == 0, "Could not connect to the listener");
+    const SocketHandle accepted(::accept(listener.get(), nullptr, nullptr));
+    require(accepted.get() != invalid_socket, "Could not accept the connection");
+    require(is_private(accepted.get()), "A child process can inherit an accepted socket");
+#endif
+}
+
 } // namespace
 
 int main()
@@ -499,6 +538,7 @@ int main()
 #ifdef _WIN32
         test_winsock_runtime_is_immortal();
 #endif
+        test_sockets_stay_in_this_process();
         const auto pub = make_test_p256_public_key();
         const pyloros::piv::Challenge challenge{
             0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,

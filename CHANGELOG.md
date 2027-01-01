@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requires the newest patch release of the LTS series for Windows. See
   [Updating OpenSSL for Windows](docs/release.md#updating-openssl-for-windows).
 
+### Fixed
+
+- On Windows, a program that the application started during an approval could
+  keep the connection to the reader host open. After a cancel the reader then
+  stayed busy until the time limit.
+
 ## [1.5.1] - 2027-01-01
 
 ### Fixed
