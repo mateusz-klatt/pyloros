@@ -270,7 +270,7 @@ Three keys of the TPM participate, and Linux checks each independently:
 
 Windows creates the Pyloros key and the AIK unprivileged. Only
 `TPM2_ActivateCredential` runs inside a minimal elevated helper (UAC prompt at
-enrollment only) using the 770-byte `NCRYPT_OPAQUETRANSPORT_BLOB` exported from
+enrollment only) using the 770-byte `BCRYPT_OPAQUE_KEY_BLOB` exported from
 the unprivileged process. The Tray itself stays unprivileged.
 
 ### Trust rules (`K1`–`K14`)
@@ -309,7 +309,7 @@ the unprivileged process. The Tray itself stays unprivileged.
   `TPM_GENERATED`, have type `certify`, carry a valid AIK signature over the
   enrollment certify challenge below, and describe a P-256 key (`nameAlg = SHA-256`,
   `fixedTPM`, `fixedParent`, `sensitiveDataOrigin`, `sign`, no `restricted`,
-  no `decrypt`) distinct from the AIK.
+  no `decrypt`) distinct from both the AIK and the Windows Hello key.
 - **Paired dual-signature verification (`K11`–`K13`):** every login approval
   under `hello-tpm-v1` verifies **both** the Windows Hello ES256 assertion (`W`)
   and the Pyloros TPM P-256 strict-DER ES256 signature (`r, s ∈ [1, n-1]`) over
