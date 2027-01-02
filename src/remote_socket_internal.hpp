@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pyloros/remote_reader.hpp"
+#include "remote_tls_internal.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -107,6 +108,36 @@ void attach_socket_bio(SSL* ssl, const BIO_METHOD* method, BioContext& bio_ctx);
 void write_tls_message(SSL* ssl, View outbound);
 std::string derive_comparison_code(SSL* ssl, const token::Challenge& challenge);
 std::chrono::milliseconds remaining_until(TimePoint deadline) noexcept;
+
+int extract_http_status_code(View raw);
+piv::Bytes read_http_response_message(TlsHttpStream& stream, const BioContext& bio_ctx);
+std::string checked_endpoint_host_header(std::string_view connect_host,
+                                         std::uint16_t port,
+                                         std::string_view server_dns_name,
+                                         std::string_view host_header);
+
+class ProxyConnection {
+public:
+    ProxyConnection(const remote_reader::TlsCredentials& credentials,
+                    const std::string& connect_host,
+                    std::uint16_t port,
+                    TimePoint deadline);
+    ProxyConnection(const ProxyConnection&) = delete;
+    ProxyConnection& operator=(const ProxyConnection&) = delete;
+    ProxyConnection(ProxyConnection&&) = delete;
+    ProxyConnection& operator=(ProxyConnection&&) = delete;
+
+    void handshake(const std::string& server_dns_name);
+    [[nodiscard]] SSL* session() const noexcept;
+    [[nodiscard]] const BioContext& bio_context() const noexcept;
+
+private:
+    remote_reader::detail::SslCtxPtr context_;
+    OpenSslPtr<BIO_METHOD, BIO_meth_free> bio_method_{nullptr, BIO_meth_free};
+    SocketHandle socket_;
+    BioContext bio_context_;
+    OpenSslPtr<SSL, SSL_free> ssl_{nullptr, SSL_free};
+};
 
 #ifdef PYLOROS_ENABLE_TEST_HOOKS
 using TcpResolveFn = int (*)(const char* host, const char* service, const addrinfo* hints, addrinfo** result);

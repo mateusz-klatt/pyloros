@@ -346,6 +346,8 @@ void check_response_protocol(const ParsedHttp& http, ProtocolVersion version)
         require(response_protocol(http) == protocol_version_v3, "Missing or invalid X-Pyloros-Protocol v3 header");
     } else if (version == ProtocolVersion::v4) {
         require(response_protocol(http) == protocol_version_v4, "Missing or invalid X-Pyloros-Protocol v4 header");
+    } else if (version == ProtocolVersion::v5) {
+        require(response_protocol(http) == protocol_version_v5, "Missing or invalid X-Pyloros-Protocol v5 header");
     } else {
         require(version == ProtocolVersion::v2, "Unknown protocol version");
     }
@@ -421,10 +423,18 @@ void append_response_protocol(std::string& response, ProtocolVersion version)
     if (version == ProtocolVersion::v2) {
         return;
     }
-    require(version == ProtocolVersion::v3 || version == ProtocolVersion::v4, "Unknown protocol version");
+    std::string_view wire_version{};
+    if (version == ProtocolVersion::v3) {
+        wire_version = protocol_version_v3;
+    } else if (version == ProtocolVersion::v4) {
+        wire_version = protocol_version_v4;
+    } else {
+        require(version == ProtocolVersion::v5, "Unknown protocol version");
+        wire_version = protocol_version_v5;
+    }
     response += protocol_version_header;
     response += ": ";
-    response += version == ProtocolVersion::v4 ? protocol_version_v4 : protocol_version_v3;
+    response += wire_version;
     response += "\r\n";
 }
 
@@ -765,6 +775,9 @@ VersionedChallengeRequest parse_versioned_challenge_request(View raw, std::strin
             require(!has_operation, "Unexpected operation header");
             return {RequestParseStatus::ok, ProtocolVersion::v3, validated.challenge, requested};
         }
+        if (proto->second == protocol_version_v5) {
+            return {RequestParseStatus::upgrade_required, ProtocolVersion::v5, validated.challenge, std::nullopt};
+        }
         return {RequestParseStatus::upgrade_required, ProtocolVersion::v2, {}, std::nullopt};
     } catch (const std::runtime_error&) {
         return {};
@@ -918,7 +931,12 @@ ParsedErrorResponse parse_error_response(View raw)
         require(http.body.empty(), "Unexpected response body without Content-Length");
     }
     const auto version = response_protocol(http);
-    return ParsedErrorResponse{status, version == protocol_version_v3, version == protocol_version_v4};
+    return ParsedErrorResponse{
+        status,
+        version == protocol_version_v3,
+        version == protocol_version_v4,
+        version == protocol_version_v5,
+    };
 }
 
 bool is_v3_profile_denied_response(const ParsedErrorResponse& response) noexcept
@@ -941,14 +959,18 @@ std::size_t find_entry_constant_time(const EntryList& entries, const Fingerprint
 }
 
 template<typename EntryList>
-void upsert_entry(EntryList& entries, const Fingerprint& fingerprint, std::string host_name)
+void upsert_entry(EntryList& entries,
+                  const Fingerprint& fingerprint,
+                  std::string host_name,
+                  bool allow_windows_hello)
 {
     const auto index = find_entry_constant_time(entries, fingerprint);
     if (index < entries.size()) {
         entries[index].host_name = std::move(host_name);
+        entries[index].allow_windows_hello = allow_windows_hello;
         return;
     }
-    entries.push_back({fingerprint, std::move(host_name)});
+    entries.push_back({fingerprint, std::move(host_name), allow_windows_hello});
 }
 
 template<typename EntryList>
@@ -964,11 +986,11 @@ bool erase_entry(EntryList& entries, const Fingerprint& fingerprint)
 
 } // namespace
 
-void ClientAllowlist::enroll(const Fingerprint& fingerprint, std::string host_name)
+void ClientAllowlist::enroll(const Fingerprint& fingerprint, std::string host_name, bool allow_windows_hello)
 {
     require(!host_name.empty(), "Client host name must not be empty");
     std::scoped_lock lock(mutex_);
-    upsert_entry(entries_, fingerprint, std::move(host_name));
+    upsert_entry(entries_, fingerprint, std::move(host_name), allow_windows_hello);
 }
 
 bool ClientAllowlist::revoke(const Fingerprint& fingerprint)
@@ -983,8 +1005,10 @@ bool ClientAllowlist::rotate(const Fingerprint& old_fingerprint,
 {
     require(!host_name.empty(), "Client host name must not be empty");
     std::scoped_lock lock(mutex_);
+    const auto old_index = find_entry_constant_time(entries_, old_fingerprint);
+    const bool allow_hello = old_index < entries_.size() && entries_[old_index].allow_windows_hello;
     const bool removed = erase_entry(entries_, old_fingerprint);
-    upsert_entry(entries_, new_fingerprint, std::move(host_name));
+    upsert_entry(entries_, new_fingerprint, std::move(host_name), allow_hello);
     return removed;
 }
 
@@ -996,6 +1020,13 @@ std::optional<std::string> ClientAllowlist::lookup(const Fingerprint& fingerprin
         return entries_[index].host_name;
     }
     return std::nullopt;
+}
+
+bool ClientAllowlist::allows_windows_hello(const Fingerprint& fingerprint) const
+{
+    std::scoped_lock lock(mutex_);
+    const auto index = find_entry_constant_time(entries_, fingerprint);
+    return index < entries_.size() && entries_[index].allow_windows_hello;
 }
 
 PendingAttempt::PendingAttempt(std::string expected_server_dns,

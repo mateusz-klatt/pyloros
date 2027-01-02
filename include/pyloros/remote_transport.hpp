@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pyloros/hello_protocol.hpp"
 #include "pyloros/operation.hpp"
 #include "pyloros/pilot_reader.hpp"
 #include "pyloros/remote_client.hpp"
@@ -13,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -33,6 +35,29 @@ struct ProxyResponse {
     std::string reason;
     std::optional<token::Proof> proof;
 };
+
+struct HelloProxyResponse {
+    int http_status{503};
+    std::string reason{"Service Unavailable"};
+    hello_protocol::HelloResponseStage stage{hello_protocol::HelloResponseStage::asserted};
+    hello::Bytes payload{};
+};
+
+struct HelloTransportContext {
+    hello_protocol::ParsedHelloRequest request{};
+    std::string authorized_client_host;
+    std::string comparison_code;
+    presentation::TimePoint deadline{};
+    std::function<bool()> check_disconnected{};
+    std::function<bool(std::chrono::milliseconds)> on_reserved{};
+    // Derive TLS 1.3 exporter secret E inside pylorosctl without exposing E over IPC.
+    std::function<hello::ExporterOutput(const piv::Challenge&)> derive_exporter{};
+    // Send Step 1 HTTP 200 (registered, keep-alive) and read+validate Step 2 confirm on the same TLS connection.
+    std::function<std::optional<hello_protocol::ParsedHelloRequest>(std::span<const std::uint8_t>)>
+        exchange_enrollment_confirm{};
+};
+
+using HelloTransportHandler = std::function<HelloProxyResponse(const HelloTransportContext&)>;
 
 struct ApprovalRequest {
     // The value to sign and compare. For v4 this is bound to the operation, never the wire nonce.
@@ -83,6 +108,10 @@ struct ApprovalEvent {
     std::function<bool()> check_disconnected{};
     // Only the requested event carries the fields shown to the user.
     std::optional<operation::PamOperation> operation{};
+    bool is_windows_hello{false};
+    hello_protocol::HelloPurpose hello_purpose{hello_protocol::HelloPurpose::auth};
+    std::string enroll_account{};
+    std::string hello_failure_reason{};
 };
 
 using ApprovalEventObserver = std::function<void(const ApprovalEvent&)>;
@@ -116,15 +145,33 @@ inline constexpr ApprovalTag with_approval{};
 // identifier and emits HTTP 102 reservation confirmation via on_reserved.
 [[nodiscard]] ApprovalChallengeHandler make_pilot_handler(pilot_reader::PilotReader& reader);
 
-// Coordinate conscious operator approval on a single PilotReader: announces the
-// authenticated requesting host and TLS-bound comparison code only after the
-// reader is reserved, keeps contending hosts from disturbing the active prompt,
-// enforces a per-reader post-cancel cooldown after non-signing outcomes, and
-// lets the operator explicitly reject the active request (HTTP 403).
+struct HelloSlotSession {
+    std::uint64_t request_id{0};
+    presentation::TimePoint deadline{};
+    const std::atomic<bool>* rejected{nullptr};
+    std::function<bool()> check_disconnected{};
+};
+
+struct HelloSlotOutcome {
+    HelloProxyResponse response{};
+    ApprovalEventKind terminal_event{ApprovalEventKind::failed};
+    std::string failure_reason{};
+};
+
+using HelloSlotCallback = std::function<HelloSlotOutcome(const HelloSlotSession&)>;
+
+// Coordinate conscious operator approval across a single active slot (card or Windows Hello):
+// announces the authenticated requesting host and TLS-bound comparison code only after the
+// slot is reserved, keeps contending hosts from disturbing the active prompt, enforces a
+// post-cancel cooldown after non-signing outcomes, and lets the operator explicitly reject
+// the active request (HTTP 403).
 class ApprovalController {
 public:
     explicit ApprovalController(pilot_reader::PilotReader& reader,
                                 ApprovalEventObserver observer = {},
+                                ApprovalControllerOptions options = {});
+
+    explicit ApprovalController(ApprovalEventObserver observer = {},
                                 ApprovalControllerOptions options = {});
 
     ApprovalController(const ApprovalController&) = delete;
@@ -132,27 +179,36 @@ public:
     ApprovalController(ApprovalController&&) = delete;
     ApprovalController& operator=(ApprovalController&&) = delete;
 
+    [[nodiscard]] bool has_card_reader() const noexcept { return reader_ != nullptr; }
     [[nodiscard]] std::optional<ApprovalPrompt> active_request() const;
     bool reject_active();
     bool reject_request(std::uint64_t request_id);
     [[nodiscard]] ProxyResponse handle_request(const ApprovalRequest& request);
+    [[nodiscard]] HelloProxyResponse handle_hello_request(const HelloTransportContext& context,
+                                                          const HelloSlotCallback& callback);
 
 private:
     struct AttemptProbeState;
 
     struct ActiveSlot {
         std::uint64_t numeric_id{0};
-        std::string request_id;
+        std::string reader_request_id;
         ApprovalPrompt prompt;
         presentation::TimePoint deadline{};
         std::shared_ptr<AttemptProbeState> state;
     };
 
-    bool reject_target(std::optional<std::uint64_t> expected_id);
-    bool finish_active_slot(bool reserved, bool reader_signed_ok);
-    void notify(const ApprovalRequest& request, ApprovalEvent event) const;
+    ApprovalController(pilot_reader::PilotReader* reader,
+                       ApprovalEventObserver observer,
+                       ApprovalControllerOptions options);
 
-    pilot_reader::PilotReader& reader_;
+    [[nodiscard]] std::uint64_t try_acquire_slot();
+    bool reject_target(std::optional<std::uint64_t> expected_id);
+    bool finish_active_slot(bool reserved, bool approved_ok);
+    void notify(const ApprovalRequest& request, ApprovalEvent event) const;
+    void notify_hello(const HelloTransportContext& context, ApprovalEvent event) const;
+
+    pilot_reader::PilotReader* reader_{nullptr};
     ApprovalEventObserver observer_;
     presentation::Clock clock_;
     std::chrono::milliseconds post_cancel_cooldown_;
@@ -181,6 +237,9 @@ struct ServerConfig {
     remote_reader::TokenKindMask allowed_token_kinds{remote_reader::token_kind_mask_all};
     // Opt in only when the view can show and confirm bound operations.
     bool supports_operation_binding{false};
+    // Opt in only when JSONL v4 and an authenticated Windows Hello pipe to Pyloros.Tray are active.
+    bool supports_windows_hello{false};
+    HelloTransportHandler hello_handler{};
 };
 
 // Stateless HTTPS mTLS 1.3 reader proxy server over TCP. Holds no user account

@@ -13,6 +13,7 @@
 #include "bindings.hpp"
 #include "bindings_cli.hpp"
 #include "deadline_cli.hpp"
+#include "hello_cli.hpp"
 #include "pyloros/piv.hpp"
 #include "pyloros/token.hpp"
 #include <memory>
@@ -55,6 +56,7 @@ unsigned int proxy_calls{};
 unsigned int remote_calls{};
 #ifdef __linux__
 unsigned int deadline_calls{};
+unsigned int hello_calls{};
 unsigned int list_keys_calls{};
 unsigned int revoke_key_calls{};
 unsigned int enrollments{};
@@ -81,7 +83,7 @@ Result run(std::initializer_list<std::string_view> args)
 {
     enumerations = reads = emv_sessions = doctor_calls = piv_cli_calls = pki_cli_calls = proxy_calls = remote_calls = 0;
 #ifdef __linux__
-    deadline_calls = list_keys_calls = revoke_key_calls = enrollments = piv_enrollments = key_enrollments = piv_sessions = enrollment_sessions = picc_data_reads = 0;
+    deadline_calls = hello_calls = list_keys_calls = revoke_key_calls = enrollments = piv_enrollments = key_enrollments = piv_sessions = enrollment_sessions = picc_data_reads = 0;
 #endif
     std::ostringstream out;
     std::ostringstream err;
@@ -110,7 +112,8 @@ void expect_command_help(std::initializer_list<std::string_view> args, std::stri
     unsigned int calls = enumerations + reads + emv_sessions + doctor_calls + piv_cli_calls + pki_cli_calls
                          + proxy_calls + remote_calls;
 #ifdef __linux__
-    calls += deadline_calls + list_keys_calls + revoke_key_calls + enrollments + piv_enrollments + key_enrollments;
+    calls += deadline_calls + hello_calls + list_keys_calls + revoke_key_calls + enrollments + piv_enrollments
+             + key_enrollments;
 #endif
     require(result.status == 0 && result.err.empty() && result.out == "Usage:\n" + std::string(usage) && calls == 0,
             "A command must answer --help with its own usage and do nothing else");
@@ -118,7 +121,7 @@ void expect_command_help(std::initializer_list<std::string_view> args, std::stri
 
 void test_command_help()
 {
-    require(pyloros::proxy_usage.find("--jsonl-events 1|2|3") != std::string_view::npos,
+    require(pyloros::proxy_usage.find("--jsonl-events 1|2|3|4") != std::string_view::npos,
             "The tray checks serve-proxy --help for the supported JSONL event versions");
     constexpr std::string_view uid_usage = "       pylorosctl uid [--reader <exact PC/SC name>]\n";
     for (const std::string_view flag : {"--help", "-h"}) {
@@ -141,6 +144,8 @@ void test_command_help()
                             "<public-key.pem> [--add] [--offline | --reader <exact PC/SC name>]\n");
         expect_command_help({"list-keys", flag}, pyloros::list_keys_usage);
         expect_command_help({"revoke-key", flag}, pyloros::revoke_key_usage);
+        expect_command_help({"hello", flag}, pyloros::hello_usage);
+        expect_command_help({"hello", "enroll", flag}, pyloros::hello_usage);
         expect_command_help({"serve-deadline", flag}, pyloros::deadline_usage);
 #endif
 
@@ -660,6 +665,17 @@ int run_deadline_cli(std::span<const std::string_view> args, std::ostream& out, 
     return 0;
 }
 
+int run_hello_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
+{
+    ++hello_calls;
+    if (args.empty()) {
+        err << "Usage:\n" << hello_usage;
+        return 2;
+    }
+    out << "hello-stub:" << args.front() << '\n';
+    return 0;
+}
+
 int run_list_keys_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err)
 {
     ++list_keys_calls;
@@ -898,6 +914,14 @@ int main()
         const auto revoke_ok = run({"revoke-key", "alice", "--all"});
         require(revoke_ok.status == 0 && revoke_key_calls == 1 && revoke_ok.out == "revoke-key-stub:alice:--all\n",
                 "revoke-key dispatch did not forward arguments");
+        require(help.out.find("hello enroll") != std::string::npos,
+                "--help output missing hello usage on Linux");
+        const auto hello_bad = run({"hello"});
+        require(hello_bad.status == 2 && hello_calls == 1 && hello_bad.err.starts_with("Usage:\n"),
+                "hello dispatch did not forward empty args");
+        const auto hello_ok = run({"hello", "list"});
+        require(hello_ok.status == 0 && hello_calls == 1 && hello_ok.out == "hello-stub:list\n",
+                "hello dispatch did not forward arguments");
         test_piv_enrollment();
 #endif
     } catch (const std::exception& e) {

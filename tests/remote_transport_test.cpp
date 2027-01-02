@@ -4074,6 +4074,318 @@ void test_proxy_stop_bounds_with_delayed_pcsc()
     test_clock_active_request_overlaps_concurrent_reject_without_deadlock(fx);
 }
 
+void test_readerless_and_hello_transport_dispatch()
+{
+    namespace hp = pyloros::hello_protocol;
+    namespace hello = pyloros::hello;
+    namespace rt = pyloros::remote_transport;
+    const auto as_bytes = [](std::string_view s) {
+        return Bytes(reinterpret_cast<const std::uint8_t*>(s.data()),
+                     reinterpret_cast<const std::uint8_t*>(s.data()) + s.size());
+    };
+
+    // 1. Readerless ApprovalController (V6, U6, U10): card requests get 503 without reservation,
+    //    Hello requests share the single active slot, cooldown, active_request(), and rejection!
+    {
+        auto fake_now = pyloros::presentation::TimePoint{10'000ms};
+        std::vector<ApprovalEvent> seen;
+        ApprovalControllerOptions opts;
+        opts.clock = [&fake_now] { return fake_now; };
+        opts.post_cancel_cooldown = 2000ms;
+
+        ApprovalController readerless([&seen](const ApprovalEvent& ev) { seen.push_back(ev); }, opts);
+        check(!readerless.has_card_reader(), "Readerless ApprovalController must report has_card_reader() == false");
+
+        ApprovalRequest card_req;
+        card_req.challenge = pyloros::piv::generate_challenge();
+        card_req.authorized_client_host = "host-a";
+        card_req.comparison_code = "CARD-NONE";
+        card_req.deadline = std::chrono::steady_clock::now() + 5s;
+        const auto card_resp = readerless.handle_request(card_req);
+        check(card_resp.http_status == 503 && !card_resp.proof.has_value()
+                  && seen.size() == 1 && seen[0].kind == ApprovalEventKind::failed
+                  && seen[0].failure_category == pyloros::pilot_reader::FailureCategory::reader_unavailable,
+              "Readerless card request must return 503 with reader_unavailable (V6)");
+        seen.clear();
+
+        // Null callback guard.
+        rt::HelloTransportContext ctx;
+        ctx.authorized_client_host = "host-a";
+        ctx.comparison_code = "HELO-1234";
+        ctx.request.purpose = hp::HelloPurpose::auth;
+        ctx.deadline = std::chrono::steady_clock::now() + 5s;
+        expect_throws([&] { static_cast<void>(readerless.handle_hello_request(ctx, {})); },
+                      "callback", "Null HelloSlotCallback accepted");
+
+        // Expired before reservation -> 504 + expired event, no cooldown because not reserved.
+        ctx.deadline = std::chrono::steady_clock::now() - 1ms;
+        const auto exp_pre = readerless.handle_hello_request(
+            ctx, [](const rt::HelloSlotSession&) -> rt::HelloSlotOutcome {
+                return {rt::HelloProxyResponse{200, "OK"}, ApprovalEventKind::approved, {}};
+            });
+        check(exp_pre.http_status == 504 && seen.size() == 1 && seen[0].kind == ApprovalEventKind::expired
+                  && seen[0].is_windows_hello,
+              "Already-expired Hello request must return 504 before reservation");
+        seen.clear();
+
+        // on_reserved returning false -> 502 + failed event + arms 2000ms cooldown.
+        ctx.deadline = std::chrono::steady_clock::now() + 5s;
+        ctx.on_reserved = [](std::chrono::milliseconds) { return false; };
+        const auto res_fail = readerless.handle_hello_request(
+            ctx, [](const rt::HelloSlotSession&) -> rt::HelloSlotOutcome {
+                return {rt::HelloProxyResponse{200, "OK"}, ApprovalEventKind::approved, {}};
+            });
+        check(res_fail.http_status == 502 && seen.size() == 1 && seen[0].kind == ApprovalEventKind::failed,
+              "Failing 102 write on Hello request must return 502");
+        seen.clear();
+
+        // Cooldown blocks BOTH Hello AND card requests with 409 (U10)!
+        ctx.on_reserved = {};
+        const auto busy_hello = readerless.handle_hello_request(
+            ctx, [](const rt::HelloSlotSession&) -> rt::HelloSlotOutcome {
+                return {rt::HelloProxyResponse{200, "OK"}, ApprovalEventKind::approved, {}};
+            });
+        check(busy_hello.http_status == 409 && seen.size() == 1 && seen[0].kind == ApprovalEventKind::busy,
+              "Hello request during cooldown must return 409 (U10)");
+        seen.clear();
+        fake_now += 2000ms;
+
+        // Active Hello request exposes active_request(), rejects concurrent requests with 409,
+        // and cancels cleanly via reject_active()!
+        bool callback_entered = false;
+        std::mutex cb_mu;
+        std::condition_variable cb_cv;
+        rt::HelloProxyResponse active_res;
+        std::thread worker([&] {
+            active_res = readerless.handle_hello_request(
+                ctx, [&](const rt::HelloSlotSession& session) -> rt::HelloSlotOutcome {
+                    {
+                        std::scoped_lock lock(cb_mu);
+                        callback_entered = true;
+                    }
+                    cb_cv.notify_all();
+                    const auto until = std::chrono::steady_clock::now() + 3s;
+                    while (!session.rejected->load() && std::chrono::steady_clock::now() < until) {
+                        std::this_thread::sleep_for(5ms);
+                    }
+                    return {rt::HelloProxyResponse{403, "Forbidden"}, ApprovalEventKind::rejected, {}};
+                });
+        });
+        {
+            std::unique_lock lock(cb_mu);
+            check(cb_cv.wait_for(lock, 3s, [&] { return callback_entered; }), "Hello callback did not start");
+        }
+        const auto active_prompt = readerless.active_request();
+        check(active_prompt.has_value() && active_prompt->comparison_code == "HELO-1234",
+              "active_request() missing during Hello slot");
+        check(readerless.handle_request(card_req).http_status == 409,
+              "Card request while Hello request is active must return 409 (U10)");
+        check(readerless.reject_active(), "reject_active() on Hello slot must return true");
+        worker.join();
+        check(active_res.http_status == 403 && seen.back().kind == ApprovalEventKind::rejected,
+              "Rejected Hello slot must return 403 and emit rejected event");
+        seen.clear();
+        fake_now += 2000ms;
+
+        // Observer rejecting synchronously during requested event (e.g. U7 op_digest failure) skips callback!
+        bool callback_called_after_sync_reject = false;
+        ApprovalController sync_rej_ctrl(
+            [&](const ApprovalEvent& ev) {
+                if (ev.kind == ApprovalEventKind::requested) {
+                    static_cast<void>(sync_rej_ctrl.reject_request(ev.request_id));
+                }
+            });
+        const auto sync_rej_res = sync_rej_ctrl.handle_hello_request(
+            ctx, [&](const rt::HelloSlotSession&) -> rt::HelloSlotOutcome {
+                callback_called_after_sync_reject = true;
+                return {rt::HelloProxyResponse{200, "OK"}, ApprovalEventKind::approved, {}};
+            });
+        check(sync_rej_res.http_status == 403 && !callback_called_after_sync_reject,
+              "Synchronous observer rejection must skip Hello callback (U7)");
+    }
+
+    // 2. RemoteReaderServer Protocol 5 error & confirm edge cases (400 malformed, 500 unreserved/throw,
+    //    double on_reserved, malformed Step 2 confirm, reused nonce, wrong account).
+    {
+        auto ca = make_test_ca("Pyloros Hello Transport CA");
+        const auto srv_cert = issue_leaf_cert(ca, "reader", "reader.home.internal", "serverAuth");
+        const auto cli_cert = issue_leaf_cert(ca, "host-a", "host-a.home.internal", "clientAuth");
+        const TlsCredentials srv_creds{ca.cert_pem, srv_cert.cert_pem, srv_cert.key_pem};
+        const TlsCredentials cli_creds{ca.cert_pem, cli_cert.cert_pem, cli_cert.key_pem};
+
+        ClientAllowlist allow;
+        allow.enroll(cli_cert.fingerprint, "host-a", true);
+
+        std::atomic<int> mode{0};
+        // 0 = handler returns 200 without on_reserved -> 500
+        // 1 = handler throws -> 500
+        // 2 = double on_reserved check + enroll confirm validation
+        std::vector<PreReservationRejection> rejections;
+        std::mutex rej_mu;
+        ServerConfig cfg;
+        cfg.listen_host = kLoopback;
+        cfg.listen_port = 0;
+        cfg.expected_host_header = "reader.home.internal:8443";
+        cfg.credentials = srv_creds;
+        cfg.supports_windows_hello = true;
+        cfg.on_pre_reservation_rejection = [&](const PreReservationRejection& r) {
+            std::scoped_lock lock(rej_mu);
+            rejections.push_back(r);
+        };
+        cfg.hello_handler = [&](const rt::HelloTransportContext& ctx) -> rt::HelloProxyResponse {
+            const int m = mode.load();
+            if (m == 0) {
+                return rt::HelloProxyResponse{200, "OK", hp::HelloResponseStage::asserted, {0x01}};
+            }
+            if (m == 1) {
+                throw std::runtime_error("boom");
+            }
+            check(ctx.on_reserved(5s) && !ctx.on_reserved(5s), "Second on_reserved call must return false");
+            const hello::Bytes reg_stub{0x11, 0x22};
+            const auto confirm = ctx.exchange_enrollment_confirm(reg_stub);
+            if (!confirm.has_value()) {
+                return rt::HelloProxyResponse{400, "Bad Request"};
+            }
+            return rt::HelloProxyResponse{200, "OK", hp::HelloResponseStage::confirmed, {0x33}};
+        };
+
+        RemoteReaderServer srv(
+            std::move(cfg), allow, pyloros::remote_transport::with_approval,
+            [](const ApprovalRequest&) -> ProxyResponse { return {503, "Unexpected", std::nullopt}; });
+        srv.start();
+
+        // Malformed Protocol 5 request (bad purpose) -> 400 Bad Request + pre-reservation rejection logged.
+        const std::string bad_v5 =
+            "POST /v1/pyloros/challenge HTTP/1.1\r\n"
+            "Host: reader.home.internal:8443\r\n"
+            "X-Pyloros-Protocol: 5\r\n"
+            "X-Pyloros-Hello-Purpose: invalid\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            "Content-Length: 32\r\n\r\n"
+            + std::string(32, 'A');
+        const auto r400 = raw_mtls_exchange(srv.bound_port(), cli_creds, {bad_v5});
+        check(rr::parse_error_response(as_bytes(r400)).status_code == 400,
+              "Malformed Protocol 5 request must return HTTP 400");
+        {
+            std::scoped_lock lock(rej_mu);
+            check(!rejections.empty() && rejections.back().http_status == 400
+                      && rejections.back().protocol == rr::ProtocolVersion::v5,
+                  "Pre-reservation 400 must notify observer with ProtocolVersion::v5");
+        }
+
+        // Unreserved 200 & throwing handler -> HTTP 500.
+        const auto n1 = pyloros::piv::generate_challenge();
+        const auto valid_enroll = hp::format_hello_enroll_request(
+            "reader.home.internal:8443", n1, "alice", std::array<std::uint8_t, 4>{1, 2, 3, 4});
+        mode.store(0);
+        const auto r500_a = raw_mtls_exchange(srv.bound_port(), cli_creds, {wire_text(valid_enroll.bytes)});
+        check(rr::parse_error_response(as_bytes(r500_a)).status_code == 500,
+              "Unreserved 200 from hello_handler must fail closed with 500");
+        mode.store(1);
+        const auto r500_b = raw_mtls_exchange(srv.bound_port(), cli_creds, {wire_text(valid_enroll.bytes)});
+        check(rr::parse_error_response(as_bytes(r500_b)).status_code == 500,
+              "Throwing hello_handler must fail closed with 500");
+
+        // Step 2 confirm with reused nonce n1 or wrong account 'bob' -> rejected with 400!
+        mode.store(2);
+        const auto reused_nonce_confirm = hp::format_hello_confirm_request(
+            "reader.home.internal:8443", n1, "alice", std::array<std::uint8_t, 2>{9, 9});
+        const auto r_reused = raw_mtls_exchange(
+            srv.bound_port(), cli_creds,
+            {wire_text(valid_enroll.bytes), wire_text(reused_nonce_confirm.bytes)});
+        check(r_reused.find("HTTP/1.1 400 Bad Request") != std::string::npos,
+              "Step 2 confirm reusing Step 1 nonce must fail with 400");
+
+        auto n2 = n1;
+        n2[0] ^= 0xff;
+        const auto wrong_user_confirm = hp::format_hello_confirm_request(
+            "reader.home.internal:8443", n2, "bob", std::array<std::uint8_t, 2>{9, 9});
+        const auto r_wrong_user = raw_mtls_exchange(
+            srv.bound_port(), cli_creds,
+            {wire_text(valid_enroll.bytes), wire_text(wrong_user_confirm.bytes)});
+        check(r_wrong_user.find("HTTP/1.1 400 Bad Request") != std::string::npos,
+              "Step 2 confirm for different account must fail with 400 (R2)");
+
+        // Step 2 sending enroll purpose instead of confirm -> rejected with 400!
+        const auto wrong_purpose_step2 = hp::format_hello_enroll_request(
+            "reader.home.internal:8443", n2, "alice", std::array<std::uint8_t, 4>{1, 2, 3, 4});
+        const auto r_wrong_purpose = raw_mtls_exchange(
+            srv.bound_port(), cli_creds,
+            {wire_text(valid_enroll.bytes), wire_text(wrong_purpose_step2.bytes)});
+        check(r_wrong_purpose.find("HTTP/1.1 400 Bad Request") != std::string::npos,
+              "Step 2 non-confirm purpose must fail with 400");
+
+        // Step 2 with pipelined trailing bytes (!stream.empty()) -> rejected with 400!
+        const auto valid_confirm = hp::format_hello_confirm_request(
+            "reader.home.internal:8443", n2, "alice", std::array<std::uint8_t, 2>{9, 9});
+        const auto r_pipelined = raw_mtls_exchange(
+            srv.bound_port(), cli_creds,
+            {wire_text(valid_enroll.bytes), wire_text(valid_confirm.bytes) + "EXTRA"});
+        check(r_pipelined.find("HTTP/1.1 400 Bad Request") != std::string::npos,
+              "Step 2 pipelined smuggling bytes must fail with 400");
+
+        srv.stop();
+
+        // supports_windows_hello=true without hello_handler returns 426, and expired deadline in on_reserved returns false!
+        ServerConfig no_handler_cfg;
+        no_handler_cfg.listen_host = kLoopback;
+        no_handler_cfg.listen_port = 0;
+        no_handler_cfg.expected_host_header = "reader.home.internal:8443";
+        no_handler_cfg.credentials = srv_creds;
+        no_handler_cfg.supports_windows_hello = true;
+        RemoteReaderServer no_handler_srv(
+            std::move(no_handler_cfg), allow, pyloros::remote_transport::with_approval,
+            [](const ApprovalRequest&) -> ProxyResponse { return {503, "Unexpected", std::nullopt}; });
+        no_handler_srv.start();
+        const auto r426 = raw_mtls_exchange(no_handler_srv.bound_port(), cli_creds, {wire_text(valid_enroll.bytes)});
+        check(rr::parse_error_response(as_bytes(r426)).status_code == 426,
+              "supports_windows_hello without hello_handler must return 426");
+        no_handler_srv.stop();
+
+        std::atomic<bool> saw_failed_reserve{false};
+        ServerConfig timeout_cfg;
+        timeout_cfg.listen_host = kLoopback;
+        timeout_cfg.listen_port = 0;
+        timeout_cfg.expected_host_header = "reader.home.internal:8443";
+        timeout_cfg.credentials = srv_creds;
+        timeout_cfg.request_timeout = 250ms;
+        timeout_cfg.supports_windows_hello = true;
+        timeout_cfg.hello_handler = [&saw_failed_reserve](const rt::HelloTransportContext& ctx) -> rt::HelloProxyResponse {
+            std::this_thread::sleep_for(320ms);
+            if (!ctx.on_reserved(1s)) {
+                saw_failed_reserve.store(true);
+            }
+            return rt::HelloProxyResponse{504, "Gateway Timeout"};
+        };
+        RemoteReaderServer timeout_srv(
+            std::move(timeout_cfg), allow, pyloros::remote_transport::with_approval,
+            [](const ApprovalRequest&) -> ProxyResponse { return {503, "Unexpected", std::nullopt}; });
+        timeout_srv.start();
+        static_cast<void>(raw_mtls_exchange(timeout_srv.bound_port(), cli_creds, {wire_text(valid_enroll.bytes)}));
+        timeout_srv.stop();
+        check(saw_failed_reserve.load(), "on_reserved after deadline expiry must catch write error and return false");
+
+        // Readerless ApprovalController without an observer callback exercises silent notify_hello path cleanly.
+        ApprovalController silent_controller;
+        rt::HelloTransportContext silent_ctx;
+        silent_ctx.request = hp::parse_hello_challenge_request(
+            valid_enroll.bytes, "reader.home.internal:8443", false);
+        silent_ctx.authorized_client_host = "workstation-1";
+        silent_ctx.comparison_code = "ABCD-2345";
+        silent_ctx.deadline = std::chrono::steady_clock::now() + 2s;
+        silent_ctx.check_disconnected = [] { return false; };
+        silent_ctx.on_reserved = [](std::chrono::milliseconds) { return true; };
+        const auto silent_resp = silent_controller.handle_hello_request(
+            silent_ctx, [](const rt::HelloSlotSession&) {
+                return rt::HelloSlotOutcome{
+                    rt::HelloProxyResponse{200, "OK", hp::HelloResponseStage::confirmed, {0x01}},
+                    ApprovalEventKind::approved,
+                    {}};
+            });
+        check(silent_resp.http_status == 200, "Silent ApprovalController handle_hello_request failed");
+    }
+}
+
 } // namespace
 
 int main()
@@ -4093,6 +4405,7 @@ int main()
     test_k1_protocol_framing_and_k6_preauth_cap();
     test_remote_client_timeout_vs_disconnect();
     test_proxy_stop_bounds_with_delayed_pcsc();
+    test_readerless_and_hello_transport_dispatch();
     std::cout << "Remote transport mTLS tests passed.\n";
     return 0;
 }

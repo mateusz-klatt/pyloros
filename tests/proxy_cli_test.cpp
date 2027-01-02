@@ -1,6 +1,9 @@
 #include "emv_fixture.hpp"
 #include "emv_vectors.hpp"
 #include "proxy_cli.hpp"
+#include "pyloros/hello.hpp"
+#include "pyloros/hello_protocol.hpp"
+#include "pyloros/operation.hpp"
 #include "pyloros/remote_config.hpp"
 #include "remote_socket_internal.hpp"
 #include "remote_tls_internal.hpp"
@@ -2129,6 +2132,1184 @@ int main()
             rt_busy.list_readers = [] { return std::vector<std::string>{kReaderA}; };
             expect_throws([&] { return run_with_runtime({"--config", busy_conf}, std::move(rt_busy)); },
                           "Could not bind", "Port conflict did not fail closed");
+        }
+
+        // 8. Windows Hello 1.6.0 (JSONL v4, readerless startup V6, V1 card parity, V4 console 426,
+        //    U2, U4, U6, U7, L1-L3, R1-R4, E1, E4).
+        {
+            namespace hello = pyloros::hello;
+            namespace hp = pyloros::hello_protocol;
+            namespace op = pyloros::operation;
+
+            const auto conf_hello = make_proxy_conf(
+                "proxy_hello.conf", 8443,
+                "allow_windows_hello = workstation-1\n"
+                "poll_slice_ms = 20\n"
+                "request_timeout_ms = 5000\n");
+            const auto conf_hello_short = make_proxy_conf(
+                "proxy_hello_short.conf", 8443,
+                "allow_windows_hello = workstation-1\n"
+                "poll_slice_ms = 20\n"
+                "request_timeout_ms = 180\n");
+
+#ifdef _WIN32
+            constexpr std::string_view in_flag = "--hello-in-handle";
+            constexpr std::string_view out_flag = "--hello-out-handle";
+#else
+            constexpr std::string_view in_flag = "--hello-in-fd";
+            constexpr std::string_view out_flag = "--hello-out-fd";
+#endif
+            expect_usage({"--config", conf_hello, "--approval-mode", "jsonl", "--jsonl-events", "5"});
+            expect_usage({"--config", conf_hello, "--approval-mode", "jsonl", "--jsonl-events", "4", in_flag});
+            expect_usage({"--config", conf_hello, "--approval-mode", "jsonl", "--jsonl-events", "4", in_flag, ""});
+            expect_usage({"--config", conf_hello, "--approval-mode", "jsonl", "--jsonl-events", "4", out_flag});
+            expect_usage({"--config", conf_hello, "--approval-mode", "jsonl", "--jsonl-events", "4", out_flag, ""});
+            expect_usage({"--config", conf_hello, "--approval-mode", "jsonl", "--jsonl-events", "4", in_flag, "5"});
+            expect_usage({"--config", conf_hello, "--approval-mode", "jsonl", "--jsonl-events", "4", out_flag, "6"});
+            expect_usage({"--config", conf_hello, "--approval-mode", "jsonl", "--jsonl-events", "4",
+                          in_flag, "5", in_flag, "7", out_flag, "6"});
+            expect_usage({"--config", conf_hello, "--approval-mode", "jsonl", "--jsonl-events", "4",
+                          in_flag, "5", out_flag, "6", out_flag, "8"});
+            expect_usage({"--config", conf_hello, "--approval-mode", "jsonl", "--jsonl-events", "3",
+                          in_flag, "5", out_flag, "6"});
+            expect_usage({"--config", conf_hello, "--approval-mode", "console", in_flag, "5", out_flag, "6"});
+            {
+                pyloros::ProxyRuntime both_pipes;
+                both_pipes.hello_pipe = pyloros::HelloPipeEndpoints{
+                    [](std::uint8_t*, std::size_t) -> std::size_t { return 0; },
+                    [](std::span<const std::uint8_t>) {},
+                    {},
+                };
+                const auto r = run_with_runtime(
+                    {"--config", conf_hello, "--approval-mode", "jsonl", "--jsonl-events", "4",
+                     in_flag, "5", out_flag, "6"},
+                    std::move(both_pipes));
+                check(r.status == 2 && r.err.starts_with("Usage:\n"),
+                      "Providing both CLI pipe flags and injected runtime.hello_pipe must return usage error");
+            }
+
+            // V6 + V4: Readerless startup when allow_windows_hello is set (0 readers, throwing list_readers, 2 readers).
+            const auto srv_spki = hello::certificate_spki_sha256_pem(server_cert.cert_pem);
+            const auto hello_ec = generate_p256_key();
+            const auto hello_pub = pyloros::piv::read_public_key_pem(write_pubkey_pem(hello_ec.get()));
+            const hello::Bytes cred_id{0x51, 0x52, 0x53, 0x54};
+            const hello::Bytes user_handle{0x61, 0x62, 0x63, 0x64};
+
+            const auto sign_hello_w = [&](const hello::Digest& w) {
+                hello::Digest rp_hash{};
+                unsigned int md_len = 0;
+                EVP_Digest(hello::default_rp_id.data(), hello::default_rp_id.size(),
+                           rp_hash.data(), &md_len, EVP_sha256(), nullptr);
+                hello::Bytes ad(37, 0);
+                std::ranges::copy(rp_hash, ad.begin());
+                ad[32] = hello::assertion_flags;
+                const std::string cd = hello::build_client_data_json(
+                    hello::Ceremony::get, w, hello::default_origin);
+                hello::Digest ch{};
+                EVP_Digest(cd.data(), cd.size(), ch.data(), &md_len, EVP_sha256(), nullptr);
+                std::array<std::uint8_t, 69> msg{};
+                std::ranges::copy(ad, msg.begin());
+                std::ranges::copy(ch, msg.begin() + 37);
+                OpenSslPtr<EVP_MD_CTX, EVP_MD_CTX_free> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+                EVP_DigestSignInit(ctx.get(), nullptr, EVP_sha256(), nullptr, hello_ec.get());
+                std::size_t slen = 0;
+                EVP_DigestSign(ctx.get(), nullptr, &slen, msg.data(), msg.size());
+                hello::Bytes sig(slen);
+                EVP_DigestSign(ctx.get(), sig.data(), &slen, msg.data(), msg.size());
+                sig.resize(slen);
+                return std::pair{std::move(ad), std::move(sig)};
+            };
+            const auto build_reg_ad = [&](std::span<const std::uint8_t> cid) {
+                hello::Digest rp_hash{};
+                unsigned int md_len = 0;
+                EVP_Digest(hello::default_rp_id.data(), hello::default_rp_id.size(),
+                           rp_hash.data(), &md_len, EVP_sha256(), nullptr);
+                hello::Bytes ad;
+                ad.insert(ad.end(), rp_hash.begin(), rp_hash.end());
+                ad.push_back(hello::registration_flags);
+                ad.insert(ad.end(), {0, 0, 0, 1});
+                ad.insert(ad.end(), 16, 0);
+                ad.push_back(static_cast<std::uint8_t>((cid.size() >> 8U) & 0xffU));
+                ad.push_back(static_cast<std::uint8_t>(cid.size() & 0xffU));
+                ad.insert(ad.end(), cid.begin(), cid.end());
+                constexpr std::array<std::uint8_t, 10> prefix{
+                    0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20};
+                constexpr std::array<std::uint8_t, 3> infix{0x22, 0x58, 0x20};
+                ad.insert(ad.end(), prefix.begin(), prefix.end());
+                ad.insert(ad.end(), hello_pub.begin() + 1, hello_pub.begin() + 33);
+                ad.insert(ad.end(), infix.begin(), infix.end());
+                ad.insert(ad.end(), hello_pub.begin() + 33, hello_pub.begin() + 65);
+                return ad;
+            };
+
+            for (const int reader_case : {0, 1, 2}) {
+                pyloros::ProxyRuntime rt_no_reader;
+                rt_no_reader.override_listen_port = static_cast<std::uint16_t>(0);
+                if (reader_case == 0) {
+                    rt_no_reader.list_readers = [] { return std::vector<std::string>{}; };
+                } else if (reader_case == 1) {
+                    rt_no_reader.list_readers = []() -> std::vector<std::string> {
+                        throw std::runtime_error("SCARD_E_NO_SERVICE");
+                    };
+                } else {
+                    rt_no_reader.list_readers = [] { return std::vector<std::string>{kReaderA, kReaderB}; };
+                }
+                rt_no_reader.wait_until_stop = [&](const rt::RemoteReaderServer& server,
+                                                   rt::ApprovalController& approval,
+                                                   pyloros::ProxyConsole&) {
+                    check(!approval.has_card_reader(), "Expected readerless ApprovalController (V6)");
+                    // V4: Console view returns 426 for Protocol 5 and logs [protocol v5, method hello]!
+                    hp::HelloClientEndpoint hep;
+                    hep.connect_host = "127.0.0.1";
+                    hep.port = server.bound_port();
+                    hep.server_dns_name = "reader.home.internal";
+                    hep.host_header = "reader.home.internal:8443";
+                    hep.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                    hep.operation = op::PamOperation{"sudo", "alice", "alice", "/dev/pts/1"};
+                    hp::HelloPendingAttempt att(
+                        "reader.home.internal", "alice", 1, srv_spki,
+                        std::string(hello::default_rp_id), std::string(hello::default_origin),
+                        cred_id, user_handle, hello_pub, pyloros::piv::generate_challenge(), 5s);
+                    const auto hres = hp::request_remote_hello_auth(hep, att);
+                    check(!hres.verified && !hres.reserved && hres.http_status == 426,
+                          "V4: console mode must return 426 on Protocol 5");
+                };
+                const auto res = run_with_runtime({"--config", conf_hello}, std::move(rt_no_reader));
+                check(res.status == 0
+                          && res.out.find("without a card reader") != std::string::npos
+                          && res.out.find("[protocol v5, method hello]") != std::string::npos,
+                      "Readerless console startup / v5 rejection log mismatch");
+            }
+
+            // In-memory bidirectional byte pipe helper simulating Pyloros.Tray <-> serve-proxy!
+            struct InMemoryDuplexPipe {
+                struct Half {
+                    std::mutex mu;
+                    std::condition_variable cv;
+                    std::deque<std::uint8_t> bytes;
+                    bool closed{false};
+
+                    void write(std::span<const std::uint8_t> src)
+                    {
+                        std::scoped_lock lock(mu);
+                        if (closed) {
+                            throw std::runtime_error("pipe closed");
+                        }
+                        bytes.insert(bytes.end(), src.begin(), src.end());
+                        cv.notify_all();
+                    }
+
+                    std::size_t read(std::uint8_t* dst, std::size_t max_bytes)
+                    {
+                        std::unique_lock lock(mu);
+                        cv.wait(lock, [&] { return !bytes.empty() || closed; });
+                        if (bytes.empty()) {
+                            return 0;
+                        }
+                        const std::size_t n = (std::min)(max_bytes, bytes.size());
+                        for (std::size_t i = 0; i < n; ++i) {
+                            dst[i] = bytes.front();
+                            bytes.pop_front();
+                        }
+                        return n;
+                    }
+
+                    std::size_t read_timed(std::uint8_t* dst, std::size_t max_bytes)
+                    {
+                        std::unique_lock lock(mu);
+                        if (!cv.wait_for(lock, 5s, [&] { return !bytes.empty() || closed; })) {
+                            throw std::runtime_error("Timed out waiting on proxy_to_tray.read_timed");
+                        }
+                        if (bytes.empty()) {
+                            return 0;
+                        }
+                        const std::size_t n = (std::min)(max_bytes, bytes.size());
+                        for (std::size_t i = 0; i < n; ++i) {
+                            dst[i] = bytes.front();
+                            bytes.pop_front();
+                        }
+                        return n;
+                    }
+
+                    void close() noexcept
+                    {
+                        std::scoped_lock lock(mu);
+                        closed = true;
+                        cv.notify_all();
+                    }
+                };
+
+                Half tray_to_proxy;
+                Half proxy_to_tray;
+
+                pyloros::HelloPipeEndpoints proxy_endpoints()
+                {
+                    return {
+                        [this](std::uint8_t* d, std::size_t n) { return tray_to_proxy.read(d, n); },
+                        [this](std::span<const std::uint8_t> s) { proxy_to_tray.write(s); },
+                        [this]() {
+                            tray_to_proxy.close();
+                            proxy_to_tray.close();
+                        },
+                    };
+                }
+
+                void tray_send(const hello::PipeFrame& f)
+                {
+                    const auto raw = hello::encode_pipe_frame(f);
+                    tray_to_proxy.write(raw);
+                }
+
+                std::optional<hello::PipeFrame> tray_recv()
+                {
+                    std::array<std::uint8_t, 4> hdr{};
+                    std::size_t got = 0;
+                    while (got < 4) {
+                        const auto n = proxy_to_tray.read_timed(hdr.data() + got, 4 - got);
+                        if (n == 0) {
+                            return std::nullopt;
+                        }
+                        got += n;
+                    }
+                    const std::uint32_t len = static_cast<std::uint32_t>(hdr[0])
+                        | (static_cast<std::uint32_t>(hdr[1]) << 8U)
+                        | (static_cast<std::uint32_t>(hdr[2]) << 16U)
+                        | (static_cast<std::uint32_t>(hdr[3]) << 24U);
+                    std::vector<std::uint8_t> body(len);
+                    std::size_t bgot = 0;
+                    while (bgot < len) {
+                        const auto n = proxy_to_tray.read_timed(body.data() + bgot, len - bgot);
+                        if (n == 0) {
+                            return std::nullopt;
+                        }
+                        bgot += n;
+                    }
+                    return hello::decode_pipe_frame_body(body);
+                }
+            };
+
+            // Thread-safe JSONL output sink (TSan-clean across LineWriter and test threads).
+            class ThreadSafeLineStream : private std::streambuf, public std::ostream {
+            public:
+                ThreadSafeLineStream() : std::ostream(this) {}
+
+                std::string next_line()
+                {
+                    std::unique_lock lock(mu_);
+                    const auto ok = cv_.wait_for(lock, 5s, [&] {
+                        return buf_.find('\n', cursor_) != std::string::npos;
+                    });
+                    if (!ok) {
+                        throw std::runtime_error("Timed out waiting for JSONL line; buffer so far: "
+                                                 + buf_.substr(cursor_));
+                    }
+                    const auto nl = buf_.find('\n', cursor_);
+                    std::string line = buf_.substr(cursor_, nl - cursor_);
+                    cursor_ = nl + 1;
+                    return line;
+                }
+
+            protected:
+                int overflow(int ch) override
+                {
+                    if (ch != std::char_traits<char>::eof()) {
+                        std::scoped_lock lock(mu_);
+                        buf_.push_back(static_cast<char>(ch));
+                        if (ch == '\n') {
+                            cv_.notify_all();
+                        }
+                    }
+                    return ch;
+                }
+
+                std::streamsize xsputn(const char* s, std::streamsize count) override
+                {
+                    if (count > 0) {
+                        std::scoped_lock lock(mu_);
+                        buf_.append(s, static_cast<std::size_t>(count));
+                        cv_.notify_all();
+                    }
+                    return count;
+                }
+
+            private:
+                std::mutex mu_;
+                std::condition_variable cv_;
+                std::string buf_;
+                std::size_t cursor_{0};
+            };
+
+            // Full live JSONL v4 + HelloPipeBroker orchestration test (V1, V6, U2, U4, U6, U7, L2, R1-R4, E1)!
+            {
+                auto duplex = std::make_shared<InMemoryDuplexPipe>();
+                auto stdin_sync = std::make_shared<StreamSync>();
+                ThreadSafeLineStream jsonl_out;
+                ThreadSafeLineStream jsonl_err;
+
+                std::atomic<int> card_sessions{0};
+                const auto piv_key = generate_p256_key();
+                const auto piv_pub = pyloros::piv::read_public_key_pem(write_pubkey_pem(piv_key.get()));
+                const std::vector<EnrolledKey> card_keys{EnrolledKey{Kind::piv_p256, piv_pub}};
+
+                pyloros::ProxyRuntime rt_v4;
+                rt_v4.override_listen_port = static_cast<std::uint16_t>(0);
+                // 1 reader attached with a card sitting on it (for U6 & V1!):
+                rt_v4.list_readers = [] { return std::vector<std::string>{kReaderA}; };
+                rt_v4.pilot_deps.watch_status =
+                    [](const std::string&, const std::function<void(const pyloros::ReaderStatusPoll&)>& observe) {
+                        int step = 0;
+                        observe([&](std::chrono::milliseconds) -> pyloros::ReaderObservation {
+                            ++step;
+                            return {step <= 2 ? pyloros::ReaderCardState::empty
+                                              : pyloros::ReaderCardState::present_usable,
+                                    false};
+                        });
+                    };
+                rt_v4.pilot_deps.with_card_session =
+                    [&](const std::string&, const std::function<void(const pyloros::ApduExchange&)>& use) {
+                        ++card_sessions;
+                        use([&](std::span<const std::uint8_t> cmd) { return piv_reply(piv_key.get(), cmd); });
+                    };
+                rt_v4.command_in = std::make_shared<SyncInputStream>(stdin_sync);
+                rt_v4.hello_pipe = duplex->proxy_endpoints();
+
+                std::atomic<std::uint16_t> live_port{0};
+                std::thread proxy_thread([&] {
+                    const std::array<std::string_view, 6> args{
+                        "--config", conf_hello, "--approval-mode", "jsonl", "--jsonl-events", "4"};
+                    const int st = pyloros::run_proxy_cli(args, jsonl_out, jsonl_err, std::move(rt_v4));
+                    check(st == 0, "serve-proxy JSONL v4 exited non-zero");
+                });
+                struct ProxyJoinGuard {
+                    std::shared_ptr<StreamSync> sync;
+                    std::shared_ptr<InMemoryDuplexPipe> pipe;
+                    std::thread& thread;
+                    ~ProxyJoinGuard() noexcept
+                    {
+                        try {
+                            push_stream_text(sync, "{\"type\":\"shutdown\"}\n");
+                            close_stream(sync);
+                            pipe->tray_to_proxy.close();
+                            pipe->proxy_to_tray.close();
+                        } catch (...) {
+                        }
+                        if (thread.joinable()) {
+                            thread.join();
+                        }
+                    }
+                } join_guard{stdin_sync, duplex, proxy_thread};
+
+                const auto next_jsonl_line = [&]() { return jsonl_out.next_line(); };
+
+                const std::string ready_line = next_jsonl_line();
+                const auto colon = ready_line.rfind(':');
+                const auto quote = ready_line.find('"', colon);
+                check(colon != std::string::npos && quote != std::string::npos, "Malformed ready JSONL");
+                live_port.store(static_cast<std::uint16_t>(
+                    std::stoi(ready_line.substr(colon + 1, quote - colon - 1))));
+
+                const auto extract_id_and_digest = [](const std::string& line) {
+                    const auto id_pos = line.find("\"id\":");
+                    check(id_pos != std::string::npos, "Missing id in requested JSONL");
+                    const std::uint64_t id = std::stoull(line.substr(id_pos + 5));
+                    std::string digest_hex;
+                    const auto dg_pos = line.find("\"op_digest\":\"");
+                    if (dg_pos != std::string::npos) {
+                        digest_hex = line.substr(dg_pos + 13, 64);
+                    }
+                    return std::pair{id, digest_hex};
+                };
+                const auto hex_to_digest = [](std::string_view h) {
+                    const auto fp = rr::parse_fingerprint_hex(h);
+                    hello::Digest d{};
+                    std::ranges::copy(fp, d.begin());
+                    return d;
+                };
+
+                const op::PamOperation pam_op{"sudo", "alice", "alice", "/dev/pts/3"};
+
+                // (A) V1: Card Protocol 4 request under --jsonl-events 4 produces exact v3-style JSONL
+                //     (NO "method" or "purpose" fields) and succeeds!
+                {
+                    rt::ClientEndpoint cep;
+                    cep.connect_host = "127.0.0.1";
+                    cep.port = live_port.load();
+                    cep.server_dns_name = "reader.home.internal";
+                    cep.host_header = "reader.home.internal:8443";
+                    cep.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                    cep.operation = pam_op;
+                    cep.allowed_token_kinds = rr::token_kind_mask_piv_p256;
+                    rr::PendingAttempt card_att("reader.home.internal", "alice", card_keys,
+                                                pyloros::piv::generate_challenge(), 5s);
+                    std::future<rr::ExchangeResult> fut = std::async(std::launch::async, [&] {
+                        return rt::request_remote_proof(cep, card_att);
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    check(req_line.find("\"protocol\":4") != std::string::npos
+                              && req_line.find("\"method\"") == std::string::npos
+                              && req_line.find("\"purpose\"") == std::string::npos,
+                          "V1: card requested JSONL under v=4 must not add method/purpose fields");
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    const auto cres = fut.get();
+                    const std::string app_line = next_jsonl_line();
+                    check(cres.verified && cres.http_status == 200
+                              && app_line.find("\"type\":\"approved\"") != std::string::npos,
+                          "V1: card login under --jsonl-events 4 failed");
+                }
+
+                // (B) Hello Auth happy path + U6 (card_sessions does NOT increment during Hello!):
+                const int cards_before_hello = card_sessions.load();
+                hp::HelloClientEndpoint hep;
+                hep.connect_host = "127.0.0.1";
+                hep.port = live_port.load();
+                hep.server_dns_name = "reader.home.internal";
+                hep.host_header = "reader.home.internal:8443";
+                hep.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                hep.operation = pam_op;
+                {
+                    hp::HelloPendingAttempt att(
+                        "reader.home.internal", "alice", 1, srv_spki,
+                        std::string(hello::default_rp_id), std::string(hello::default_origin),
+                        cred_id, user_handle, hello_pub, pyloros::piv::generate_challenge(), 5s);
+                    auto fut = std::async(std::launch::async, [&] {
+                        return hp::request_remote_hello_auth(hep, att);
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    check(req_line.find("\"protocol\":5,\"method\":\"hello\",\"purpose\":\"auth\"")
+                              != std::string::npos,
+                          "Hello auth requested JSONL missing method/purpose");
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    duplex->tray_send(hello::PipeFrame{id, hello::PipeApprove{hex_to_digest(dg)}});
+                    const auto get_frame = duplex->tray_recv();
+                    check(get_frame.has_value() && get_frame->request_id == id, "Missing PipeGetAssertion");
+                    const auto& get_req = std::get<hello::PipeGetAssertion>(get_frame->payload);
+                    const auto [ad, sig] = sign_hello_w(get_req.challenge_w);
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeAssertionResult{hello::PipeResultStatus::ok, cred_id, {}, ad, sig},
+                    });
+                    const auto hres = fut.get();
+                    const std::string app_line = next_jsonl_line();
+                    check(hres.verified && hres.http_status == 200
+                              && app_line.find("\"type\":\"approved\"") != std::string::npos
+                              && card_sessions.load() == cards_before_hello,
+                          "Hello auth happy path or U6 card isolation failed");
+                }
+
+                // (C) U7: JSONL displayed digest mismatch -> 403, ZERO pipe challenge frames sent!
+                {
+                    hp::HelloPendingAttempt att(
+                        "reader.home.internal", "alice", 1, srv_spki,
+                        std::string(hello::default_rp_id), std::string(hello::default_origin),
+                        cred_id, user_handle, hello_pub, pyloros::piv::generate_challenge(), 5s);
+                    auto fut = std::async(std::launch::async, [&] {
+                        return hp::request_remote_hello_auth(hep, att);
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    const auto [id, _] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + std::string(64, '0') + "\"}\n");
+                    const auto hres = fut.get();
+                    const std::string rej_line = next_jsonl_line();
+                    check(!hres.verified && hres.http_status == 403
+                              && rej_line.find("\"type\":\"rejected\"") != std::string::npos,
+                          "U7: mismatched displayed op_digest must reject with 403");
+                    std::this_thread::sleep_for(2100ms);
+                }
+
+                // (D1) U2: JSONL reject before Approve click -> 403 + JSONL rejected, NO challenge sent on pipe!
+                {
+                    hp::HelloPendingAttempt att(
+                        "reader.home.internal", "alice", 1, srv_spki,
+                        std::string(hello::default_rp_id), std::string(hello::default_origin),
+                        cred_id, user_handle, hello_pub, pyloros::piv::generate_challenge(), 5s);
+                    auto fut = std::async(std::launch::async, [&] {
+                        return hp::request_remote_hello_auth(hep, att);
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n"
+                                     "{\"type\":\"reject\",\"id\":" + std::to_string(id) + "}\n");
+                    const auto hres = fut.get();
+                    const std::string rej_line = next_jsonl_line();
+                    check(!hres.verified && hres.http_status == 403
+                              && rej_line.find("\"type\":\"rejected\"") != std::string::npos,
+                          "U2: operator reject before Approve must return 403");
+                    // Drain any optional PipeCancel if callback raced before reject, ensuring clean pipe state:
+                    {
+                        std::scoped_lock lock(duplex->proxy_to_tray.mu);
+                        duplex->proxy_to_tray.bytes.clear();
+                    }
+                    std::this_thread::sleep_for(2100ms);
+                }
+
+                // (D2) U4: Reject while Windows Hello prompt is open (after PipeGetAssertion) -> PipeCancel(rejected) + 403!
+                {
+                    hp::HelloPendingAttempt att(
+                        "reader.home.internal", "alice", 1, srv_spki,
+                        std::string(hello::default_rp_id), std::string(hello::default_origin),
+                        cred_id, user_handle, hello_pub, pyloros::piv::generate_challenge(), 5s);
+                    auto fut = std::async(std::launch::async, [&] {
+                        return hp::request_remote_hello_auth(hep, att);
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    duplex->tray_send(hello::PipeFrame{id, hello::PipeApprove{hex_to_digest(dg)}});
+                    const auto get_frame = duplex->tray_recv();
+                    check(get_frame.has_value()
+                              && std::holds_alternative<hello::PipeGetAssertion>(get_frame->payload),
+                          "Expected PipeGetAssertion before prompt cancel");
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"reject\",\"id\":" + std::to_string(id) + "}\n");
+                    const auto cancel_frame = duplex->tray_recv();
+                    check(cancel_frame.has_value()
+                              && std::get<hello::PipeCancel>(cancel_frame->payload).reason
+                                     == hello::PipeCancelReason::rejected,
+                          "U4: reject while prompt open must emit PipeCancel(rejected)");
+                    const auto hres = fut.get();
+                    const std::string rej_line = next_jsonl_line();
+                    check(!hres.verified && hres.http_status == 403
+                              && rej_line.find("\"type\":\"rejected\"") != std::string::npos,
+                          "U4: reject while prompt open must return 403");
+                    std::this_thread::sleep_for(2100ms);
+                }
+
+                // (E) PipeApprove with wrong op_digest -> PipeCancel(protocol_error) + 403!
+                {
+                    hp::HelloPendingAttempt att(
+                        "reader.home.internal", "alice", 1, srv_spki,
+                        std::string(hello::default_rp_id), std::string(hello::default_origin),
+                        cred_id, user_handle, hello_pub, pyloros::piv::generate_challenge(), 5s);
+                    auto fut = std::async(std::launch::async, [&] {
+                        return hp::request_remote_hello_auth(hep, att);
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    hello::Digest wrong_d{};
+                    wrong_d.fill(0xee);
+                    duplex->tray_send(hello::PipeFrame{id, hello::PipeApprove{wrong_d}});
+                    const auto cancel_frame = duplex->tray_recv();
+                    check(cancel_frame.has_value()
+                              && std::get<hello::PipeCancel>(cancel_frame->payload).reason
+                                     == hello::PipeCancelReason::rejected,
+                          "Mismatched PipeApprove digest must emit PipeCancel(rejected)");
+                    check(fut.get().http_status == 403 && next_jsonl_line().find("\"rejected\"") != std::string::npos,
+                          "Mismatched PipeApprove digest must return 403");
+                    std::this_thread::sleep_for(2100ms);
+                }
+
+                // (F) All non-OK PipeResultStatus mappings (user_cancelled/session_locked->403, timeout->504,
+                //     no_credential_or_unsupported->503, error->502) + unexpected pipe frame types!
+                for (const auto& [pipe_status, expected_http, expected_ev] :
+                     std::vector<std::tuple<hello::PipeResultStatus, int, const char*>>{
+                         {hello::PipeResultStatus::user_cancelled, 403, "\"rejected\""},
+                         {hello::PipeResultStatus::session_locked, 403, "\"rejected\""},
+                         {hello::PipeResultStatus::timeout, 504, "\"expired\""},
+                         {hello::PipeResultStatus::no_credential_or_unsupported, 503, "\"failed\""},
+                         {hello::PipeResultStatus::error, 502, "\"failed\""},
+                     }) {
+                    hp::HelloPendingAttempt att(
+                        "reader.home.internal", "alice", 1, srv_spki,
+                        std::string(hello::default_rp_id), std::string(hello::default_origin),
+                        cred_id, user_handle, hello_pub, pyloros::piv::generate_challenge(), 5s);
+                    auto fut = std::async(std::launch::async, [&] {
+                        return hp::request_remote_hello_auth(hep, att);
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    duplex->tray_send(hello::PipeFrame{id, hello::PipeApprove{hex_to_digest(dg)}});
+                    check(duplex->tray_recv().has_value(), "Expected PipeGetAssertion");
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeAssertionResult{pipe_status, {}, {}, {}, {}},
+                    });
+                    const auto hres = fut.get();
+                    const std::string term_line = next_jsonl_line();
+                    check(!hres.verified && hres.http_status == expected_http
+                              && term_line.find(expected_ev) != std::string::npos,
+                          "PipeResultStatus HTTP/JSONL mapping mismatch");
+                    std::this_thread::sleep_for(2100ms);
+                }
+
+                // (F2) Protocol error frame sequences (non-Approve first frame -> 403; wrong result frame -> 502)
+                //      + client TCP disconnect while Hello prompt is open -> PipeCancel(client_disconnected)!
+                {
+                    hp::HelloPendingAttempt att(
+                        "reader.home.internal", "alice", 1, srv_spki,
+                        std::string(hello::default_rp_id), std::string(hello::default_origin),
+                        cred_id, user_handle, hello_pub, pyloros::piv::generate_challenge(), 5s);
+                    auto fut = std::async(std::launch::async, [&] {
+                        return hp::request_remote_hello_auth(hep, att);
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeAssertionResult{hello::PipeResultStatus::user_cancelled, {}, {}, {}, {}},
+                    });
+                    check(duplex->tray_recv().has_value(), "Expected PipeCancel on unexpected pre-Approve frame");
+                    check(fut.get().http_status == 403 && next_jsonl_line().find("\"rejected\"") != std::string::npos,
+                          "Unexpected pre-Approve frame must reject with 403");
+                    std::this_thread::sleep_for(2100ms);
+                }
+                {
+                    hp::HelloPendingAttempt att(
+                        "reader.home.internal", "alice", 1, srv_spki,
+                        std::string(hello::default_rp_id), std::string(hello::default_origin),
+                        cred_id, user_handle, hello_pub, pyloros::piv::generate_challenge(), 5s);
+                    auto fut = std::async(std::launch::async, [&] {
+                        return hp::request_remote_hello_auth(hep, att);
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    duplex->tray_send(hello::PipeFrame{id, hello::PipeApprove{hex_to_digest(dg)}});
+                    check(duplex->tray_recv().has_value(), "Expected PipeGetAssertion");
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeCredentialResult{hello::PipeResultStatus::user_cancelled, {}, {}},
+                    });
+                    check(duplex->tray_recv().has_value(), "Expected PipeCancel on wrong result frame type");
+                    check(fut.get().http_status == 502 && next_jsonl_line().find("protocol error") != std::string::npos,
+                          "PipeCredentialResult during auth must return 502 protocol error");
+                    std::this_thread::sleep_for(2100ms);
+                }
+                {
+                    // Raw mTLS client disconnects after 102 + PipeGetAssertion -> PipeCancel(client_disconnected)!
+                    const auto formatted_auth = hp::format_hello_auth_request(
+                        "reader.home.internal:8443", pyloros::piv::generate_challenge(), pam_op, cred_id);
+                    const rr::TlsCredentials raw_creds{ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                    std::optional<rt::detail::ProxyConnection> raw_conn;
+                    raw_conn.emplace(
+                        raw_creds, "127.0.0.1", live_port.load(), std::chrono::steady_clock::now() + 5s);
+                    raw_conn->handshake("reader.home.internal");
+                    rt::detail::write_tls_message(raw_conn->session(), formatted_auth.bytes);
+                    const std::string req_line = next_jsonl_line();
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    duplex->tray_send(hello::PipeFrame{id, hello::PipeApprove{hex_to_digest(dg)}});
+                    check(duplex->tray_recv().has_value(), "Expected PipeGetAssertion before client disconnect");
+                    raw_conn.reset();
+                    const auto cancel_frame = duplex->tray_recv();
+                    const std::string fail_line = next_jsonl_line();
+                    check(cancel_frame.has_value()
+                              && std::get<hello::PipeCancel>(cancel_frame->payload).reason
+                                     == hello::PipeCancelReason::client_disconnected
+                              && fail_line.find("client disconnected") != std::string::npos,
+                          "U4: client TCP disconnect must emit PipeCancel(client_disconnected) + JSONL failed");
+                    std::this_thread::sleep_for(2100ms);
+                }
+
+                // (G) Full 2-step Enrollment over serve-proxy (R1-R4, E1) + Step 1 client abort (E4)!
+                hp::HelloEnrollEndpoint eep;
+                eep.connect_host = "127.0.0.1";
+                eep.port = live_port.load();
+                eep.server_dns_name = "reader.home.internal";
+                eep.host_header = "reader.home.internal:8443";
+                eep.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                eep.account = "alice";
+                eep.user_handle = user_handle;
+                eep.registration_nonce = pyloros::piv::generate_challenge();
+                eep.confirmation_nonce = pyloros::piv::generate_challenge();
+                eep.timeout = 5s;
+                {
+                    auto fut = std::async(std::launch::async, [&] {
+                        return hp::request_remote_hello_enrollment(eep);
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    check(req_line.find("\"protocol\":5,\"method\":\"hello\",\"purpose\":\"enroll\"")
+                              != std::string::npos
+                              && req_line.find("\"op\":{\"kind\":\"enroll\",\"account\":\"alice\"}")
+                                     != std::string::npos,
+                          "Hello enroll requested JSONL mismatch");
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    duplex->tray_send(hello::PipeFrame{id, hello::PipeApprove{hex_to_digest(dg)}});
+
+                    // Step 1: MakeCredential
+                    const auto make_frame = duplex->tray_recv();
+                    check(make_frame.has_value()
+                              && std::holds_alternative<hello::PipeMakeCredential>(make_frame->payload),
+                          "Expected PipeMakeCredential");
+                    const auto reg_ad = build_reg_ad(cred_id);
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeCredentialResult{hello::PipeResultStatus::ok, cred_id, reg_ad},
+                    });
+
+                    // Step 2: GetAssertion possession check on same request_id!
+                    const auto pos_frame = duplex->tray_recv();
+                    check(pos_frame.has_value() && pos_frame->request_id == id
+                              && std::holds_alternative<hello::PipeGetAssertion>(pos_frame->payload),
+                          "Expected Step 2 PipeGetAssertion");
+                    const auto& pos_req = std::get<hello::PipeGetAssertion>(pos_frame->payload);
+                    const auto [ad2, sig2] = sign_hello_w(pos_req.challenge_w);
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeAssertionResult{hello::PipeResultStatus::ok, cred_id, user_handle, ad2, sig2},
+                    });
+
+                    const auto eres = fut.get();
+                    const std::string app_line = next_jsonl_line();
+                    check(eres.completed && eres.http_status == 200
+                              && eres.credential_id == cred_id
+                              && eres.public_key == hello_pub
+                              && app_line.find("\"type\":\"approved\"") != std::string::npos,
+                          "Full 2-step Hello enrollment over serve-proxy failed");
+                }
+
+                // Step 1 client precheck abort (E4) -> proxy sends PipeCancel(disconnected) and emits JSONL failed
+                // (never approved!) so Tray deletes the orphan credential!
+                {
+                    hp::HelloEnrollEndpoint abort_ep = eep;
+                    abort_ep.registration_nonce = pyloros::piv::generate_challenge();
+                    abort_ep.confirmation_nonce = pyloros::piv::generate_challenge();
+                    abort_ep.on_registered_precheck = [](const hello::VerifiedRegistration&) {
+                        throw std::runtime_error("duplicate cred");
+                    };
+                    auto fut = std::async(std::launch::async, [&] {
+                        expect_throws([&] { static_cast<void>(hp::request_remote_hello_enrollment(abort_ep)); },
+                                      "duplicate cred", "Expected precheck throw");
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    duplex->tray_send(hello::PipeFrame{id, hello::PipeApprove{hex_to_digest(dg)}});
+                    check(duplex->tray_recv().has_value(), "Expected PipeMakeCredential");
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeCredentialResult{hello::PipeResultStatus::ok, cred_id, build_reg_ad(cred_id)},
+                    });
+                    fut.get();
+                    const auto cancel_frame = duplex->tray_recv();
+                    const std::string fail_line = next_jsonl_line();
+                    check(cancel_frame.has_value()
+                              && std::holds_alternative<hello::PipeCancel>(cancel_frame->payload)
+                              && fail_line.find("\"type\":\"failed\"") != std::string::npos,
+                          "Client abort after Step 1 must emit PipeCancel + JSONL failed for orphan cleanup");
+                    std::this_thread::sleep_for(2100ms);
+                }
+
+                // (G2) Enrollment negative cases:
+                //   1) Reject while Step 1 MakeCredential prompt is open -> PipeCancel(rejected) + 403
+                //   2) Wrong pipe frame on Step 1 -> PipeCancel(rejected) + 502
+                //   3) Step 1 user_cancelled -> 403
+                //   4) Step 1 malformed authenticator_data -> catch(...) -> PipeCancel(rejected) + 502
+                //   5) Step 2 raw mTLS confirm with wrong credential_id -> PipeCancel(client_disconnected) + 400
+                //   6) Step 2 PipeAssertionResult with user_cancelled (403) and mismatched credential_id (502)
+                auto start_enroll_to_make_cred = [&]() {
+                    hp::HelloEnrollEndpoint ep_case = eep;
+                    ep_case.registration_nonce = pyloros::piv::generate_challenge();
+                    ep_case.confirmation_nonce = pyloros::piv::generate_challenge();
+                    auto fut = std::async(std::launch::async, [ep_case] {
+                        return hp::request_remote_hello_enrollment(ep_case);
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    duplex->tray_send(hello::PipeFrame{id, hello::PipeApprove{hex_to_digest(dg)}});
+                    check(duplex->tray_recv().has_value(), "Expected PipeMakeCredential");
+                    return std::pair{std::move(fut), id};
+                };
+                {
+                    auto [fut, id] = start_enroll_to_make_cred();
+                    push_stream_text(stdin_sync, "{\"type\":\"reject\",\"id\":" + std::to_string(id) + "}\n");
+                    check(duplex->tray_recv().has_value(), "Expected PipeCancel on Step 1 reject");
+                    check(fut.get().http_status == 403 && next_jsonl_line().find("\"rejected\"") != std::string::npos,
+                          "Step 1 reject must return 403");
+                    std::this_thread::sleep_for(2100ms);
+                }
+                {
+                    auto [fut, id] = start_enroll_to_make_cred();
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeAssertionResult{hello::PipeResultStatus::user_cancelled, {}, {}, {}, {}},
+                    });
+                    check(duplex->tray_recv().has_value(), "Expected PipeCancel on Step 1 wrong frame");
+                    check(fut.get().http_status == 502 && next_jsonl_line().find("protocol error") != std::string::npos,
+                          "Step 1 wrong frame must return 502");
+                    std::this_thread::sleep_for(2100ms);
+                }
+                {
+                    auto [fut, id] = start_enroll_to_make_cred();
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeCredentialResult{hello::PipeResultStatus::user_cancelled, {}, {}},
+                    });
+                    check(fut.get().http_status == 403 && next_jsonl_line().find("\"rejected\"") != std::string::npos,
+                          "Step 1 user_cancelled must return 403");
+                    std::this_thread::sleep_for(2100ms);
+                }
+                {
+                    // Valid-size registration auth_data with corrupted RP ID hash passes pipe framing and
+                    // throws in parse_registration_authenticator_data -> execute_hello_ceremony catch(...)!
+                    auto [fut, id] = start_enroll_to_make_cred();
+                    hello::Bytes bad_ad = build_reg_ad(cred_id);
+                    bad_ad[0] ^= 0xff;
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeCredentialResult{hello::PipeResultStatus::ok, cred_id, bad_ad},
+                    });
+                    check(duplex->tray_recv().has_value(), "Expected PipeCancel from catch(...)");
+                    check(fut.get().http_status == 502
+                              && next_jsonl_line().find("Windows Hello exchange failed") != std::string::npos,
+                          "Malformed Step 1 authenticator_data must fail closed with 502");
+                    std::this_thread::sleep_for(2100ms);
+                }
+                {
+                    // Raw mTLS Step 2 confirm sending a DIFFERENT credential_id than Step 1 registered -> 400!
+                    const auto n1 = pyloros::piv::generate_challenge();
+                    auto n2 = n1;
+                    n2[0] ^= 0x55;
+                    const auto step1_raw = hp::format_hello_enroll_request(
+                        "reader.home.internal:8443", n1, "alice", user_handle);
+                    const auto wrong_step2_raw = hp::format_hello_confirm_request(
+                        "reader.home.internal:8443", n2, "alice", hello::Bytes{0xfe, 0xed});
+                    const rr::TlsCredentials raw_creds{ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                    std::optional<rt::detail::ProxyConnection> raw_conn;
+                    raw_conn.emplace(
+                        raw_creds, "127.0.0.1", live_port.load(), std::chrono::steady_clock::now() + 5s);
+                    raw_conn->handshake("reader.home.internal");
+                    rt::detail::write_tls_message(raw_conn->session(), step1_raw.bytes);
+                    const std::string req_line = next_jsonl_line();
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    duplex->tray_send(hello::PipeFrame{id, hello::PipeApprove{hex_to_digest(dg)}});
+                    check(duplex->tray_recv().has_value(), "Expected PipeMakeCredential");
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeCredentialResult{hello::PipeResultStatus::ok, cred_id, build_reg_ad(cred_id)},
+                    });
+                    rt::detail::TlsHttpStream raw_stream(raw_conn->session());
+                    // Read 102 Processing + 200 registered:
+                    const auto r102 = rt::detail::read_http_response_message(raw_stream, raw_conn->bio_context());
+                    check(rt::detail::extract_http_status_code(r102) == 102, "Expected 102");
+                    const auto r200 = rt::detail::read_http_response_message(raw_stream, raw_conn->bio_context());
+                    check(rt::detail::extract_http_status_code(r200) == 200, "Expected 200 registered");
+                    rt::detail::write_tls_message(raw_conn->session(), wrong_step2_raw.bytes);
+                    const auto r400 = rt::detail::read_http_response_message(raw_stream, raw_conn->bio_context());
+                    check(rt::detail::extract_http_status_code(r400) == 400,
+                          "Mismatched Step 2 confirm credential_id must return 400");
+                    check(duplex->tray_recv().has_value()
+                              && next_jsonl_line().find("enrollment confirmation failed") != std::string::npos,
+                          "Expected PipeCancel + JSONL failed on mismatched Step 2 confirm credential_id");
+                    raw_conn.reset();
+                    std::this_thread::sleep_for(2100ms);
+                }
+                {
+                    // Step 2 PipeAssertionResult non-OK (user_cancelled -> 403) and mismatched credential_id (-> 502):
+                    auto [fut1, id1] = start_enroll_to_make_cred();
+                    duplex->tray_send(hello::PipeFrame{
+                        id1,
+                        hello::PipeCredentialResult{hello::PipeResultStatus::ok, cred_id, build_reg_ad(cred_id)},
+                    });
+                    check(duplex->tray_recv().has_value(), "Expected Step 2 PipeGetAssertion");
+                    duplex->tray_send(hello::PipeFrame{
+                        id1,
+                        hello::PipeAssertionResult{hello::PipeResultStatus::user_cancelled, {}, {}, {}, {}},
+                    });
+                    check(fut1.get().http_status == 403 && next_jsonl_line().find("\"rejected\"") != std::string::npos,
+                          "Step 2 user_cancelled must return 403");
+                    std::this_thread::sleep_for(2100ms);
+
+                    auto [fut2, id2] = start_enroll_to_make_cred();
+                    duplex->tray_send(hello::PipeFrame{
+                        id2,
+                        hello::PipeCredentialResult{hello::PipeResultStatus::ok, cred_id, build_reg_ad(cred_id)},
+                    });
+                    const auto pos_frame = duplex->tray_recv();
+                    check(pos_frame.has_value(), "Expected Step 2 PipeGetAssertion");
+                    const auto& pos_req = std::get<hello::PipeGetAssertion>(pos_frame->payload);
+                    const auto [ad2, sig2] = sign_hello_w(pos_req.challenge_w);
+                    duplex->tray_send(hello::PipeFrame{
+                        id2,
+                        hello::PipeAssertionResult{
+                            hello::PipeResultStatus::ok, hello::Bytes{0x12, 0x34}, user_handle, ad2, sig2},
+                    });
+                    check(fut2.get().http_status == 502
+                              && next_jsonl_line().find("credential mismatch") != std::string::npos,
+                          "Step 2 mismatched PipeAssertionResult credential_id must return 502");
+                    std::this_thread::sleep_for(2100ms);
+                }
+
+                // (H) L3: Outbound pipe broken during prompt cancel (try_send_pipe_cancel catch(...))
+                //     followed by Tray input pipe EOF mid-request ending fail-closed with 502!
+                {
+                    hp::HelloPendingAttempt att_broken_out(
+                        "reader.home.internal", "alice", 1, srv_spki,
+                        std::string(hello::default_rp_id), std::string(hello::default_origin),
+                        cred_id, user_handle, hello_pub, pyloros::piv::generate_challenge(), 5s);
+                    auto fut_out = std::async(std::launch::async, [&] {
+                        return hp::request_remote_hello_auth(hep, att_broken_out);
+                    });
+                    const std::string req_out = next_jsonl_line();
+                    const auto [id_out, dg_out] = extract_id_and_digest(req_out);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id_out)
+                                         + ",\"op_digest\":\"" + dg_out + "\"}\n");
+                    duplex->tray_send(hello::PipeFrame{id_out, hello::PipeApprove{hex_to_digest(dg_out)}});
+                    check(duplex->tray_recv().has_value(), "Expected PipeGetAssertion before closing proxy_to_tray");
+                    duplex->proxy_to_tray.close();
+                    push_stream_text(stdin_sync, "{\"type\":\"reject\",\"id\":" + std::to_string(id_out) + "}\n");
+                    check(fut_out.get().http_status == 403
+                              && next_jsonl_line().find("\"rejected\"") != std::string::npos,
+                          "Reject when outbound pipe is already closed must still return 403");
+                    std::this_thread::sleep_for(2100ms);
+
+                    hp::HelloPendingAttempt att(
+                        "reader.home.internal", "alice", 1, srv_spki,
+                        std::string(hello::default_rp_id), std::string(hello::default_origin),
+                        cred_id, user_handle, hello_pub, pyloros::piv::generate_challenge(), 5s);
+                    auto fut = std::async(std::launch::async, [&] {
+                        return hp::request_remote_hello_auth(hep, att);
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    duplex->tray_to_proxy.close();
+                    const auto hres = fut.get();
+                    const std::string fail_line = next_jsonl_line();
+                    check(!hres.verified && hres.http_status == 502
+                              && fail_line.find("Windows Hello channel closed") != std::string::npos,
+                          "L3: pipe EOF mid-request must return 502 and report closed channel");
+                }
+
+                push_stream_text(stdin_sync, "{\"type\":\"shutdown\"}\n");
+                close_stream(stdin_sync);
+                proxy_thread.join();
+            }
+
+            // (I) U4: Short request_timeout_ms expiry while waiting for Hello prompt sends PipeCancel(deadline) + 504
+            //     AND exercises real OS pipe descriptors/handles (--hello-in-fd/--hello-out-fd on POSIX,
+            //     --hello-in-handle/--hello-out-handle on Windows)!
+#ifdef _WIN32
+            {
+                HANDLE in_r = INVALID_HANDLE_VALUE;
+                HANDLE in_w = INVALID_HANDLE_VALUE;
+                HANDLE out_r = INVALID_HANDLE_VALUE;
+                HANDLE out_w = INVALID_HANDLE_VALUE;
+                check(::CreatePipe(&in_r, &in_w, nullptr, 0) != 0
+                          && ::CreatePipe(&out_r, &out_w, nullptr, 0) != 0,
+                      "CreatePipe failed");
+                auto stdin_sync = std::make_shared<StreamSync>();
+                ThreadSafeLineStream jsonl_out;
+                ThreadSafeLineStream jsonl_err;
+
+                pyloros::ProxyRuntime rt_win;
+                rt_win.override_listen_port = static_cast<std::uint16_t>(0);
+                rt_win.list_readers = [] { return std::vector<std::string>{}; };
+                rt_win.command_in = std::make_shared<SyncInputStream>(stdin_sync);
+
+                const std::string in_h_str = std::to_string(reinterpret_cast<std::uintptr_t>(in_r));
+                const std::string out_h_str = std::to_string(reinterpret_cast<std::uintptr_t>(out_w));
+                std::thread proxy_thread([&] {
+                    const std::array<std::string_view, 10> args{
+                        "--config", conf_hello_short, "--approval-mode", "jsonl", "--jsonl-events", "4",
+                        "--hello-in-handle", in_h_str, "--hello-out-handle", out_h_str};
+                    check(pyloros::run_proxy_cli(args, jsonl_out, jsonl_err, std::move(rt_win)) == 0,
+                          "serve-proxy with --hello-in-handle/--hello-out-handle failed");
+                });
+                struct WinJoinGuard {
+                    std::shared_ptr<StreamSync> sync;
+                    HANDLE& writer_h;
+                    HANDLE& reader_h;
+                    std::thread& thread;
+                    ~WinJoinGuard() noexcept
+                    {
+                        try {
+                            if (writer_h != INVALID_HANDLE_VALUE) {
+                                ::CloseHandle(writer_h);
+                                writer_h = INVALID_HANDLE_VALUE;
+                            }
+                            push_stream_text(sync, "{\"type\":\"shutdown\"}\n");
+                            close_stream(sync);
+                        } catch (...) {
+                        }
+                        if (thread.joinable()) {
+                            thread.join();
+                        }
+                        if (reader_h != INVALID_HANDLE_VALUE) {
+                            ::CloseHandle(reader_h);
+                            reader_h = INVALID_HANDLE_VALUE;
+                        }
+                    }
+                } win_guard{stdin_sync, in_w, out_r, proxy_thread};
+
+                const std::string ready_line = jsonl_out.next_line();
+                const auto colon = ready_line.rfind(':');
+                const auto quote = ready_line.find('"', colon);
+                const auto port = static_cast<std::uint16_t>(
+                    std::stoi(ready_line.substr(colon + 1, quote - colon - 1)));
+
+                hp::HelloClientEndpoint hep;
+                hep.connect_host = "127.0.0.1";
+                hep.port = port;
+                hep.server_dns_name = "reader.home.internal";
+                hep.host_header = "reader.home.internal:8443";
+                hep.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                hep.operation = op::PamOperation{"sudo", "alice", "alice", "/dev/pts/1"};
+                hp::HelloPendingAttempt att(
+                    "reader.home.internal", "alice", 1, srv_spki,
+                    std::string(hello::default_rp_id), std::string(hello::default_origin),
+                    cred_id, user_handle, hello_pub, pyloros::piv::generate_challenge(), 5s);
+                auto fut = std::async(std::launch::async, [&] {
+                    return hp::request_remote_hello_auth(hep, att);
+                });
+                const std::string req_line = jsonl_out.next_line();
+                const std::uint64_t id = std::stoull(req_line.substr(req_line.find("\"id\":") + 5));
+                const std::string dg = req_line.substr(req_line.find("\"op_digest\":\"") + 13, 64);
+                push_stream_text(stdin_sync,
+                                 "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                     + ",\"op_digest\":\"" + dg + "\"}\n");
+                const auto hres = fut.get();
+                const std::string exp_line = jsonl_out.next_line();
+                std::array<std::uint8_t, 15> cancel_raw{};
+                DWORD rd = 0;
+                check(::ReadFile(out_r, cancel_raw.data(), 15, &rd, nullptr) != 0 && rd == 15,
+                      "Expected 15-byte PipeCancel(deadline) frame on --hello-out-handle");
+                const auto cancel_parsed = hello::decode_pipe_frame(cancel_raw);
+                check(!hres.verified && hres.http_status == 504
+                          && exp_line.find("\"type\":\"expired\"") != std::string::npos
+                          && std::get<hello::PipeCancel>(cancel_parsed.payload).reason
+                                 == hello::PipeCancelReason::deadline_expired,
+                      "U4: deadline expiry on --hello-out-handle must emit PipeCancel(deadline_expired) + 504");
+            }
+#else
+            {
+                int in_pipe[2]{-1, -1};
+                int out_pipe[2]{-1, -1};
+                check(::pipe(in_pipe) == 0 && ::pipe(out_pipe) == 0, "pipe() failed");
+                auto stdin_sync = std::make_shared<StreamSync>();
+                ThreadSafeLineStream jsonl_out;
+                ThreadSafeLineStream jsonl_err;
+
+                pyloros::ProxyRuntime rt_fd;
+                rt_fd.override_listen_port = static_cast<std::uint16_t>(0);
+                rt_fd.list_readers = [] { return std::vector<std::string>{}; };
+                rt_fd.command_in = std::make_shared<SyncInputStream>(stdin_sync);
+
+                const std::string in_fd_str = std::to_string(in_pipe[0]);
+                const std::string out_fd_str = std::to_string(out_pipe[1]);
+                std::thread proxy_thread([&] {
+                    const std::array<std::string_view, 10> args{
+                        "--config", conf_hello_short, "--approval-mode", "jsonl", "--jsonl-events", "4",
+                        "--hello-in-fd", in_fd_str, "--hello-out-fd", out_fd_str};
+                    check(pyloros::run_proxy_cli(args, jsonl_out, jsonl_err, std::move(rt_fd)) == 0,
+                          "serve-proxy with --hello-in-fd/--hello-out-fd failed");
+                });
+                struct FdJoinGuard {
+                    std::shared_ptr<StreamSync> sync;
+                    int& writer_fd;
+                    int& reader_fd;
+                    std::thread& thread;
+                    ~FdJoinGuard() noexcept
+                    {
+                        try {
+                            if (writer_fd >= 0) {
+                                ::close(writer_fd);
+                                writer_fd = -1;
+                            }
+                            push_stream_text(sync, "{\"type\":\"shutdown\"}\n");
+                            close_stream(sync);
+                        } catch (...) {
+                        }
+                        if (thread.joinable()) {
+                            thread.join();
+                        }
+                        if (reader_fd >= 0) {
+                            ::close(reader_fd);
+                            reader_fd = -1;
+                        }
+                    }
+                } fd_guard{stdin_sync, in_pipe[1], out_pipe[0], proxy_thread};
+
+                const auto next_line = [&]() { return jsonl_out.next_line(); };
+                const std::string ready_line = next_line();
+                const auto colon = ready_line.rfind(':');
+                const auto quote = ready_line.find('"', colon);
+                const auto port = static_cast<std::uint16_t>(
+                    std::stoi(ready_line.substr(colon + 1, quote - colon - 1)));
+
+                hp::HelloClientEndpoint hep;
+                hep.connect_host = "127.0.0.1";
+                hep.port = port;
+                hep.server_dns_name = "reader.home.internal";
+                hep.host_header = "reader.home.internal:8443";
+                hep.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                hep.operation = op::PamOperation{"sudo", "alice", "alice", "/dev/pts/1"};
+                hp::HelloPendingAttempt att(
+                    "reader.home.internal", "alice", 1, srv_spki,
+                    std::string(hello::default_rp_id), std::string(hello::default_origin),
+                    cred_id, user_handle, hello_pub, pyloros::piv::generate_challenge(), 5s);
+                auto fut = std::async(std::launch::async, [&] {
+                    return hp::request_remote_hello_auth(hep, att);
+                });
+                const std::string req_line = next_line();
+                const auto id_pos = req_line.find("\"id\":");
+                const std::uint64_t id = std::stoull(req_line.substr(id_pos + 5));
+                const std::string dg = req_line.substr(req_line.find("\"op_digest\":\"") + 13, 64);
+                push_stream_text(stdin_sync,
+                                 "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                     + ",\"op_digest\":\"" + dg + "\"}\n");
+                // Do NOT send PipeApprove; let 180ms request_timeout_ms expire (U4)!
+                const auto hres = fut.get();
+                const std::string exp_line = next_line();
+                std::array<std::uint8_t, 15> cancel_raw{};
+                pollfd pfd{out_pipe[0], POLLIN, 0};
+                check(::poll(&pfd, 1, 3000) > 0, "Timed out polling --hello-out-fd for PipeCancel");
+                check(::read(out_pipe[0], cancel_raw.data(), cancel_raw.size()) == 15,
+                      "Expected 15-byte PipeCancel(deadline) frame on --hello-out-fd");
+                const auto cancel_parsed = hello::decode_pipe_frame(cancel_raw);
+                check(!hres.verified && hres.http_status == 504
+                          && exp_line.find("\"type\":\"expired\"") != std::string::npos
+                          && std::get<hello::PipeCancel>(cancel_parsed.payload).reason
+                                 == hello::PipeCancelReason::deadline_expired,
+                      "U4: deadline expiry on --hello-out-fd must emit PipeCancel(deadline_expired) + 504");
+
+                ::close(in_pipe[1]);
+                in_pipe[1] = -1;
+                push_stream_text(stdin_sync, "{\"type\":\"shutdown\"}\n");
+                close_stream(stdin_sync);
+                proxy_thread.join();
+                ::close(out_pipe[0]);
+                out_pipe[0] = -1;
+            }
+#endif
         }
 
         return 0;

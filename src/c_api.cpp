@@ -1440,6 +1440,9 @@ PYLOROS_API pyloros_rc_t PYLOROS_CALL pyloros_client_open_remote(
     try {
         const auto config_path = utf8_to_config_path(path_view);
         auto config = pyloros::remote_config::load_client_config(config_path);
+        if (config.windows_hello == pyloros::remote_config::WindowsHelloPolicy::required) {
+            return PYLOROS_E_CONFIG;
+        }
         pyloros::remote_config::require_absolute_client_paths(config);
         creds = pyloros::remote_config::load_tls_credentials(
             config.ca_cert_path, config.client_cert_path, config.client_key_path,

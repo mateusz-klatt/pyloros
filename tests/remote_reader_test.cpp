@@ -369,6 +369,20 @@ void test_fingerprints_and_allowlist()
           "Rotating absent fingerprint returned true");
     check(allowlist.lookup(leaf2.fingerprint) == std::optional<std::string>{"workstation-a-v3"},
           "Rotation target was not updated");
+    check(!allowlist.allows_windows_hello(leaf2.fingerprint),
+          "Default rotated entry must not enable Windows Hello");
+
+    allowlist.enroll(leaf2.fingerprint, "workstation-hello", true);
+    check(allowlist.allows_windows_hello(leaf2.fingerprint),
+          "Enrolled entry with allow_windows_hello=true must permit Windows Hello");
+    check(allowlist.rotate(leaf2.fingerprint, leaf.fingerprint, "workstation-hello-v2"),
+          "Rotating Windows Hello-enabled entry returned false");
+    check(!allowlist.allows_windows_hello(leaf2.fingerprint)
+              && allowlist.allows_windows_hello(leaf.fingerprint),
+          "ClientAllowlist::rotate must preserve allow_windows_hello on rotated fingerprint");
+    allowlist.enroll(leaf2.fingerprint, "workstation-a-v3", false);
+    static_cast<void>(allowlist.revoke(leaf.fingerprint));
+
     check(allowlist.revoke(leaf2.fingerprint), "Revoking enrolled fingerprint returned false");
     check(!allowlist.lookup(leaf2.fingerprint).has_value(), "Revoked fingerprint still present");
 }
@@ -1829,7 +1843,49 @@ void test_protocol_v4_responses()
         check(!reader::parse_error_response(old_denial).protocol_v4_confirmed,
               "An older profile denial confirmed protocol 4");
     }
-    constexpr auto unknown = static_cast<ProtocolVersion>(5);
+    constexpr auto v5 = ProtocolVersion::v5;
+    const auto processing_v5 = reader::format_processing_response(500ms, v5);
+    const auto denied_v5 = reader::format_error_response(422, "Unprocessable Content", v5);
+    check(processing_v5 == to_bytes("HTTP/1.1 102 Processing\r\nX-Pyloros-Protocol: 5\r\n"
+                                    "X-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: 500\r\n\r\n"),
+          "Unexpected protocol 5 processing response");
+    check(denied_v5 == to_bytes("HTTP/1.1 422 Unprocessable Content\r\nX-Pyloros-Protocol: 5\r\n"
+                                "Content-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"),
+          "Unexpected protocol 5 denial");
+    check(reader::parse_processing_response(processing_v5, v5) == 500ms,
+          "Protocol 5 lost the reservation time");
+    expect_rejection([&] { static_cast<void>(reader::parse_processing_response(processing, v5)); },
+                     "X-Pyloros-Protocol v5", "Protocol 5 accepted protocol 4 reservation");
+    check(reader::parse_error_response(denied_v5).protocol_v5_confirmed,
+          "Protocol 5 error response was not confirmed");
+    check(!reader::parse_error_response(denied).protocol_v5_confirmed,
+          "Protocol 4 error response falsely confirmed protocol 5");
+
+    const std::string raw_v5_req =
+        "POST /v1/pyloros/challenge HTTP/1.1\r\n"
+        "Host: reader.home.internal:8443\r\n"
+        "X-Pyloros-Protocol: 5\r\n"
+        "Content-Type: application/octet-stream\r\n"
+        "Content-Length: 32\r\n\r\n"
+        + std::string(32, 'N');
+    const auto parsed_v5 = reader::parse_versioned_challenge_request(to_bytes(raw_v5_req), "reader.home.internal:8443");
+    check(parsed_v5.status == reader::RequestParseStatus::upgrade_required
+              && parsed_v5.version == ProtocolVersion::v5,
+          "Protocol 5 request must report upgrade_required with version v5 to legacy parser");
+
+    reader::Fingerprint fp_a{};
+    fp_a.fill(0x11);
+    reader::Fingerprint fp_b{};
+    fp_b.fill(0x22);
+    reader::ClientAllowlist hello_allow;
+    hello_allow.enroll(fp_a, "host-a", true);
+    hello_allow.enroll(fp_b, "host-b", false);
+    check(hello_allow.allows_windows_hello(fp_a), "host-a should allow Windows Hello");
+    check(!hello_allow.allows_windows_hello(fp_b), "host-b should not allow Windows Hello");
+    hello_allow.enroll(fp_a, "host-a", false);
+    check(!hello_allow.allows_windows_hello(fp_a), "re-enrolling host-a with false should disable Windows Hello");
+
+    constexpr auto unknown = static_cast<ProtocolVersion>(6);
     expect_rejection([&] { static_cast<void>(reader::parse_proof_response(success, unknown)); },
                      "Unknown protocol version", "Unknown proof version implicitly downgraded");
     expect_rejection([&] { static_cast<void>(reader::parse_processing_response(processing, unknown)); },
@@ -1840,7 +1896,7 @@ void test_protocol_v4_responses()
                      "X-Pyloros-Protocol v3", "Protocol 3 accepted protocol 4 proof");
     check(!reader::is_v3_profile_denied_response(reader::parse_error_response(denied)),
           "Protocol 3 accepted protocol 4 profile denial");
-    expect_rejection([&] { static_cast<void>(reader::format_proof_response(proof, static_cast<ProtocolVersion>(5))); },
+    expect_rejection([&] { static_cast<void>(reader::format_proof_response(proof, unknown)); },
                      "Unknown protocol version", "Unknown response version implicitly downgraded");
 }
 

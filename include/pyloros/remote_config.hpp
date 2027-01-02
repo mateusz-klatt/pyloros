@@ -26,6 +26,12 @@ inline constexpr std::chrono::milliseconds min_poll_slice{10};
 inline constexpr std::chrono::milliseconds max_poll_slice{5000};
 inline constexpr std::chrono::milliseconds default_poll_slice{250};
 
+enum class WindowsHelloPolicy : std::uint8_t {
+    off = 0,
+    optional = 1,
+    required = 2,
+};
+
 struct ClientConfig {
     std::string connect_host;
     std::uint16_t port{0};
@@ -35,11 +41,13 @@ struct ClientConfig {
     std::string client_cert_path;
     std::string client_key_path;
     std::chrono::milliseconds timeout{default_client_timeout};
+    WindowsHelloPolicy windows_hello{WindowsHelloPolicy::off};
 };
 
 struct AllowedClient {
     remote_reader::Fingerprint fingerprint{};
     std::string host_name;
+    bool allow_windows_hello{false};
 };
 
 struct ProxyConfig {
@@ -96,5 +104,6 @@ void require_absolute_client_paths(const ClientConfig& config);
 
 // Populate a thread-safe ClientAllowlist from a validated ProxyConfig.
 void populate_client_allowlist(const ProxyConfig& config, remote_reader::ClientAllowlist& allowlist);
+[[nodiscard]] bool any_windows_hello_allowed(const ProxyConfig& config) noexcept;
 
 } // namespace pyloros::remote_config

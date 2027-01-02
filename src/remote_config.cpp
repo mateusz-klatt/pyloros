@@ -300,6 +300,21 @@ void apply_client_entry(std::string_view key,
         config.timeout = parse_bounded_ms(value, min_timeout, max_timeout, "Invalid client timeout_ms");
         return;
     }
+    if (key == "windows_hello") {
+        if (value == "off") {
+            config.windows_hello = WindowsHelloPolicy::off;
+            return;
+        }
+        if (value == "optional") {
+            config.windows_hello = WindowsHelloPolicy::optional;
+            return;
+        }
+        if (value == "required") {
+            config.windows_hello = WindowsHelloPolicy::required;
+            return;
+        }
+        throw std::runtime_error("Invalid windows_hello value, expected off, optional, or required");
+    }
     throw std::runtime_error("Unknown client configuration key");
 }
 
@@ -384,10 +399,16 @@ void apply_proxy_entry(std::string_view key,
                        std::string_view value,
                        std::unordered_set<std::string>& seen_keys,
                        std::unordered_set<std::string>& seen_fingerprints,
+                       std::unordered_set<std::string>& seen_hello_hosts,
                        ProxyConfig& config)
 {
     if (key == "allow_client") {
         parse_allow_client_entry(value, seen_fingerprints, config);
+        return;
+    }
+    if (key == "allow_windows_hello") {
+        require(is_host_alias(value), "Invalid allow_windows_hello host name");
+        require(seen_hello_hosts.emplace(value).second, "Duplicate allow_windows_hello entry");
         return;
     }
     mark_unique_key(seen_keys, key);
@@ -892,8 +913,9 @@ ProxyConfig parse_proxy_config(std::string_view text)
     ProxyConfig config;
     std::unordered_set<std::string> seen_keys;
     std::unordered_set<std::string> seen_fingerprints;
+    std::unordered_set<std::string> seen_hello_hosts;
     for_each_config_entry(text, [&](std::string_view key, std::string_view value) {
-        apply_proxy_entry(key, value, seen_keys, seen_fingerprints, config);
+        apply_proxy_entry(key, value, seen_keys, seen_fingerprints, seen_hello_hosts, config);
     });
 
     require(config.listen_port != 0, "Missing required listen_port");
@@ -902,6 +924,16 @@ ProxyConfig parse_proxy_config(std::string_view text)
     require(!config.server_cert_path.empty(), "Missing required server_cert");
     require(!config.server_key_path.empty(), "Missing required server_key");
     require(!config.allowed_clients.empty(), "At least one allow_client entry is required");
+    for (const auto& hello_host : seen_hello_hosts) {
+        bool matched = false;
+        for (auto& client : config.allowed_clients) {
+            if (client.host_name == hello_host) {
+                client.allow_windows_hello = true;
+                matched = true;
+            }
+        }
+        require(matched, "allow_windows_hello names an unknown allow_client host");
+    }
 #ifdef _WIN32
     // Proxy paths may stay relative to the working directory, as in 1.0.x, but never point at
     // another host or a device namespace.
@@ -953,8 +985,13 @@ void populate_client_allowlist(const ProxyConfig& config, remote_reader::ClientA
 {
     require(!config.allowed_clients.empty(), "At least one allow_client entry is required");
     for (const auto& client : config.allowed_clients) {
-        allowlist.enroll(client.fingerprint, client.host_name);
+        allowlist.enroll(client.fingerprint, client.host_name, client.allow_windows_hello);
     }
+}
+
+bool any_windows_hello_allowed(const ProxyConfig& config) noexcept
+{
+    return std::ranges::any_of(config.allowed_clients, &AllowedClient::allow_windows_hello);
 }
 
 } // namespace pyloros::remote_config
