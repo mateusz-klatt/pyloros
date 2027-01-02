@@ -49,6 +49,25 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
               "wire enrollment proof must round-trip canonically");
     }
 
+    const auto wire_tpm_assertion = accepted([input] { return hello::decode_wire_tpm_assertion_proof(input); });
+    if (wire_tpm_assertion.has_value()) {
+        check(std::ranges::equal(hello::encode_wire_tpm_assertion_proof(*wire_tpm_assertion), input),
+              "wire TPM assertion proof must round-trip canonically");
+    }
+
+    const auto wire_tpm_offer = accepted([input] { return hello::decode_wire_tpm_attestation_offer(input); });
+    if (wire_tpm_offer.has_value()) {
+        check(std::ranges::equal(hello::encode_wire_tpm_attestation_offer(*wire_tpm_offer), input),
+              "wire TPM attestation offer must round-trip canonically");
+    }
+
+    const auto wire_tpm_confirmed =
+        accepted([input] { return hello::decode_wire_tpm_activation_confirmation(input); });
+    if (wire_tpm_confirmed.has_value()) {
+        check(std::ranges::equal(hello::encode_wire_tpm_activation_confirmation(*wire_tpm_confirmed), input),
+              "wire TPM activation confirmation must round-trip canonically");
+    }
+
     const auto pipe_body = accepted([input] { return hello::decode_pipe_frame_body(input); });
     if (pipe_body.has_value()) {
         check(pipe_body->request_id != 0, "pipe frame request_id must be non-zero");

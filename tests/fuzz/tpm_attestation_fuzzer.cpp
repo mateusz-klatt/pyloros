@@ -81,12 +81,20 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         return 0;
     }
     // The first byte chooses the part that the other bytes replace.
-    const std::size_t part = data[0] % (key_parts + certificate_parts);
+    constexpr std::size_t extra_parts = 2;
+    const std::size_t part = data[0] % (key_parts + certificate_parts + extra_parts);
     const Input input{data + 1, size - 1};
     if (part < key_parts) {
         replace_key_part(part, input);
-    } else {
+    } else if (part < key_parts + certificate_parts) {
         replace_certificate_part(part - key_parts, input);
+    } else if (part == key_parts + certificate_parts) {
+        static_cast<void>(accepted([input] { return tpm::endorsement_key_sha256(input); }));
+    } else {
+        static const auto valid = vectors::key_case();
+        static_cast<void>(accepted([input] {
+            return tpm::make_credential_challenge(input, valid.attestation_area);
+        }));
     }
     return 0;
 }
