@@ -7,11 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2027-01-02
+
+Optional Windows Hello approval for remote PAM alongside existing NFC token
+flows. The public C ABI remains at 1.0 (`pyloros-java` stays compatible at
+`1.5.2`; `pyloros-dotnet` and `Pyloros.Tray` move to `1.6.0` for Windows Hello).
+
+### Added
+
+- Optional Windows Hello approval (protocol 5, off by default) for remote PAM
+  (#175): `windows_hello = off | optional | required` in `remote.conf`,
+  repeatable `allow_windows_hello = <host_alias>` in `proxy.conf`,
+  `pylorosctl hello enroll|list|revoke` storing records under
+  `/etc/security/pyloros-hello/<account>`, `--jsonl-events 4` with inherited
+  anonymous pipes (`--hello-in-handle` / `--hello-out-handle` on Windows,
+  `--hello-in-fd` / `--hello-out-fd` on POSIX), readerless proxy startup when
+  only Hello is used, and pre-request server SPKI pin checking. A Hello key is
+  never described as TPM- or hardware-bound in 1.6.0 (hardware protection is
+  not verified). See [docs/windows-hello.md](docs/windows-hello.md) and
+  [SECURITY.md](SECURITY.md#known-limitations).
+- `pyloros_client_open_remote` and `pylorosctl remote verify` fail closed when
+  `windows_hello = required` and keep using protocol 3 card verification when
+  `windows_hello = optional`. `pylorosctl doctor` warns on short Hello
+  timeouts (`timeout_ms < 40000` or `request_timeout_ms < 30000`).
+- Offline TPM attestation verification library and fuzz target for future
+  1.7.0 work (#194). Not wired into enrollment or login in 1.6.0.
+
 ### Fixed
 
 - On Windows, a program that the application started during an approval could
   keep the connection to the reader host open. After a cancel the reader then
-  stayed busy until the time limit.
+  stayed busy until the time limit (#191).
+- Release script error handling fixes (#192) and clarification of which
+  packages bundle OpenSSL (#193).
 
 ## [1.5.2] - 2027-01-01
 
