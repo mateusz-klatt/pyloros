@@ -449,6 +449,20 @@ void encode_pipe_get_assertion(Bytes& out, const PipeGetAssertion& payload)
     write_u16_le_bytes(out, payload.credential_id, 0, max_credential_id_size);
 }
 
+void verify_embedded_credential_id(View authenticator_data, View credential_id)
+{
+    require((authenticator_data[32] & flag_attested_credential_data) != 0U,
+            "Pipe credential result authenticatorData lacks attested credential data flag");
+    const std::size_t embedded_len = (static_cast<std::uint32_t>(authenticator_data[53]) << 8U)
+        | static_cast<std::uint32_t>(authenticator_data[54]);
+    require(embedded_len == credential_id.size(),
+            "Pipe credential result credential ID length does not match authenticatorData");
+    require(55 + embedded_len <= authenticator_data.size(),
+            "Pipe credential result embedded credential ID exceeds authenticatorData");
+    require(equal_constant_time(authenticator_data.subspan(55, embedded_len), credential_id),
+            "Pipe credential result credential ID does not match authenticatorData");
+}
+
 void encode_pipe_assertion_result(Bytes& out, const PipeAssertionResult& payload)
 {
     const auto status_byte = static_cast<std::uint8_t>(payload.status);
@@ -463,7 +477,7 @@ void encode_pipe_assertion_result(Bytes& out, const PipeAssertionResult& payload
     }
     write_u16_le_bytes(out, payload.credential_id, min_credential_id_size, max_credential_id_size);
     write_u16_le_bytes(out, payload.user_handle, 0, max_user_handle_size);
-    write_u16_le_bytes(out, payload.authenticator_data, 1, 4096);
+    write_u16_le_bytes(out, payload.authenticator_data, assertion_authenticator_data_size, 4096);
     write_u16_le_bytes(out, payload.signature, 1, max_der_signature_size);
 }
 
@@ -494,6 +508,7 @@ void encode_pipe_credential_result(Bytes& out, const PipeCredentialResult& paylo
     }
     write_u16_le_bytes(out, payload.credential_id, min_credential_id_size, max_credential_id_size);
     write_u16_le_bytes(out, payload.authenticator_data, min_registration_authenticator_data_size, 4096);
+    verify_embedded_credential_id(payload.authenticator_data, payload.credential_id);
 }
 
 void encode_pipe_cancel(Bytes& out, const PipeCancel& payload)
@@ -532,7 +547,7 @@ PipePayload decode_pipe_payload(PipeFrameType type, View& cursor)
         if (res.status == PipeResultStatus::ok) {
             res.credential_id = read_u16_le_bytes(cursor, min_credential_id_size, max_credential_id_size);
             res.user_handle = read_u16_le_bytes(cursor, 0, max_user_handle_size);
-            res.authenticator_data = read_u16_le_bytes(cursor, 1, 4096);
+            res.authenticator_data = read_u16_le_bytes(cursor, assertion_authenticator_data_size, 4096);
             res.signature = read_u16_le_bytes(cursor, 1, max_der_signature_size);
         }
         return res;
@@ -560,6 +575,7 @@ PipePayload decode_pipe_payload(PipeFrameType type, View& cursor)
         if (res.status == PipeResultStatus::ok) {
             res.credential_id = read_u16_le_bytes(cursor, min_credential_id_size, max_credential_id_size);
             res.authenticator_data = read_u16_le_bytes(cursor, min_registration_authenticator_data_size, 4096);
+            verify_embedded_credential_id(res.authenticator_data, res.credential_id);
         }
         return res;
     }
@@ -633,14 +649,14 @@ Bytes encode_enrollment_operation(std::string_view account)
     require(!account.empty(), "Enrollment operation has an invalid account name");
     require(account.size() <= max_account_field_size, "Enrollment operation has an invalid account name");
     require(detail::valid_account_name(account), "Enrollment operation has an invalid account name");
-    Bytes out{
-        operation_format_version,
-        operation_kind_enrollment,
-        enrollment_account_tag,
-        static_cast<std::uint8_t>(account.size()),
-    };
-    std::ranges::transform(account, std::back_inserter(out),
-                           [](char ch) { return static_cast<std::uint8_t>(ch); });
+    Bytes out(4 + account.size());
+    out[0] = operation_format_version;
+    out[1] = operation_kind_enrollment;
+    out[2] = enrollment_account_tag;
+    out[3] = static_cast<std::uint8_t>(account.size());
+    for (std::size_t i = 0; i < account.size(); ++i) {
+        out[4 + i] = static_cast<std::uint8_t>(account[i]);
+    }
     return out;
 }
 
@@ -654,13 +670,12 @@ std::string decode_enrollment_operation(View description)
     require(len >= 1, "Invalid enrollment operation length");
     require(len <= max_account_field_size, "Invalid enrollment operation length");
     require(description.size() == 4 + len, "Invalid enrollment operation length");
-    std::string account(len, '\0');
-    std::ranges::transform(description.subspan(4, len), account.begin(),
-                           [](std::uint8_t byte) { return static_cast<char>(byte); });
-    require(detail::valid_account_name(account), "Enrollment operation has an invalid account name");
-    require(std::ranges::equal(encode_enrollment_operation(account), description),
+    const std::string_view account_view(
+        static_cast<const char*>(static_cast<const void*>(description.data() + 4)), len);
+    require(detail::valid_account_name(account_view), "Enrollment operation has an invalid account name");
+    require(std::ranges::equal(encode_enrollment_operation(account_view), description),
             "Enrollment operation is not canonical");
-    return account;
+    return std::string(account_view);
 }
 
 Digest derive_challenge(Ceremony ceremony,
@@ -684,31 +699,34 @@ std::string encode_base64url(View data)
 {
     constexpr std::string_view alphabet =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    std::string out;
-    out.reserve((data.size() * 4 + 2) / 3);
+    const std::size_t full_triples = data.size() / 3;
+    const std::size_t rem = data.size() % 3;
+    const std::size_t out_len = full_triples * 4 + (rem == 0 ? 0 : (rem + 1));
+    std::string out(out_len, '\0');
+    char* const dst = out.data();
 
     std::size_t i = 0;
+    std::size_t pos = 0;
     while (i + 3 <= data.size()) {
         const std::uint32_t triple = (static_cast<std::uint32_t>(data[i]) << 16U)
             | (static_cast<std::uint32_t>(data[i + 1]) << 8U)
             | static_cast<std::uint32_t>(data[i + 2]);
-        out.push_back(alphabet[(triple >> 18U) & 0x3fU]);
-        out.push_back(alphabet[(triple >> 12U) & 0x3fU]);
-        out.push_back(alphabet[(triple >> 6U) & 0x3fU]);
-        out.push_back(alphabet[triple & 0x3fU]);
+        dst[pos++] = alphabet[(triple >> 18U) & 0x3fU];
+        dst[pos++] = alphabet[(triple >> 12U) & 0x3fU];
+        dst[pos++] = alphabet[(triple >> 6U) & 0x3fU];
+        dst[pos++] = alphabet[triple & 0x3fU];
         i += 3;
     }
-    const std::size_t rem = data.size() - i;
     if (rem == 1) {
         const std::uint32_t val = static_cast<std::uint32_t>(data[i]);
-        out.push_back(alphabet[(val >> 2U) & 0x3fU]);
-        out.push_back(alphabet[(val << 4U) & 0x3fU]);
+        dst[pos++] = alphabet[(val >> 2U) & 0x3fU];
+        dst[pos++] = alphabet[(val << 4U) & 0x3fU];
     } else if (rem == 2) {
         const std::uint32_t val = (static_cast<std::uint32_t>(data[i]) << 8U)
             | static_cast<std::uint32_t>(data[i + 1]);
-        out.push_back(alphabet[(val >> 10U) & 0x3fU]);
-        out.push_back(alphabet[(val >> 4U) & 0x3fU]);
-        out.push_back(alphabet[(val << 2U) & 0x3fU]);
+        dst[pos++] = alphabet[(val >> 10U) & 0x3fU];
+        dst[pos++] = alphabet[(val >> 4U) & 0x3fU];
+        dst[pos++] = alphabet[(val << 2U) & 0x3fU];
     }
     return out;
 }
@@ -875,17 +893,15 @@ WireEnrollmentProof decode_wire_enrollment_proof(View raw)
     require(raw[0] == wire_proof_version, "Invalid wire enrollment proof header");
     require(raw[1] == wire_proof_kind_enrollment, "Invalid wire enrollment proof header");
     View cursor = raw.subspan(2);
-    WireEnrollmentProof proof;
     const std::size_t reg_len = read_u16_be(cursor);
     require(reg_len >= min_registration_authenticator_data_size,
             "Wire enrollment registration authenticatorData length out of range");
     require(reg_len <= 4096,
             "Wire enrollment registration authenticatorData length out of range");
     const auto reg = read_slice(cursor, reg_len);
-    proof.registration_authenticator_data.assign(reg.begin(), reg.end());
-    proof.possession_proof = read_wire_assertion_body(cursor);
+    auto possession = read_wire_assertion_body(cursor);
     require(cursor.empty(), "Trailing bytes in wire enrollment proof");
-    return proof;
+    return WireEnrollmentProof{Bytes(reg.begin(), reg.end()), std::move(possession)};
 }
 
 Bytes encode_pipe_frame_body(const PipeFrame& frame)

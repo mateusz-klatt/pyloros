@@ -412,6 +412,11 @@ void test_enrollment_operation_and_wire_codecs()
     expect_throws([&] { static_cast<void>(hello::decode_wire_assertion_proof(trailing)); },
                   "Trailing byte in wire assertion must be refused (A16)");
 
+    auto bad_assertion = wire_assertion;
+    bad_assertion.credential_id.clear();
+    expect_throws([&] { static_cast<void>(hello::encode_wire_assertion_proof(bad_assertion)); },
+                  "Empty credential_id in wire assertion encode must be refused");
+
     hello::WireEnrollmentProof wire_enroll{
         from_hex(hello_vectors::registrations[0].authenticator_data),
         wire_assertion,
@@ -420,6 +425,20 @@ void test_enrollment_operation_and_wire_codecs()
     const auto decoded_enroll = hello::decode_wire_enrollment_proof(encoded_enroll);
     require(hello::encode_wire_enrollment_proof(decoded_enroll) == encoded_enroll,
             "Wire enrollment round-trip mismatch");
+
+    auto truncated_enroll = encoded_enroll;
+    truncated_enroll.pop_back();
+    expect_throws([&] { static_cast<void>(hello::decode_wire_enrollment_proof(truncated_enroll)); },
+                  "Truncated wire enrollment must be refused (A16)");
+    auto trailing_enroll = encoded_enroll;
+    trailing_enroll.push_back(0x00);
+    expect_throws([&] { static_cast<void>(hello::decode_wire_enrollment_proof(trailing_enroll)); },
+                  "Trailing byte in wire enrollment must be refused (A16)");
+
+    auto bad_enroll = wire_enroll;
+    bad_enroll.possession_proof.credential_id.clear();
+    expect_throws([&] { static_cast<void>(hello::encode_wire_enrollment_proof(bad_enroll)); },
+                  "Invalid possession proof in wire enrollment encode must be refused");
 }
 
 void test_all_6_pipe_frames()
@@ -486,6 +505,24 @@ void test_all_6_pipe_frames()
                 11, hello::PipeCredentialResult{hello::PipeResultStatus::timeout, cred_id, {}}}));
         },
         "Non-OK pipe credential result with credential_id must be rejected");
+
+    // 0x05 credential_result with credential_id mismatching authenticatorData must be rejected on encode & decode.
+    auto wrong_cred_id = cred_id;
+    wrong_cred_id.back() ^= 0x01;
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::encode_pipe_frame(hello::PipeFrame{
+                12, hello::PipeCredentialResult{hello::PipeResultStatus::ok, wrong_cred_id, reg_auth}}));
+        },
+        "Mismatched credential_id in 0x05 credential_result encode must be rejected");
+
+    auto raw_cred_frame = hello::encode_pipe_frame(
+        hello::PipeFrame{7, hello::PipeCredentialResult{hello::PipeResultStatus::ok, cred_id, reg_auth}});
+    // Flip first byte of standalone credential_id field (offset: 4 len + 10 header + 1 status + 2 cred_len = 17).
+    raw_cred_frame[17] ^= 0xff;
+    expect_throws(
+        [&] { static_cast<void>(hello::decode_pipe_frame(raw_cred_frame)); },
+        "Mismatched credential_id in 0x05 credential_result decode must be rejected");
 }
 
 } // namespace
