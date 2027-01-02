@@ -117,12 +117,14 @@ over the changed bytes, so that only the check in question can refuse it.
 
 ## TPM policy, 1.7.0
 
-There are two ways to do this. The owner has not decided yet.
+There are two ways to do this. Enabling TPM policy in 1.7.0 still requires the owner's release decision.
 
 - **The Hello key has TPM evidence of its own** (T1 to T11). In the trial Windows signed this
   evidence with SHA-1, which is refused, so no computer is known where this works.
 - **A separate Pyloros key in the TPM** signs every approval in addition to the Hello key
-  (K1 to K14). This is the preferred candidate. The design document does not have it yet.
+  (K1 to K14). This is the preferred design for 1.7.0, validated in the Windows 11 hardware trial
+  (`#175#issuecomment-8306343406`) and documented in
+  [hello-approval.md](hello-approval.md#a-separate-key-in-the-tpm-170).
 
 ### Evidence for the Hello key
 
