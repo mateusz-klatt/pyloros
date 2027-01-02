@@ -1294,6 +1294,7 @@ void populate_server_config(const remote_config::ProxyConfig& config,
     out.max_connections = config.max_connections;
     out.handshake_timeout = config.handshake_timeout;
     out.request_timeout = config.request_timeout;
+    out.require_operation = config.require_operation;
 }
 
 std::optional<std::string> choose_proxy_reader(
@@ -1384,6 +1385,14 @@ static int serve_proxy(std::span<const std::string_view> args,
         return 0;
     }
 
+    const bool use_jsonl = options.jsonl.value_or(false);
+    const JsonlEvents jsonl_events = options.events.value_or(JsonlEvents::basic);
+    if (config.require_operation && use_jsonl
+        && jsonl_events != JsonlEvents::operation && jsonl_events != JsonlEvents::hello) {
+        throw std::runtime_error(
+            "require_operation = yes in JSONL mode requires --jsonl-events 3 or 4");
+    }
+
     const auto selected_reader = choose_proxy_reader(
         runtime, requested_reader, remote_config::any_windows_hello_allowed(config));
     runtime.pilot_deps.poll_slice = config.poll_slice;
@@ -1393,8 +1402,8 @@ static int serve_proxy(std::span<const std::string_view> args,
     }
 
     ProxyConsole console{out};
-    console.jsonl = options.jsonl.value_or(false);
-    console.events = options.events.value_or(JsonlEvents::basic);
+    console.jsonl = use_jsonl;
+    console.events = jsonl_events;
     std::optional<LineWriter> events;
     std::optional<LineWriter> diagnostics;
     if (console.jsonl) {

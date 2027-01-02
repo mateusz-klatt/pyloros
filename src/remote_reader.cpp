@@ -962,15 +962,17 @@ template<typename EntryList>
 void upsert_entry(EntryList& entries,
                   const Fingerprint& fingerprint,
                   std::string host_name,
-                  bool allow_windows_hello)
+                  bool allow_windows_hello,
+                  bool allow_unstated_operation)
 {
     const auto index = find_entry_constant_time(entries, fingerprint);
     if (index < entries.size()) {
         entries[index].host_name = std::move(host_name);
         entries[index].allow_windows_hello = allow_windows_hello;
+        entries[index].allow_unstated_operation = allow_unstated_operation;
         return;
     }
-    entries.push_back({fingerprint, std::move(host_name), allow_windows_hello});
+    entries.push_back({fingerprint, std::move(host_name), allow_windows_hello, allow_unstated_operation});
 }
 
 template<typename EntryList>
@@ -986,11 +988,15 @@ bool erase_entry(EntryList& entries, const Fingerprint& fingerprint)
 
 } // namespace
 
-void ClientAllowlist::enroll(const Fingerprint& fingerprint, std::string host_name, bool allow_windows_hello)
+void ClientAllowlist::enroll(const Fingerprint& fingerprint,
+                             std::string host_name,
+                             bool allow_windows_hello,
+                             bool allow_unstated_operation)
 {
     require(!host_name.empty(), "Client host name must not be empty");
     std::scoped_lock lock(mutex_);
-    upsert_entry(entries_, fingerprint, std::move(host_name), allow_windows_hello);
+    upsert_entry(entries_, fingerprint, std::move(host_name),
+                 allow_windows_hello, allow_unstated_operation);
 }
 
 bool ClientAllowlist::revoke(const Fingerprint& fingerprint)
@@ -1007,8 +1013,10 @@ bool ClientAllowlist::rotate(const Fingerprint& old_fingerprint,
     std::scoped_lock lock(mutex_);
     const auto old_index = find_entry_constant_time(entries_, old_fingerprint);
     const bool allow_hello = old_index < entries_.size() && entries_[old_index].allow_windows_hello;
+    const bool allow_unstated =
+        old_index < entries_.size() && entries_[old_index].allow_unstated_operation;
     const bool removed = erase_entry(entries_, old_fingerprint);
-    upsert_entry(entries_, new_fingerprint, std::move(host_name), allow_hello);
+    upsert_entry(entries_, new_fingerprint, std::move(host_name), allow_hello, allow_unstated);
     return removed;
 }
 
@@ -1027,6 +1035,13 @@ bool ClientAllowlist::allows_windows_hello(const Fingerprint& fingerprint) const
     std::scoped_lock lock(mutex_);
     const auto index = find_entry_constant_time(entries_, fingerprint);
     return index < entries_.size() && entries_[index].allow_windows_hello;
+}
+
+bool ClientAllowlist::allows_unstated_operation(const Fingerprint& fingerprint) const
+{
+    std::scoped_lock lock(mutex_);
+    const auto index = find_entry_constant_time(entries_, fingerprint);
+    return index < entries_.size() && entries_[index].allow_unstated_operation;
 }
 
 PendingAttempt::PendingAttempt(std::string expected_server_dns,
