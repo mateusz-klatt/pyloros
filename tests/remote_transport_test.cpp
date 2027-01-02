@@ -9,6 +9,8 @@
 
 #include "../src/remote_socket_internal.hpp"
 #include "emv_fixture.hpp"
+#include "pyloros/hello.hpp"
+#include "pyloros/hello_protocol.hpp"
 #include "pyloros/remote_transport.hpp"
 
 #ifdef _WIN32
@@ -2482,7 +2484,9 @@ void run_scripted_mtls_server(const TlsCredentials& server_creds,
             }
             const auto parsed = pyloros::remote_reader::parse_versioned_challenge_request(
                 req_buf, "reader.home.internal:8443");
-            check(parsed.status == pyloros::remote_reader::RequestParseStatus::ok,
+            check(parsed.status == pyloros::remote_reader::RequestParseStatus::ok
+                      || (parsed.status == pyloros::remote_reader::RequestParseStatus::upgrade_required
+                          && parsed.version == pyloros::remote_reader::ProtocolVersion::v5),
                   "Scripted server received invalid challenge request");
             for (const auto& payload : build_writes(parsed.challenge)) {
                 if (SSL_write(ssl.get(), payload.data(), static_cast<int>(payload.size())) <= 0) {
@@ -2653,6 +2657,78 @@ void test_k1_protocol_framing_and_k6_preauth_cap()
                     },
                     "Duplicate HTTP 102", "Duplicate 102 Processing was accepted");
                 check(prompts == 1, "Duplicate 102 must fail on second 102");
+            });
+    }
+
+    // 3b. Protocol 5 Windows Hello response framing edge cases (<100 status 099, 100 Continue, duplicate 102).
+    {
+        const auto server_spki = pyloros::hello::certificate_spki_sha256_pem(server_cert.cert_pem);
+        auto make_hello_ep = [&](std::uint16_t port, int& prompt_calls) {
+            pyloros::hello_protocol::HelloClientEndpoint hep;
+            hep.connect_host = kLoopback;
+            hep.port = port;
+            hep.server_dns_name = "reader.home.internal";
+            hep.host_header = "reader.home.internal:8443";
+            hep.credentials = client_creds;
+            hep.operation = pyloros::operation::PamOperation{"sudo", "alice", "alice", "/dev/pts/0"};
+            hep.on_approval_prompt = [&](const ApprovalPrompt&) { ++prompt_calls; };
+            return hep;
+        };
+        auto make_hello_attempt = [&] {
+            return pyloros::hello_protocol::HelloPendingAttempt(
+                "reader.home.internal", "alice", 1, server_spki,
+                std::string(pyloros::hello::default_rp_id),
+                std::string(pyloros::hello::default_origin),
+                pyloros::hello::Bytes{0x01, 0x02, 0x03, 0x04},
+                pyloros::hello::Bytes{0x10, 0x20, 0x30, 0x40},
+                std::get<pyloros::piv::P256PublicKey>(keys.front().public_key),
+                pyloros::piv::generate_challenge(),
+                5s);
+        };
+
+        int prompts = 0;
+        run_scripted_mtls_server(
+            server_creds,
+            [](const Challenge&) {
+                return std::vector<std::string>{
+                    "HTTP/1.1 099 Weird\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"};
+            },
+            [&](std::uint16_t port) {
+                auto a = make_hello_attempt();
+                const auto res = pyloros::hello_protocol::request_remote_hello_auth(make_hello_ep(port, prompts), a);
+                check(!res.verified && !res.reserved && res.http_status == 99 && prompts == 0,
+                      "Protocol 5 HTTP 099 status must bypass 1xx branch and fail closed");
+            });
+
+        run_scripted_mtls_server(
+            server_creds,
+            [](const Challenge&) { return std::vector<std::string>{"HTTP/1.1 100 Continue\r\n\r\n"}; },
+            [&](std::uint16_t port) {
+                auto a = make_hello_attempt();
+                expect_throws(
+                    [&] {
+                        static_cast<void>(
+                            pyloros::hello_protocol::request_remote_hello_auth(make_hello_ep(port, prompts), a));
+                    },
+                    "Unexpected HTTP 1xx", "Protocol 5 accepted 100 Continue");
+                check(prompts == 0, "Protocol 5 100 Continue must never invoke approval prompt");
+            });
+
+        const std::string v5_102 =
+            "HTTP/1.1 102 Processing\r\nX-Pyloros-Protocol: 5\r\n"
+            "X-Pyloros-Reserved: 1\r\nX-Pyloros-Remaining-Ms: 2000\r\n\r\n";
+        run_scripted_mtls_server(
+            server_creds,
+            [&](const Challenge&) { return std::vector<std::string>{v5_102 + v5_102}; },
+            [&](std::uint16_t port) {
+                auto a = make_hello_attempt();
+                expect_throws(
+                    [&] {
+                        static_cast<void>(
+                            pyloros::hello_protocol::request_remote_hello_auth(make_hello_ep(port, prompts), a));
+                    },
+                    "Duplicate HTTP 102", "Protocol 5 accepted duplicate 102 Processing");
+                check(prompts == 1, "Protocol 5 duplicate 102 must fail on second 102");
             });
     }
 

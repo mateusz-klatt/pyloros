@@ -161,6 +161,10 @@ long long whole_seconds(std::chrono::milliseconds duration) noexcept
     return std::max<long long>(1, (duration.count() + 999) / 1000);
 }
 
+// Tap prompts and result messages are part of the token protocol, so they are
+// sent even under PAM_SILENT, which sudo sets by default (pam_u2f does the
+// same). The conversation belongs to the application: it can fail or throw,
+// and neither changes the local result.
 void show_tap_prompt(pam_handle_t* pamh, std::chrono::milliseconds timeout) noexcept
 {
     try {
@@ -182,6 +186,8 @@ void show_tap_again_prompt(pam_handle_t* pamh) noexcept
     }
 }
 
+// A throwing application conversation must reach pam_sm_authenticate's
+// exception handler. Every caller already selected the failure to log.
 void show_result(pam_handle_t* pamh, const char* text)
 {
     static_cast<void>(pam_error(pamh, "%s", text));
@@ -189,11 +195,15 @@ void show_result(pam_handle_t* pamh, const char* text)
 
 constexpr auto wrong_token_text = "Pyloros: this token is not enrolled for this account.";
 
+// In whole seconds, like the end of a certificate. That end can be in the year 9999, and the
+// nanoseconds of the system clock do not reach beyond 2262.
 std::chrono::sys_seconds current_time()
 {
     return std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
 }
 
+// Once the certificate has expired, the reader refuses every request of this host.
+// The warning comes after the decision, and nothing here can change it.
 void warn_before_expiry(pam_handle_t* pamh, std::chrono::sys_seconds not_after) noexcept
 {
     if (not_after - current_time() >= pyloros::remote_reader::certificate_expiry_notice) {
@@ -215,11 +225,15 @@ struct RemoteStatusText {
     const char* user;
 };
 
+// Static texts only: neither may contain account names or card data.
+// reserved tells whether the proxy confirmed the reservation (HTTP 102) before
+// the final status. It only selects the text; every non-200 result fails.
 RemoteStatusText remote_status_text(int http_status, bool reserved) noexcept
 {
     switch (http_status) {
     case 403:
         if (reserved) {
+            // The operator rejected it, or the proxy could not show the approval code.
             return {"Pyloros remote reader rejected the request after reserving the reader",
                     "Pyloros: the request was rejected at the reader."};
         }
@@ -302,6 +316,8 @@ pyloros::operation::PamOperation extract_pam_operation(pam_handle_t* pamh,
                                                        const char*& failure_message)
 {
     try {
+        // Use exactly the account whose enrollment was looked up. Validate all
+        // fields before loading credentials or connecting to the reader.
         pyloros::operation::PamOperation operation;
         operation.account = user;
         operation.service = operation_item(pamh, PAM_SERVICE);
@@ -319,6 +335,7 @@ void show_remote_unreachable(pam_handle_t* pamh,
                              std::chrono::sys_seconds not_after,
                              const char*& failure_message)
 {
+    // The proxy only sends the code to a host whose certificate it has accepted.
     if (prompt_shown || not_after > current_time()) {
         show_result(pamh, "Pyloros: cannot reach the reader. Check that the reader service is running.");
         return;
@@ -353,7 +370,7 @@ int authenticate_remote_keys_with_config(pam_handle_t* pamh,
     endpoint.credentials = std::move(credentials);
     const CredentialsGuard cleanse_credentials(endpoint.credentials);
     const auto not_after = pyloros::remote_reader::certificate_not_after(endpoint.credentials.cert_pem);
-
+    // The user must see the code before tapping, so a request whose code cannot be shown is abandoned.
     struct PromptState {
         pam_handle_t* pamh;
         const char** failure_message;
@@ -369,6 +386,7 @@ int authenticate_remote_keys_with_config(pam_handle_t* pamh,
             prompt.peer_host.c_str(),
             whole_seconds(prompt.remaining));
         if (shown != PAM_SUCCESS) {
+            // Abandon the request: closing the connection releases the reader at the proxy.
             *prompt_state.failure_message = "Cannot show the Pyloros approval code to the user";
             throw std::runtime_error("PAM conversation failed while showing the approval code");
         }
@@ -394,6 +412,9 @@ int authenticate_remote_keys_with_config(pam_handle_t* pamh,
             }
             throw;
         } catch (...) {
+            // A failed prompt already set its own message; anything else means the
+            // reader could not be reached (proxy down, TLS or certificate failure,
+            // or a lost connection after reservation).
             if (failure_message == contact_failure) {
                 show_remote_unreachable(pamh, prompt_state.prompt_shown, not_after, failure_message);
             }
@@ -435,7 +456,7 @@ int authenticate_remote_hello(pam_handle_t* pamh,
     endpoint.operation = operation;
     const CredentialsGuard cleanse_credentials(endpoint.credentials);
     const auto not_after = pyloros::remote_reader::certificate_not_after(endpoint.credentials.cert_pem);
-
+    // The user must see the code before tapping, so a request whose code cannot be shown is abandoned.
     struct PromptState {
         pam_handle_t* pamh;
         const char** failure_message;
@@ -598,6 +619,7 @@ SupervisorFailureText supervisor_failure_text(pyloros::deadline::Outcome outcome
                 "Pyloros: this account may not use the reader service."};
     }
     if (outcome == Outcome::not_enrolled) {
+        // Covers no binding, a legacy UID binding, and an unreadable or invalid binding.
         return {"Pyloros reader supervisor found no usable key binding for the user",
                 "Pyloros: this account has no usable token enrollment."};
     }
@@ -618,11 +640,16 @@ int authenticate_supervised(pam_handle_t* pamh,
     request.deadline_ms = timeout.count();
     const auto deadline = std::chrono::steady_clock::now() + timeout;
 
+    // The tap prompt waits for the supervisor's "accepted" packet, so a refused
+    // request (busy, not enrolled, unauthorized) never invites a tap. As in local
+    // mode the prompt is informational: there is no code to compare, so a failing
+    // conversation does not end the attempt.
     bool accepted = false;
     const auto on_accepted = [pamh, deadline, &accepted]() noexcept {
         accepted = true;
         const auto remaining =
             std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        // The supervisor applies the smaller of its own and this timeout, so this is an upper bound.
         show_tap_prompt(pamh, remaining);
     };
     const auto outcome = pyloros::deadline::request_operation(
@@ -632,6 +659,8 @@ int authenticate_supervised(pam_handle_t* pamh,
     }
     auto text = supervisor_failure_text(outcome);
     if (outcome == pyloros::deadline::Outcome::service_error && accepted) {
+        // After acceptance the worker failed: most often a token not enrolled for the
+        // account, removed too early, or unsupported. This only selects the text.
         text = {"Pyloros reader supervisor did not accept the token", "Pyloros: the token was not accepted."};
     }
     failure_message = text.log;
@@ -730,6 +759,7 @@ extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int, int argc, const char
 
 extern "C" int pam_sm_setcred(pam_handle_t* pamh, int, int argc, const char** argv)
 {
+    // This mechanism creates no process or session credentials.
     try {
         static_cast<void>(parse_module_options(argc, argv));
         return pamh != nullptr ? PAM_SUCCESS : PAM_CRED_ERR;

@@ -100,11 +100,6 @@ int run_hello_enroll(std::span<const std::string_view> args,
             << ") is below 40000 ms recommended for Windows Hello registration.\n";
     }
 
-    auto credentials = remote_config::load_tls_credentials(
-        config.ca_cert_path, config.client_cert_path, config.client_key_path,
-        remote_config::KeyFilePolicy::owner_only);
-    const detail::TlsCredentialsGuard wipe_key{credentials};
-
     const auto user_handle_seed = piv::generate_challenge();
     hello::Bytes user_handle(user_handle_seed.begin(), user_handle_seed.end());
 
@@ -113,7 +108,10 @@ int run_hello_enroll(std::span<const std::string_view> args,
     endpoint.port = config.port;
     endpoint.server_dns_name = normalized_dns;
     endpoint.host_header = config.host_header;
-    endpoint.credentials = std::move(credentials);
+    endpoint.credentials = remote_config::load_tls_credentials(
+        config.ca_cert_path, config.client_cert_path, config.client_key_path,
+        remote_config::KeyFilePolicy::owner_only);
+    const detail::TlsCredentialsGuard wipe_key{endpoint.credentials};
     endpoint.account = user;
     endpoint.user_handle = user_handle;
     endpoint.registration_nonce = piv::generate_challenge();

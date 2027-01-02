@@ -359,6 +359,8 @@ public:
             return false;
         }
 
+        // The parent shell may share the same open file description as stdin.
+        // Check readiness without changing its file status flags.
         pollfd input{STDIN_FILENO, POLLIN, 0};
         if (::poll(&input, 1, 0) <= 0) {
             return false;
@@ -474,16 +476,19 @@ bool handle_jsonl_command(std::string_view line,
         return false;
     }
 
+    // Reject first, then wake the reservation callback. Do not hold the
+    // console mutex while calling into the reader.
     const bool rejected = type == "reject" && approval.reject_request(id);
     std::scoped_lock lock(console.mutex);
     if (rejected) {
         console.rejected_request_id = id;
-        console.displayed_request_id.reset();
+        console.displayed_request_id.reset(); // A later `displayed` must not acknowledge it.
     } else if (type == "displayed" && console.displayed_request_id == id) {
         const auto digest = match[3].matched ? std::optional{match[3].str()} : std::nullopt;
         if (digest == console.displayed_operation_digest) {
             console.acknowledged_request_id = id;
         } else {
+            // The reservation callback cancels before polling, outside the console lock.
             console.rejected_request_id = id;
             console.displayed_request_id.reset();
             console.diagnostics->post("operation display check failed\n");
@@ -568,6 +573,7 @@ void write_profile_context(std::ostream& out,
         out << " [protocol v5, method hello]";
         return;
     }
+    // Render only the validated effective mask, never the incoming header text.
     out << " [protocol v" << static_cast<int>(protocol) << ", profiles "
         << (allowed_token_kinds == 0 ? "none" : remote_reader::format_token_kinds_header(allowed_token_kinds))
         << ']';
@@ -580,8 +586,12 @@ struct RejectionLog {
     };
 
     const presentation::Clock& clock;
+    // Hosts are configured aliases or the single empty key for unenrolled clients.
     std::map<std::pair<std::string, int>, Entry> entries{};
 
+    // Called with the console locked. Each host and status has its own reporting window.
+    // Returns the number of entries suppressed since the last report, or nothing when
+    // this one must be suppressed as well.
     std::optional<std::size_t> report(const std::string& authorized_host, int status)
     {
         auto& entry = entries[{authorized_host, status}];
@@ -606,6 +616,7 @@ struct RejectionLog {
         } else {
             out << "Rejected before reservation: [" << host << "] HTTP " << status << " (" << reason << ')';
         }
+        // A rejection before parsing the request has no protocol or profile information.
         if (protocol != remote_reader::ProtocolVersion::v2
             || (allowed_token_kinds != 0 && allowed_token_kinds != remote_reader::token_kind_mask_all)) {
             write_profile_context(out, protocol, allowed_token_kinds);
@@ -799,6 +810,8 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event,
         return false;
     }
     if (event.kind == tap_again && console.events == JsonlEvents::basic) {
+        // Pyloros.Tray up to 1.3.2 stops the proxy on an event it does not know. Without
+        // one it keeps showing the request, and that is right: the request still waits.
         return true;
     }
 
@@ -859,6 +872,8 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event,
     console.displayed_request_id.reset();
     console.displayed_operation_digest.reset();
     console.acknowledged_request_id.reset();
+    // Otherwise the loop ended with an acknowledgement, the real deadline or a lost client.
+    // The reader checks the last two itself and ends the attempt before it can poll.
     return !console.commands_closed && !was_rejected;
 }
 
@@ -877,6 +892,7 @@ struct ConsoleApprovalObserver {
             // Console I/O errors must not replace the authentication response.
         }
         if (!reported && event.kind == remote_transport::ApprovalEventKind::requested) {
+            // Cancel before polling for a tap, after the console lock has been released.
             static_cast<void>(approval->reject_request(event.request_id));
         }
     }
@@ -989,7 +1005,9 @@ RequestedPipeAssertion request_pipe_assertion(
     if (assertion->status != hello::PipeResultStatus::ok) {
         return {std::nullopt, map_hello_pipe_failure(assertion->status)};
     }
-    return {*assertion, {}};
+    RequestedPipeAssertion ok_out;
+    ok_out.assertion = *assertion;
+    return ok_out;
 }
 
 remote_transport::HelloSlotOutcome execute_hello_auth_ceremony(
@@ -1145,10 +1163,8 @@ remote_transport::HelloSlotOutcome execute_hello_ceremony(
         return execute_hello_auth_ceremony(broker, ctx, session, should_abort);
     } catch (...) {
         try_send_pipe_cancel(broker, session.request_id, hello::PipeCancelReason::rejected);
-        return HelloSlotOutcome{
-            HelloProxyResponse{502, "Bad Gateway"},
-            ApprovalEventKind::failed,
-            "Windows Hello exchange failed"};
+        HelloSlotOutcome ex_out{HelloProxyResponse{502, "Bad Gateway"}, ApprovalEventKind::failed, "Windows Hello exchange failed"};
+        return ex_out;
     }
 }
 
@@ -1502,10 +1518,13 @@ int run_proxy_cli(std::span<const std::string_view> args, std::ostream& out, std
 #ifdef _WIN32
     runtime.command_in = std::shared_ptr<std::istream>(&std::cin, [](std::istream*) {});
 #else
+    // Check before loading the configuration or opening the listener. If stdin
+    // was closed, either operation may otherwise reuse descriptor zero.
     if (::fcntl(STDIN_FILENO, F_GETFD) >= 0) {
         runtime.wait_until_stop = wait_for_posix_proxy_console;
     }
 #endif
+    // A normal exit flushes the standard streams and would block on the same pipe.
     runtime.on_output_stalled = &std::_Exit;
     return run_proxy_cli(args, out, err, std::move(runtime));
 }

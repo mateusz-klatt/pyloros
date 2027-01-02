@@ -116,12 +116,14 @@ std::string checked_endpoint_host_header(std::string_view connect_host,
                                          std::string_view server_dns_name,
                                          std::string_view host_header);
 
+// One mTLS 1.3 connection to the proxy.
 class ProxyConnection {
 public:
     ProxyConnection(const remote_reader::TlsCredentials& credentials,
                     const std::string& connect_host,
                     std::uint16_t port,
                     TimePoint deadline);
+    // The session keeps a pointer to bio_context_, so a connection cannot move.
     ProxyConnection(const ProxyConnection&) = delete;
     ProxyConnection& operator=(const ProxyConnection&) = delete;
     ProxyConnection(ProxyConnection&&) = delete;
@@ -132,6 +134,7 @@ public:
     [[nodiscard]] const BioContext& bio_context() const noexcept;
 
 private:
+    // The session uses all other members, so it is the last one here and the first one to go.
     remote_reader::detail::SslCtxPtr context_;
     OpenSslPtr<BIO_METHOD, BIO_meth_free> bio_method_{nullptr, BIO_meth_free};
     SocketHandle socket_;

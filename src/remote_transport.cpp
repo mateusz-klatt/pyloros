@@ -418,6 +418,8 @@ bool ApprovalController::reject_target(std::optional<std::uint64_t> expected_id)
     }
     // Release ApprovalController::mutex_ before calling reader_->disconnect() so an injected
     // PilotReader clock querying active_request() can never invert the lock order.
+    // APDU admission observes state->rejected directly after PilotReader::mutex_, and calling
+    // reader_->disconnect() also wakes any waiting reader before reject returns.
     // Windows Hello requests store an empty reader_request_id and never touch PilotReader (U6).
     if (reader_ != nullptr && !target_id->empty()) {
         static_cast<void>(reader_->disconnect(*target_id));
@@ -528,6 +530,8 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
     bool was_rejected = false;
     pilot_reader::SignResult result;
     {
+        // Created right after the gate, so a failure while preparing the request
+        // still clears in_flight_ instead of leaving the reader busy.
         const SlotGuard guard(this, reserved_entered, signed_ok, was_rejected);
         const std::string request_id = "proxy-" + std::to_string(numeric_id);
         const auto probe_state = std::make_shared<AttemptProbeState>(request.check_disconnected);
@@ -538,6 +542,10 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         sign_req.allowed_token_kinds = request.allowed_token_kinds;
         sign_req.deadline = request.deadline;
         sign_req.connected = true;
+        // Published probe owns probe_state so retained callbacks report disconnected
+        // once ProbeCloseGuard closes the attempt, without touching stack state.
+        // Operator rejection is wired separately via sign_req.cancel_flag so PilotReader
+        // checks it alongside deadline and phase right at APDU admission.
         const auto check_transport_gone = [probe_state] { return probe_state->transport_gone(); };
         sign_req.check_disconnected = check_transport_gone;
         sign_req.cancel_flag = &probe_state->rejected;
@@ -804,6 +812,9 @@ struct RemoteReaderServer::Impl {
             : config.expected_host_header;
         require_condition(remote_reader::detail::is_clean_header_token(expected_host), "Invalid expected Host header");
         listener = std::make_unique<SocketHandle>(std::move(bound));
+        // accept_one_connection pushes a worker only while size < max_connections, so after this
+        // reservation push_back never reallocates and cannot destroy a joinable std::thread.
+        // workers.clear() in join_all_workers keeps the capacity across stop() and start().
         workers.reserve(config.max_connections);
     }
 
@@ -859,6 +870,8 @@ struct RemoteReaderServer::Impl {
         workers.clear();
     }
 
+    // Closing a socket while request data is still arriving resets the connection, and the client
+    // can lose an answer it has not read yet. Read and drop that data for a short time first.
     static void drain_rejected_client(SSL* ssl, BioContext& bio_ctx, std::chrono::milliseconds limit)
     {
         bio_ctx.deadline = std::chrono::steady_clock::now() + limit;
@@ -882,6 +895,8 @@ struct RemoteReaderServer::Impl {
             PollFd pfd{};
             pfd.fd = client_fd;
             pfd.events = POLLIN;
+            // Non-zero covers both readable/EOF/HUP/ERR (> 0) and terminal poll/WSAPoll errors (< 0),
+            // failing closed instead of treating a broken descriptor as healthy.
             return poll_native_socket(&pfd, 1, 0) != 0;
         };
     }
@@ -932,6 +947,7 @@ struct RemoteReaderServer::Impl {
             shutdown_socket_write(client_socket.get());
         } catch (...) {
             // Fail closed by tearing down the TLS session and TCP socket without leaking secrets.
+            // Any exception type ends only this connection, never the proxy process.
         }
     }
 
@@ -1070,6 +1086,7 @@ struct RemoteReaderServer::Impl {
             ApprovalRequest req;
             req.protocol = protocol;
             req.operation = parsed.operation;
+            // Bind once, before the TLS comparison code and the signing callback see the challenge.
             req.challenge = protocol == ProtocolVersion::v4
                 ? operation::bind_challenge(parsed.challenge, operation::digest(operation::encode(req.operation.value())))
                 : parsed.challenge;
@@ -1101,6 +1118,7 @@ struct RemoteReaderServer::Impl {
         }
     }
 
+    // Sleeps at most accept_poll_interval, in short slices, so stop() is not delayed.
     void pause_after_failed_accept() const
     {
         const auto until = std::chrono::steady_clock::now() + config.accept_poll_interval;
@@ -1133,6 +1151,8 @@ struct RemoteReaderServer::Impl {
             accepted.reset();
         }
         if (accepted.get() == invalid_socket) {
+            // A persistent accept error (EMFILE, ENFILE) keeps the listener readable;
+            // pause instead of spinning until descriptors are freed.
             pause_after_failed_accept();
             return;
         }
@@ -1151,6 +1171,7 @@ struct RemoteReaderServer::Impl {
         if (!try_acquire_preauth_slot(*peer_key)) {
             return;
         }
+        // Move, not copy: nothing that can throw may run between taking the slot and guarding it.
         PreauthSlotGuard preauth_guard(*this, std::move(*peer_key));
         if (fault == detail::AcceptFault::throw_in_spawn) {
             throw std::runtime_error("Simulated worker launch failure");
