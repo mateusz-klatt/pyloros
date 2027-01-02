@@ -154,17 +154,18 @@ PublicKey make_rsa_key(View modulus, unsigned long exponent)
     const OpenSslPtr<BIGNUM, BN_free> number(
         BN_bin2bn(modulus.data(), static_cast<int>(modulus.size()), nullptr), BN_free);
     const OpenSslPtr<OSSL_PARAM_BLD, OSSL_PARAM_BLD_free> builder(OSSL_PARAM_BLD_new(), OSSL_PARAM_BLD_free);
-    require(number != nullptr && builder != nullptr
-                && OSSL_PARAM_BLD_push_BN(builder.get(), OSSL_PKEY_PARAM_RSA_N, number.get()) == 1
-                && OSSL_PARAM_BLD_push_ulong(builder.get(), OSSL_PKEY_PARAM_RSA_E, exponent) == 1,
-            not_prepared);
+    require(number != nullptr, not_prepared);
+    require(builder != nullptr, not_prepared);
+    require(OSSL_PARAM_BLD_push_BN(builder.get(), OSSL_PKEY_PARAM_RSA_N, number.get()) == 1, not_prepared);
+    require(OSSL_PARAM_BLD_push_ulong(builder.get(), OSSL_PKEY_PARAM_RSA_E, exponent) == 1, not_prepared);
     const OpenSslPtr<OSSL_PARAM, OSSL_PARAM_free> parameters(OSSL_PARAM_BLD_to_param(builder.get()), OSSL_PARAM_free);
     const OpenSslPtr<EVP_PKEY_CTX, EVP_PKEY_CTX_free> context(
         EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr), EVP_PKEY_CTX_free);
     EVP_PKEY* key = nullptr;
-    require(parameters != nullptr && context != nullptr && EVP_PKEY_fromdata_init(context.get()) == 1
-                && EVP_PKEY_fromdata(context.get(), &key, EVP_PKEY_PUBLIC_KEY, parameters.get()) == 1,
-            not_prepared);
+    require(parameters != nullptr, not_prepared);
+    require(context != nullptr, not_prepared);
+    require(EVP_PKEY_fromdata_init(context.get()) == 1, not_prepared);
+    require(EVP_PKEY_fromdata(context.get(), &key, EVP_PKEY_PUBLIC_KEY, parameters.get()) == 1, not_prepared);
     return PublicKey(key, EVP_PKEY_free);
 }
 
@@ -225,8 +226,8 @@ void check_evidence(const Evidence& evidence, EVP_PKEY* attestation_key, const L
             "The signature is empty or too long");
     const OpenSslPtr<EVP_MD_CTX, EVP_MD_CTX_free> context(EVP_MD_CTX_new(), EVP_MD_CTX_free);
     // An RSA key uses PKCS #1 v1.5 unless another padding is set.
-    require(context != nullptr
-                && EVP_DigestVerifyInit(context.get(), nullptr, EVP_sha256(), nullptr, attestation_key) == 1,
+    require(context != nullptr, "Could not prepare the check of the signature");
+    require(EVP_DigestVerifyInit(context.get(), nullptr, EVP_sha256(), nullptr, attestation_key) == 1,
             "Could not prepare the check of the signature");
     require(EVP_DigestVerify(context.get(), evidence.signature.data(), evidence.signature.size(),
                              evidence.certify_info.data(), evidence.certify_info.size()) == 1,
@@ -350,7 +351,8 @@ void check_chain(STACK_OF(X509)* certificates, std::span<const Bytes> trusted_ro
     // A new store is empty and looks nowhere else.
     const OpenSslPtr<X509_STORE, X509_STORE_free> store(X509_STORE_new(), X509_STORE_free);
     const OpenSslPtr<X509_STORE_CTX, X509_STORE_CTX_free> context(X509_STORE_CTX_new(), X509_STORE_CTX_free);
-    require(store != nullptr && context != nullptr, not_prepared);
+    require(store != nullptr, not_prepared);
+    require(context != nullptr, not_prepared);
     for (const auto& der : trusted_roots) {
         const auto root = read_certificate(der, "A trusted root is malformed");
         require(X509_STORE_add_cert(store.get(), root.get()) == 1, not_prepared);
@@ -369,9 +371,9 @@ void check_chain(STACK_OF(X509)* certificates, std::span<const Bytes> trusted_ro
     const auto* chain = X509_STORE_CTX_get0_chain(context.get());
     for (int index = 0; index < sk_X509_num(chain) - 1; ++index) {
         int security_bits = 0;
-        require(X509_get_signature_info(sk_X509_value(chain, index), nullptr, nullptr, &security_bits, nullptr) == 1
-                    && security_bits >= 128,
+        require(X509_get_signature_info(sk_X509_value(chain, index), nullptr, nullptr, &security_bits, nullptr) == 1,
                 "A certificate is signed with a weaker hash than SHA-256");
+        require(security_bits >= 128, "A certificate is signed with a weaker hash than SHA-256");
     }
 }
 
