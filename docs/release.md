@@ -36,6 +36,26 @@ those binaries. Updating the embedded OpenSSL requires a rebuilt Pyloros release
 (and corresponding downstream releases) according to the
 [Static OpenSSL Security Rebuild Policy](../SECURITY.md#static-openssl-security-rebuild-policy).
 
+### OpenSSL configuration file (`openssl.cnf`)
+
+Only `libpyloros` disables automatic OpenSSL configuration loading. Keep this
+table in mind when hardening a host or deciding whether `pylorosctl` should
+also pass `OPENSSL_INIT_NO_LOAD_CONFIG` (tracked in `#144`):
+
+| Binary | OpenSSL init | Default config path (overridable via `OPENSSL_CONF`) |
+| --- | --- | --- |
+| `libpyloros` (packaged SDK builds, `PYLOROS_PRIVATE_OPENSSL`) | `OPENSSL_INIT_NO_LOAD_CONFIG \| OPENSSL_INIT_NO_ATEXIT` ([`src/c_api_transport.cpp`](../src/c_api_transport.cpp)) | None — ignores `OPENSSL_CONF`, `OPENSSL_MODULES`, and host `openssl.cnf`. |
+| `pylorosctl` (`linux_amd64` / `linux_arm64`) | Default OpenSSL init | `/usr/lib/ssl/openssl.cnf` (Ubuntu 24.04 static OpenSSL `OPENSSLDIR`). |
+| `pylorosctl` (`windows_amd64`) | Default OpenSSL init | `C:\Program Files\Common Files\SSL\openssl.cnf` ([`windows_openssl.py`](../.github/scripts/windows_openssl.py), Administrators-only directory). |
+| `pylorosctl` (`darwin_arm64` / `darwin_amd64`) | Default OpenSSL init | Homebrew `openssl@3` `OPENSSLDIR` (`/opt/homebrew/etc/openssl@3/openssl.cnf` on Apple silicon, `/usr/local/etc/openssl@3/openssl.cnf` on Intel). |
+| `pam_pyloros.so` (`linux_amd64` / `linux_arm64`) | Host PAM process init (dynamic `libssl.so.3`) | Distribution default (for example `/usr/lib/ssl/openssl.cnf` on Debian/Ubuntu or `/etc/pki/tls/openssl.cnf` on RHEL/Fedora). |
+
+On Linux and Windows, loading the system `openssl.cnf` lets an administrator
+apply system-wide OpenSSL policy (for example stricter cipher or signature
+rules). On macOS, check ownership and group permissions of the Homebrew prefix
+(`ls -lde`). Leaving `OPENSSL_CONF` unset avoids redirecting `pylorosctl` to a
+user-writable file.
+
 ## Upgrading from a pilot installation
 
 If the pilot configured `/etc/pam.d/pyloros-test` with `remote=`, back up
