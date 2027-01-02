@@ -28,7 +28,7 @@ Hello must be turned on at both ends:
 
 - **On the reader host,** add a repeatable `allow_windows_hello = <host_alias>`
   entry in `proxy.conf` for each client host that may ask for Hello. Each
-  `<host_alias>` must match an `allow_client = <host_alias> <sha256>` entry.
+  `<host_alias>` must match an `allow_client = <sha256> <host_alias>` entry.
   Hello is off by default for every client, and `Pyloros.Tray` 1.6.0 has no UI
   toggle for this setting — edit `proxy.conf` and restart the tray. When at
   least one `allow_windows_hello` entry is configured and no `--reader` or
@@ -114,12 +114,12 @@ then refuses the request. It does not ask for a card instead.
 
 ## Remove a key
 
-List enrolled reader hosts for an account (prints the server DNS name,
-`policy=hello-1.6`, `generation`, and `server_spki_sha256`, without raw
+List enrolled reader hosts for an account as `root` (prints the server DNS
+name, `policy=hello-1.6`, `generation`, and `server_spki_sha256`, without raw
 credential IDs, user handles, or codes):
 
 ```sh
-pylorosctl hello list --user <account>
+sudo pylorosctl hello list --user <account>
 ```
 
 Remove the key for one reader host, or all reader hosts for an account (as
