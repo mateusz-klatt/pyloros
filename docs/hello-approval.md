@@ -10,7 +10,7 @@ during the trial.
 | Target | What the Linux verifier must establish | What remains outside the claim |
 | --- | --- | --- |
 | 1.6.0, optional Windows Hello | The enrolled key signed a fresh request and reported presence and verification. | The provider, the particular gesture, the truth of those flags on an untrusted authenticator and hardware protection. |
-| 1.7.0, optional TPM requirement | The same checks plus trusted attestation of this credential's TPM key at enrollment, with the key still authorized at use. | A general statement about device health or the Windows login identity. |
+| 1.7.0, optional TPM requirement | The same checks plus a separate TPM-resident Pyloros P-256 key certified by a TPM-bound AIK and activated against a confirmed (and optionally manufacturer-chained) EK, signing every approval alongside the Hello key (`K1–K14`). | That the Hello key itself is in the TPM, that the TPM saw a person, a general statement about device health, or the Windows login identity (`D2`). |
 
 Both additions must preserve the public [C ABI](c-abi.md), existing
 configuration and card flows. Reconsider a major version if an incompatible
@@ -249,6 +249,132 @@ Existing enrollments cannot acquire this policy automatically. At each use,
 require a fresh UV assertion from the same authorized key. If the necessary
 evidence is unavailable, keep this policy disabled.
 
+## A separate key in the TPM (1.7.0)
+
+In the Windows 11 lab trial above, Windows attested the Hello key with SHA-1
+(`RS1`), which fails the algorithm gate. To enforce a SHA-256 hardware-key
+policy on unmodified Windows 11 hardware without relying on WebAuthn TPM
+attestation of the Hello key, **1.7.0 uses a separate TPM-resident Pyloros
+P-256 key** (`#175`, validated in the Windows 11 hardware trial
+`#175#issuecomment-8306343406`, `TRIAL: PASS`).
+
+Three keys of the TPM participate, and Linux checks each independently:
+
+- the **endorsement key** (EK, RSA 2048–4096, `e = 65537`), which identifies the
+  TPM itself;
+- the **attestation key** (AIK, ephemeral unnamed RSA-2048 SHA-256 RSASSA key
+  on Windows), which certifies the Pyloros key;
+- the **Pyloros key** (non-exportable P-256 key in
+  `MS_PLATFORM_KEY_STORAGE_PROVIDER`), which signs approvals alongside the
+  Windows Hello key.
+
+Windows creates the Pyloros key and the AIK unprivileged. Only
+`TPM2_ActivateCredential` runs inside a minimal elevated helper (UAC prompt at
+enrollment only) using the 770-byte `BCRYPT_OPAQUE_KEY_BLOB` exported from
+the unprivileged process. The Tray itself stays unprivileged.
+
+### Trust rules (`K1`–`K14`)
+
+- **EK confirmation (`K1`, `K2`):** Linux stores confirmed EK SPKI SHA-256
+  digests in `/etc/security/pyloros-hello/.eks` (`PYLOROSEK1\n`, `0600`,
+  `root:root`, updated atomically under the store `flock` via
+  `pylorosctl hello trust-ek`, `untrust-ek`, and `list-eks`, separate from card
+  bindings `E6`). Enrollment refuses before generating or sending any secret if
+  the reader host's EK fingerprint is not confirmed in `.eks`, printing the
+  SHA-256 fingerprint so `root` can compare it out-of-band with the value shown
+  by Windows on the reader host.
+- **Optional manufacturer certificate chain (`K3`, `K4`):** when
+  `tpm_ek_ca_cert = <absolute_pem_path>` is configured, enrollment also
+  requires a v3 non-CA leaf certificate with `keyEncipherment` (and EK EKU
+  `2.23.133.8.1` when present) matching `endorsement_spki_der`, chaining to the
+  explicitly configured roots inside an empty `X509_STORE` (system roots are
+  ignored). A missing, mismatched, or foreign-root chain is refused even if the
+  EK fingerprint is confirmed.
+- **AIK validation before secret generation (`K5`–`K7`):** Linux validates the
+  raw `TPMT_PUBLIC` `attestation_area` before generating any activation secret:
+  `restricted`, `fixedTPM`, `fixedParent`, `sensitiveDataOrigin`, and `sign`
+  must be set; `decrypt` must be clear; scheme must be `RSASSA` with `SHA-256`;
+  and `nameAlg` must be `SHA-256`. There is no wire field for an AIK name:
+  Linux always computes the 34-byte TPM Name `0x000b || SHA-256(attestation_area)`
+  itself.
+- **Pure-OpenSSL `TPM2_MakeCredential` & single-connection activation (`K8`):**
+  Linux builds standard `TPM2B_ID_OBJECT || TPM2B_ENCRYPTED_SECRET` directly
+  with OpenSSL (`KDFa` SHA-256 `"STORAGE\0"` → `AES-128-CFB` with zero IV,
+  `KDFa` SHA-256 `"INTEGRITY\0"` → `HMAC-SHA256`, `RSAES-OAEP-SHA256` with label
+  `"IDENTITY\0"`), without the 8-byte `tpm2-tools` header so Windows
+  `NCRYPT_PCP_TPM12_IDACTIVATION_PROPERTY` accepts the raw bytes directly.
+  Wrong, late, reused, or cross-connection secrets are refused, and ephemeral
+  secret buffers are cleansed with `OPENSSL_cleanse`.
+- **Certified Pyloros key (`K9`, `K10`):** `certInfo` must start with
+  `TPM_GENERATED`, have type `certify`, carry a valid AIK signature over the
+  enrollment certify challenge below, and describe a P-256 key (`nameAlg = SHA-256`,
+  `fixedTPM`, `fixedParent`, `sensitiveDataOrigin`, `sign`, no `restricted`,
+  no `decrypt`) distinct from both the AIK and the Windows Hello key.
+- **Paired dual-signature verification (`K11`–`K13`):** every login approval
+  under `hello-tpm-v1` verifies **both** the Windows Hello ES256 assertion (`W`)
+  and the Pyloros TPM P-256 strict-DER ES256 signature (`r, s ∈ [1, n-1]`) over
+  `T_get` below, for the same attempt, TLS 1.3 connection exporter `E`, bound
+  challenge `C`, and paired `(hello_pubkey, tpm_pubkey)` record. Missing, wrong,
+  or cross-purpose signatures are refused. A `hello-tpm-v1` record always
+  requires both signatures even when `windows_hello_tpm = off` (`K12`).
+- **Downgrade & older-proxy refusal (`K14`):** all `tpm-v1` ceremonies use
+  **`X-Pyloros-Protocol: 6`** (`hello-v1` stays on Protocol 5). Proxies on
+  `1.4.x`, `1.5.x`, `1.6.0`, or Hello-only `1.7.0` reject Protocol 6 with HTTP
+  `426 Upgrade Required` before reserving the reader or showing a Windows Hello
+  prompt. Under `windows_hello_tpm = required`, existing `1.6.0` `hello-v1`
+  records are refused with no card fallback (`T5`, `T6`).
+
+### TPM domain challenges, storage, and framing
+
+With `profile = 0x01`, bound challenge `C` (32 bytes), and TLS 1.3 exporter `E`
+(32 bytes, same exporter label and connection as `W`), Linux and the reader host
+derive separate 32-byte SHA-256 challenges for each TPM operation:
+
+```text
+T_get     = SHA-256("Pyloros native TPM approve v1"        || 0x00 || 0x01 || C  || E)
+T_cert    = SHA-256("Pyloros native TPM certify v1"        || 0x00 || 0x01 || C1 || E1)
+T_confirm = SHA-256("Pyloros native TPM enroll confirm v1" || 0x00 || 0x01 || C2 || E2)
+```
+
+Each label is ASCII followed by exactly one zero byte (30, 30, and 37 bytes
+including the `0x00`).
+
+- **Enrollment record (`PYLOROSHELLO1\n`):** `hello-v1` keeps its 9
+  tab-separated fields unchanged; `hello-tpm-v1` stores 11 tab-separated fields
+  (those 9 fields followed by hex-encoded `tpm_p256_pubkey` and
+  `ek_spki_sha256`).
+- **Configuration (`remote.conf`):** `windows_hello_tpm = off | required`
+  (default `off`; rejected if `windows_hello = off`) and optional
+  `tpm_ek_ca_cert = <absolute_pem_path>`.
+- **3-step single-connection enrollment (Protocol 6):**
+  1. `enroll` → `102` → `200` with `wire_proof_kind_tpm_attestation` (`0x04`):
+     registration authenticator data, EK SPKI DER, 0–4 EK certificates, AIK
+     `TPMT_PUBLIC`, and `NCryptCreateClaim` evidence over `T_cert`.
+  2. Linux verifies `K1`–`K7`, `K9`, and `K10`, then sends `activate` with
+     `activation_blob` and fresh nonce `N2` on the same TLS 1.3 connection.
+  3. `200` with `wire_proof_kind_tpm_confirmed` (`0x05`): 32-byte recovered
+     secret, Hello possession assertion, and TPM signature over `T_confirm`
+     (`K8`). Nothing is saved if any step fails, times out, or is cancelled.
+- **1-RTT login (Protocol 6):** `auth` → `102` → `200` with
+  `wire_proof_kind_tpm_assertion` (`0x03`): Hello assertion proof and TPM
+  approval signature over `T_get` (`K11`–`K13`).
+- **Local Tray–proxy pipe (`0x07`–`0x0c`):** extends the existing pipe with
+  `tpm_get_assertion` (`0x07`), `tpm_assertion_result` (`0x08`),
+  `tpm_make_credential` (`0x09`), `tpm_credential_result` (`0x0a`),
+  `tpm_activate_confirm` (`0x0b`), and `tpm_activate_result` (`0x0c`), with
+  `max_pipe_frame_size = 32768` and direction enforcement via
+  `is_tray_to_proxy_payload`. Bounds enforced before parsing: EK SPKI `<= 2048`,
+  EK certificates `<= 4` (`<= 4096` each), `TPMT_PUBLIC` `<= 1024`, `certInfo`
+  `<= 1024`, RSA signature `<= 512`, and `activation_blob` `<= 2048` bytes.
+- **Wording boundary (`D2`):** with a separate TPM key, 1.7.0 may state that
+  the approval came from the registered computer. It must **never** state that
+  the Windows Hello key itself resides in the TPM or that the TPM verified the
+  person. Out-of-band EK fingerprint confirmation (`K1`) prevents replacement in
+  transit, but a Windows host already compromised during registration can
+  present a software TPM EK; only a verified manufacturer chain (`K3`) detects
+  that. Without `K3`, documentation must describe the trust anchor as "the TPM
+  that Windows showed at the registration".
+
 ## Compatibility and acceptance
 
 [Acceptance tests](hello-acceptance.md) lists the cases that a release has to
@@ -259,7 +385,8 @@ assertions and challenges off the existing JSONL display channel. Measure
 against the [transport budgets](hello-and-passkeys.md#transport-and-time-limits)
 before freezing formats. Bound enrollment and attestation separately.
 Keep card protocols 2–4, JSONL 3, C ABI 1.0, the SDKs and CLI defaults
-unchanged. The [shared proxy policy](https://github.com/mateusz-klatt/pyloros/issues/171#issuecomment-8277628447)
+unchanged. `hello-v1` uses Protocol 5 and `tpm-v1` uses Protocol 6. The
+[shared proxy policy](https://github.com/mateusz-klatt/pyloros/issues/171#issuecomment-8277628447)
 and later CLI or SDK extensions must never create an exception to operation
 binding for native approval.
 

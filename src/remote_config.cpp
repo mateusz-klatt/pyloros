@@ -400,6 +400,7 @@ void apply_proxy_entry(std::string_view key,
                        std::unordered_set<std::string>& seen_keys,
                        std::unordered_set<std::string>& seen_fingerprints,
                        std::unordered_set<std::string>& seen_hello_hosts,
+                       std::unordered_set<std::string>& seen_unstated_operation_hosts,
                        ProxyConfig& config)
 {
     if (key == "allow_client") {
@@ -411,7 +412,24 @@ void apply_proxy_entry(std::string_view key,
         require(seen_hello_hosts.emplace(value).second, "Duplicate allow_windows_hello entry");
         return;
     }
+    if (key == "allow_unstated_operation") {
+        require(is_host_alias(value), "Invalid allow_unstated_operation host name");
+        require(seen_unstated_operation_hosts.emplace(value).second,
+                "Duplicate allow_unstated_operation entry");
+        return;
+    }
     mark_unique_key(seen_keys, key);
+    if (key == "require_operation") {
+        if (value == "yes") {
+            config.require_operation = true;
+            return;
+        }
+        if (value == "no") {
+            config.require_operation = false;
+            return;
+        }
+        throw std::runtime_error("Invalid require_operation value, expected yes or no");
+    }
     if (key == "allowed_token_kinds") {
         try {
             config.allowed_token_kinds = remote_reader::parse_token_kinds_header(value);
@@ -914,8 +932,10 @@ ProxyConfig parse_proxy_config(std::string_view text)
     std::unordered_set<std::string> seen_keys;
     std::unordered_set<std::string> seen_fingerprints;
     std::unordered_set<std::string> seen_hello_hosts;
+    std::unordered_set<std::string> seen_unstated_operation_hosts;
     for_each_config_entry(text, [&](std::string_view key, std::string_view value) {
-        apply_proxy_entry(key, value, seen_keys, seen_fingerprints, seen_hello_hosts, config);
+        apply_proxy_entry(key, value, seen_keys, seen_fingerprints, seen_hello_hosts,
+                          seen_unstated_operation_hosts, config);
     });
 
     require(config.listen_port != 0, "Missing required listen_port");
@@ -933,6 +953,18 @@ ProxyConfig parse_proxy_config(std::string_view text)
             }
         }
         require(matched, "allow_windows_hello names an unknown allow_client host");
+    }
+    require(seen_unstated_operation_hosts.empty() || config.require_operation,
+            "allow_unstated_operation requires require_operation = yes");
+    for (const auto& exempt_host : seen_unstated_operation_hosts) {
+        bool matched = false;
+        for (auto& client : config.allowed_clients) {
+            if (client.host_name == exempt_host) {
+                client.allow_unstated_operation = true;
+                matched = true;
+            }
+        }
+        require(matched, "allow_unstated_operation names an unknown allow_client host");
     }
 #ifdef _WIN32
     // Proxy paths may stay relative to the working directory, as in 1.0.x, but never point at
@@ -985,7 +1017,8 @@ void populate_client_allowlist(const ProxyConfig& config, remote_reader::ClientA
 {
     require(!config.allowed_clients.empty(), "At least one allow_client entry is required");
     for (const auto& client : config.allowed_clients) {
-        allowlist.enroll(client.fingerprint, client.host_name, client.allow_windows_hello);
+        allowlist.enroll(client.fingerprint, client.host_name,
+                         client.allow_windows_hello, client.allow_unstated_operation);
     }
 }
 

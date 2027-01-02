@@ -171,17 +171,22 @@ std::chrono::milliseconds parse_processing_response(std::span<const std::uint8_t
 // Thread-safe allowlist of enrolled client leaf certificate SHA-256 fingerprints.
 class ClientAllowlist {
 public:
-    void enroll(const Fingerprint& fingerprint, std::string host_name, bool allow_windows_hello = false);
+    void enroll(const Fingerprint& fingerprint,
+                std::string host_name,
+                bool allow_windows_hello = false,
+                bool allow_unstated_operation = false);
     bool revoke(const Fingerprint& fingerprint);
     bool rotate(const Fingerprint& old_fingerprint, const Fingerprint& new_fingerprint, std::string host_name);
     std::optional<std::string> lookup(const Fingerprint& fingerprint) const;
     [[nodiscard]] bool allows_windows_hello(const Fingerprint& fingerprint) const;
+    [[nodiscard]] bool allows_unstated_operation(const Fingerprint& fingerprint) const;
 
 private:
     struct Entry {
         Fingerprint fingerprint{};
         std::string host_name;
         bool allow_windows_hello{false};
+        bool allow_unstated_operation{false};
     };
 
     mutable std::mutex mutex_;

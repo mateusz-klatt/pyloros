@@ -237,6 +237,8 @@ struct ServerConfig {
     remote_reader::TokenKindMask allowed_token_kinds{remote_reader::token_kind_mask_all};
     // Opt in only when the view can show and confirm bound operations.
     bool supports_operation_binding{false};
+    // Refuse protocol 2 and 3 requests unless the authenticated alias has an explicit exception (#171 step 6a).
+    bool require_operation{false};
     // Opt in only when JSONL v4 and an authenticated Windows Hello pipe to Pyloros.Tray are active.
     bool supports_windows_hello{false};
     HelloTransportHandler hello_handler{};

@@ -4467,6 +4467,129 @@ void test_readerless_and_hello_transport_dispatch()
     }
 }
 
+void test_require_operation_policy_mtls()
+{
+    namespace rr = pyloros::remote_reader;
+    namespace op = pyloros::operation;
+
+    auto ca = make_test_ca("Pyloros Require-Operation CA");
+    const auto srv_cert = issue_leaf_cert(ca, "reader", "reader.home.internal", "serverAuth");
+    const auto strict_cert = issue_leaf_cert(ca, "host-strict", "host-strict.home.internal", "clientAuth");
+    const auto legacy_cert = issue_leaf_cert(ca, "host-legacy", "host-legacy.home.internal", "clientAuth");
+    const auto legacy_renewed =
+        issue_leaf_cert(ca, "host-legacy-renewed", "host-legacy.home.internal", "clientAuth");
+
+    const TlsCredentials srv_creds{ca.cert_pem, srv_cert.cert_pem, srv_cert.key_pem};
+    const TlsCredentials strict_creds{ca.cert_pem, strict_cert.cert_pem, strict_cert.key_pem};
+    const TlsCredentials legacy_creds{ca.cert_pem, legacy_cert.cert_pem, legacy_cert.key_pem};
+    const TlsCredentials legacy_renewed_creds{ca.cert_pem, legacy_renewed.cert_pem, legacy_renewed.key_pem};
+
+    ClientAllowlist allow;
+    allow.enroll(strict_cert.fingerprint, "host-strict", false, false);
+    allow.enroll(legacy_cert.fingerprint, "host-legacy", false, true);
+    allow.enroll(legacy_renewed.fingerprint, "host-legacy", false, true);
+
+    std::atomic<int> handler_calls{0};
+    std::vector<PreReservationRejection> rejections;
+    std::mutex rej_mu;
+
+    ServerConfig cfg;
+    cfg.listen_host = kLoopback;
+    cfg.listen_port = 0;
+    cfg.expected_host_header = "reader.home.internal:8443";
+    cfg.credentials = srv_creds;
+    cfg.supports_operation_binding = true;
+    cfg.require_operation = true;
+    cfg.on_pre_reservation_rejection = [&](const PreReservationRejection& r) {
+        std::scoped_lock lock(rej_mu);
+        rejections.push_back(r);
+    };
+
+    RemoteReaderServer server(
+        std::move(cfg), allow, pyloros::remote_transport::with_approval,
+        [&handler_calls](const ApprovalRequest&) -> ProxyResponse {
+            handler_calls.fetch_add(1);
+            return ProxyResponse{503, "Service Unavailable", std::nullopt};
+        });
+    server.start();
+    const std::string host_hdr = "reader.home.internal:8443";
+    const op::PamOperation sample_op{"sudo", "alice", "alice", "/dev/pts/1"};
+
+    // 1. Strict client sending v2 or v3 -> HTTP 426 before reservation, zero handler calls.
+    {
+        const auto v2 = rr::format_challenge_request(host_hdr, pyloros::piv::generate_challenge());
+        const auto r2 = raw_mtls_exchange(server.bound_port(), strict_creds, {wire_text(v2)});
+        check(r2.starts_with("HTTP/1.1 426 ") && r2.find("X-Pyloros-Protocol:") == std::string::npos,
+              "Strict mode must refuse v2 with plain HTTP 426");
+
+        const auto v3 = rr::format_challenge_request_v3(
+            host_hdr, pyloros::piv::generate_challenge(), rr::token_kind_mask_piv_p256);
+        const auto r3 = raw_mtls_exchange(server.bound_port(), strict_creds, {wire_text(v3)});
+        check(r3.starts_with("HTTP/1.1 426 ") && r3.find("X-Pyloros-Protocol: 3\r\n") != std::string::npos,
+              "Strict mode must refuse v3 with protocol-3 HTTP 426");
+        check(handler_calls.load() == 0, "Refused v2/v3 request must never invoke handler");
+
+        std::scoped_lock lock(rej_mu);
+        check(rejections.size() == 2
+                  && rejections[0].http_status == 426 && rejections[0].protocol == rr::ProtocolVersion::v2
+                  && rejections[0].reason == "Operation description required for this client"
+                  && rejections[1].http_status == 426 && rejections[1].protocol == rr::ProtocolVersion::v3
+                  && rejections[1].reason == "Operation description required for this client",
+              "Pre-reservation observer did not record strict policy rejections");
+    }
+
+    // 2. Exempt alias (both initial and renewed certs) sending v2 or v3 -> reaches handler (503, not 426).
+    for (const auto* creds : {&legacy_creds, &legacy_renewed_creds}) {
+        const int before = handler_calls.load();
+        const auto v2 = rr::format_challenge_request(host_hdr, pyloros::piv::generate_challenge());
+        const auto r2 = raw_mtls_exchange(server.bound_port(), *creds, {wire_text(v2)});
+        check(r2.starts_with("HTTP/1.1 503 "), "Exempt alias v2 request must pass policy check");
+
+        const auto v3 = rr::format_challenge_request_v3(
+            host_hdr, pyloros::piv::generate_challenge(), rr::token_kind_mask_piv_p256);
+        const auto r3 = raw_mtls_exchange(server.bound_port(), *creds, {wire_text(v3)});
+        check(r3.starts_with("HTTP/1.1 503 "), ("Exempt alias v3 request must pass policy check: " + r3).c_str());
+        check(handler_calls.load() == before + 2, "Exempt alias v2/v3 requests must reach handler");
+    }
+
+    // 3. Valid v4 passes for both strict and exempt aliases.
+    for (const auto* creds : {&strict_creds, &legacy_creds}) {
+        const int before = handler_calls.load();
+        const auto v4 = rr::format_challenge_request_v4(
+            host_hdr, pyloros::piv::generate_challenge(), rr::token_kind_mask_piv_p256, sample_op);
+        const auto r4 = raw_mtls_exchange(server.bound_port(), *creds, {wire_text(v4.bytes)});
+        check(r4.starts_with("HTTP/1.1 503 "), "Valid v4 request must pass require_operation");
+        check(handler_calls.load() == before + 1, "Valid v4 request must reach handler");
+    }
+
+    // 4. Malformed operation from exempt alias still fails closed with HTTP 400.
+    {
+        const int before = handler_calls.load();
+        const std::string bad_v4 =
+            "POST /v1/pyloros/challenge HTTP/1.1\r\n"
+            "Host: " + host_hdr + "\r\n"
+            "X-Pyloros-Protocol: 4\r\n"
+            "X-Pyloros-Token-Kinds: piv-p256\r\n"
+            "X-Pyloros-Operation: zz\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            "Content-Length: 32\r\n\r\n" + std::string(32, 'Q');
+        const auto r_bad = raw_mtls_exchange(server.bound_port(), legacy_creds, {bad_v4});
+        check(r_bad.starts_with("HTTP/1.1 400 ") && handler_calls.load() == before,
+              "Malformed operation must return HTTP 400 even for an exempt alias");
+    }
+
+    // 5. Diagnostic probe still returns 426 without invoking handler.
+    {
+        const int before = handler_calls.load();
+        const auto probe = rr::format_probe_request(host_hdr);
+        const auto r_probe = raw_mtls_exchange(server.bound_port(), strict_creds, {wire_text(probe)});
+        check(r_probe.starts_with("HTTP/1.1 426 ") && handler_calls.load() == before,
+              "Diagnostic probe must keep returning HTTP 426");
+    }
+
+    server.stop();
+}
+
 } // namespace
 
 int main()
@@ -4487,6 +4610,7 @@ int main()
     test_remote_client_timeout_vs_disconnect();
     test_proxy_stop_bounds_with_delayed_pcsc();
     test_readerless_and_hello_transport_dispatch();
+    test_require_operation_policy_mtls();
     std::cout << "Remote transport mTLS tests passed.\n";
     return 0;
 }

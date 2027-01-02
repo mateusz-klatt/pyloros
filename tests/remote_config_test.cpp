@@ -1134,6 +1134,108 @@ void test_windows_hello_config(const TempDir& dir)
         "Invalid allow_windows_hello host name", "Multi-token allow_windows_hello accepted");
 }
 
+void test_require_operation_policy_config(const TempDir& dir)
+{
+    const std::string fp1(64, 'a');
+    const std::string fp2(64, 'b');
+    const std::string fp3(64, 'c');
+    const std::string fp4(64, 'd');
+    const std::string base_proxy =
+        "listen_host = 127.0.0.1\n"
+        "listen_port = 8443\n"
+        "expected_host_header = reader.home.internal:8443\n"
+        "ca_cert = /etc/pyloros/ca.pem\n"
+        "server_cert = /etc/pyloros/server.pem\n"
+        "server_key = /etc/pyloros/server.key\n"
+        "allow_client = " + fp1 + " host-strict\n"
+        "allow_client = " + fp2 + " host-legacy\n";
+
+    const auto p_default = rc::load_proxy_config(dir.write("proxy-reqop-def.conf", base_proxy));
+    check(!p_default.require_operation, "Default require_operation must be false");
+    check(!p_default.allowed_clients[0].allow_unstated_operation
+              && !p_default.allowed_clients[1].allow_unstated_operation,
+          "Default allow_unstated_operation must be false");
+
+    const auto p_no = rc::load_proxy_config(
+        dir.write("proxy-reqop-no.conf", base_proxy + "require_operation = no\n"));
+    check(!p_no.require_operation, "require_operation = no parse failed");
+
+    // Renewal (second cert for same alias) shares the exception; newly appended alias starts strict.
+    const std::string strict_with_renewal_and_new =
+        base_proxy
+        + "allow_client = " + fp3 + " host-legacy\n"
+        + "require_operation = yes\n"
+        + "allow_unstated_operation = host-legacy\n"
+        + "allow_client = " + fp4 + " host-new\n";
+    const auto p_yes = rc::load_proxy_config(
+        dir.write("proxy-reqop-yes.conf", strict_with_renewal_and_new));
+    check(p_yes.require_operation, "require_operation = yes parse failed");
+    check(!p_yes.allowed_clients[0].allow_unstated_operation
+              && p_yes.allowed_clients[1].allow_unstated_operation
+              && p_yes.allowed_clients[2].allow_unstated_operation
+              && !p_yes.allowed_clients[3].allow_unstated_operation,
+          "allow_unstated_operation must apply to all certs sharing the alias and keep new aliases strict");
+
+    rr::ClientAllowlist allowlist;
+    rc::populate_client_allowlist(p_yes, allowlist);
+    check(!allowlist.allows_unstated_operation(p_yes.allowed_clients[0].fingerprint)
+              && allowlist.allows_unstated_operation(p_yes.allowed_clients[1].fingerprint)
+              && allowlist.allows_unstated_operation(p_yes.allowed_clients[2].fingerprint)
+              && !allowlist.allows_unstated_operation(p_yes.allowed_clients[3].fingerprint),
+          "populate_client_allowlist did not propagate allow_unstated_operation");
+
+    expect_rejection(
+        [&] {
+            return rc::load_proxy_config(
+                dir.write("proxy-reqop-bad.conf", base_proxy + "require_operation = maybe\n"));
+        },
+        "expected yes or no", "Invalid require_operation value accepted");
+    expect_rejection(
+        [&] {
+            return rc::load_proxy_config(
+                dir.write("proxy-reqop-dup.conf",
+                          base_proxy + "require_operation = yes\nrequire_operation = no\n"));
+        },
+        "Duplicate configuration key", "Duplicate require_operation key accepted");
+    expect_rejection(
+        [&] {
+            return rc::load_proxy_config(
+                dir.write("proxy-reqop-exempt-default.conf",
+                          base_proxy + "allow_unstated_operation = host-legacy\n"));
+        },
+        "requires require_operation = yes", "Exception accepted when require_operation omitted");
+    expect_rejection(
+        [&] {
+            return rc::load_proxy_config(
+                dir.write("proxy-reqop-exempt-no.conf",
+                          base_proxy + "require_operation = no\nallow_unstated_operation = host-legacy\n"));
+        },
+        "requires require_operation = yes", "Exception accepted when require_operation = no");
+    expect_rejection(
+        [&] {
+            return rc::load_proxy_config(
+                dir.write("proxy-reqop-exempt-dup.conf",
+                          base_proxy + "require_operation = yes\n"
+                          "allow_unstated_operation = host-legacy\n"
+                          "allow_unstated_operation = host-legacy\n"));
+        },
+        "Duplicate allow_unstated_operation", "Duplicate allow_unstated_operation accepted");
+    expect_rejection(
+        [&] {
+            return rc::load_proxy_config(
+                dir.write("proxy-reqop-exempt-ws.conf",
+                          base_proxy + "require_operation = yes\nallow_unstated_operation = host legacy\n"));
+        },
+        "Invalid allow_unstated_operation host name", "Multi-token allow_unstated_operation accepted");
+    expect_rejection(
+        [&] {
+            return rc::load_proxy_config(
+                dir.write("proxy-reqop-exempt-unknown.conf",
+                          base_proxy + "require_operation = yes\nallow_unstated_operation = removed-host\n"));
+        },
+        "unknown allow_client host", "Unknown or removed allow_unstated_operation alias accepted");
+}
+
 int main()
 {
     try {
@@ -1141,6 +1243,7 @@ int main()
         test_client_config(dir);
         test_proxy_config_and_allowlist(dir);
         test_windows_hello_config(dir);
+        test_require_operation_policy_config(dir);
         test_load_tls_credentials(dir);
         test_config_paths_are_ascii();
         test_windows_path_shapes();
