@@ -3310,6 +3310,101 @@ int main()
                 out_pipe[0] = -1;
             }
 #endif
+
+            // 9. PYL-6 step 6a (#171): require_operation = yes startup checks.
+            {
+                const auto conf_req_op = make_proxy_conf(
+                    "proxy_require_op.conf", 8443,
+                    "require_operation = yes\n"
+                    "allow_unstated_operation = workstation-1\n");
+                for (const auto& extra : std::vector<std::vector<std::string_view>>{
+                         {"--approval-mode", "jsonl"},
+                         {"--approval-mode", "jsonl", "--jsonl-events", "1"},
+                         {"--approval-mode", "jsonl", "--jsonl-events", "2"},
+                     }) {
+                    std::vector<std::string_view> argv{"--config", conf_req_op};
+                    argv.insert(argv.end(), extra.begin(), extra.end());
+                    std::ostringstream dummy_out;
+                    std::ostringstream dummy_err;
+                    pyloros::ProxyRuntime rt_req;
+                    rt_req.list_readers = [] { return std::vector<std::string>{kReaderA}; };
+                    expect_throws(
+                        [&] { return pyloros::run_proxy_cli(argv, dummy_out, dummy_err, std::move(rt_req)); },
+                        "requires --jsonl-events 3 or 4",
+                        "require_operation = yes accepted JSONL display without operations");
+                }
+                {
+                    const auto check_res = run_with_runtime({"--config", conf_req_op, "--check-config"}, {});
+                    check(check_res.status == 0
+                              && check_res.out.find("Proxy configuration OK") != std::string::npos,
+                          "--check-config rejected valid require_operation = yes config");
+                }
+                {
+                    auto stdin_sync = std::make_shared<StreamSync>();
+                    ThreadSafeLineStream jsonl_out;
+                    ThreadSafeLineStream jsonl_err;
+                    pyloros::ProxyRuntime rt_v3;
+                    rt_v3.override_listen_port = static_cast<std::uint16_t>(0);
+                    rt_v3.list_readers = [] { return std::vector<std::string>{kReaderA}; };
+                    rt_v3.command_in = std::make_shared<SyncInputStream>(stdin_sync);
+                    std::thread proxy_thread([&] {
+                        const std::array<std::string_view, 6> args{
+                            "--config", conf_req_op, "--approval-mode", "jsonl", "--jsonl-events", "3"};
+                        check(pyloros::run_proxy_cli(args, jsonl_out, jsonl_err, std::move(rt_v3)) == 0,
+                              "serve-proxy with require_operation = yes and --jsonl-events 3 failed");
+                    });
+                    check(jsonl_out.next_line().find("\"type\":\"ready\"") != std::string::npos,
+                          "Expected ready event for require_operation = yes with --jsonl-events 3");
+                    push_stream_text(stdin_sync, "{\"type\":\"shutdown\"}\n");
+                    close_stream(stdin_sync);
+                    proxy_thread.join();
+                }
+                {
+                    auto stdin_sync = std::make_shared<StreamSync>();
+                    ThreadSafeLineStream console_out;
+                    ThreadSafeLineStream console_err;
+                    pyloros::ProxyRuntime rt_con;
+                    rt_con.override_listen_port = static_cast<std::uint16_t>(0);
+                    rt_con.list_readers = [] { return std::vector<std::string>{kReaderA}; };
+                    rt_con.command_in = std::make_shared<SyncInputStream>(stdin_sync);
+                    std::thread proxy_thread([&] {
+                        const std::array<std::string_view, 4> args{
+                            "--config", conf_req_op, "--approval-mode", "console"};
+                        check(pyloros::run_proxy_cli(args, console_out, console_err, std::move(rt_con)) == 0,
+                              "serve-proxy with require_operation = yes and console mode failed");
+                    });
+                    check(console_out.next_line().find("Listening on ") != std::string::npos,
+                          "Expected Listening banner for require_operation = yes in console mode");
+                    push_stream_text(stdin_sync, "q\n");
+                    close_stream(stdin_sync);
+                    proxy_thread.join();
+                }
+                {
+                    auto stdin_sync = std::make_shared<StreamSync>();
+                    ThreadSafeLineStream jsonl_out;
+                    ThreadSafeLineStream jsonl_err;
+                    pyloros::ProxyRuntime rt_v4;
+                    rt_v4.override_listen_port = static_cast<std::uint16_t>(0);
+                    rt_v4.list_readers = [] { return std::vector<std::string>{kReaderA}; };
+                    rt_v4.command_in = std::make_shared<SyncInputStream>(stdin_sync);
+                    rt_v4.hello_pipe = pyloros::HelloPipeEndpoints{
+                        [](std::uint8_t*, std::size_t) -> std::size_t { return 0; },
+                        [](std::span<const std::uint8_t>) {},
+                        {},
+                    };
+                    std::thread proxy_thread([&] {
+                        const std::array<std::string_view, 6> args{
+                            "--config", conf_req_op, "--approval-mode", "jsonl", "--jsonl-events", "4"};
+                        check(pyloros::run_proxy_cli(args, jsonl_out, jsonl_err, std::move(rt_v4)) == 0,
+                              "serve-proxy with require_operation = yes and --jsonl-events 4 failed");
+                    });
+                    check(jsonl_out.next_line().find("\"type\":\"ready\"") != std::string::npos,
+                          "Expected ready event for require_operation = yes with --jsonl-events 4");
+                    push_stream_text(stdin_sync, "{\"type\":\"shutdown\"}\n");
+                    close_stream(stdin_sync);
+                    proxy_thread.join();
+                }
+            }
         }
 
         return 0;

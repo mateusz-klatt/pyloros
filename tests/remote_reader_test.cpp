@@ -1890,6 +1890,23 @@ void test_protocol_v4_responses()
     hello_allow.enroll(fp_a, "host-a", false);
     check(!hello_allow.allows_windows_hello(fp_a), "re-enrolling host-a with false should disable Windows Hello");
 
+    reader::Fingerprint fp_c{};
+    fp_c.fill(0x33);
+    reader::ClientAllowlist unstated_allow;
+    unstated_allow.enroll(fp_a, "legacy-sdk", true, true);
+    unstated_allow.enroll(fp_b, "strict-host", false, false);
+    check(unstated_allow.allows_unstated_operation(fp_a)
+              && !unstated_allow.allows_unstated_operation(fp_b),
+          "ClientAllowlist::allows_unstated_operation mismatch");
+    check(unstated_allow.rotate(fp_a, fp_c, "legacy-sdk"), "rotate failed");
+    check(unstated_allow.allows_windows_hello(fp_c)
+              && unstated_allow.allows_unstated_operation(fp_c)
+              && !unstated_allow.allows_unstated_operation(fp_a),
+          "rotate must preserve allow_windows_hello and allow_unstated_operation");
+    unstated_allow.enroll(fp_c, "legacy-sdk", false, false);
+    check(!unstated_allow.allows_unstated_operation(fp_c),
+          "re-enrolling with false must clear allow_unstated_operation");
+
     constexpr auto unknown = static_cast<ProtocolVersion>(6);
     expect_rejection([&] { static_cast<void>(reader::parse_proof_response(success, unknown)); },
                      "Unknown protocol version", "Unknown proof version implicitly downgraded");

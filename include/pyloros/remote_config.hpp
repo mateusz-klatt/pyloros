@@ -48,6 +48,7 @@ struct AllowedClient {
     remote_reader::Fingerprint fingerprint{};
     std::string host_name;
     bool allow_windows_hello{false};
+    bool allow_unstated_operation{false};
 };
 
 struct ProxyConfig {
@@ -64,6 +65,7 @@ struct ProxyConfig {
     std::chrono::milliseconds request_timeout{default_request_timeout};
     std::chrono::milliseconds poll_slice{default_poll_slice};
     remote_reader::TokenKindMask allowed_token_kinds{remote_reader::token_kind_mask_all};
+    bool require_operation{false};
 };
 
 // On POSIX, owner_or_group_read allows 0640 (proxy server keys) and owner_only requires 0600

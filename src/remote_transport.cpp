@@ -1071,6 +1071,13 @@ struct RemoteReaderServer::Impl {
             return remote_reader::format_error_response(426, "Upgrade Required");
         }
         const auto protocol = parsed.version;
+        if (config.require_operation
+            && (protocol == ProtocolVersion::v2 || protocol == ProtocolVersion::v3)
+            && !allowlist.allows_unstated_operation(client_fp)) {
+            notify_pre_reservation_rejection(
+                426, "Operation description required for this client", authorized_host, protocol);
+            return remote_reader::format_error_response(426, "Upgrade Required", protocol);
+        }
         if (protocol == ProtocolVersion::v4 && !config.supports_operation_binding) {
             notify_pre_reservation_rejection(426, "Display cannot show the operation", authorized_host, protocol);
             return remote_reader::format_error_response(426, "Upgrade Required", protocol);
