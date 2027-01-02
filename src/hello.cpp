@@ -12,7 +12,6 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
-#include <type_traits>
 #include <utility>
 
 namespace pyloros::hello {
@@ -808,8 +807,7 @@ std::uint32_t verify_assertion_signature(
 
     std::array<std::uint8_t, assertion_authenticator_data_size + 32> signed_message{};
     std::ranges::copy(authenticator_data, signed_message.begin());
-    std::ranges::copy(client_data_hash,
-                      signed_message.begin() + static_cast<std::ptrdiff_t>(assertion_authenticator_data_size));
+    std::ranges::copy(client_data_hash, signed_message.begin() + 37);
 
     OpenSslPtr<EVP_MD_CTX, EVP_MD_CTX_free> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
     require(ctx != nullptr, "Could not allocate ES256 verification context");
@@ -910,47 +908,22 @@ Bytes encode_pipe_frame_body(const PipeFrame& frame)
     Bytes out;
     out.reserve(64);
     out.push_back(pipe_protocol_version);
-
-    const auto type = std::visit(
-        [](const auto& payload) -> PipeFrameType {
-            using T = std::decay_t<decltype(payload)>;
-            if constexpr (std::is_same_v<T, PipeApprove>) {
-                return PipeFrameType::approve;
-            } else if constexpr (std::is_same_v<T, PipeGetAssertion>) {
-                return PipeFrameType::get_assertion;
-            } else if constexpr (std::is_same_v<T, PipeAssertionResult>) {
-                return PipeFrameType::assertion_result;
-            } else if constexpr (std::is_same_v<T, PipeMakeCredential>) {
-                return PipeFrameType::make_credential;
-            } else if constexpr (std::is_same_v<T, PipeCredentialResult>) {
-                return PipeFrameType::credential_result;
-            } else {
-                return PipeFrameType::cancel;
-            }
-        },
-        frame.payload);
-
-    out.push_back(static_cast<std::uint8_t>(type));
+    out.push_back(static_cast<std::uint8_t>(frame.payload.index() + 1U));
     write_u64_le(out, frame.request_id);
 
-    std::visit(
-        [&out](const auto& payload) {
-            using T = std::decay_t<decltype(payload)>;
-            if constexpr (std::is_same_v<T, PipeApprove>) {
-                encode_pipe_approve(out, payload);
-            } else if constexpr (std::is_same_v<T, PipeGetAssertion>) {
-                encode_pipe_get_assertion(out, payload);
-            } else if constexpr (std::is_same_v<T, PipeAssertionResult>) {
-                encode_pipe_assertion_result(out, payload);
-            } else if constexpr (std::is_same_v<T, PipeMakeCredential>) {
-                encode_pipe_make_credential(out, payload);
-            } else if constexpr (std::is_same_v<T, PipeCredentialResult>) {
-                encode_pipe_credential_result(out, payload);
-            } else {
-                encode_pipe_cancel(out, payload);
-            }
-        },
-        frame.payload);
+    if (const auto* approve = std::get_if<PipeApprove>(&frame.payload); approve != nullptr) {
+        encode_pipe_approve(out, *approve);
+    } else if (const auto* get = std::get_if<PipeGetAssertion>(&frame.payload); get != nullptr) {
+        encode_pipe_get_assertion(out, *get);
+    } else if (const auto* assertion = std::get_if<PipeAssertionResult>(&frame.payload); assertion != nullptr) {
+        encode_pipe_assertion_result(out, *assertion);
+    } else if (const auto* make = std::get_if<PipeMakeCredential>(&frame.payload); make != nullptr) {
+        encode_pipe_make_credential(out, *make);
+    } else if (const auto* cred = std::get_if<PipeCredentialResult>(&frame.payload); cred != nullptr) {
+        encode_pipe_credential_result(out, *cred);
+    } else {
+        encode_pipe_cancel(out, std::get<PipeCancel>(frame.payload));
+    }
 
     require(out.size() <= max_pipe_frame_size, "Encoded pipe frame exceeds size bounds");
     return out;
