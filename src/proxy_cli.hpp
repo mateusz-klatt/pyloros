@@ -23,12 +23,12 @@ namespace pyloros {
 inline constexpr std::string_view proxy_usage =
     "       pylorosctl serve-proxy --config <proxy.conf> [--reader <exact PC/SC name>] [--check-config]\n"
     "                              [--approval-mode console|jsonl] [--jsonl-events 1|2|3|4]\n"
-    "                              [--hello-in-handle <handle> --hello-out-handle <handle>]\n";
+    "                              [--hello-in-handle <handle> --hello-out-handle <handle>] [--hello-tpm]\n";
 #else
 inline constexpr std::string_view proxy_usage =
     "       pylorosctl serve-proxy --config <proxy.conf> [--reader <exact PC/SC name>] [--check-config]\n"
     "                              [--approval-mode console|jsonl] [--jsonl-events 1|2|3|4]\n"
-    "                              [--hello-in-fd <fd> --hello-out-fd <fd>]\n";
+    "                              [--hello-in-fd <fd> --hello-out-fd <fd>] [--hello-tpm]\n";
 #endif
 
 class LineWriter;

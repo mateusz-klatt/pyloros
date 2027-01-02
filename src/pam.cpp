@@ -262,7 +262,7 @@ RemoteStatusText remote_status_text(int http_status, bool reserved) noexcept
     }
 }
 
-RemoteStatusText remote_hello_status_text(int http_status, bool reserved) noexcept
+RemoteStatusText remote_hello_status_text(int http_status, bool reserved, bool use_tpm) noexcept
 {
     switch (http_status) {
     case 403:
@@ -273,8 +273,11 @@ RemoteStatusText remote_hello_status_text(int http_status, bool reserved) noexce
         return {"Pyloros remote reader refused this host's certificate",
                 "Pyloros: this host is not allowed to use the reader."};
     case 426:
-        return {"Pyloros remote reader does not support Windows Hello approval",
-                "Pyloros: the reader does not support Windows Hello approval. Upgrade the reader host."};
+        return use_tpm
+            ? RemoteStatusText{"Pyloros remote reader does not support Windows Hello TPM approval",
+                               "Pyloros: the reader does not support Windows Hello with TPM approval. Upgrade the reader host."}
+            : RemoteStatusText{"Pyloros remote reader does not support Windows Hello approval",
+                               "Pyloros: the reader does not support Windows Hello approval. Upgrade the reader host."};
     case 409:
         return {"Pyloros remote reader is busy with another request",
                 "Pyloros: the reader is busy with another request. Try again."};
@@ -478,35 +481,64 @@ int authenticate_remote_hello(pam_handle_t* pamh,
         prompt_state.prompt_shown = true;
     };
 
+    const bool use_tpm = (record.policy == pyloros::HelloKeyPolicy::hello_tpm_1_7);
     const auto nonce = pyloros::piv::generate_challenge();
     const auto recheck_record = [account = operation.account,
                                  dns = config.server_dns_name,
+                                 policy = record.policy,
                                  gen = record.generation,
-                                 cred = record.credential_id]() -> bool {
+                                 cred = record.credential_id,
+                                 tpm_key = record.tpm_public_key]() -> bool {
         const auto latest = pyloros::find_hello_record(account, dns);
-        return latest.has_value() && latest->generation == gen && latest->credential_id == cred;
+        return latest.has_value()
+            && latest->policy == policy
+            && latest->generation == gen
+            && latest->credential_id == cred
+            && latest->tpm_public_key == tpm_key;
     };
-    pyloros::hello_protocol::HelloPendingAttempt attempt(
-        config.server_dns_name,
-        operation.account,
-        record.generation,
-        record.server_spki_sha256,
-        record.rp_id,
-        record.origin,
-        record.credential_id,
-        record.user_handle,
-        record.public_key,
-        nonce,
-        config.timeout,
-        {},
-        recheck_record,
-        true);
+    std::optional<pyloros::hello_protocol::HelloPendingAttempt> attempt;
+    if (use_tpm) {
+        attempt.emplace(
+            config.server_dns_name,
+            operation.account,
+            record.generation,
+            record.server_spki_sha256,
+            record.rp_id,
+            record.origin,
+            record.credential_id,
+            record.user_handle,
+            record.public_key,
+            *record.tpm_public_key,
+            nonce,
+            config.timeout,
+            pyloros::remote_reader::Clock{},
+            recheck_record,
+            true);
+    } else {
+        attempt.emplace(
+            config.server_dns_name,
+            operation.account,
+            record.generation,
+            record.server_spki_sha256,
+            record.rp_id,
+            record.origin,
+            record.credential_id,
+            record.user_handle,
+            record.public_key,
+            nonce,
+            config.timeout,
+            pyloros::remote_reader::Clock{},
+            recheck_record,
+            true);
+    }
 
     constexpr auto contact_failure = "Cannot contact the Pyloros remote reader";
     failure_message = contact_failure;
     const auto result = [&] {
         try {
-            return pyloros::hello_protocol::request_remote_hello_auth(endpoint, attempt);
+            return use_tpm
+                ? pyloros::hello_protocol::request_remote_hello_tpm_auth(endpoint, *attempt)
+                : pyloros::hello_protocol::request_remote_hello_auth(endpoint, *attempt);
         } catch (const pyloros::hello_protocol::ServerKeyChangedError&) {
             failure_message = "Pyloros remote reader public key does not match the Windows Hello enrollment";
             show_result(pamh, "Pyloros: the reader's public key changed since Windows Hello enrollment. "
@@ -528,14 +560,18 @@ int authenticate_remote_hello(pam_handle_t* pamh,
         }
     }();
     if (result.http_status != 200) {
-        const auto text = remote_hello_status_text(result.http_status, result.reserved);
+        const auto text = remote_hello_status_text(result.http_status, result.reserved, use_tpm);
         failure_message = text.log;
         show_result(pamh, text.user);
         throw std::runtime_error("Remote reader returned non-200 Windows Hello status");
     }
-    failure_message = "Cannot verify the Pyloros Windows Hello assertion";
+    failure_message = use_tpm
+        ? "Cannot verify the Pyloros Windows Hello and TPM approval"
+        : "Cannot verify the Pyloros Windows Hello assertion";
     if (!result.verified) {
-        show_result(pamh, "Pyloros: Windows Hello assertion was not accepted for this account.");
+        show_result(pamh, use_tpm
+                              ? "Pyloros: Windows Hello and TPM approval could not be verified for this account."
+                              : "Pyloros: Windows Hello assertion was not accepted for this account.");
         throw std::runtime_error("Remote Windows Hello assertion verification failed");
     }
     warn_before_expiry(pamh, not_after);
@@ -563,6 +599,13 @@ int authenticate_remote(pam_handle_t* pamh,
             throw;
         }
         if (hello_record.has_value()) {
+            if (config.windows_hello_tpm_required
+                && hello_record->policy != pyloros::HelloKeyPolicy::hello_tpm_1_7) {
+                failure_message = "Pyloros Windows Hello enrollment lacks required TPM approval key";
+                show_result(pamh, "Pyloros: this Windows Hello enrollment has no TPM approval key. "
+                                  "An administrator must revoke and re-enroll it with TPM support.");
+                throw std::runtime_error("Windows Hello record lacks required TPM key");
+            }
             return authenticate_remote_hello(pamh, operation, config, *hello_record, failure_message);
         }
         if (config.windows_hello == pyloros::remote_config::WindowsHelloPolicy::required) {

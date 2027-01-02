@@ -15,6 +15,7 @@ namespace pyloros::remote_config {
 
 inline constexpr std::size_t max_config_size = 16384;
 inline constexpr std::size_t max_allowed_clients = 64;
+inline constexpr std::size_t max_tpm_ek_ca_certs = 16;
 inline constexpr std::size_t default_max_connections = 8;
 inline constexpr std::size_t max_connections_limit = 64;
 inline constexpr std::chrono::milliseconds min_timeout{100};
@@ -42,6 +43,8 @@ struct ClientConfig {
     std::string client_key_path;
     std::chrono::milliseconds timeout{default_client_timeout};
     WindowsHelloPolicy windows_hello{WindowsHelloPolicy::off};
+    bool windows_hello_tpm_required{false};
+    std::string tpm_ek_ca_cert_path{};
 };
 
 struct AllowedClient {
@@ -103,6 +106,12 @@ void require_absolute_client_paths(const ClientConfig& config);
     const std::filesystem::path& cert_path,
     const std::filesystem::path& key_path,
     KeyFilePolicy key_policy = KeyFilePolicy::standard);
+
+// Read and validate 1..max_tpm_ek_ca_certs PEM-encoded X.509 CA root certificates for TPM
+// endorsement certificate chain verification (K3, K4), enforcing the same file safety checks
+// and max_pem_size limit as CA anchor files.
+[[nodiscard]] std::vector<std::vector<std::uint8_t>> load_tpm_ek_root_certificates(
+    const std::filesystem::path& path);
 
 // Populate a thread-safe ClientAllowlist from a validated ProxyConfig.
 void populate_client_allowlist(const ProxyConfig& config, remote_reader::ClientAllowlist& allowlist);

@@ -573,6 +573,10 @@ void write_profile_context(std::ostream& out,
         out << " [protocol v5, method hello]";
         return;
     }
+    if (protocol == remote_reader::ProtocolVersion::v6) {
+        out << " [protocol v6, method hello-tpm]";
+        return;
+    }
     // Render only the validated effective mask, never the incoming header text.
     out << " [protocol v" << static_cast<int>(protocol) << ", profiles "
         << (allowed_token_kinds == 0 ? "none" : remote_reader::format_token_kinds_header(allowed_token_kinds))
@@ -776,8 +780,11 @@ void write_pam_op_json(std::ostream& out, const operation::PamOperation& op, con
 std::optional<std::string> write_jsonl_operation(std::ostream& out, const remote_transport::ApprovalEvent& event)
 {
     out << ",\"protocol\":" << std::to_string(static_cast<int>(event.protocol));
-    if (event.protocol == remote_reader::ProtocolVersion::v5) {
-        out << ",\"method\":\"hello\"";
+    if (event.protocol == remote_reader::ProtocolVersion::v5
+        || event.protocol == remote_reader::ProtocolVersion::v6) {
+        out << (event.protocol == remote_reader::ProtocolVersion::v6
+                    ? ",\"method\":\"hello-tpm\""
+                    : ",\"method\":\"hello\"");
         if (event.hello_purpose == hello_protocol::HelloPurpose::enroll) {
             const auto digest = remote_reader::fingerprint_hex(
                 operation::digest(hello::encode_enrollment_operation(event.enroll_account)).bytes);
@@ -1121,6 +1128,168 @@ remote_transport::HelloSlotOutcome execute_hello_enroll_ceremony(
     };
 }
 
+remote_transport::HelloSlotOutcome execute_hello_tpm_auth_ceremony(
+    HelloPipeBroker& broker,
+    const remote_transport::HelloTransportContext& ctx,
+    const remote_transport::HelloSlotSession& session,
+    const std::function<bool()>& should_abort)
+{
+    using remote_transport::ApprovalEventKind;
+    using remote_transport::HelloProxyResponse;
+    using remote_transport::HelloSlotOutcome;
+
+    const auto bound_c = operation::bind_challenge(ctx.request.nonce, ctx.request.operation_digest);
+    const auto exporter_e = ctx.derive_exporter(bound_c);
+    const auto challenge_w = hello::derive_challenge(hello::Ceremony::get, bound_c, exporter_e);
+    const auto tpm_challenge = hello::derive_tpm_challenge(hello::TpmChallengePurpose::approve, bound_c, exporter_e);
+
+    hello::PipeTpmGetAssertion req;
+    req.remaining_ms = clamp_remaining_ms_u32(session.deadline);
+    req.challenge_w = challenge_w;
+    req.tpm_challenge = tpm_challenge;
+    req.rp_id = std::string(hello::default_rp_id);
+    req.origin = std::string(hello::default_origin);
+    req.credential_id = ctx.request.credential_id;
+    broker.write_frame(hello::PipeFrame{session.request_id, std::move(req)});
+
+    const auto frame = broker.wait_for_frame(session.request_id, session.deadline, should_abort);
+    if (!frame.has_value()) {
+        return abort_hello_wait(broker, session);
+    }
+    const auto* assertion = std::get_if<hello::PipeTpmAssertionResult>(&frame->payload);
+    if (assertion == nullptr) {
+        try_send_pipe_cancel(broker, session.request_id, hello::PipeCancelReason::rejected);
+        HelloSlotOutcome err_out{HelloProxyResponse{502, "Bad Gateway"}, ApprovalEventKind::failed, "Windows Hello protocol error"};
+        return err_out;
+    }
+    if (assertion->status != hello::PipeResultStatus::ok) {
+        return map_hello_pipe_failure(assertion->status);
+    }
+
+    auto wire = hello::encode_wire_tpm_assertion_proof(hello::WireTpmAssertionProof{
+        hello::WireAssertionProof{
+            assertion->credential_id,
+            assertion->user_handle,
+            assertion->authenticator_data,
+            assertion->hello_signature,
+        },
+        assertion->tpm_signature,
+    });
+    HelloSlotOutcome ok_out{HelloProxyResponse{200, "OK", hello_protocol::HelloResponseStage::asserted, std::move(wire)}, ApprovalEventKind::approved, {}};
+    return ok_out;
+}
+
+remote_transport::HelloSlotOutcome execute_hello_tpm_enroll_ceremony(
+    HelloPipeBroker& broker,
+    const remote_transport::HelloTransportContext& ctx,
+    const remote_transport::HelloSlotSession& session,
+    const std::function<bool()>& should_abort)
+{
+    using remote_transport::ApprovalEventKind;
+    using remote_transport::HelloProxyResponse;
+    using remote_transport::HelloSlotOutcome;
+
+    const auto bound_c1 = operation::bind_challenge(ctx.request.nonce, ctx.request.operation_digest);
+    const auto exporter_e1 = ctx.derive_exporter(bound_c1);
+    const auto challenge_w1 = hello::derive_challenge(hello::Ceremony::create, bound_c1, exporter_e1);
+    const auto certify_challenge = hello::derive_tpm_challenge(
+        hello::TpmChallengePurpose::certify, bound_c1, exporter_e1);
+
+    hello::PipeTpmMakeCredential make_req;
+    make_req.remaining_ms = clamp_remaining_ms_u32(session.deadline);
+    make_req.challenge_w = challenge_w1;
+    make_req.certify_challenge = certify_challenge;
+    make_req.rp_id = std::string(hello::default_rp_id);
+    make_req.origin = std::string(hello::default_origin);
+    make_req.user_handle = ctx.request.user_handle;
+    make_req.account = ctx.request.enroll_account;
+    broker.write_frame(hello::PipeFrame{session.request_id, std::move(make_req)});
+
+    const auto reg_frame = broker.wait_for_frame(session.request_id, session.deadline, should_abort);
+    if (!reg_frame.has_value()) {
+        return abort_hello_wait(broker, session);
+    }
+    const auto* cred_res = std::get_if<hello::PipeTpmCredentialResult>(&reg_frame->payload);
+    if (cred_res == nullptr) {
+        try_send_pipe_cancel(broker, session.request_id, hello::PipeCancelReason::rejected);
+        HelloSlotOutcome err_out{HelloProxyResponse{502, "Bad Gateway"}, ApprovalEventKind::failed, "Windows Hello protocol error"};
+        return err_out;
+    }
+    if (cred_res->status != hello::PipeResultStatus::ok) {
+        return map_hello_pipe_failure(cred_res->status);
+    }
+
+    const auto verified_reg = hello::parse_registration_authenticator_data(
+        cred_res->authenticator_data, hello::default_rp_id);
+    const auto offer = hello::encode_wire_tpm_attestation_offer(hello::WireTpmAttestationOffer{
+        cred_res->authenticator_data,
+        cred_res->endorsement_spki_der,
+        cred_res->endorsement_certificates,
+        cred_res->attestation_public_area,
+        cred_res->tpm_public_area,
+        cred_res->tpm_certify_info,
+        cred_res->tpm_certify_signature,
+    });
+
+    const auto activate_req = ctx.exchange_tpm_activation(offer);
+    if (!activate_req.has_value() || activate_req->credential_id != verified_reg.credential_id) {
+        try_send_pipe_cancel(broker, session.request_id, hello::PipeCancelReason::client_disconnected);
+        HelloSlotOutcome bad_act{HelloProxyResponse{400, "Bad Request"}, ApprovalEventKind::failed, "enrollment activation failed"};
+        return bad_act;
+    }
+
+    const auto bound_c2 = operation::bind_challenge(activate_req->nonce, activate_req->operation_digest);
+    const auto exporter_e2 = ctx.derive_exporter(bound_c2);
+    const auto challenge_w2 = hello::derive_challenge(hello::Ceremony::get, bound_c2, exporter_e2);
+    const auto tpm_confirm_challenge = hello::derive_tpm_challenge(
+        hello::TpmChallengePurpose::enroll_confirm, bound_c2, exporter_e2);
+
+    hello::PipeTpmActivateConfirm act_cmd;
+    act_cmd.remaining_ms = clamp_remaining_ms_u32(session.deadline);
+    act_cmd.activation_blob = activate_req->activation_blob;
+    act_cmd.challenge_w = challenge_w2;
+    act_cmd.tpm_confirm_challenge = tpm_confirm_challenge;
+    act_cmd.rp_id = std::string(hello::default_rp_id);
+    act_cmd.origin = std::string(hello::default_origin);
+    act_cmd.credential_id = verified_reg.credential_id;
+    broker.write_frame(hello::PipeFrame{session.request_id, std::move(act_cmd)});
+
+    auto act_frame = broker.wait_for_frame(session.request_id, session.deadline, should_abort);
+    if (!act_frame.has_value()) {
+        return abort_hello_wait(broker, session);
+    }
+    auto* act_res = std::get_if<hello::PipeTpmActivateResult>(&act_frame->payload);
+    if (act_res == nullptr) {
+        try_send_pipe_cancel(broker, session.request_id, hello::PipeCancelReason::rejected);
+        HelloSlotOutcome err_out{HelloProxyResponse{502, "Bad Gateway"}, ApprovalEventKind::failed, "Windows Hello protocol error"};
+        return err_out;
+    }
+    if (act_res->status != hello::PipeResultStatus::ok) {
+        return map_hello_pipe_failure(act_res->status);
+    }
+    if (act_res->credential_id != verified_reg.credential_id) {
+        OPENSSL_cleanse(act_res->activated_secret.data(), act_res->activated_secret.size());
+        HelloSlotOutcome mismatch{HelloProxyResponse{502, "Bad Gateway"}, ApprovalEventKind::failed, "Windows Hello credential mismatch"};
+        return mismatch;
+    }
+
+    hello::WireTpmActivationConfirmation confirmation{
+        act_res->activated_secret,
+        hello::WireAssertionProof{
+            act_res->credential_id,
+            act_res->user_handle,
+            act_res->authenticator_data,
+            act_res->hello_signature,
+        },
+        act_res->tpm_signature,
+    };
+    OPENSSL_cleanse(act_res->activated_secret.data(), act_res->activated_secret.size());
+    auto wire = hello::encode_wire_tpm_activation_confirmation(confirmation);
+    OPENSSL_cleanse(confirmation.activated_secret.data(), confirmation.activated_secret.size());
+    HelloSlotOutcome ok_out{HelloProxyResponse{200, "OK", hello_protocol::HelloResponseStage::confirmed, std::move(wire)}, ApprovalEventKind::approved, {}};
+    return ok_out;
+}
+
 remote_transport::HelloSlotOutcome execute_hello_ceremony(
     HelloPipeBroker& broker,
     const remote_transport::HelloTransportContext& ctx,
@@ -1157,6 +1326,12 @@ remote_transport::HelloSlotOutcome execute_hello_ceremony(
             return HelloSlotOutcome{HelloProxyResponse{403, "Forbidden"}, ApprovalEventKind::rejected, {}};
         }
 
+        if (ctx.request.protocol == remote_reader::ProtocolVersion::v6) {
+            if (ctx.request.purpose == hello_protocol::HelloPurpose::enroll) {
+                return execute_hello_tpm_enroll_ceremony(broker, ctx, session, should_abort);
+            }
+            return execute_hello_tpm_auth_ceremony(broker, ctx, session, should_abort);
+        }
         if (ctx.request.purpose == hello_protocol::HelloPurpose::enroll) {
             return execute_hello_enroll_ceremony(broker, ctx, session, should_abort);
         }
@@ -1188,6 +1363,7 @@ struct ProxyOptions {
     std::optional<JsonlEvents> events;
     std::optional<std::string> hello_in;
     std::optional<std::string> hello_out;
+    bool hello_tpm{false};
 };
 
 int proxy_help(std::ostream& err)
@@ -1256,6 +1432,12 @@ bool parse_proxy_options(std::span<const std::string_view> args,
             }
             options.hello_out = std::string(args[1]);
             args = args.subspan(2);
+        } else if (flag == "--hello-tpm") {
+            if (options.hello_tpm) {
+                return false;
+            }
+            options.hello_tpm = true;
+            args = args.subspan(1);
         } else if (flag == "--check-config") {
             if (options.check_config) {
                 return false;
@@ -1276,7 +1458,7 @@ bool parse_proxy_options(std::span<const std::string_view> args,
     }
     const bool has_hello_pipe = has_cli_hello_pipe || has_injected_hello_pipe;
     const bool is_hello_events = (options.events == JsonlEvents::hello);
-    if (has_hello_pipe != is_hello_events) {
+    if (has_hello_pipe != is_hello_events || (options.hello_tpm && !is_hello_events)) {
         return false;
     }
     return !options.config_path.empty() && !(options.check_config && jsonl)
@@ -1439,6 +1621,7 @@ static int serve_proxy(std::span<const std::string_view> args,
         !console.jsonl || console.events == JsonlEvents::operation || console.events == JsonlEvents::hello;
     if (hello_broker.has_value()) {
         server_config.supports_windows_hello = true;
+        server_config.supports_windows_hello_tpm = options.hello_tpm;
         HelloPipeBroker* const broker_ptr = &*hello_broker;
         const auto hello_handler =
             [&approval, broker_ptr](const remote_transport::HelloTransportContext& ctx) {

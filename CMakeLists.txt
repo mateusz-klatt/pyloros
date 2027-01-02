@@ -103,7 +103,7 @@ add_library(pyloros_operation STATIC src/operation.cpp)
 target_include_directories(pyloros_operation PUBLIC include)
 target_link_libraries(pyloros_operation PRIVATE pyloros_account_name OpenSSL::Crypto)
 
-# A prototype for 1.7.0. Only its tests use it.
+# TPM 2.0 endorsement, attestation, and credential activation checks (1.7.0).
 add_library(pyloros_tpm_attestation STATIC src/tpm_attestation.cpp)
 target_include_directories(pyloros_tpm_attestation PUBLIC include)
 target_link_libraries(pyloros_tpm_attestation PRIVATE OpenSSL::Crypto)
@@ -118,7 +118,7 @@ target_link_libraries(pyloros_remote_reader PUBLIC pyloros_token pyloros_operati
 
 add_library(pyloros_remote_config STATIC src/remote_config.cpp)
 target_include_directories(pyloros_remote_config PUBLIC include)
-target_link_libraries(pyloros_remote_config PUBLIC pyloros_remote_reader)
+target_link_libraries(pyloros_remote_config PUBLIC pyloros_remote_reader PRIVATE OpenSSL::Crypto)
 if(PYLOROS_TEST_HOOKS)
     target_compile_definitions(pyloros_remote_config PUBLIC PYLOROS_ENABLE_TEST_HOOKS)
 endif()
@@ -159,7 +159,7 @@ add_pyloros_remote_client(pyloros_remote_client)
 
 add_library(pyloros_hello_protocol STATIC src/hello_protocol.cpp)
 target_include_directories(pyloros_hello_protocol PUBLIC include PRIVATE src)
-target_link_libraries(pyloros_hello_protocol PUBLIC pyloros_hello pyloros_operation pyloros_remote_client
+target_link_libraries(pyloros_hello_protocol PUBLIC pyloros_hello pyloros_tpm_attestation pyloros_operation pyloros_remote_client
                                              PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 if(WIN32)
     target_link_libraries(pyloros_hello_protocol PRIVATE ws2_32)

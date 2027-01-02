@@ -80,8 +80,10 @@ struct BioContext {
 
 class TlsHttpStream {
 public:
-    explicit TlsHttpStream(SSL* ssl) noexcept;
+    explicit TlsHttpStream(SSL* ssl,
+                           std::size_t max_message_size = remote_reader::max_http_message_size) noexcept;
 
+    void set_max_message_size(std::size_t max_message_size) noexcept;
     [[nodiscard]] piv::Bytes read_message();
     [[nodiscard]] bool empty() const noexcept;
 
@@ -90,6 +92,7 @@ private:
     void discard_prefix(std::size_t count) noexcept;
 
     SSL* ssl_;
+    std::size_t max_message_size_;
     std::vector<std::uint8_t> buffer_;
 };
 
@@ -105,7 +108,9 @@ AddrInfoPtr resolve_tcp_addresses(const std::string& host, std::uint16_t port, T
 bool wait_socket_ready(BioContext& ctx, short events) noexcept;
 void init_socket_bio_method(OpenSslPtr<BIO_METHOD, BIO_meth_free>& target);
 void attach_socket_bio(SSL* ssl, const BIO_METHOD* method, BioContext& bio_ctx);
-void write_tls_message(SSL* ssl, View outbound);
+void write_tls_message(SSL* ssl,
+                       View outbound,
+                       std::size_t max_message_size = remote_reader::max_http_message_size);
 std::string derive_comparison_code(SSL* ssl, const token::Challenge& challenge);
 std::chrono::milliseconds remaining_until(TimePoint deadline) noexcept;
 

@@ -114,6 +114,14 @@ OpenSslPtr<X509, X509_free> parse_x509_pem(std::string_view pem, const char* lab
     return OpenSslPtr<X509, X509_free>(raw, X509_free);
 }
 
+OpenSslPtr<X509, X509_free> parse_x509_der(std::span<const std::uint8_t> der)
+{
+    const unsigned char* cursor = der.data();
+    X509* raw = d2i_X509(nullptr, &cursor, static_cast<long>(der.size()));
+    require(raw != nullptr, "Could not parse TPM EK CA DER certificate");
+    return OpenSslPtr<X509, X509_free>(raw, X509_free);
+}
+
 unsigned char ascii_lower(unsigned char ch) noexcept
 {
     return (ch >= 'A' && ch <= 'Z') ? static_cast<unsigned char>(ch + ('a' - 'A')) : ch;
@@ -420,6 +428,15 @@ void check_remote_config(const std::string& path,
         }
         out << "[OK]   Remote client fingerprint: " << fp << '\n';
         check_ca_and_leaf(creds, "Remote", false, std::nullopt, now_ts, out, counts);
+        if (!config.tpm_ek_ca_cert_path.empty()) {
+            const auto ek_roots = remote_config::load_tpm_ek_root_certificates(config.tpm_ek_ca_cert_path);
+            out << "[OK]   Remote TPM EK CA bundle: " << ek_roots.size() << " root certificate(s)\n";
+            for (const auto& root_der : ek_roots) {
+                const auto root_cert = parse_x509_der(root_der);
+                check_certificate_window(
+                    root_cert.get(), "Remote TPM EK CA certificate", now_ts, out, counts);
+            }
+        }
         if (probe) {
             check_remote_connection(endpoint, config.timeout, probe, out, counts);
         }

@@ -25,7 +25,8 @@ void fuzz_client(const std::string& text)
           "client limits must hold");
     check(!client->connect_host.empty() && !client->server_dns_name.empty() && !client->host_header.empty()
               && !client->ca_cert_path.empty() && !client->client_cert_path.empty()
-              && !client->client_key_path.empty(),
+              && !client->client_key_path.empty()
+              && (!client->windows_hello_tpm_required || client->windows_hello != config::WindowsHelloPolicy::off),
           "a client configuration must be complete");
 }
 

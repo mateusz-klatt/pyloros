@@ -348,6 +348,8 @@ void check_response_protocol(const ParsedHttp& http, ProtocolVersion version)
         require(response_protocol(http) == protocol_version_v4, "Missing or invalid X-Pyloros-Protocol v4 header");
     } else if (version == ProtocolVersion::v5) {
         require(response_protocol(http) == protocol_version_v5, "Missing or invalid X-Pyloros-Protocol v5 header");
+    } else if (version == ProtocolVersion::v6) {
+        require(response_protocol(http) == protocol_version_v6, "Missing or invalid X-Pyloros-Protocol v6 header");
     } else {
         require(version == ProtocolVersion::v2, "Unknown protocol version");
     }
@@ -428,9 +430,11 @@ void append_response_protocol(std::string& response, ProtocolVersion version)
         wire_version = protocol_version_v3;
     } else if (version == ProtocolVersion::v4) {
         wire_version = protocol_version_v4;
-    } else {
-        require(version == ProtocolVersion::v5, "Unknown protocol version");
+    } else if (version == ProtocolVersion::v5) {
         wire_version = protocol_version_v5;
+    } else {
+        require(version == ProtocolVersion::v6, "Unknown protocol version");
+        wire_version = protocol_version_v6;
     }
     response += protocol_version_header;
     response += ": ";
@@ -778,6 +782,9 @@ VersionedChallengeRequest parse_versioned_challenge_request(View raw, std::strin
         if (proto->second == protocol_version_v5) {
             return {RequestParseStatus::upgrade_required, ProtocolVersion::v5, {}, std::nullopt};
         }
+        if (proto->second == protocol_version_v6) {
+            return {RequestParseStatus::upgrade_required, ProtocolVersion::v6, {}, std::nullopt};
+        }
         return {RequestParseStatus::upgrade_required, ProtocolVersion::v2, {}, std::nullopt};
     } catch (const std::runtime_error&) {
         return {};
@@ -936,6 +943,7 @@ ParsedErrorResponse parse_error_response(View raw)
         version == protocol_version_v3,
         version == protocol_version_v4,
         version == protocol_version_v5,
+        version == protocol_version_v6,
     };
 }
 

@@ -2296,6 +2296,158 @@ void test_remote_windows_hello_stack(const fs::path& directory, const std::strin
             {}, {"Pyloros: cannot reach the reader. Check that the reader service is running."});
     }
 
+    // 9. 1.7.0 TPM policy enforcement in PAM (T5, T6, T7, K11-K14, V11):
+    {
+        PkeyPtr tpm_ec(EVP_EC_gen("prime256v1"), &EVP_PKEY_free);
+        if (!tpm_ec) {
+            throw std::runtime_error("Failed to generate PAM TPM test EC key");
+        }
+        const auto tpm_pub = pub_from_evp(tpm_ec.get());
+        const auto sign_t = [](EVP_PKEY* signer, const hello::Digest& t) {
+            std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+            EVP_DigestSignInit(ctx.get(), nullptr, EVP_sha256(), nullptr, signer);
+            std::size_t slen = 0;
+            EVP_DigestSign(ctx.get(), nullptr, &slen, t.data(), t.size());
+            hello::Bytes sig(slen);
+            EVP_DigestSign(ctx.get(), sig.data(), &slen, t.data(), t.size());
+            sig.resize(slen);
+            return sig;
+        };
+        const auto make_tpm_record = [&](std::string_view account, std::string_view dns = "reader.home.internal") {
+            auto r = make_record(account, dns);
+            r.policy = pyloros::HelloKeyPolicy::hello_tpm_1_7;
+            r.tpm_public_key = tpm_pub;
+            r.tpm_ek_spki_sha256 = srv_spki;
+            return r;
+        };
+        const auto write_tpm_conf = [&](const std::string& name, std::uint16_t port,
+                                        std::string_view hello_pol, std::string_view tpm_pol) {
+            const auto p = directory / name;
+            std::ofstream(p)
+                << "connect_host = 127.0.0.1\n"
+                << "port = " << port << "\n"
+                << "server_dns_name = reader.home.internal\n"
+                << "host_header = reader.home.internal:8443\n"
+                << "ca_cert = " << ca_path.string() << "\n"
+                << "client_cert = " << cli_cert_path.string() << "\n"
+                << "client_key = " << cli_key_path.string() << "\n"
+                << "timeout_ms = 5000\n"
+                << "windows_hello = " << hello_pol << "\n"
+                << "windows_hello_tpm = " << tpm_pol << "\n";
+            ::chmod(p.c_str(), 0644);
+            return p;
+        };
+
+        const auto conf_opt_tpm_on_v5 = write_tpm_conf("opt-tpm-v5.conf", server.bound_port(), "optional", "required");
+        const auto conf_req_tpm_on_v5 = write_tpm_conf("req-tpm-v5.conf", server.bound_port(), "required", "required");
+
+        // T5 / T6: 1.6.0 hello_1_6 record is refused immediately under windows_hello_tpm = required (zero card fallback!).
+        hello_handler_calls.store(0);
+        card_handler_calls.store(0);
+        for (const auto& cfg_p : {conf_opt_tpm_on_v5, conf_req_tpm_on_v5}) {
+            set_pam_test_hello_record(make_record("multi-user"));
+            check_messages(
+                directory, "T5/T6: 1.6.0 Hello record refused under windows_hello_tpm = required",
+                "present", "multi-user", auth + " remote=" + cfg_p.string() + "\n",
+                PAM_AUTH_ERR, "Pyloros Windows Hello enrollment lacks required TPM approval key", {},
+                {"Pyloros: this Windows Hello enrollment has no TPM approval key. "
+                 "An administrator must revoke and re-enroll it with TPM support."});
+        }
+        if (hello_handler_calls.load() != 0 || card_handler_calls.load() != 0) {
+            throw std::runtime_error("T5/T6: contacted proxy or fell back to card");
+        }
+
+        // V11 with windows_hello_tpm = required: account with NO Hello record for this reader still uses card under optional!
+        set_pam_test_hello_record(make_tpm_record("multi-user", "other.reader.internal"));
+        check(directory, "V11: card-only uses Protocol 4 under windows_hello = optional + windows_hello_tpm = required",
+              "present", "multi-user",
+              auth + " remote=" + conf_opt_tpm_on_v5.string() + "\nauth required pam_permit.so\n",
+              PAM_SUCCESS);
+        if (card_handler_calls.exchange(0) != 1) {
+            throw std::runtime_error("V11 + windows_hello_tpm = required did not use card");
+        }
+
+        // K14: hello_tpm_1_7 record against 1.6.0 Hello-only server fails closed with 426 (even when windows_hello_tpm = off!).
+        set_pam_test_hello_record(make_tpm_record("multi-user"));
+        check_messages(
+            directory, "K14: hello_tpm_1_7 record refused by Hello-only 1.6.0 proxy",
+            "present", "multi-user", auth + " remote=" + conf_opt.string() + "\n",
+            PAM_AUTH_ERR, "Pyloros remote reader does not support Windows Hello TPM approval", {},
+            {"Pyloros: the reader does not support Windows Hello with TPM approval. Upgrade the reader host."});
+        if (card_handler_calls.load() != 0) {
+            throw std::runtime_error("K14: fell back to card after 426");
+        }
+
+        // Start Protocol 6 TPM-capable server and test K11 (valid dual-key), K12 (wrong TPM sig), and T7 (mid-flight TPM key removal)!
+        std::atomic<int> tpm_srv_mode{0}; // 0 = ok, 1 = wrong TPM sig, 2 = downgrade record to hello_1_6 mid-flight (T7)
+        rt::ServerConfig v6_cfg;
+        v6_cfg.listen_host = "127.0.0.1";
+        v6_cfg.listen_port = 0;
+        v6_cfg.expected_host_header = "reader.home.internal:8443";
+        v6_cfg.credentials = {ca.cert_pem, srv.cert_pem, srv.key_pem};
+        v6_cfg.supports_windows_hello = true;
+        v6_cfg.supports_windows_hello_tpm = true;
+        v6_cfg.hello_handler = [&](const rt::HelloTransportContext& ctx) -> rt::HelloProxyResponse {
+            if (!ctx.on_reserved(5s)) {
+                return rt::HelloProxyResponse{502, "Bad Gateway"};
+            }
+            const int tm = tpm_srv_mode.load();
+            if (tm == 2) {
+                set_pam_test_hello_record(make_record("multi-user")); // T7: stripped TPM policy mid-flight
+            } else if (tm == 3) {
+                auto swapped = make_tpm_record("multi-user");
+                swapped.tpm_public_key = pub_from_evp(rogue_ec.get());
+                set_pam_test_hello_record(std::move(swapped));
+            }
+            const auto bound_c = op::bind_challenge(ctx.request.nonce, ctx.request.operation_digest);
+            const auto exp_e = ctx.derive_exporter(bound_c);
+            const auto w = hello::derive_challenge(hello::Ceremony::get, bound_c, exp_e);
+            const auto t = hello::derive_tpm_challenge(hello::TpmChallengePurpose::approve, bound_c, exp_e);
+            const auto [ad, hsig] = sign_w(hello_ec.get(), w);
+            const auto tsig = sign_t(tm == 1 ? rogue_ec.get() : tpm_ec.get(), t);
+            auto wire = hello::encode_wire_tpm_assertion_proof(
+                hello::WireTpmAssertionProof{hello::WireAssertionProof{cred_id, {}, ad, hsig}, tsig});
+            return rt::HelloProxyResponse{200, "OK", hp::HelloResponseStage::asserted, std::move(wire)};
+        };
+        rt::RemoteReaderServer v6_srv(
+            std::move(v6_cfg), allow, rt::with_approval,
+            [&](const rt::ApprovalRequest&) -> rt::ProxyResponse {
+                ++card_handler_calls;
+                return {503, "Unexpected", std::nullopt};
+            });
+        v6_srv.start();
+
+        const auto conf_v6_tpm_off = write_tpm_conf("v6-tpm-off.conf", v6_srv.bound_port(), "optional", "off");
+        const auto conf_v6_tpm_req = write_tpm_conf("v6-tpm-req.conf", v6_srv.bound_port(), "required", "required");
+
+        // K11: valid dual-key login succeeds under both windows_hello_tpm = off and required!
+        set_pam_test_hello_record(make_tpm_record("multi-user"));
+        for (const auto& cfg_p : {conf_v6_tpm_off, conf_v6_tpm_req}) {
+            check(directory, "K11: dual-key Hello+TPM PAM login", "present", "multi-user",
+                  auth + " remote=" + cfg_p.string() + "\nauth required pam_permit.so\n",
+                  PAM_SUCCESS);
+        }
+
+        // K12 + T7: wrong TPM signature (1), mid-flight policy downgrade (2), mid-flight TPM key change (3) all refuse!
+        for (const int fail_tm : {1, 2, 3}) {
+            set_pam_test_hello_record(make_tpm_record("multi-user"));
+            tpm_srv_mode.store(fail_tm);
+            write_policy_and_case(directory, "present", auth + " remote=" + conf_v6_tpm_req.string() + "\n");
+            CapturedInfo shown;
+            const pam_conv conv{capture_info_prompt, &shown};
+            const int st = run_pam_conversation(directory, "multi-user", 0, conv);
+            verify_pam_outcome("K12/T7 dual-key PAM refusal", st, PAM_AUTH_ERR,
+                               "Cannot verify the Pyloros Windows Hello and TPM approval", 0);
+            if (shown.errors
+                    != std::vector<std::string>{
+                           "Pyloros: Windows Hello and TPM approval could not be verified for this account."}
+                || card_handler_calls.load() != 0) {
+                throw std::runtime_error("K12/T7: unexpected PAM error message or card fallback");
+            }
+        }
+        v6_srv.stop();
+    }
+
     server.stop();
 }
 

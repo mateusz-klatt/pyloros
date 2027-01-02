@@ -128,7 +128,7 @@ long socket_bio_ctrl(BIO*, int cmd, long, void*) noexcept
     return cmd == BIO_CTRL_FLUSH ? 1 : 0;
 }
 
-std::optional<std::size_t> expected_http_length(View raw)
+std::optional<std::size_t> expected_http_length(View raw, std::size_t max_message_size)
 {
     std::string text(raw.size(), '\0');
     for (std::size_t i = 0; i < raw.size(); ++i) {
@@ -154,7 +154,7 @@ std::optional<std::size_t> expected_http_length(View raw)
             std::size_t len = 0;
             const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), len);
             if (ec == std::errc{} && ptr == value.data() + value.size()
-                && len <= remote_reader::max_http_message_size) {
+                && len <= max_message_size) {
                 return body_offset + len;
             }
             return body_offset;
@@ -522,9 +522,9 @@ void attach_socket_bio(SSL* ssl, const BIO_METHOD* method, BioContext& bio_ctx)
     SSL_set_bio(ssl, bio, bio);
 }
 
-void write_tls_message(SSL* ssl, View outbound)
+void write_tls_message(SSL* ssl, View outbound, std::size_t max_message_size)
 {
-    require_condition(outbound.size() <= remote_reader::max_http_message_size,
+    require_condition(outbound.size() <= max_message_size,
                       "Oversized outbound HTTP payload over mTLS");
     std::size_t written = 0;
     while (written < outbound.size()) {
@@ -535,23 +535,31 @@ void write_tls_message(SSL* ssl, View outbound)
     }
 }
 
-TlsHttpStream::TlsHttpStream(SSL* ssl) noexcept : ssl_(ssl) {}
+TlsHttpStream::TlsHttpStream(SSL* ssl, std::size_t max_message_size) noexcept
+    : ssl_(ssl), max_message_size_(max_message_size)
+{
+}
+
+void TlsHttpStream::set_max_message_size(std::size_t max_message_size) noexcept
+{
+    max_message_size_ = max_message_size;
+}
 
 piv::Bytes TlsHttpStream::read_message()
 {
     std::array<std::uint8_t, 1024> chunk{};
     for (;;) {
-        if (const auto expected = expected_http_length(buffer_); expected.has_value()) {
-            require_condition(*expected <= remote_reader::max_http_message_size,
+        if (const auto expected = expected_http_length(buffer_, max_message_size_); expected.has_value()) {
+            require_condition(*expected <= max_message_size_,
                               "Oversized HTTP payload over mTLS");
             if (buffer_.size() >= *expected) {
                 return take_prefix(*expected);
             }
         }
-        require_condition(buffer_.size() < remote_reader::max_http_message_size,
+        require_condition(buffer_.size() < max_message_size_,
                           "Oversized HTTP payload over mTLS");
         const std::size_t max_read = (std::min)(
-            chunk.size(), remote_reader::max_http_message_size - buffer_.size());
+            chunk.size(), max_message_size_ - buffer_.size());
         const int rd = SSL_read(ssl_, chunk.data(), static_cast<int>(max_read));
         require_condition(rd > 0, "mTLS read failed or timed out");
         buffer_.insert(buffer_.end(), chunk.begin(), chunk.begin() + rd);

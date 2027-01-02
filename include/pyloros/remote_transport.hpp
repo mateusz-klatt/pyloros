@@ -55,6 +55,9 @@ struct HelloTransportContext {
     // Send Step 1 HTTP 200 (registered, keep-alive) and read+validate Step 2 confirm on the same TLS connection.
     std::function<std::optional<hello_protocol::ParsedHelloRequest>(std::span<const std::uint8_t>)>
         exchange_enrollment_confirm{};
+    // Send Step 1 HTTP 200 (tpm-attested, keep-alive, Protocol 6) and read+validate Step 2 activate on the same TLS connection.
+    std::function<std::optional<hello_protocol::ParsedHelloRequest>(std::span<const std::uint8_t>)>
+        exchange_tpm_activation{};
 };
 
 using HelloTransportHandler = std::function<HelloProxyResponse(const HelloTransportContext&)>;
@@ -241,6 +244,8 @@ struct ServerConfig {
     bool require_operation{false};
     // Opt in only when JSONL v4 and an authenticated Windows Hello pipe to Pyloros.Tray are active.
     bool supports_windows_hello{false};
+    // Opt in only when JSONL v4, --hello-tpm, and a 1.7.0 TPM-capable pipe to Pyloros.Tray are active (K14).
+    bool supports_windows_hello_tpm{false};
     HelloTransportHandler hello_handler{};
 };
 
