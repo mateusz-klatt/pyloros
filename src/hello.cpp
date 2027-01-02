@@ -634,7 +634,7 @@ Digest certificate_spki_sha256_pem(std::string_view cert_pem)
     OpenSslPtr<X509, X509_free> cert(PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr), X509_free);
     require(cert != nullptr, "Invalid X.509 certificate PEM");
 
-    X509_PUBKEY* pubkey = X509_get_X509_PUBKEY(cert.get());
+    const X509_PUBKEY* pubkey = X509_get_X509_PUBKEY(cert.get());
     require(pubkey != nullptr, "Certificate has no SubjectPublicKeyInfo");
     unsigned char* der = nullptr;
     const int der_len = i2d_X509_PUBKEY(pubkey, &der);
