@@ -1,6 +1,6 @@
 # Approve with Windows Hello
 
-> **Planned for 1.6.0.** Pyloros 1.5 does not have these settings and commands.
+> **Requires Pyloros 1.6.0.** Pyloros 1.5 does not have these settings and commands.
 
 Approve a remote `sudo` or login with your Windows PIN, fingerprint or face
 instead of a card. This is optional and off by default. Cards keep working.
@@ -12,8 +12,12 @@ better.
 
 ## What you need
 
-- Windows 11 with Windows Hello set up, and Pyloros.Tray running in your own
-  unlocked session. Remote Desktop sessions are refused.
+- Windows 11 with Windows Hello set up, and Pyloros.Tray 1.6.0 running in your
+  own unlocked session. Remote Desktop sessions are refused. The tray launches
+  `pylorosctl serve-proxy` with `--approval-mode jsonl --jsonl-events 4` and
+  inherited anonymous pipes via `--hello-in-handle <handle>` and
+  `--hello-out-handle <handle>` (`--hello-in-fd <fd>` and `--hello-out-fd <fd>`
+  on POSIX).
 - A Linux host that already uses [remote PAM](remote-reader.md) with this tray.
 - Another way in, such as a card or a password. You need it if the Windows
   computer is lost or its key is removed.
@@ -22,35 +26,65 @@ better.
 
 Hello must be turned on at both ends:
 
-- **On the reader host,** for each client host that may ask for it.
-  TODO(names): the setting, and where it is in the tray.
-- **On the Linux host,** for each PAM service, in the remote configuration file
-  that the service names. A service with another file is not affected.
-  TODO(names): the setting. It has two levels. With the first, an account that
-  has a Hello key for this reader host uses Hello, and the other accounts use
-  their cards. With the second, every account needs a Hello key, and an account
-  without one is refused even if it has a card. Linux also refuses the request
-  if it cannot read the saved key. It does not use the card instead.
+- **On the reader host,** add a repeatable `allow_windows_hello = <host_alias>`
+  entry in `proxy.conf` for each client host that may ask for Hello. Each
+  `<host_alias>` must match an `allow_client = <host_alias> <sha256>` entry.
+  Hello is off by default for every client, and `Pyloros.Tray` 1.6.0 has no UI
+  toggle for this setting — edit `proxy.conf` and restart the tray. When at
+  least one `allow_windows_hello` entry is configured and no `--reader` or
+  `reader =` is forced, `serve-proxy` starts even with no PC/SC card reader
+  attached; Hello requests work and card requests return `503 Service
+  Unavailable`.
+- **On the Linux host,** set `windows_hello` in the remote configuration file
+  that each PAM service names (default `off`). A service with another file is
+  not affected:
+  - `off`: ignores `/etc/security/pyloros-hello` and uses cards (protocol 4).
+  - `optional`: an account with a Hello record for `server_dns_name` uses
+    Hello (protocol 5); other accounts use their cards (protocol 4). If a Hello
+    record exists, Linux verifies the reader host's pinned public key before
+    sending the request and refuses the request if the record is unreadable or
+    the request is denied — it never falls back to a card.
+  - `required`: every account needs a valid Hello record for
+    `server_dns_name` (protocol 5); an account without one is refused even if
+    it has a card.
 
-Give that file a longer time limit too. The default of 5 seconds is too short
-to compare the code and enter a PIN. TODO(names): the tested values.
+  The `libpyloros` SDKs (Java and .NET) and `pylorosctl remote verify` fail
+  closed when `windows_hello = required`, and keep using protocol 3 card
+  verification when `windows_hello = optional`. Local PC/SC PAM and
+  `supervisor=` ignore `/etc/security/pyloros-hello`.
+
+Give both hosts longer time limits too. The default of 5 seconds is too short
+to compare the code and enter a PIN. The recommended settings are:
+
+- `remote.conf`: `timeout_ms = 45000` (`pylorosctl doctor` and
+  `pylorosctl hello enroll` warn when `windows_hello` is not `off` and
+  `timeout_ms < 40000`).
+- `proxy.conf`: `request_timeout_ms = 35000` (`pylorosctl doctor` warns when
+  any client has `allow_windows_hello` and `request_timeout_ms < 30000`).
+  Leave `handshake_timeout_ms` at its default (`5000`).
 
 ## Enroll
 
-TODO(names): the command.
+```sh
+sudo pylorosctl hello enroll --config <remote.conf> --user <account>
+```
 
-1. Run the command as root on the Linux host. It shows a comparison code.
-2. The tray shows that this is an **enrollment**, with the host, the account
-   and the code. Compare the code, then select **Approve**. Reject an
-   enrollment that you did not start.
+1. Run the command as `root` on the Linux host. It shows a comparison code.
+2. The tray displays **Windows Hello Key Registration Requested**, with the
+   host, the account, `Method: Windows Hello`, and the code. Compare the code,
+   then select **Approve**. Reject an enrollment that you did not start.
 3. Windows asks for your PIN, fingerprint or face. Windows Hello creates a new
    key on the reader host, only for Pyloros.
-4. Windows asks a second time. This tests the new key. Linux saves the key
-   only if the test succeeds.
+4. Windows asks a second time on the same mTLS connection. This tests the new
+   key. Linux saves the key only if the test succeeds, under
+   `/etc/security/pyloros-hello/<account>` (`0700`/`0600`, `root:root`).
 
-If anything fails or you cancel, Linux saves nothing. Start again. Windows may
-keep the new key, which is useless without the Linux side.
-TODO(names): how to delete it in the tray.
+If anything fails or you cancel, Linux saves nothing and refuses duplicate
+reader hosts (until revoked) or duplicate credential IDs across accounts. Start
+again. During a failed or cancelled enrollment, `Pyloros.Tray` automatically
+attempts to delete the newly created Windows Hello key. There is no manual
+key-management button in `Pyloros.Tray` 1.6.0; any key that stays in Windows
+remains useless without the Linux record.
 
 Each account has one key for each reader host. Enroll separately on every
 Linux host.
@@ -59,11 +93,13 @@ Linux host.
 
 1. The Linux terminal and the tray show the same code. Check the code, the
    host, the service and the account.
-2. Select **Approve** in the tray. TODO(owner): is one click enough, or does
-   the person also type the code from the terminal?
+2. Select **Approve** in the tray. One explicit click is enough: **Approve**
+   never receives initial focus or implicit `Enter` activation, and stays
+   disabled for the first second. Before calling Windows Hello, the tray
+   re-verifies the digest of the displayed operation.
 3. Windows asks for your PIN, fingerprint or face.
 
-TODO(test): does Windows wait for a click after it recognizes your face? In any
+Windows Hello face recognition may complete without a second click. In any
 case, your decision is the click on **Approve**, so check everything before it.
 
 Select **Reject** or cancel the Windows prompt if anything is wrong. Linux
@@ -78,11 +114,27 @@ then refuses the request. It does not ask for a card instead.
 
 ## Remove a key
 
-TODO(names): the command on the Linux host, and the button in the tray.
+List enrolled reader hosts for an account (prints the server DNS name,
+`policy=hello-1.6`, `generation`, and `server_spki_sha256`, without raw
+credential IDs, user handles, or codes):
+
+```sh
+pylorosctl hello list --user <account>
+```
+
+Remove the key for one reader host, or all reader hosts for an account (as
+`root`):
+
+```sh
+sudo pylorosctl hello revoke --user <account> --server <server_dns_name>
+sudo pylorosctl hello revoke --user <account> --all
+```
+
+There is no manual delete button in `Pyloros.Tray` 1.6.0.
 
 Removing the key on Linux is enough to stop it, and Windows does not have to be
 reachable. Do this on **every** Linux host where you enrolled it. The key that
-stays in Windows is then useless. You can delete it there too.
+stays in Windows is then useless.
 
 ## Replace, lose or reset the computer
 
@@ -102,12 +154,15 @@ stays in Windows is then useless. You can delete it there too.
     Windows, and it does not ask for a card instead. As root, remove the saved
     key on each Linux host and enroll again. After the removal, an account with
     a card uses it again if the setting allows cards.
-- **New PIN:** TODO(test): does the key survive a changed PIN and a PIN that was
-  reset because it was forgotten? Have your other way in ready before you try.
+- **New PIN:** Changing or resetting a forgotten Windows Hello PIN has not yet
+  been verified to preserve the key on every device. Have your other way in
+  ready before you try.
 
 ## Go back to cards
 
-Turn the setting off on the Linux host. Cards need no change.
+Set `windows_hello = off` (or remove it) on the Linux host. Cards need no
+change.
 
-Before you install Pyloros 1.5 again, remove the new settings on both hosts.
-Version 1.5 refuses a configuration file with a setting that it does not know.
+Before you install Pyloros 1.5 again, remove `windows_hello` from
+`remote.conf` and every `allow_windows_hello` entry from `proxy.conf`. Version
+1.5 refuses a configuration file with a setting that it does not know.
