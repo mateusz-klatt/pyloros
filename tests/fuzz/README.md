@@ -11,6 +11,7 @@ address and undefined-behavior sanitizers.
 | `config` | `remote.conf` and `proxy.conf` |
 | `piv` | Answers of a PIV token |
 | `operation` | The login description carried by protocol 4 |
+| `tpm_attestation` | What a TPM says about a login key, and the certificates for it |
 | `supervisor` | Packets on the socket of `serve-deadline` (Linux only) |
 
 The answers of EMV cards are not covered.
