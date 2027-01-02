@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows, a program that the application started during an approval could
+  keep the connection to the reader host open. After a cancel the reader then
+  stayed busy until the time limit.
+
 ## [1.5.2] - 2027-01-01
 
 Update Pyloros on Windows. The code is the same as in 1.5.1, so Linux and macOS
