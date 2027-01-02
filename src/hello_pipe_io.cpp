@@ -50,9 +50,7 @@ bool read_exact(const HelloPipeReadFn& read_fn, std::span<std::uint8_t> dst)
 
 bool is_tray_to_proxy_frame(const hello::PipePayload& payload) noexcept
 {
-    return std::holds_alternative<hello::PipeApprove>(payload)
-        || std::holds_alternative<hello::PipeAssertionResult>(payload)
-        || std::holds_alternative<hello::PipeCredentialResult>(payload);
+    return hello::is_tray_to_proxy_payload(payload);
 }
 
 #ifdef _WIN32

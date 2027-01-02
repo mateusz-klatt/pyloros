@@ -1,6 +1,7 @@
 #include "pyloros/hello_protocol.hpp"
 
 #include "hello_pipe_io.hpp"
+#include "tpm_test_fixture.hpp"
 #include "pyloros/hello.hpp"
 #include "pyloros/operation.hpp"
 #include "pyloros/piv.hpp"
@@ -1291,6 +1292,707 @@ void test_hello_pipe_io_and_broker()
     }
 }
 
+void test_protocol_v6_tpm_framing_attempt_and_live_mtls()
+{
+    pyloros::test_support::SimulatedTpm2 tpm;
+    const HelloTestKey hello_key;
+    const HelloTestKey other_key;
+    const auto n1 = pyloros::piv::generate_challenge();
+    auto n2 = n1;
+    n2[0] ^= 0xff;
+    const op::PamOperation pam_op{"sudo", "alice", "alice", "/dev/pts/0"};
+    const hello::Bytes cred_id{0xaa, 0xbb, 0xcc, 0xdd, 0xee};
+    const hello::Bytes user_handle{0x10, 0x20, 0x30, 0x40, 0x50};
+    const hello::Bytes sample_blob{0x01, 0x02, 0x03, 0x04};
+    constexpr std::string_view host = "reader.home.internal:8443";
+
+    // 1. UntrustedEndorsementKeyError getter + Protocol 5/6 strict cross-rejection & bounds.
+    {
+        const hp::UntrustedEndorsementKeyError err(tpm.ek_spki_sha256, "unconfirmed EK");
+        check(err.ek_spki_sha256() == tpm.ek_spki_sha256, "UntrustedEndorsementKeyError digest mismatch");
+    }
+
+    expect_throws([&] {
+        static_cast<void>(hp::format_hello_tpm_auth_request(host, n1, pam_op, hello::Bytes(1024, 0x01)));
+    }, "1023", "Oversized credential_id in Protocol 6 auth");
+    expect_throws([&] {
+        static_cast<void>(hp::format_hello_tpm_enroll_request(host, n1, "alice", {}));
+    }, "user handle", "Empty user_handle in Protocol 6 enroll");
+    expect_throws([&] {
+        static_cast<void>(hp::format_hello_tpm_enroll_request(host, n1, "alice", hello::Bytes(65, 0x01)));
+    }, "user handle", "Oversized user_handle in Protocol 6 enroll");
+    expect_throws([&] {
+        static_cast<void>(hp::format_hello_tpm_activate_request(host, n2, "alice", {}, sample_blob));
+    }, "credential ID", "Empty credential_id in Protocol 6 activate");
+    expect_throws([&] {
+        static_cast<void>(hp::format_hello_tpm_activate_request(host, n2, "alice", hello::Bytes(1024, 1), sample_blob));
+    }, "credential ID", "Oversized credential_id in Protocol 6 activate");
+    expect_throws([&] {
+        static_cast<void>(hp::format_hello_tpm_activate_request(host, n2, "alice", cred_id, {}));
+    }, "activation blob", "Empty activation_blob in Protocol 6 activate");
+    expect_throws([&] {
+        static_cast<void>(hp::format_hello_tpm_activate_request(host, n2, "alice", cred_id, hello::Bytes(2049, 1)));
+    }, "activation blob", "Oversized activation_blob in Protocol 6 activate");
+
+    // Protocol 5 rejects tpm_attested stage and X-Pyloros-Hello-Nonce header.
+    expect_throws([] {
+        static_cast<void>(hp::format_hello_stage_response(hp::HelloResponseStage::tpm_attested, hello::Bytes{1}));
+    }, "Unknown Windows Hello response stage", "Protocol 5 accepted tpm_attested stage");
+    expect_throws([] {
+        static_cast<void>(hp::parse_hello_stage_response(to_bytes(
+            "HTTP/1.1 200 OK\r\nX-Pyloros-Protocol: 5\r\nX-Pyloros-Hello-Stage: tpm-attested\r\n"
+            "Content-Type: application/octet-stream\r\nContent-Length: 1\r\n\r\nX")));
+    }, "X-Pyloros-Hello-Stage", "Protocol 5 parser accepted tpm-attested stage");
+    check(!hp::parse_hello_challenge_request(
+               to_bytes("POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\n"
+                        "X-Pyloros-Protocol: 5\r\nX-Pyloros-Hello-Purpose: auth\r\n"
+                        "X-Pyloros-Operation: 010101047375646f0205616c696365\r\n"
+                        "X-Pyloros-Hello-Nonce: " + std::string(64, 'a') + "\r\n"
+                        "Content-Type: application/octet-stream\r\nContent-Length: 32\r\n\r\n"
+                        + std::string(32, 'N')),
+               host, true)
+               .valid,
+          "Protocol 5 accepted X-Pyloros-Hello-Nonce");
+
+    // Round-trip Protocol 6 auth (with and without cred_id), enroll, and activate.
+    {
+        const auto auth_no_cred = hp::format_hello_tpm_auth_request(host, n1, pam_op);
+        const auto p_no_cred = hp::parse_hello_tpm_challenge_request(auth_no_cred.bytes, host, false);
+        check(p_no_cred.valid && p_no_cred.protocol == rr::ProtocolVersion::v6
+                  && p_no_cred.purpose == hp::HelloPurpose::auth
+                  && p_no_cred.nonce == n1 && p_no_cred.credential_id.empty()
+                  && p_no_cred.pam_operation == pam_op,
+              "Protocol 6 auth (no cred) round-trip failed");
+
+        const auto auth_cred = hp::format_hello_tpm_auth_request(host, n1, pam_op, cred_id);
+        const auto p_cred = hp::parse_hello_tpm_challenge_request(auth_cred.bytes, host, false);
+        check(p_cred.valid && p_cred.credential_id == cred_id, "Protocol 6 auth (with cred) round-trip failed");
+
+        const auto enr = hp::format_hello_tpm_enroll_request(host, n1, "alice", user_handle);
+        const auto p_enr = hp::parse_hello_tpm_challenge_request(enr.bytes, host, false);
+        check(p_enr.valid && p_enr.protocol == rr::ProtocolVersion::v6
+                  && p_enr.purpose == hp::HelloPurpose::enroll
+                  && p_enr.enroll_account == "alice" && p_enr.user_handle == user_handle,
+              "Protocol 6 enroll round-trip failed");
+
+        const auto act = hp::format_hello_tpm_activate_request(host, n2, "alice", cred_id, sample_blob);
+        check(!hp::parse_hello_tpm_challenge_request(act.bytes, host, false).valid,
+              "Standalone activate must be rejected when allow_activate is false");
+        const auto p_act = hp::parse_hello_tpm_challenge_request(act.bytes, host, true);
+        check(p_act.valid && p_act.protocol == rr::ProtocolVersion::v6
+                  && p_act.purpose == hp::HelloPurpose::activate
+                  && p_act.nonce == n2 && p_act.enroll_account == "alice"
+                  && p_act.credential_id == cred_id && p_act.activation_blob == sample_blob,
+              "Protocol 6 activate round-trip failed");
+
+        // Large activate (>4096 B total: 1023-byte credential_id + 2048-byte activation_blob) succeeds when allow_activate!
+        const hello::Bytes max_cred(hello::max_credential_id_size, 0x7a);
+        const hello::Bytes max_blob(hello::max_tpm_activation_blob_size, 0x5b);
+        const auto large_act = hp::format_hello_tpm_activate_request(host, n2, "alice", max_cred, max_blob);
+        check(large_act.bytes.size() > rr::max_http_message_size, "Expected large activate > 4096 bytes");
+        const auto p_large_act = hp::parse_hello_tpm_challenge_request(large_act.bytes, host, true);
+        check(p_large_act.valid && p_large_act.credential_id.size() == 1023
+                  && p_large_act.activation_blob.size() == 2048,
+              "Large Protocol 6 activate round-trip failed");
+    }
+
+    // Protocol 6 parser rejection branches.
+    const std::string op_auth_hex = "010101047375646f0205616c696365";
+    const std::string op_enr_hex = "01020205616c696365";
+    const std::string body32(32, 'N');
+    for (const auto& [raw_req, allow_act] : std::vector<std::pair<std::string, bool>>{
+             {"", false},
+             {std::string(rr::max_http_message_size + 1, 'A'), false},
+             {std::string(hp::max_hello_tpm_http_message_size + 1, 'A'), true},
+             {"GET /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\n\r\n", false},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: wrong:8443\r\nX-Pyloros-Protocol: 6\r\n\r\n", false},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 5\r\n\r\n", false},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "Content-Type: text/plain\r\nContent-Length: 32\r\n\r\n" + body32, false},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "Transfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\nContent-Length: 32\r\n\r\n" + body32, false},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Token-Kinds: piv-p256\r\nContent-Type: application/octet-stream\r\nContent-Length: 32\r\n\r\n" + body32, false},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 16\r\n\r\n" + body32, false},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: auth\r\nX-Pyloros-Operation: " + std::string(470, 'a') + "\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 32\r\n\r\n" + body32, false},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: auth\r\nX-Pyloros-Operation: " + op_auth_hex + "\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 16\r\n\r\n" + std::string(16, 'N'), false},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: auth\r\nX-Pyloros-Operation: " + op_auth_hex + "\r\n"
+              "X-Pyloros-Hello-User-Handle: 0102\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 32\r\n\r\n" + body32, false},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: auth\r\nX-Pyloros-Operation: " + op_auth_hex + "\r\n"
+              "X-Pyloros-Hello-Nonce: " + std::string(64, 'a') + "\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 32\r\n\r\n" + body32, false},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: auth\r\nX-Pyloros-Operation: " + op_auth_hex + "\r\n"
+              "X-Pyloros-Hello-Credential: " + std::string(2048, 'a') + "\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 32\r\n\r\n" + body32, true},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: enroll\r\nX-Pyloros-Operation: " + op_enr_hex + "\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 16\r\n\r\n" + std::string(16, 'N'), false},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: enroll\r\nX-Pyloros-Operation: " + op_enr_hex + "\r\n"
+              "X-Pyloros-Hello-Credential: 0102\r\nX-Pyloros-Hello-User-Handle: 0102\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 32\r\n\r\n" + body32, false},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: enroll\r\nX-Pyloros-Operation: " + op_enr_hex + "\r\n"
+              "X-Pyloros-Hello-Nonce: " + std::string(64, 'a') + "\r\nX-Pyloros-Hello-User-Handle: 0102\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 32\r\n\r\n" + body32, false},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: enroll\r\nX-Pyloros-Operation: " + op_enr_hex + "\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 32\r\n\r\n" + body32, false},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: enroll\r\nX-Pyloros-Operation: " + op_enr_hex + "\r\n"
+              "X-Pyloros-Hello-User-Handle: " + std::string(130, 'a') + "\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 32\r\n\r\n" + body32, false},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: confirm\r\nX-Pyloros-Operation: " + op_enr_hex + "\r\n"
+              "X-Pyloros-Hello-Credential: 0102\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 32\r\n\r\n" + body32, true},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: activate\r\nX-Pyloros-Operation: " + op_enr_hex + "\r\n"
+              "X-Pyloros-Hello-User-Handle: 0102\r\nX-Pyloros-Hello-Credential: 0102\r\n"
+              "X-Pyloros-Hello-Nonce: " + std::string(64, 'a') + "\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 4\r\n\r\nABCD", true},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: activate\r\nX-Pyloros-Operation: " + op_enr_hex + "\r\n"
+              "X-Pyloros-Hello-Nonce: " + std::string(64, 'a') + "\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 4\r\n\r\nABCD", true},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: activate\r\nX-Pyloros-Operation: " + op_enr_hex + "\r\n"
+              "X-Pyloros-Hello-Credential: " + std::string(2048, 'a') + "\r\n"
+              "X-Pyloros-Hello-Nonce: " + std::string(64, 'a') + "\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 4\r\n\r\nABCD", true},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: activate\r\nX-Pyloros-Operation: " + op_enr_hex + "\r\n"
+              "X-Pyloros-Hello-Credential: 0102\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 4\r\n\r\nABCD", true},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: activate\r\nX-Pyloros-Operation: " + op_enr_hex + "\r\n"
+              "X-Pyloros-Hello-Credential: 0102\r\nX-Pyloros-Hello-Nonce: aabb\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 4\r\n\r\nABCD", true},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: activate\r\nX-Pyloros-Operation: " + op_enr_hex + "\r\n"
+              "X-Pyloros-Hello-Credential: 0102\r\nX-Pyloros-Hello-Nonce: " + std::string(64, 'a') + "\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 0\r\n\r\n", true},
+             {"POST /v1/pyloros/challenge HTTP/1.1\r\nHost: reader.home.internal:8443\r\nX-Pyloros-Protocol: 6\r\n"
+              "X-Pyloros-Hello-Purpose: activate\r\nX-Pyloros-Operation: " + op_enr_hex + "\r\n"
+              "X-Pyloros-Hello-Credential: 0102\r\nX-Pyloros-Hello-Nonce: " + std::string(64, 'a') + "\r\n"
+              "Content-Type: application/octet-stream\r\nContent-Length: 2049\r\n\r\n" + std::string(2049, 'A'), true},
+         }) {
+        check(!hp::parse_hello_tpm_challenge_request(to_bytes(raw_req), host, allow_act).valid,
+              "Malformed Protocol 6 challenge request accepted");
+    }
+
+    // Protocol 6 stage response framing & bounds (including 20 KB payload > 4096 B!).
+    for (const auto stage : {hp::HelloResponseStage::asserted,
+                             hp::HelloResponseStage::tpm_attested,
+                             hp::HelloResponseStage::confirmed}) {
+        const hello::Bytes large_payload(stage == hp::HelloResponseStage::tpm_attested ? 20000 : 128, 0x3c);
+        const auto encoded = hp::format_hello_tpm_stage_response(
+            stage, large_payload, stage != hp::HelloResponseStage::tpm_attested);
+        const auto decoded = hp::parse_hello_tpm_stage_response(encoded);
+        check(decoded.stage == stage && decoded.payload == large_payload,
+              "Protocol 6 stage response round-trip failed");
+    }
+    expect_throws([] {
+        static_cast<void>(hp::format_hello_tpm_stage_response(hp::HelloResponseStage::registered, hello::Bytes{1}));
+    }, "Unknown Windows Hello response stage", "Protocol 6 accepted registered stage");
+    expect_throws([] {
+        static_cast<void>(hp::format_hello_tpm_stage_response(hp::HelloResponseStage::asserted, {}));
+    }, "Empty Protocol 6", "Protocol 6 accepted empty payload");
+    expect_throws([] {
+        static_cast<void>(hp::format_hello_tpm_stage_response(
+            hp::HelloResponseStage::tpm_attested, hello::Bytes(hp::max_hello_tpm_stage_payload_size + 1, 1)));
+    }, "Oversized Protocol 6", "Protocol 6 accepted >32000 B payload");
+    for (const std::string& bad_resp : std::vector<std::string>{
+             "HTTP/1.1 500 Err\r\nX-Pyloros-Protocol: 6\r\nContent-Type: application/octet-stream\r\nContent-Length: 1\r\n\r\nX",
+             "HTTP/1.1 200 OK\r\nX-Pyloros-Protocol: 5\r\nX-Pyloros-Hello-Stage: asserted\r\nContent-Type: application/octet-stream\r\nContent-Length: 1\r\n\r\nX",
+             "HTTP/1.1 200 OK\r\nX-Pyloros-Protocol: 6\r\nX-Pyloros-Hello-Stage: asserted\r\nContent-Type: text/plain\r\nContent-Length: 1\r\n\r\nX",
+             "HTTP/1.1 200 OK\r\nX-Pyloros-Protocol: 6\r\nX-Pyloros-Hello-Stage: asserted\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\nContent-Length: 1\r\n\r\nX",
+             "HTTP/1.1 200 OK\r\nX-Pyloros-Protocol: 6\r\nX-Pyloros-Hello-Stage: registered\r\nContent-Type: application/octet-stream\r\nContent-Length: 1\r\n\r\nX",
+             "HTTP/1.1 200 OK\r\nX-Pyloros-Protocol: 6\r\nX-Pyloros-Hello-Stage: asserted\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\n\r\n",
+             "HTTP/1.1 200 OK\r\nX-Pyloros-Protocol: 6\r\nX-Pyloros-Hello-Stage: asserted\r\nContent-Type: application/octet-stream\r\nContent-Length: 3\r\n\r\nX",
+         }) {
+        expect_throws([&] { static_cast<void>(hp::parse_hello_tpm_stage_response(to_bytes(bad_resp))); },
+                      "", "Malformed Protocol 6 stage response accepted");
+    }
+
+    // 2. HelloPendingAttempt dual-key verification rules (K10-K14, T7).
+    hello::Digest srv_spki{};
+    srv_spki.fill(0x22);
+    expect_throws([&] {
+        static_cast<void>(hp::HelloPendingAttempt(
+            "reader.home.internal", "alice", 1, srv_spki,
+            std::string(hello::default_rp_id), std::string(hello::default_origin),
+            cred_id, user_handle, hello_key.public_key, hello_key.public_key, n1));
+    }, "differ", "Identical Hello and TPM public keys accepted in HelloPendingAttempt (K10)");
+
+    const auto op_digest = op::digest(op::encode(pam_op));
+    hello::ExporterOutput exporter{};
+    exporter.fill(0x7e);
+    const auto bound_c = op::bind_challenge(n1, op_digest);
+    const auto w_get = hello::derive_challenge(hello::Ceremony::get, bound_c, exporter);
+    const auto t_get = hello::derive_tpm_challenge(hello::TpmChallengePurpose::approve, bound_c, exporter);
+    const auto [ad_ok, hsig_ok] = hello_key.sign_webauthn_assertion(
+        hello::default_rp_id, hello::Ceremony::get, w_get);
+    const auto tsig_ok = tpm.sign_tpm_challenge(t_get);
+    const hello::WireAssertionProof single_proof{cred_id, user_handle, ad_ok, hsig_ok};
+    const hello::WireTpmAssertionProof dual_proof{single_proof, tsig_ok};
+
+    {
+        // Single-key attempt rejects verify_tpm, and dual-key attempt rejects single-key verify (K12/K14)!
+        hp::HelloPendingAttempt single_att(
+            "reader.home.internal", "alice", 1, srv_spki,
+            std::string(hello::default_rp_id), std::string(hello::default_origin),
+            cred_id, user_handle, hello_key.public_key, n1);
+        check(!single_att.requires_tpm()
+                  && !single_att.verify_tpm(dual_proof, "reader.home.internal", op_digest, exporter),
+              "Single-key attempt must report !requires_tpm() and reject verify_tpm");
+
+        hp::HelloPendingAttempt dual_att(
+            "reader.home.internal", "alice", 1, srv_spki,
+            std::string(hello::default_rp_id), std::string(hello::default_origin),
+            cred_id, user_handle, hello_key.public_key, tpm.tpm_public_key, n1);
+        check(dual_att.requires_tpm()
+                  && !dual_att.verify(single_proof, "reader.home.internal", op_digest, exporter)
+                  && !dual_att.verify_tpm(dual_proof, "reader.home.internal", op_digest, exporter),
+              "Dual-key attempt must reject single-key verify and consume attempt");
+    }
+    {
+        // Valid dual-key verify_tpm + single-use replay rejection + failure branches!
+        hp::HelloPendingAttempt ok_att(
+            "reader.home.internal", "alice", 1, srv_spki,
+            std::string(hello::default_rp_id), std::string(hello::default_origin),
+            cred_id, user_handle, hello_key.public_key, tpm.tpm_public_key, n1,
+            5s, {}, [] { return true; }, true);
+        check(ok_att.verify_tpm(dual_proof, "READER.HOME.INTERNAL", op_digest, exporter),
+              "Valid dual-key verify_tpm failed (K11)");
+        check(!ok_att.verify_tpm(dual_proof, "reader.home.internal", op_digest, exporter),
+              "Replayed dual-key verify_tpm accepted");
+
+        auto make_dual = [&](rr::Clock clk = {}, hp::HelloPendingAttempt::RecordRecheckFn recheck = {}) {
+            return hp::HelloPendingAttempt(
+                "reader.home.internal", "alice", 1, srv_spki,
+                std::string(hello::default_rp_id), std::string(hello::default_origin),
+                cred_id, user_handle, hello_key.public_key, tpm.tpm_public_key, n1,
+                5s, std::move(clk), std::move(recheck), true);
+        };
+        check(!make_dual().verify_tpm(dual_proof, "bad..dns", op_digest, exporter), "Bad DNS accepted");
+        check(!make_dual().verify_tpm(dual_proof, "other.home.internal", op_digest, exporter), "Wrong DNS accepted");
+
+        const auto base_t = std::chrono::steady_clock::now();
+        int tick = 0;
+        check(!make_dual([&] { return tick++ == 0 ? base_t : base_t + 10s; })
+                   .verify_tpm(dual_proof, "reader.home.internal", op_digest, exporter),
+              "Pre-verify expired dual attempt accepted");
+        tick = 0;
+        check(!make_dual([&] { return ++tick <= 2 ? base_t : base_t + 10s; })
+                   .verify_tpm(dual_proof, "reader.home.internal", op_digest, exporter),
+              "Post-verify expired dual attempt accepted");
+        check(!make_dual({}, [] { return false; })
+                   .verify_tpm(dual_proof, "reader.home.internal", op_digest, exporter),
+              "Revoked record dual attempt accepted (T7)");
+        check(!make_dual({}, []() -> bool { throw std::runtime_error("io"); })
+                   .verify_tpm(dual_proof, "reader.home.internal", op_digest, exporter),
+              "Throwing recheck dual attempt accepted");
+
+        // Wrong TPM signature purpose (certify instead of approve -> K13)!
+        const auto t_cert = hello::derive_tpm_challenge(hello::TpmChallengePurpose::certify, bound_c, exporter);
+        const hello::WireTpmAssertionProof wrong_purpose_proof{single_proof, tpm.sign_tpm_challenge(t_cert)};
+        check(!make_dual().verify_tpm(wrong_purpose_proof, "reader.home.internal", op_digest, exporter),
+              "TPM certify signature accepted for login approval (K13)");
+    }
+
+    // 3. Live mTLS 1.3 Protocol 6 auth & 3-step enrollment (K1-K14, R3-R4, V16).
+    const auto ca = pki::generate_ca("Protocol 6 Test CA", 30);
+    const auto srv_cert = pki::issue_server_certificate(ca.cert_pem, ca.key_pem, "reader.home.internal", 30);
+    const auto srv_rotated = pki::issue_server_certificate(ca.cert_pem, ca.key_pem, "reader.home.internal", 30);
+    const auto cli_cert = pki::issue_client_certificate(ca.cert_pem, ca.key_pem, "client-v6", 30);
+    const auto cli_no_hello = pki::issue_client_certificate(ca.cert_pem, ca.key_pem, "client-card-only", 30);
+    const auto real_srv_spki = hello::certificate_spki_sha256_pem(srv_cert.cert_pem);
+
+    rr::ClientAllowlist allow;
+    allow.enroll(cli_cert.fingerprint, "client-v6", true);
+    allow.enroll(cli_no_hello.fingerprint, "client-card-only", false);
+
+    // 3a. K14: Against a 1.6.0 Hello-only server (supports_windows_hello = true, supports_windows_hello_tpm = false),
+    //     both Protocol 6 auth and Protocol 6 enroll fail closed with HTTP 426 BEFORE reservation!
+    {
+        std::atomic<int> handler_calls{0};
+        rt::ServerConfig v5_only_cfg;
+        v5_only_cfg.listen_host = "127.0.0.1";
+        v5_only_cfg.listen_port = 0;
+        v5_only_cfg.expected_host_header = std::string(host);
+        v5_only_cfg.credentials = {ca.cert_pem, srv_cert.cert_pem, srv_cert.key_pem};
+        v5_only_cfg.supports_windows_hello = true;
+        v5_only_cfg.supports_windows_hello_tpm = false;
+        v5_only_cfg.hello_handler = [&](const rt::HelloTransportContext&) -> rt::HelloProxyResponse {
+            ++handler_calls;
+            return rt::HelloProxyResponse{503, "Unexpected"};
+        };
+        rt::RemoteReaderServer v5_server(
+            std::move(v5_only_cfg), allow, rt::with_approval,
+            [](const rt::ApprovalRequest&) -> rt::ProxyResponse { return {503, "Unexpected", std::nullopt}; });
+        v5_server.start();
+
+        hp::HelloClientEndpoint auth_ep;
+        auth_ep.connect_host = "127.0.0.1";
+        auth_ep.port = v5_server.bound_port();
+        auth_ep.server_dns_name = "reader.home.internal";
+        auth_ep.host_header = std::string(host);
+        auth_ep.credentials = {ca.cert_pem, cli_cert.cert_pem, cli_cert.key_pem};
+        auth_ep.operation = pam_op;
+
+        // Non-TPM attempt rejected by request_remote_hello_tpm_auth:
+        hp::HelloPendingAttempt non_tpm_att(
+            "reader.home.internal", "alice", 1, real_srv_spki,
+            std::string(hello::default_rp_id), std::string(hello::default_origin),
+            cred_id, user_handle, hello_key.public_key, n1, 5s);
+        expect_throws([&] { static_cast<void>(hp::request_remote_hello_tpm_auth(auth_ep, non_tpm_att)); },
+                      "no TPM approval key", "request_remote_hello_tpm_auth accepted non-TPM attempt");
+
+        hp::HelloPendingAttempt tpm_att(
+            "reader.home.internal", "alice", 1, real_srv_spki,
+            std::string(hello::default_rp_id), std::string(hello::default_origin),
+            cred_id, user_handle, hello_key.public_key, tpm.tpm_public_key, n1, 5s);
+        const auto auth_426 = hp::request_remote_hello_tpm_auth(auth_ep, tpm_att);
+        check(!auth_426.verified && !auth_426.reserved && auth_426.http_status == 426 && handler_calls.load() == 0,
+              "K14: Hello-only server must reject Protocol 6 auth with 426 pre-reservation");
+
+        hp::HelloTpmEnrollEndpoint enr_ep;
+        enr_ep.connect_host = "127.0.0.1";
+        enr_ep.port = v5_server.bound_port();
+        enr_ep.server_dns_name = "reader.home.internal";
+        enr_ep.host_header = std::string(host);
+        enr_ep.credentials = {ca.cert_pem, cli_cert.cert_pem, cli_cert.key_pem};
+        enr_ep.account = "alice";
+        enr_ep.user_handle = user_handle;
+        enr_ep.registration_nonce = n1;
+        enr_ep.confirmation_nonce = n2;
+        enr_ep.confirmed_ek_spki_sha256 = tpm.ek_spki_sha256;
+        const auto enr_426 = hp::request_remote_hello_tpm_enrollment(enr_ep);
+        check(!enr_426.completed && !enr_426.reserved && enr_426.http_status == 426 && handler_calls.load() == 0,
+              "K14: Hello-only server must reject Protocol 6 enroll with 426 pre-reservation");
+        v5_server.stop();
+    }
+
+    // 3b. Full Protocol 6 server (supports_windows_hello_tpm = true): test K1-K13, R3-R4, V16, 422, and large 4-cert EK offer!
+    enum class TpmServerMode {
+        ok_large_4certs,
+        bad_non_restricted_aik,
+        bad_short_tpm_area,
+        bad_same_tpm_and_hello_key,
+        bad_wrong_activated_secret,
+        bad_step2_400,
+        bad_step2_wrong_stage,
+        bad_step2_wrong_tpm_purpose,
+        bad_auth_wrong_tpm_sig,
+        bad_auth_wrong_stage,
+    };
+    std::atomic<TpmServerMode> srv_mode{TpmServerMode::ok_large_4certs};
+    std::atomic<bool> saw_step2_activate{false};
+
+    rt::ServerConfig v6_cfg;
+    v6_cfg.listen_host = "127.0.0.1";
+    v6_cfg.listen_port = 0;
+    v6_cfg.expected_host_header = std::string(host);
+    v6_cfg.credentials = {ca.cert_pem, srv_cert.cert_pem, srv_cert.key_pem};
+    v6_cfg.supports_windows_hello = true;
+    v6_cfg.supports_windows_hello_tpm = true;
+    v6_cfg.hello_handler = [&](const rt::HelloTransportContext& ctx) -> rt::HelloProxyResponse {
+        check(ctx.on_reserved(15s), "Protocol 6 102 write failed");
+        const auto mode = srv_mode.load();
+        if (ctx.request.purpose == hp::HelloPurpose::auth) {
+            const auto c = op::bind_challenge(ctx.request.nonce, ctx.request.operation_digest);
+            const auto e = ctx.derive_exporter(c);
+            const auto w = hello::derive_challenge(hello::Ceremony::get, c, e);
+            const auto t = hello::derive_tpm_challenge(hello::TpmChallengePurpose::approve, c, e);
+            const auto [ad, hsig] = hello_key.sign_webauthn_assertion(
+                hello::default_rp_id, hello::Ceremony::get, w);
+            const auto tsig = tpm.sign_tpm_challenge(
+                t, mode == TpmServerMode::bad_auth_wrong_tpm_sig ? other_key.pkey.get() : nullptr);
+            auto wire = hello::encode_wire_tpm_assertion_proof(
+                hello::WireTpmAssertionProof{hello::WireAssertionProof{cred_id, {}, ad, hsig}, tsig});
+            const auto stg = (mode == TpmServerMode::bad_auth_wrong_stage)
+                ? hp::HelloResponseStage::confirmed
+                : hp::HelloResponseStage::asserted;
+            return rt::HelloProxyResponse{200, "OK", stg, std::move(wire)};
+        }
+
+        saw_step2_activate.store(false);
+        const auto c1 = op::bind_challenge(ctx.request.nonce, ctx.request.operation_digest);
+        const auto e1 = ctx.derive_exporter(c1);
+        const auto t_cert = hello::derive_tpm_challenge(hello::TpmChallengePurpose::certify, c1, e1);
+
+        hello::WireTpmAttestationOffer offer;
+        offer.registration_authenticator_data = hello_key.build_registration_auth_data(hello::default_rp_id, cred_id);
+        offer.endorsement_spki_der = tpm.ek_spki_der;
+        // Include 4 certs (leaf + issuer + 2 copies of root) -> >3.5 KB, plus test >4096 B HTTP framing!
+        offer.endorsement_certificates = {
+            tpm.ek_leaf_cert_der, tpm.ek_issuer_cert_der, tpm.ek_root_ca_der, tpm.ek_root_ca_der};
+        offer.attestation_public_area = (mode == TpmServerMode::bad_non_restricted_aik)
+            ? pyloros::test_support::SimulatedTpm2::build_rsa_aik_area(tpm.aik_key.get(), false)
+            : tpm.aik_public_area;
+        if (mode == TpmServerMode::bad_short_tpm_area) {
+            offer.tpm_public_area = hello::Bytes(40, 0x01);
+            offer.tpm_certify_info = hello::Bytes(40, 0x02);
+            offer.tpm_certify_signature = hello::Bytes(256, 0x03);
+        } else if (mode == TpmServerMode::bad_same_tpm_and_hello_key) {
+            offer.tpm_public_area = pyloros::test_support::SimulatedTpm2::build_ecc_login_area(hello_key.public_key);
+            auto [ci, cs] = tpm.certify_key(t_cert, offer.tpm_public_area);
+            offer.tpm_certify_info = std::move(ci);
+            offer.tpm_certify_signature = std::move(cs);
+        } else {
+            offer.tpm_public_area = tpm.tpm_public_area;
+            auto [ci, cs] = tpm.certify_key(t_cert);
+            offer.tpm_certify_info = std::move(ci);
+            offer.tpm_certify_signature = std::move(cs);
+        }
+
+        const auto encoded_offer = hello::encode_wire_tpm_attestation_offer(offer);
+        const auto activate = ctx.exchange_tpm_activation(encoded_offer);
+        if (!activate.has_value()) {
+            return rt::HelloProxyResponse{400, "Bad Request"};
+        }
+        saw_step2_activate.store(true);
+        if (mode == TpmServerMode::bad_step2_400) {
+            return rt::HelloProxyResponse{400, "Bad Request"};
+        }
+
+        auto recovered_secret = tpm.activate_credential(activate->activation_blob);
+        if (mode == TpmServerMode::bad_wrong_activated_secret) {
+            recovered_secret[0] ^= 0xff;
+        }
+        const auto c2 = op::bind_challenge(activate->nonce, activate->operation_digest);
+        const auto e2 = ctx.derive_exporter(c2);
+        const auto w2 = hello::derive_challenge(hello::Ceremony::get, c2, e2);
+        const auto t_conf = hello::derive_tpm_challenge(
+            mode == TpmServerMode::bad_step2_wrong_tpm_purpose
+                ? hello::TpmChallengePurpose::approve
+                : hello::TpmChallengePurpose::enroll_confirm,
+            c2, e2);
+        const auto [ad2, hsig2] = hello_key.sign_webauthn_assertion(
+            hello::default_rp_id, hello::Ceremony::get, w2);
+        const auto tsig2 = tpm.sign_tpm_challenge(t_conf);
+        auto wire = hello::encode_wire_tpm_activation_confirmation(hello::WireTpmActivationConfirmation{
+            recovered_secret,
+            hello::WireAssertionProof{cred_id, ctx.request.user_handle, ad2, hsig2},
+            tsig2,
+        });
+        const auto stg = (mode == TpmServerMode::bad_step2_wrong_stage)
+            ? hp::HelloResponseStage::asserted
+            : hp::HelloResponseStage::confirmed;
+        return rt::HelloProxyResponse{200, "OK", stg, std::move(wire)};
+    };
+    rt::RemoteReaderServer v6_server(
+        std::move(v6_cfg), allow, rt::with_approval,
+        [](const rt::ApprovalRequest&) -> rt::ProxyResponse { return {503, "Unexpected", std::nullopt}; });
+    v6_server.start();
+
+    auto make_enr_ep = [&]() {
+        hp::HelloTpmEnrollEndpoint ep;
+        ep.connect_host = "127.0.0.1";
+        ep.port = v6_server.bound_port();
+        ep.server_dns_name = "reader.home.internal";
+        ep.host_header = std::string(host);
+        ep.credentials = {ca.cert_pem, cli_cert.cert_pem, cli_cert.key_pem};
+        ep.account = "alice";
+        ep.user_handle = user_handle;
+        ep.registration_nonce = n1;
+        ep.confirmation_nonce = n2;
+        ep.confirmed_ek_spki_sha256 = tpm.ek_spki_sha256;
+        ep.trusted_ek_root_certs_der = {tpm.ek_root_ca_der};
+        return ep;
+    };
+
+    // Endpoint input validation checks:
+    {
+        auto bad_rp = make_enr_ep();
+        bad_rp.rp_id = "UPPER.INVALID";
+        expect_throws([&] { static_cast<void>(hp::request_remote_hello_tpm_enrollment(bad_rp)); },
+                      "RP ID", "Non-normalized RP ID accepted");
+        auto bad_to = make_enr_ep();
+        bad_to.timeout = 0ms;
+        expect_throws([&] { static_cast<void>(hp::request_remote_hello_tpm_enrollment(bad_to)); },
+                      "timeout", "Zero timeout accepted");
+        auto same_nonce = make_enr_ep();
+        same_nonce.confirmation_nonce = same_nonce.registration_nonce;
+        expect_throws([&] { static_cast<void>(hp::request_remote_hello_tpm_enrollment(same_nonce)); },
+                      "differ", "Same registration and confirmation nonces accepted");
+    }
+
+    // 422 when client certificate is not in allow_windows_hello:
+    {
+        auto no_hello_enr = make_enr_ep();
+        no_hello_enr.credentials = {ca.cert_pem, cli_no_hello.cert_pem, cli_no_hello.key_pem};
+        const auto r422 = hp::request_remote_hello_tpm_enrollment(no_hello_enr);
+        check(!r422.completed && !r422.reserved && r422.http_status == 422,
+              "Expected 422 on Protocol 6 enroll for non-Hello client");
+    }
+
+    // K2: Unconfirmed EK (nullopt AND mismatched digest) throws UntrustedEndorsementKeyError BEFORE Step 2!
+    for (const int k2_case : {0, 1}) {
+        auto unconfirmed_ep = make_enr_ep();
+        if (k2_case == 0) {
+            unconfirmed_ep.confirmed_ek_spki_sha256.reset();
+        } else {
+            hello::Digest wrong_ek = tpm.ek_spki_sha256;
+            wrong_ek[0] ^= 0xff;
+            unconfirmed_ep.confirmed_ek_spki_sha256 = wrong_ek;
+        }
+        bool caught_k2 = false;
+        try {
+            static_cast<void>(hp::request_remote_hello_tpm_enrollment(unconfirmed_ep));
+        } catch (const hp::UntrustedEndorsementKeyError& e) {
+            caught_k2 = (e.ek_spki_sha256() == tpm.ek_spki_sha256);
+        }
+        check(caught_k2 && !saw_step2_activate.load(),
+              "K2: unconfirmed EK must throw UntrustedEndorsementKeyError before sending any secret");
+    }
+
+    // K4: Confirmed EK fingerprint, but untrusted EK root CA -> refused BEFORE Step 2!
+    {
+        auto untrusted_ca_ep = make_enr_ep();
+        untrusted_ca_ep.trusted_ek_root_certs_der = {tpm.untrusted_root_ca_der};
+        untrusted_ca_ep.now = [] { return std::time(nullptr); };
+        expect_throws([&] { static_cast<void>(hp::request_remote_hello_tpm_enrollment(untrusted_ca_ep)); },
+                      "not trusted", "K4: untrusted EK root CA accepted");
+        check(!saw_step2_activate.load(), "K4: secret sent despite untrusted EK root CA");
+    }
+
+    // K5 / short TPM area / K10 same key as Hello -> all refused BEFORE Step 2!
+    for (const auto bad_pre_secret_mode : {TpmServerMode::bad_non_restricted_aik,
+                                           TpmServerMode::bad_short_tpm_area,
+                                           TpmServerMode::bad_same_tpm_and_hello_key}) {
+        srv_mode.store(bad_pre_secret_mode);
+        expect_throws([&] { static_cast<void>(hp::request_remote_hello_tpm_enrollment(make_enr_ep())); },
+                      "", "Bad AIK / TPM public area accepted before Step 2");
+        check(!saw_step2_activate.load(), "Secret sent despite invalid AIK or TPM public area (K5/K10)");
+    }
+
+    // K8 / Step 2 failures: wrong secret, Step 2 HTTP 400, wrong stage, wrong TPM confirm purpose (R4/K13).
+    srv_mode.store(TpmServerMode::bad_step2_400);
+    {
+        const auto s2_400 = hp::request_remote_hello_tpm_enrollment(make_enr_ep());
+        check(!s2_400.completed && s2_400.reserved && s2_400.http_status == 400,
+              "Step 2 HTTP 400 handling mismatch");
+    }
+    for (const auto& [bad_s2_mode, needle] : std::vector<std::pair<TpmServerMode, const char*>>{
+             {TpmServerMode::bad_wrong_activated_secret, "activation secret mismatch"},
+             {TpmServerMode::bad_step2_wrong_stage, "Expected confirmed stage"},
+             {TpmServerMode::bad_step2_wrong_tpm_purpose, "TPM P-256 ES256 signature verification failed"},
+         }) {
+        srv_mode.store(bad_s2_mode);
+        expect_throws([&] { static_cast<void>(hp::request_remote_hello_tpm_enrollment(make_enr_ep())); },
+                      needle, "Step 2 invalid proof/secret accepted");
+    }
+
+    // K1 + K3 + K8 + E1: Valid 3-step Protocol 6 enrollment (with prompt observer & on_attested_precheck)!
+    srv_mode.store(TpmServerMode::ok_large_4certs);
+    int enroll_prompts = 0;
+    bool precheck_ran = false;
+    {
+        auto ok_ep = make_enr_ep();
+        ok_ep.on_approval_prompt = [&](const rt::ApprovalPrompt& p) {
+            check(!p.comparison_code.empty(), "Empty comparison code");
+            ++enroll_prompts;
+        };
+        ok_ep.on_attested_precheck = [&](const hello::VerifiedRegistration& reg, const pyloros::piv::P256PublicKey& tpub) {
+            check(reg.credential_id == cred_id && tpub == tpm.tpm_public_key, "on_attested_precheck mismatch");
+            precheck_ran = true;
+        };
+        const auto ok_enr = hp::request_remote_hello_tpm_enrollment(ok_ep);
+        check(ok_enr.completed && ok_enr.reserved && ok_enr.http_status == 200
+                  && enroll_prompts == 1 && precheck_ran
+                  && ok_enr.server_spki_sha256 == real_srv_spki
+                  && ok_enr.credential_id == cred_id
+                  && ok_enr.public_key == hello_key.public_key
+                  && ok_enr.tpm_public_key == tpm.tpm_public_key
+                  && ok_enr.ek_spki_sha256 == tpm.ek_spki_sha256,
+              "Full 3-step Protocol 6 TPM enrollment failed");
+    }
+
+    // Valid Protocol 6 login auth + wrong TPM signature + wrong stage + 422 + V16 changed SPKI + endpoint mismatches!
+    auto make_auth_ep = [&]() {
+        hp::HelloClientEndpoint ep;
+        ep.connect_host = "127.0.0.1";
+        ep.port = v6_server.bound_port();
+        ep.server_dns_name = "reader.home.internal";
+        ep.host_header = std::string(host);
+        ep.credentials = {ca.cert_pem, cli_cert.cert_pem, cli_cert.key_pem};
+        ep.operation = pam_op;
+        return ep;
+    };
+    auto make_tpm_att = [&](const hello::Digest& expected_spki) {
+        return hp::HelloPendingAttempt(
+            "reader.home.internal", "alice", 1, expected_spki,
+            std::string(hello::default_rp_id), std::string(hello::default_origin),
+            cred_id, user_handle, hello_key.public_key, tpm.tpm_public_key,
+            pyloros::piv::generate_challenge(), 5s);
+    };
+
+    {
+        auto bad_dns_ep = make_auth_ep();
+        bad_dns_ep.server_dns_name = "other.home.internal";
+        auto a1 = make_tpm_att(real_srv_spki);
+        expect_throws([&] { static_cast<void>(hp::request_remote_hello_tpm_auth(bad_dns_ep, a1)); },
+                      "server_dns_name", "Mismatched server_dns_name accepted");
+
+        auto bad_acct_ep = make_auth_ep();
+        bad_acct_ep.operation.account = "bob";
+        auto a2 = make_tpm_att(real_srv_spki);
+        expect_throws([&] { static_cast<void>(hp::request_remote_hello_tpm_auth(bad_acct_ep, a2)); },
+                      "account", "Mismatched PAM account accepted");
+
+        // V16: wrong expected server SPKI throws ServerKeyChangedError before sending request!
+        const auto wrong_spki = hello::certificate_spki_sha256_pem(srv_rotated.cert_pem);
+        auto a_v16 = make_tpm_att(wrong_spki);
+        bool caught_v16 = false;
+        try {
+            static_cast<void>(hp::request_remote_hello_tpm_auth(make_auth_ep(), a_v16));
+        } catch (const hp::ServerKeyChangedError&) {
+            caught_v16 = true;
+        }
+        check(caught_v16, "V16: Protocol 6 auth did not throw ServerKeyChangedError");
+
+        // 422 on non-Hello client:
+        auto no_hello_auth = make_auth_ep();
+        no_hello_auth.credentials = {ca.cert_pem, cli_no_hello.cert_pem, cli_no_hello.key_pem};
+        auto a_422 = make_tpm_att(real_srv_spki);
+        const auto r_422 = hp::request_remote_hello_tpm_auth(no_hello_auth, a_422);
+        check(!r_422.verified && !r_422.reserved && r_422.http_status == 422,
+              "Protocol 6 auth expected 422 for non-Hello client");
+
+        // K11: valid dual-key auth!
+        srv_mode.store(TpmServerMode::ok_large_4certs);
+        auto a_ok = make_tpm_att(real_srv_spki);
+        const auto r_ok = hp::request_remote_hello_tpm_auth(make_auth_ep(), a_ok);
+        check(r_ok.verified && r_ok.reserved && r_ok.http_status == 200, "K11: valid Protocol 6 auth failed");
+
+        // K12: wrong TPM signature -> verified == false!
+        srv_mode.store(TpmServerMode::bad_auth_wrong_tpm_sig);
+        auto a_bad_sig = make_tpm_att(real_srv_spki);
+        const auto r_bad_sig = hp::request_remote_hello_tpm_auth(make_auth_ep(), a_bad_sig);
+        check(!r_bad_sig.verified && r_bad_sig.reserved && r_bad_sig.http_status == 200,
+              "K12: wrong TPM signature accepted in Protocol 6 auth");
+
+        // Wrong stage in login response -> throws!
+        srv_mode.store(TpmServerMode::bad_auth_wrong_stage);
+        auto a_bad_stg = make_tpm_att(real_srv_spki);
+        expect_throws([&] { static_cast<void>(hp::request_remote_hello_tpm_auth(make_auth_ep(), a_bad_stg)); },
+                      "stage in login response", "Wrong stage accepted in Protocol 6 auth");
+    }
+
+    v6_server.stop();
+}
+
 } // namespace
 
 int main()
@@ -1303,7 +2005,8 @@ int main()
         test_pending_attempt_verification_rules();
         test_live_mtls_protocol_v5_auth_and_enrollment();
         test_hello_pipe_io_and_broker();
-        std::cout << "Windows Hello Protocol 5 and pipe I/O tests passed.\n";
+        test_protocol_v6_tpm_framing_attempt_and_live_mtls();
+        std::cout << "Windows Hello Protocol 5/6 and pipe I/O tests passed.\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

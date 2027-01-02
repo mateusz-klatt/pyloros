@@ -29,6 +29,7 @@ inline constexpr std::string_view protocol_version_v2{"2"};
 inline constexpr std::string_view protocol_version_v3{"3"};
 inline constexpr std::string_view protocol_version_v4{"4"};
 inline constexpr std::string_view protocol_version_v5{"5"};
+inline constexpr std::string_view protocol_version_v6{"6"};
 // Reserved for connection checks: no proxy may ever support it.
 inline constexpr std::string_view protocol_version_probe{"probe"};
 inline constexpr std::string_view token_kinds_header{"X-Pyloros-Token-Kinds"};
@@ -87,6 +88,7 @@ enum class ProtocolVersion {
     v3 = 3,
     v4 = 4,
     v5 = 5,
+    v6 = 6,
 };
 
 enum class RequestParseStatus {
@@ -110,6 +112,7 @@ struct ParsedErrorResponse {
     bool protocol_v3_confirmed{false};
     bool protocol_v4_confirmed{false};
     bool protocol_v5_confirmed{false};
+    bool protocol_v6_confirmed{false};
 };
 
 // The digest comes from exactly the bytes encoded in X-Pyloros-Operation.

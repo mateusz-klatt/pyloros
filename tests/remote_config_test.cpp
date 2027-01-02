@@ -5,6 +5,7 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include <cerrno>
 #include <chrono>
@@ -265,6 +266,13 @@ void test_client_config(const TempDir& dir)
         rel_key.client_key_path = "relative/client.key";
         expect_rejection([&] { rc::require_absolute_client_paths(rel_key); return 0; },
                          "client_key path must be absolute", "Relative client_key accepted");
+        rc::ClientConfig abs_ek = abs_cfg;
+        abs_ek.tpm_ek_ca_cert_path = (dir.path / "tpm-ek-ca.pem").string();
+        rc::require_absolute_client_paths(abs_ek);
+        rc::ClientConfig rel_ek = abs_cfg;
+        rel_ek.tpm_ek_ca_cert_path = "relative/tpm-ek-ca.pem";
+        expect_rejection([&] { rc::require_absolute_client_paths(rel_ek); return 0; },
+                         "tpm_ek_ca_cert path must be absolute", "Relative tpm_ek_ca_cert accepted");
     }
 }
 
@@ -309,7 +317,8 @@ void test_windows_credential_path_rules(const TempDir& dir)
     };
     for (const auto& item : {Case{&rc::ClientConfig::ca_cert_path, "ca_cert"},
                              Case{&rc::ClientConfig::client_cert_path, "client_cert"},
-                             Case{&rc::ClientConfig::client_key_path, "client_key"}}) {
+                             Case{&rc::ClientConfig::client_key_path, "client_key"},
+                             Case{&rc::ClientConfig::tpm_ek_ca_cert_path, "tpm_ek_ca_cert"}}) {
         const std::string unc_message = std::string(item.name) + " path must not be a UNC or device path";
         for (const char* path : {"\\\\server\\share\\file.pem", "//server/share/file.pem",
                                  "\\\\?\\C:\\file.pem", "\\\\.\\C:\\file.pem",
@@ -1085,6 +1094,146 @@ void test_windows_hello_config(const TempDir& dir)
                 dir.write("hello-dup.conf", base_client + "windows_hello = off\nwindows_hello = optional\n"));
         },
         "Duplicate configuration key", "Duplicate windows_hello key accepted");
+
+    // 1.7.0 windows_hello_tpm and tpm_ek_ca_cert client configuration + load_tpm_ek_root_certificates (K3/K4).
+    check(!rc::load_client_config(dir.write("tpm-def.conf", base_client)).windows_hello_tpm_required,
+          "windows_hello_tpm default must be false");
+    check(!rc::load_client_config(dir.write("tpm-off.conf", base_client + "windows_hello_tpm = off\n"))
+               .windows_hello_tpm_required,
+          "windows_hello_tpm = off must parse even when windows_hello is off");
+    {
+        const auto tpm_opt = rc::load_client_config(
+            dir.write("tpm-opt.conf",
+                      base_client + "windows_hello = optional\nwindows_hello_tpm = required\n"
+                                    "tpm_ek_ca_cert = /etc/pyloros/tpm-ek-ca.pem\n"));
+        check(tpm_opt.windows_hello_tpm_required
+                  && tpm_opt.tpm_ek_ca_cert_path == "/etc/pyloros/tpm-ek-ca.pem",
+              "windows_hello_tpm = required + tpm_ek_ca_cert parse failed");
+    }
+    check(rc::load_client_config(
+              dir.write("tpm-req.conf", base_client + "windows_hello = required\nwindows_hello_tpm = required\n"))
+              .windows_hello_tpm_required,
+          "windows_hello = required + windows_hello_tpm = required parse failed");
+    expect_rejection(
+        [&] {
+            return rc::load_client_config(
+                dir.write("tpm-without-hello.conf", base_client + "windows_hello_tpm = required\n"));
+        },
+        "requires windows_hello = optional or required",
+        "windows_hello_tpm = required accepted with windows_hello = off");
+    expect_rejection(
+        [&] {
+            return rc::load_client_config(
+                dir.write("tpm-bad-val.conf", base_client + "windows_hello = optional\nwindows_hello_tpm = optional\n"));
+        },
+        "expected off or required", "Invalid windows_hello_tpm value accepted");
+    expect_rejection(
+        [&] {
+            return rc::load_client_config(
+                dir.write("tpm-dup.conf",
+                          base_client + "windows_hello = optional\nwindows_hello_tpm = off\nwindows_hello_tpm = required\n"));
+        },
+        "Duplicate configuration key", "Duplicate windows_hello_tpm accepted");
+    expect_rejection(
+        [&] {
+            return rc::load_client_config(
+                dir.write("ek-ca-dup.conf",
+                          base_client + "tpm_ek_ca_cert = /a.pem\ntpm_ek_ca_cert = /b.pem\n"));
+        },
+        "Duplicate configuration key", "Duplicate tpm_ek_ca_cert accepted");
+
+    {
+        auto make_ca_or_leaf_pem = [](bool is_ca) {
+            OpenSslPtr<EVP_PKEY, EVP_PKEY_free> key(EVP_EC_gen("prime256v1"), EVP_PKEY_free);
+            OpenSslPtr<X509, X509_free> cert(X509_new(), X509_free);
+            check(key != nullptr && cert != nullptr, "Failed to allocate test X509 for EK CA test");
+            check(X509_set_version(cert.get(), 2) == 1, "X509_set_version failed");
+            check(ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 9) == 1, "ASN1_INTEGER_set failed");
+            check(X509_gmtime_adj(X509_getm_notBefore(cert.get()), -3600) != nullptr, "notBefore failed");
+            check(X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600) != nullptr, "notAfter failed");
+            OpenSslPtr<X509_NAME, X509_NAME_free> name(X509_NAME_new(), X509_NAME_free);
+            check(name != nullptr
+                      && X509_NAME_add_entry_by_txt(
+                             name.get(), "CN", MBSTRING_ASC,
+                             reinterpret_cast<const unsigned char*>("Test EK CA"), -1, -1, 0)
+                             == 1
+                      && X509_set_subject_name(cert.get(), name.get()) == 1
+                      && X509_set_issuer_name(cert.get(), name.get()) == 1
+                      && X509_set_pubkey(cert.get(), key.get()) == 1,
+                  "X509 subject/issuer/pubkey failed");
+            X509V3_CTX v3{};
+            X509V3_set_ctx_nodb(&v3);
+            X509V3_set_ctx(&v3, cert.get(), cert.get(), nullptr, nullptr, 0);
+            OpenSslPtr<X509_EXTENSION, X509_EXTENSION_free> bc(
+                X509V3_EXT_conf_nid(nullptr, &v3, NID_basic_constraints,
+                                    is_ca ? "critical,CA:TRUE" : "critical,CA:FALSE"),
+                X509_EXTENSION_free);
+            OpenSslPtr<X509_EXTENSION, X509_EXTENSION_free> ku(
+                X509V3_EXT_conf_nid(nullptr, &v3, NID_key_usage,
+                                    is_ca ? "critical,keyCertSign,cRLSign" : "critical,digitalSignature"),
+                X509_EXTENSION_free);
+            check(bc != nullptr && ku != nullptr
+                      && X509_add_ext(cert.get(), bc.get(), -1) == 1
+                      && X509_add_ext(cert.get(), ku.get(), -1) == 1
+                      && X509_sign(cert.get(), key.get(), EVP_sha256()) > 0,
+                  "X509 EK CA sign failed");
+            OpenSslPtr<BIO, BIO_free> bio(BIO_new(BIO_s_mem()), BIO_free);
+            check(bio != nullptr && PEM_write_bio_X509(bio.get(), cert.get()) == 1, "PEM_write_bio_X509 failed");
+            const char* data = nullptr;
+            const auto len = BIO_get_mem_data(bio.get(), &data);
+            return std::string(data, static_cast<std::size_t>(len));
+        };
+
+        const std::string ca1_pem = make_ca_or_leaf_pem(true);
+        const std::string ca2_pem = make_ca_or_leaf_pem(true);
+        const std::string leaf_pem = make_ca_or_leaf_pem(false);
+
+        const auto bundle_ok = rc::load_tpm_ek_root_certificates(
+            dir.write("ek-roots-ok.pem", " \r\n\t" + ca1_pem + "\r\n  " + ca2_pem + "\t\n "));
+        check(bundle_ok.size() == 2 && !bundle_ok[0].empty() && !bundle_ok[1].empty(),
+              "Expected 2 DER certificates from valid TPM EK CA bundle");
+
+        expect_rejection([&] { return rc::load_tpm_ek_root_certificates(dir.path / "missing-ek.pem"); },
+                         "Could not open TPM EK CA", "Missing TPM EK CA file accepted");
+        expect_rejection([&] { return rc::load_tpm_ek_root_certificates(dir.write("ek-empty.pem", "  \t\r\n ")); },
+                         "is empty", "Whitespace-only TPM EK CA file accepted");
+        expect_rejection(
+            [&] {
+                return rc::load_tpm_ek_root_certificates(
+                    dir.write("ek-huge.pem", std::string(rr::max_pem_size + 1, 'A')));
+            },
+            "exceeds maximum size", "Oversized TPM EK CA file accepted");
+        expect_rejection([&] { return rc::load_tpm_ek_root_certificates(dir.write("ek-junk.pem", "not-pem\n")); },
+                         "Invalid TPM EK CA certificate PEM block", "Garbage prefix accepted in TPM EK CA");
+        expect_rejection(
+            [&] {
+                return rc::load_tpm_ek_root_certificates(
+                    dir.write("ek-trail.pem", ca1_pem + "\ntrailing-garbage\n"));
+            },
+            "Invalid TPM EK CA certificate PEM block", "Trailing garbage accepted in TPM EK CA");
+        expect_rejection(
+            [&] {
+                return rc::load_tpm_ek_root_certificates(
+                    dir.write("ek-unterm.pem", "-----BEGIN CERTIFICATE-----\nAAAA\n"));
+            },
+            "Unterminated TPM EK CA certificate PEM block", "Unterminated PEM block accepted");
+        expect_rejection(
+            [&] {
+                return rc::load_tpm_ek_root_certificates(
+                    dir.write("ek-corrupt.pem",
+                              "-----BEGIN CERTIFICATE-----\nnot*valid*base64\n-----END CERTIFICATE-----\n"));
+            },
+            "Could not parse TPM EK CA certificate PEM", "Corrupt PEM body accepted");
+        expect_rejection([&] { return rc::load_tpm_ek_root_certificates(dir.write("ek-leaf.pem", leaf_pem)); },
+                         "missing CA basic constraints", "Non-CA certificate accepted in TPM EK CA bundle");
+
+        std::string seventeen;
+        for (std::size_t i = 0; i <= rc::max_tpm_ek_ca_certs; ++i) {
+            seventeen += ca1_pem;
+        }
+        expect_rejection([&] { return rc::load_tpm_ek_root_certificates(dir.write("ek-17.pem", seventeen)); },
+                         "Too many certificates", "17th TPM EK CA certificate accepted");
+    }
 
     const std::string fp1(64, 'a');
     const std::string fp2(64, 'b');

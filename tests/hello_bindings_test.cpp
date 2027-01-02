@@ -891,6 +891,13 @@ void test_tpm_records_and_trusted_eks_store()
         bad_tpm_same_key.tpm_ek_spki_sha256 = ek1;
         expect_throws([&] { static_cast<void>(pyloros::detail::enroll_hello_record(store, bad_tpm_same_key)); },
                       "hello_tpm_1_7 with identical Hello and TPM public keys");
+
+        auto bad_tpm_zero_ek = make_record("bob", "r1.home.internal", 0x93);
+        bad_tpm_zero_ek.policy = pyloros::HelloKeyPolicy::hello_tpm_1_7;
+        bad_tpm_zero_ek.tpm_public_key = tpm_pub;
+        bad_tpm_zero_ek.tpm_ek_spki_sha256 = pyloros::hello::Digest{};
+        expect_throws([&] { static_cast<void>(pyloros::detail::enroll_hello_record(store, bad_tpm_zero_ek)); },
+                      "hello_tpm_1_7 with all-zero EK digest");
     }
 
     // 4. Corrupt hello-tpm-v1 record lines and corrupt / full .eks files.
@@ -911,6 +918,7 @@ void test_tpm_records_and_trusted_eks_store()
              "PYLOROSHELLO1\nhello-tpm-v1" + base_9 + "\t" + tpm_pub_hex + "\tzz\n",
              "PYLOROSHELLO1\nhello-tpm-v1" + base_9 + "\t" + tpm_pub_hex + "\t0a\n",
              "PYLOROSHELLO1\nhello-tpm-v1" + base_9 + "\t" + pub_hex + "\t" + ek_hex + "\n", // identical keys
+             "PYLOROSHELLO1\nhello-tpm-v1" + base_9 + "\t" + tpm_pub_hex + "\t" + std::string(64, '0') + "\n",
          }) {
         write_mode_0600_file(ws.hello_dir / "corruptuser", bad_rec);
         expect_throws([&] { static_cast<void>(pyloros::detail::load_hello_records(store, "corruptuser")); },
@@ -929,6 +937,7 @@ void test_tpm_records_and_trusted_eks_store()
              "PYLOROSEK1\nreader1.home.internal\tzz\n",
              "PYLOROSEK1\nreader1.home.internal\t0a\n",
              "PYLOROSEK1\nreader1.home.internal\t" + ek_hex + "\nreader1.home.internal\t" + ek_hex + "\n",
+             "PYLOROSEK1\nreader1.home.internal\t" + std::string(64, '0') + "\n",
          }) {
         write_mode_0600_file(ws.hello_dir / ".eks", bad_ek_file);
         expect_throws([&] { static_cast<void>(pyloros::detail::load_trusted_endorsement_keys(store)); },

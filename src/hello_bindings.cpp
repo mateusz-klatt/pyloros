@@ -83,6 +83,15 @@ bool equal_constant_time(std::span<const std::uint8_t> lhs, std::span<const std:
     return CRYPTO_memcmp(lhs.data(), rhs.data(), lhs.size()) == 0;
 }
 
+bool is_non_zero_digest(const hello::Digest& digest) noexcept
+{
+    std::uint8_t non_zero = 0;
+    for (std::uint8_t byte : digest) {
+        non_zero |= byte;
+    }
+    return non_zero != 0;
+}
+
 int hex_nibble(char ch) noexcept
 {
     if (ch >= '0' && ch <= '9') {
@@ -177,6 +186,8 @@ void validate_record_for_enroll(const HelloKeyRecord& record)
                     "TPM-attested Windows Hello record requires a TPM public key.");
         require_arg(record.tpm_ek_spki_sha256.has_value(),
                     "TPM-attested Windows Hello record requires a confirmed EK digest.");
+        require_arg(is_non_zero_digest(*record.tpm_ek_spki_sha256),
+                    "TPM-attested Windows Hello record EK digest must not be all zeros.");
         static_cast<void>(piv::read_public_key_bytes(*record.tpm_public_key));
         require_arg(!equal_constant_time(record.public_key, *record.tpm_public_key),
                     "TPM approval public key must differ from the Windows Hello public key.");
@@ -371,6 +382,8 @@ std::vector<TrustedEndorsementKey> parse_trusted_eks_payload(std::string_view te
         TrustedEndorsementKey item;
         item.server_dns_name = std::move(normalized);
         std::ranges::copy(ek_raw, item.ek_spki_sha256.begin());
+        require(is_non_zero_digest(item.ek_spki_sha256),
+                "Zero EK SHA-256 digest in trusted EK file.");
         for (const auto& existing : entries) {
             require(existing.server_dns_name != item.server_dns_name,
                     "Duplicate reader host in trusted EK file.");
@@ -816,11 +829,7 @@ void detail::trust_endorsement_key(const HelloBindingDirectory& store,
                                    bool create_store_if_missing)
 {
     const auto normalized = hello::normalize_server_dns_name(server_dns_name);
-    std::uint8_t non_zero = 0;
-    for (std::uint8_t byte : ek_spki_sha256) {
-        non_zero |= byte;
-    }
-    require_arg(non_zero != 0, "Trusted EK SHA-256 digest must not be all zeros.");
+    require_arg(is_non_zero_digest(ek_spki_sha256), "Trusted EK SHA-256 digest must not be all zeros.");
 
     const Fd dir{open_verified_store(store, false, create_store_if_missing, true)};
     bool exists = false;

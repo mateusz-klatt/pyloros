@@ -1470,6 +1470,29 @@ void test_protocol_v3_framing()
                   .status
               == RequestParseStatus::upgrade_required,
           "Protocol v5 did not require upgrade");
+    {
+        const auto v6_req = pyloros::remote_reader::parse_versioned_challenge_request(
+            make_raw_request("X-Pyloros-Protocol: 6\r\n", 32), host);
+        check(v6_req.status == RequestParseStatus::upgrade_required
+                  && v6_req.version == ProtocolVersion::v6
+                  && v6_req.challenge == Challenge{},
+              "Protocol v6 did not yield upgrade_required with ProtocolVersion::v6");
+        const auto v6_102 = pyloros::remote_reader::format_processing_response(9000ms, ProtocolVersion::v6);
+        check(pyloros::remote_reader::parse_processing_response(v6_102, ProtocolVersion::v6) == 9000ms,
+              "Protocol v6 102 Processing round-trip failed");
+        expect_rejection(
+            [&] {
+                static_cast<void>(pyloros::remote_reader::parse_processing_response(
+                    pyloros::remote_reader::format_processing_response(9000ms, ProtocolVersion::v5),
+                    ProtocolVersion::v6));
+            },
+            "X-Pyloros-Protocol v6", "Protocol v6 102 parser accepted v5 response");
+        const auto v6_422 = pyloros::remote_reader::format_error_response(422, "Unprocessable Content", ProtocolVersion::v6);
+        const auto parsed_v6_err = pyloros::remote_reader::parse_error_response(v6_422);
+        check(parsed_v6_err.status_code == 422 && parsed_v6_err.protocol_v6_confirmed
+                  && !parsed_v6_err.protocol_v5_confirmed,
+              "Protocol v6 error response confirmation mismatch");
+    }
 
     // The probe of doctor --connect: well-formed for every parser since 1.0, so only its version is refused.
     const auto probe = pyloros::remote_reader::format_probe_request(host);
@@ -1907,7 +1930,7 @@ void test_protocol_v4_responses()
     check(!unstated_allow.allows_unstated_operation(fp_c),
           "re-enrolling with false must clear allow_unstated_operation");
 
-    constexpr auto unknown = static_cast<ProtocolVersion>(6);
+    constexpr auto unknown = static_cast<ProtocolVersion>(7);
     expect_rejection([&] { static_cast<void>(reader::parse_proof_response(success, unknown)); },
                      "Unknown protocol version", "Unknown proof version implicitly downgraded");
     expect_rejection([&] { static_cast<void>(reader::parse_processing_response(processing, unknown)); },

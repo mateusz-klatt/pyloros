@@ -2,6 +2,7 @@
 
 #include "bindings.hpp"
 #include "hello_bindings.hpp"
+#include "tpm_test_fixture.hpp"
 #include "pyloros/hello.hpp"
 #include "pyloros/operation.hpp"
 #include "pyloros/piv.hpp"
@@ -299,6 +300,18 @@ int main()
         rt_store.revoke_all_records = [&](std::string_view u) {
             return pyloros::detail::revoke_all_hello_records(hello_store, u);
         };
+        rt_store.load_trusted_eks = [&] {
+            return pyloros::detail::load_trusted_endorsement_keys(hello_store);
+        };
+        rt_store.find_trusted_ek = [&](std::string_view s) {
+            return pyloros::detail::find_trusted_endorsement_key(hello_store, s);
+        };
+        rt_store.trust_ek = [&](std::string_view s, const hello::Digest& d) {
+            pyloros::detail::trust_endorsement_key(hello_store, s, d, true);
+        };
+        rt_store.untrust_ek = [&](std::string_view s) {
+            return pyloros::detail::untrust_endorsement_key(hello_store, s);
+        };
 
         // 1. Default overload smoke check (empty args returns usage error 2 without touching /etc).
         {
@@ -308,9 +321,13 @@ int main()
                   "Default run_hello_cli empty args must return 2");
             expect_throws([] { static_cast<void>(pyloros::default_enroll_hello_record(pyloros::HelloKeyRecord{})); },
                           "account", "Invalid HelloKeyRecord accepted by default_enroll_hello_record");
+            expect_throws([] { pyloros::default_trust_endorsement_key("reader.home.internal", hello::Digest{}); },
+                          "zeros", "All-zero EK accepted by default_trust_endorsement_key");
         }
 
         // 2. Option parsing and account name validation.
+        constexpr std::string_view hex64_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        constexpr std::string_view hex64_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         for (const auto& bad : std::vector<std::vector<std::string_view>>{
                  {},
                  {"unknown"},
@@ -323,7 +340,22 @@ int main()
                  {"enroll", "--user", "alice"},
                  {"enroll", "--config", conf_ok, "--config", conf_ok, "--user", "alice"},
                  {"enroll", "--config", conf_ok, "--user", "alice", "--user", "bob"},
+                 {"enroll", "--config", conf_ok, "--user", "alice", "--tpm", "--tpm"},
                  {"enroll", "--config", conf_ok, "--user", "alice", "--extra"},
+                 {"trust-ek"},
+                 {"trust-ek", "--server"},
+                 {"trust-ek", "--server", ""},
+                 {"trust-ek", "--server", "a.b"},
+                 {"trust-ek", "--server", "a.b", "--server", "c.d", "--ek-sha256", hex64_a},
+                 {"trust-ek", "--server", "a.b", "--ek-sha256"},
+                 {"trust-ek", "--server", "a.b", "--ek-sha256", ""},
+                 {"trust-ek", "--server", "a.b", "--ek-sha256", hex64_a, "--ek-sha256", hex64_b},
+                 {"trust-ek", "--server", "a.b", "--ek-sha256", hex64_a, "--extra"},
+                 {"untrust-ek"},
+                 {"untrust-ek", "--server"},
+                 {"untrust-ek", "--server", ""},
+                 {"untrust-ek", "--bad", "a.b"},
+                 {"list-eks", "--extra"},
                  {"list"},
                  {"list", "--user"},
                  {"list", "--user", ""},
@@ -458,6 +490,174 @@ int main()
         }
 
         server.stop();
+
+        // 9. 1.7.0 TPM EK management (trust-ek, list-eks, untrust-ek) and enroll --tpm / windows_hello_tpm = required (K1-K4, K14, U8, D2).
+        {
+            pyloros::test_support::SimulatedTpm2 tpm;
+            const auto ek_hex = rr::fingerprint_hex(tpm.ek_spki_sha256);
+
+            // Empty list-eks before any confirmation.
+            const auto empty_eks = run_cli({"list-eks"}, rt_store);
+            check(empty_eks.status == 0
+                      && empty_eks.out == "No trusted TPM endorsement keys configured.\n",
+                  "Empty list-eks output mismatch");
+
+            // Non-root rejected for trust-ek and untrust-ek.
+            fake_euid = 1000;
+            expect_throws([&] {
+                static_cast<void>(run_cli({"trust-ek", "--server", "reader.home.internal", "--ek-sha256", ek_hex}, rt_store));
+            }, "root privileges", "Non-root trust-ek accepted");
+            expect_throws([&] {
+                static_cast<void>(run_cli({"untrust-ek", "--server", "reader.home.internal"}, rt_store));
+            }, "root privileges", "Non-root untrust-ek accepted");
+            fake_euid = 0;
+
+            // Live Protocol 6 TPM server for CLI enroll --tpm tests (first without --hello-tpm -> K14 426, then with TPM enabled!).
+            rt::ServerConfig tpm_srv_cfg;
+            tpm_srv_cfg.listen_host = "127.0.0.1";
+            tpm_srv_cfg.listen_port = 0;
+            tpm_srv_cfg.expected_host_header = "reader.home.internal:8443";
+            tpm_srv_cfg.credentials = {ca.cert_pem, srv.cert_pem, srv.key_pem};
+            tpm_srv_cfg.supports_windows_hello = true;
+            tpm_srv_cfg.supports_windows_hello_tpm = false;
+            tpm_srv_cfg.hello_handler = [](const rt::HelloTransportContext&) {
+                return rt::HelloProxyResponse{503, "Unexpected"};
+            };
+            rt::RemoteReaderServer hello_only_srv(
+                std::move(tpm_srv_cfg), allow, rt::with_approval,
+                [](const rt::ApprovalRequest&) -> rt::ProxyResponse { return {503, "Unexpected", std::nullopt}; });
+            hello_only_srv.start();
+            const auto conf_k14 = dir.write(
+                "k14.conf",
+                "connect_host = 127.0.0.1\nport = " + std::to_string(hello_only_srv.bound_port())
+                    + "\nserver_dns_name = reader.home.internal\nhost_header = reader.home.internal:8443\n"
+                    + "ca_cert = " + ca_path + "\nclient_cert = " + cli_cert_path + "\nclient_key = " + cli_key_path
+                    + "\ntimeout_ms = 45000\nwindows_hello = required\nwindows_hello_tpm = required\n",
+                0644);
+            expect_throws([&] { static_cast<void>(run_cli({"enroll", "--config", conf_k14, "--user", "alice"}, rt_store)); },
+                          "Windows Hello + TPM approval", "K14: 1.6.0 Hello-only server accepted TPM enroll");
+            hello_only_srv.stop();
+
+            // Start full TPM-enabled server:
+            const hello::Bytes tpm_cred_id{0xbe, 0xef, 0x17, 0x07};
+            rt::ServerConfig v6_srv_cfg;
+            v6_srv_cfg.listen_host = "127.0.0.1";
+            v6_srv_cfg.listen_port = 0;
+            v6_srv_cfg.expected_host_header = "reader.home.internal:8443";
+            v6_srv_cfg.credentials = {ca.cert_pem, srv.cert_pem, srv.key_pem};
+            v6_srv_cfg.supports_windows_hello = true;
+            v6_srv_cfg.supports_windows_hello_tpm = true;
+            v6_srv_cfg.hello_handler = [&](const rt::HelloTransportContext& ctx) -> rt::HelloProxyResponse {
+                check(ctx.on_reserved(15s), "102 write failed");
+                const auto c1 = op::bind_challenge(ctx.request.nonce, ctx.request.operation_digest);
+                const auto e1 = ctx.derive_exporter(c1);
+                const auto t_cert = hello::derive_tpm_challenge(hello::TpmChallengePurpose::certify, c1, e1);
+                auto [ci, cs] = tpm.certify_key(t_cert);
+                hello::WireTpmAttestationOffer offer{
+                    key1.registration_auth_data(tpm_cred_id),
+                    tpm.ek_spki_der,
+                    {tpm.ek_leaf_cert_der, tpm.ek_issuer_cert_der},
+                    tpm.aik_public_area,
+                    tpm.tpm_public_area,
+                    std::move(ci),
+                    std::move(cs),
+                };
+                const auto act = ctx.exchange_tpm_activation(hello::encode_wire_tpm_attestation_offer(offer));
+                if (!act.has_value()) {
+                    return rt::HelloProxyResponse{400, "Bad Request"};
+                }
+                const auto secret = tpm.activate_credential(act->activation_blob);
+                const auto c2 = op::bind_challenge(act->nonce, act->operation_digest);
+                const auto e2 = ctx.derive_exporter(c2);
+                const auto w2 = hello::derive_challenge(hello::Ceremony::get, c2, e2);
+                const auto t_conf = hello::derive_tpm_challenge(hello::TpmChallengePurpose::enroll_confirm, c2, e2);
+                const auto [ad2, hsig2] = key1.sign_assertion(w2);
+                const auto tsig2 = tpm.sign_tpm_challenge(t_conf);
+                auto wire = hello::encode_wire_tpm_activation_confirmation(hello::WireTpmActivationConfirmation{
+                    secret,
+                    hello::WireAssertionProof{tpm_cred_id, ctx.request.user_handle, ad2, hsig2},
+                    tsig2,
+                });
+                return rt::HelloProxyResponse{200, "OK", hp::HelloResponseStage::confirmed, std::move(wire)};
+            };
+            rt::RemoteReaderServer v6_srv(
+                std::move(v6_srv_cfg), allow, rt::with_approval,
+                [](const rt::ApprovalRequest&) -> rt::ProxyResponse { return {503, "Unexpected", std::nullopt}; });
+            v6_srv.start();
+
+            const auto ek_ca_path = dir.write("tpm-ek-root.pem", tpm.ek_root_ca_pem, 0644);
+            const auto conf_tpm = dir.write(
+                "tpm.conf",
+                "connect_host = 127.0.0.1\nport = " + std::to_string(v6_srv.bound_port())
+                    + "\nserver_dns_name = reader.home.internal\nhost_header = reader.home.internal:8443\n"
+                    + "ca_cert = " + ca_path + "\nclient_cert = " + cli_cert_path + "\nclient_key = " + cli_key_path
+                    + "\ntimeout_ms = 45000\nwindows_hello = optional\n"
+                    + "tpm_ek_ca_cert = " + ek_ca_path + "\n",
+                0644);
+
+            // K2: First enroll --tpm before trust-ek refuses and prints exact EK SHA-256 + trust-ek command!
+            expect_throws([&] {
+                static_cast<void>(run_cli({"enroll", "--config", conf_tpm, "--user", "alice", "--tpm"}, rt_store));
+            }, ek_hex, "K2: unconfirmed EK refusal must display exact EK SHA-256 fingerprint");
+
+            {
+                auto rt_incomplete = rt_store;
+                rt_incomplete.request_tpm_enrollment = [](const hp::HelloTpmEnrollEndpoint&) {
+                    hp::HelloTpmEnrollExchangeResult r;
+                    r.completed = false;
+                    r.http_status = 200;
+                    r.reserved = true;
+                    return r;
+                };
+                expect_throws([&] {
+                    static_cast<void>(
+                        run_cli({"enroll", "--config", conf_tpm, "--user", "alice", "--tpm"}, rt_incomplete));
+                }, "registration exchange failed", "Incomplete 200 TPM enrollment accepted");
+            }
+
+            // K1: Confirm EK via trust-ek, inspect via list-eks, then enroll --tpm succeeds!
+            const auto tr_ok = run_cli(
+                {"trust-ek", "--server", "READER.HOME.INTERNAL", "--ek-sha256", ek_hex}, rt_store);
+            check(tr_ok.status == 0
+                      && tr_ok.out.find("Trusted TPM endorsement key for reader 'reader.home.internal'")
+                             != std::string::npos
+                      && tr_ok.out.find(ek_hex) != std::string::npos,
+                  "trust-ek output mismatch");
+
+            const auto listed_eks = run_cli({"list-eks"}, rt_store);
+            check(listed_eks.status == 0
+                      && listed_eks.out == "[1] reader.home.internal ek_spki_sha256=" + ek_hex + "\n",
+                  "list-eks output mismatch");
+
+            const auto tpm_enr = run_cli({"enroll", "--config", conf_tpm, "--user", "alice", "--tpm"}, rt_store);
+            check(tpm_enr.status == 0
+                      && tpm_enr.out.find("Windows Hello and TPM approval keys enrolled for 'alice' on reader 'reader.home.internal' (generation 3).")
+                             != std::string::npos,
+                  "Live enroll --tpm with EK pin + EK CA bundle failed");
+
+            // hello list shows policy=hello-tpm-1.7 and ek_spki_sha256, never raw credential ID "beef1707" (U8, D2).
+            const auto listed_tpm = run_cli({"list", "--user", "alice"}, rt_store);
+            check(listed_tpm.status == 0
+                      && listed_tpm.out.find("policy=hello-tpm-1.7 generation=3") != std::string::npos
+                      && listed_tpm.out.find("ek_spki_sha256=" + ek_hex) != std::string::npos
+                      && !contains_case_insensitive(listed_tpm.out, "beef1707"),
+                  "hello list for hello-tpm-1.7 violated format or U8");
+
+            // untrust-ek removes the EK entry, and second untrust-ek throws!
+            const auto untr = run_cli({"untrust-ek", "--server", "READER.HOME.INTERNAL"}, rt_store);
+            check(untr.status == 0
+                      && untr.out == "Removed trusted TPM endorsement key for reader 'reader.home.internal'.\n",
+                  "untrust-ek output mismatch");
+            expect_throws([&] {
+                static_cast<void>(run_cli({"untrust-ek", "--server", "reader.home.internal"}, rt_store));
+            }, "No trusted TPM endorsement key", "Second untrust-ek succeeded");
+
+            // E6: card binding file STILL untouched by a single byte!
+            check(read_card_bytes() == initial_card_bytes,
+                  "E6: card binding file changed after TPM EK trust/enroll/untrust");
+            v6_srv.stop();
+        }
+
         std::cout << "Windows Hello CLI tests passed.\n";
         return 0;
     } catch (const std::exception& error) {

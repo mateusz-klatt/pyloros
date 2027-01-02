@@ -616,6 +616,44 @@ int main()
             const auto ok_prx = run_doctor({"--proxy-config", proxy_hello_ok.string()}, ok_rt);
             check(ok_prx.status == 0 && ok_prx.out.find("is short for Windows Hello prompts") == std::string::npos,
                   "Doctor must not warn when request_timeout_ms >= 30000");
+
+            // 1.7.0 TPM EK CA bundle check in doctor (K3/K4): valid bundle, expiry warning, expired, non-CA.
+            const auto ek_bundle = temp.write("tpm-ek-bundle.pem", ca.cert_pem + "\n" + other_ca.cert_pem);
+            const auto remote_tpm_ok = temp.write(
+                "remote_tpm_ok.conf",
+                "connect_host = 127.0.0.1\nport = 8443\nserver_dns_name = reader.home.internal\n"
+                "ca_cert = " + ca_pem.string() + "\nclient_cert = " + cli_pem.string()
+                    + "\nclient_key = " + cli_key.string() + "\ntimeout_ms = 45000\n"
+                    + "windows_hello = required\nwindows_hello_tpm = required\n"
+                    + "tpm_ek_ca_cert = " + ek_bundle.string() + "\n");
+            const auto tpm_doc_ok = run_doctor({"--remote-config", remote_tpm_ok.string()}, ok_rt);
+            check(tpm_doc_ok.status == 0
+                      && tpm_doc_ok.out.find("[OK]   Remote TPM EK CA bundle: 2 root certificate(s)\n")
+                             != std::string::npos
+                      && tpm_doc_ok.out.find("[OK]   Remote TPM EK CA certificate: valid") != std::string::npos,
+                  "Doctor must validate configured tpm_ek_ca_cert root bundle");
+
+            const pyloros::DoctorRuntime tpm_exp_rt{
+                [] { return std::vector<std::string>{picc}; },
+                [now] { return now + static_cast<std::time_t>(400) * 86400; },
+                "1.6.0",
+            };
+            const auto tpm_doc_exp = run_doctor({"--remote-config", remote_tpm_ok.string()}, tpm_exp_rt);
+            check(tpm_doc_exp.status == 1
+                      && tpm_doc_exp.out.find("[FAIL] Remote TPM EK CA certificate: expired\n") != std::string::npos,
+                  "Doctor must fail when a configured TPM EK root CA is expired");
+
+            const auto remote_tpm_non_ca = temp.write(
+                "remote_tpm_non_ca.conf",
+                "connect_host = 127.0.0.1\nport = 8443\nserver_dns_name = reader.home.internal\n"
+                "ca_cert = " + ca_pem.string() + "\nclient_cert = " + cli_pem.string()
+                    + "\nclient_key = " + cli_key.string() + "\ntimeout_ms = 45000\n"
+                    + "windows_hello = optional\ntpm_ek_ca_cert = " + cli_pem.string() + "\n");
+            const auto tpm_doc_bad = run_doctor({"--remote-config", remote_tpm_non_ca.string()}, ok_rt);
+            check(tpm_doc_bad.status == 1
+                      && tpm_doc_bad.out.find("TPM EK CA certificate missing CA basic constraints")
+                             != std::string::npos,
+                  "Doctor must reject non-CA certificate in tpm_ek_ca_cert");
         }
 #ifdef _WIN32
         // 6. Windows key-file ACL enforcement in doctor (fail-closed: status 1 on violation).

@@ -1,10 +1,17 @@
 #include "remote_config_internal.hpp"
 #include "file_error.hpp"
 
+#include <openssl/bio.h>
+#include <openssl/crypto.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
@@ -37,6 +44,22 @@ void require(bool condition, const char* message)
     if (!condition) {
         throw std::runtime_error(message);
     }
+}
+
+void free_x509_der(unsigned char* ptr) noexcept
+{
+    OPENSSL_free(ptr);
+}
+
+std::string_view trim_ascii_whitespace(std::string_view text) noexcept
+{
+    constexpr std::string_view ws{" \t\r\n"};
+    const auto first = text.find_first_not_of(ws);
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    const auto last = text.find_last_not_of(ws);
+    return text.substr(first, last - first + 1);
 }
 
 std::string_view trim_spaces(std::string_view text) noexcept
@@ -314,6 +337,21 @@ void apply_client_entry(std::string_view key,
             return;
         }
         throw std::runtime_error("Invalid windows_hello value, expected off, optional, or required");
+    }
+    if (key == "windows_hello_tpm") {
+        if (value == "off") {
+            config.windows_hello_tpm_required = false;
+            return;
+        }
+        if (value == "required") {
+            config.windows_hello_tpm_required = true;
+            return;
+        }
+        throw std::runtime_error("Invalid windows_hello_tpm value, expected off or required");
+    }
+    if (key == "tpm_ek_ca_cert") {
+        config.tpm_ek_ca_cert_path = std::string(value);
+        return;
     }
     throw std::runtime_error("Unknown client configuration key");
 }
@@ -860,6 +898,8 @@ ClientConfig parse_client_config(std::string_view text)
     require(!config.ca_cert_path.empty(), "Missing required ca_cert");
     require(!config.client_cert_path.empty(), "Missing required client_cert");
     require(!config.client_key_path.empty(), "Missing required client_key");
+    require(!config.windows_hello_tpm_required || config.windows_hello != WindowsHelloPolicy::off,
+            "windows_hello_tpm = required requires windows_hello = optional or required");
     if (config.host_header.empty()) {
         config.host_header = config.server_dns_name + ":" + std::to_string(config.port);
     }
@@ -916,6 +956,12 @@ void require_absolute_client_paths(const ClientConfig& config)
             "Remote client_cert path must be absolute and start with a drive letter, for example C:\\ProgramData\\Pyloros\\client.pem");
     require(detail::is_windows_drive_absolute_path(config.client_key_path),
             "Remote client_key path must be absolute and start with a drive letter, for example C:\\ProgramData\\Pyloros\\client.key");
+    if (!config.tpm_ek_ca_cert_path.empty()) {
+        require(!detail::is_windows_unc_or_device_path(config.tpm_ek_ca_cert_path),
+                "Remote tpm_ek_ca_cert path must not be a UNC or device path (\\\\server\\share, \\\\?\\, \\\\.\\)");
+        require(detail::is_windows_drive_absolute_path(config.tpm_ek_ca_cert_path),
+                "Remote tpm_ek_ca_cert path must be absolute and start with a drive letter, for example C:\\ProgramData\\Pyloros\\tpm-ek-ca.pem");
+    }
 #else
     require(std::filesystem::path(config.ca_cert_path).is_absolute(),
             "Remote ca_cert path must be absolute");
@@ -923,6 +969,10 @@ void require_absolute_client_paths(const ClientConfig& config)
             "Remote client_cert path must be absolute");
     require(std::filesystem::path(config.client_key_path).is_absolute(),
             "Remote client_key path must be absolute");
+    if (!config.tpm_ek_ca_cert_path.empty()) {
+        require(std::filesystem::path(config.tpm_ek_ca_cert_path).is_absolute(),
+                "Remote tpm_ek_ca_cert path must be absolute");
+    }
 #endif
 }
 
@@ -1011,6 +1061,47 @@ remote_reader::TlsCredentials load_tls_credentials(const std::filesystem::path& 
     remote_reader::validate_tls_credentials(creds);
     guard.armed = false;
     return creds;
+}
+
+std::vector<std::vector<std::uint8_t>> load_tpm_ek_root_certificates(const std::filesystem::path& path)
+{
+    constexpr std::string_view begin_marker{"-----BEGIN CERTIFICATE-----"};
+    constexpr std::string_view end_marker{"-----END CERTIFICATE-----"};
+
+    std::string pem;
+    read_bounded_file(path, remote_reader::max_pem_size,
+                      "Could not open TPM EK CA certificate PEM file",
+                      "TPM EK CA certificate PEM file exceeds maximum size", pem,
+                      "TPM EK CA certificate PEM file");
+    std::string_view remaining = trim_ascii_whitespace(pem);
+    require(!remaining.empty(), "TPM EK CA certificate PEM file is empty");
+
+    std::vector<std::vector<std::uint8_t>> roots;
+    while (!remaining.empty()) {
+        require(roots.size() < max_tpm_ek_ca_certs, "Too many certificates in TPM EK CA PEM file");
+        require(remaining.starts_with(begin_marker), "Invalid TPM EK CA certificate PEM block");
+        const auto end_pos = remaining.find(end_marker);
+        require(end_pos != std::string_view::npos, "Unterminated TPM EK CA certificate PEM block");
+        const auto block_len = end_pos + end_marker.size();
+        const auto block = remaining.substr(0, block_len);
+
+        const std::unique_ptr<BIO, decltype(&BIO_free)> bio(
+            BIO_new_mem_buf(block.data(), static_cast<int>(block.size())), &BIO_free);
+        require(bio != nullptr, "Could not allocate TPM EK CA PEM reader");
+        const std::unique_ptr<X509, decltype(&X509_free)> cert(
+            PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr), &X509_free);
+        require(cert != nullptr, "Could not parse TPM EK CA certificate PEM");
+        require(X509_check_ca(cert.get()) >= 1, "TPM EK CA certificate missing CA basic constraints");
+
+        unsigned char* der_ptr = nullptr;
+        const int der_len = i2d_X509(cert.get(), &der_ptr);
+        const std::unique_ptr<unsigned char, decltype(&free_x509_der)> der_guard(der_ptr, &free_x509_der);
+        require(der_len > 0, "Could not encode TPM EK CA certificate DER");
+        roots.emplace_back(der_ptr, der_ptr + der_len);
+
+        remaining = trim_ascii_whitespace(remaining.substr(block_len));
+    }
+    return roots;
 }
 
 void populate_client_allowlist(const ProxyConfig& config, remote_reader::ClientAllowlist& allowlist)

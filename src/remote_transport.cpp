@@ -464,7 +464,7 @@ void ApprovalController::notify_hello(const HelloTransportContext& context, Appr
 {
     if (observer_) {
         event.allowed_token_kinds = 0;
-        event.protocol = ProtocolVersion::v5;
+        event.protocol = context.request.protocol;
         event.deadline = context.deadline;
         event.is_windows_hello = true;
         event.hello_purpose = context.request.purpose;
@@ -958,25 +958,35 @@ struct RemoteReaderServer::Impl {
                                       const remote_reader::Fingerprint& client_fp,
                                       View raw_request,
                                       std::string_view authorized_host,
-                                      TimePoint deadline) const
+                                      TimePoint deadline,
+                                      ProtocolVersion hello_version) const
     {
-        const auto hello_req = hello_protocol::parse_hello_challenge_request(raw_request, expected_host, false);
+        const bool is_tpm = (hello_version == ProtocolVersion::v6);
+        const auto hello_req = is_tpm
+            ? hello_protocol::parse_hello_tpm_challenge_request(raw_request, expected_host, false)
+            : hello_protocol::parse_hello_challenge_request(raw_request, expected_host, false);
         if (!hello_req.valid) {
             notify_pre_reservation_rejection(400, "Malformed Windows Hello request", authorized_host,
-                                             ProtocolVersion::v5);
-            return remote_reader::format_error_response(400, "Bad Request", ProtocolVersion::v5);
+                                             hello_version);
+            return remote_reader::format_error_response(400, "Bad Request", hello_version);
         }
-        if (!config.supports_windows_hello || !config.hello_handler) {
-            notify_pre_reservation_rejection(426, "Windows Hello approval is not enabled", authorized_host,
-                                             ProtocolVersion::v5);
-            return remote_reader::format_error_response(426, "Upgrade Required", ProtocolVersion::v5);
+        const bool enabled = is_tpm
+            ? (config.supports_windows_hello && config.supports_windows_hello_tpm)
+            : config.supports_windows_hello;
+        if (!enabled || !config.hello_handler) {
+            notify_pre_reservation_rejection(
+                426,
+                is_tpm ? "Windows Hello TPM approval is not enabled" : "Windows Hello approval is not enabled",
+                authorized_host,
+                hello_version);
+            return remote_reader::format_error_response(426, "Upgrade Required", hello_version);
         }
         if (!allowlist.allows_windows_hello(client_fp)) {
             notify_pre_reservation_rejection(remote_reader::http_status_profile_denied,
                                              "Client is not permitted to use Windows Hello",
-                                             authorized_host, ProtocolVersion::v5);
+                                             authorized_host, hello_version);
             return remote_reader::format_error_response(
-                remote_reader::http_status_profile_denied, "Unprocessable Content", ProtocolVersion::v5);
+                remote_reader::http_status_profile_denied, "Unprocessable Content", hello_version);
         }
 
         try {
@@ -989,14 +999,14 @@ struct RemoteReaderServer::Impl {
             ctx.deadline = deadline;
             ctx.check_disconnected = make_disconnect_probe(client_fd);
             const auto confirm_hello =
-                [ssl, &bio_ctx, deadline, &reserved](std::chrono::milliseconds remaining_ms) -> bool {
+                [ssl, &bio_ctx, deadline, hello_version, &reserved](std::chrono::milliseconds remaining_ms) -> bool {
                     if (reserved) {
                         return false;
                     }
                     try {
                         bio_ctx.deadline = deadline;
                         write_tls_message(
-                            ssl, remote_reader::format_processing_response(remaining_ms, ProtocolVersion::v5));
+                            ssl, remote_reader::format_processing_response(remaining_ms, hello_version));
                         reserved = true;
                         return true;
                     } catch (const std::exception&) {
@@ -1007,43 +1017,79 @@ struct RemoteReaderServer::Impl {
             ctx.derive_exporter = [ssl](const piv::Challenge& bound_challenge) {
                 return hello_protocol::detail::derive_hello_exporter_from_ssl(ssl, bound_challenge);
             };
-            const auto confirm_enroll =
-                [this, ssl, &stream, &bio_ctx, deadline, &hello_req](
-                    std::span<const std::uint8_t> reg_auth_data) -> std::optional<hello_protocol::ParsedHelloRequest> {
-                    try {
-                        bio_ctx.deadline = deadline;
-                        write_tls_message(
-                            ssl,
-                            hello_protocol::format_hello_stage_response(
-                                hello_protocol::HelloResponseStage::registered, reg_auth_data, false));
-                        const auto confirm_raw = stream.read_message();
-                        if (!stream.empty()) {
+            if (!is_tpm) {
+                const auto confirm_enroll =
+                    [this, ssl, &stream, &bio_ctx, deadline, &hello_req](
+                        std::span<const std::uint8_t> reg_auth_data)
+                    -> std::optional<hello_protocol::ParsedHelloRequest> {
+                        try {
+                            bio_ctx.deadline = deadline;
+                            write_tls_message(
+                                ssl,
+                                hello_protocol::format_hello_stage_response(
+                                    hello_protocol::HelloResponseStage::registered, reg_auth_data, false));
+                            const auto confirm_raw = stream.read_message();
+                            if (!stream.empty()) {
+                                return std::nullopt;
+                            }
+                            auto confirm = hello_protocol::parse_hello_challenge_request(
+                                confirm_raw, expected_host, true);
+                            if (!confirm.valid
+                                || confirm.purpose != hello_protocol::HelloPurpose::confirm
+                                || confirm.enroll_account != hello_req.enroll_account
+                                || confirm.nonce == hello_req.nonce) {
+                                return std::nullopt;
+                            }
+                            return confirm;
+                        } catch (...) {
                             return std::nullopt;
                         }
-                        auto confirm = hello_protocol::parse_hello_challenge_request(
-                            confirm_raw, expected_host, true);
-                        if (!confirm.valid
-                            || confirm.purpose != hello_protocol::HelloPurpose::confirm
-                            || confirm.enroll_account != hello_req.enroll_account
-                            || confirm.nonce == hello_req.nonce) {
+                    };
+                ctx.exchange_enrollment_confirm = confirm_enroll;
+            } else {
+                const auto activate_enroll =
+                    [this, ssl, &stream, &bio_ctx, deadline, &hello_req](
+                        std::span<const std::uint8_t> offer_payload)
+                    -> std::optional<hello_protocol::ParsedHelloRequest> {
+                        try {
+                            bio_ctx.deadline = deadline;
+                            write_tls_message(
+                                ssl,
+                                hello_protocol::format_hello_tpm_stage_response(
+                                    hello_protocol::HelloResponseStage::tpm_attested, offer_payload, false),
+                                hello_protocol::max_hello_tpm_http_message_size);
+                            stream.set_max_message_size(hello_protocol::max_hello_tpm_http_message_size);
+                            const auto activate_raw = stream.read_message();
+                            if (!stream.empty()) {
+                                return std::nullopt;
+                            }
+                            auto activate = hello_protocol::parse_hello_tpm_challenge_request(
+                                activate_raw, expected_host, true);
+                            if (!activate.valid
+                                || activate.purpose != hello_protocol::HelloPurpose::activate
+                                || activate.enroll_account != hello_req.enroll_account
+                                || activate.nonce == hello_req.nonce) {
+                                return std::nullopt;
+                            }
+                            return activate;
+                        } catch (...) {
                             return std::nullopt;
                         }
-                        return confirm;
-                    } catch (...) {
-                        return std::nullopt;
-                    }
-                };
-            ctx.exchange_enrollment_confirm = confirm_enroll;
+                    };
+                ctx.exchange_tpm_activation = activate_enroll;
+            }
 
             const auto response = config.hello_handler(ctx);
             if (response.http_status != 200) {
                 return remote_reader::format_error_response(
-                    response.http_status, response.reason, ProtocolVersion::v5);
+                    response.http_status, response.reason, hello_version);
             }
             require_condition(reserved, "Missing reservation");
-            return hello_protocol::format_hello_stage_response(response.stage, response.payload, true);
+            return is_tpm
+                ? hello_protocol::format_hello_tpm_stage_response(response.stage, response.payload, true)
+                : hello_protocol::format_hello_stage_response(response.stage, response.payload, true);
         } catch (...) {
-            return remote_reader::format_error_response(500, "Internal Server Error", ProtocolVersion::v5);
+            return remote_reader::format_error_response(500, "Internal Server Error", hello_version);
         }
     }
 
@@ -1058,9 +1104,10 @@ struct RemoteReaderServer::Impl {
     {
         const auto parsed = remote_reader::parse_versioned_challenge_request(raw_request, expected_host);
         if (parsed.status == remote_reader::RequestParseStatus::upgrade_required
-            && parsed.version == ProtocolVersion::v5) {
+            && (parsed.version == ProtocolVersion::v5 || parsed.version == ProtocolVersion::v6)) {
             return dispatch_hello_request(
-                ssl, stream, bio_ctx, client_fd, client_fp, raw_request, authorized_host, deadline);
+                ssl, stream, bio_ctx, client_fd, client_fp, raw_request, authorized_host, deadline,
+                parsed.version);
         }
         if (parsed.status == remote_reader::RequestParseStatus::bad_request) {
             notify_pre_reservation_rejection(400, "Malformed challenge request", authorized_host);

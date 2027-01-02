@@ -7,6 +7,7 @@
 #include "pyloros/remote_config.hpp"
 #include "remote_socket_internal.hpp"
 #include "remote_tls_internal.hpp"
+#include "tpm_test_fixture.hpp"
 #include "windows_acl_test_helper.hpp"
 
 #include <openssl/bio.h>
@@ -3404,6 +3405,492 @@ int main()
                     close_stream(stdin_sync);
                     proxy_thread.join();
                 }
+            }
+
+            // (J) Protocol 6 (--hello-tpm): CLI option validation, console-mode [protocol v6, method hello-tpm]
+            //     rejection logging (K14), and full live JSONL v4 + 0x07..0x0c TPM auth & 2-step TPM activation
+            //     enrollment orchestration!
+            expect_usage({"--config", conf_hello, "--approval-mode", "jsonl", "--jsonl-events", "3", "--hello-tpm"});
+            expect_usage({"--config", conf_hello, "--approval-mode", "jsonl", "--jsonl-events", "4",
+                          in_flag, "5", out_flag, "6", "--hello-tpm", "--hello-tpm"});
+
+            const pyloros::test_support::SimulatedTpm2 sim_tpm;
+            {
+                pyloros::ProxyRuntime rt_v6_console;
+                rt_v6_console.override_listen_port = static_cast<std::uint16_t>(0);
+                rt_v6_console.list_readers = [] { return std::vector<std::string>{}; };
+                rt_v6_console.wait_until_stop = [&](const rt::RemoteReaderServer& server,
+                                                    rt::ApprovalController&,
+                                                    pyloros::ProxyConsole&) {
+                    hp::HelloClientEndpoint hep;
+                    hep.connect_host = "127.0.0.1";
+                    hep.port = server.bound_port();
+                    hep.server_dns_name = "reader.home.internal";
+                    hep.host_header = "reader.home.internal:8443";
+                    hep.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                    hep.operation = op::PamOperation{"sudo", "alice", "alice", "/dev/pts/1"};
+                    hp::HelloPendingAttempt att(
+                        "reader.home.internal", "alice", 1, srv_spki,
+                        std::string(hello::default_rp_id), std::string(hello::default_origin),
+                        cred_id, user_handle, hello_pub, sim_tpm.tpm_public_key,
+                        pyloros::piv::generate_challenge(), 5s);
+                    const auto hres = hp::request_remote_hello_tpm_auth(hep, att);
+                    check(!hres.verified && !hres.reserved && hres.http_status == 426,
+                          "K14: console mode without --hello-tpm must return 426 on Protocol 6");
+                };
+                const auto res = run_with_runtime({"--config", conf_hello}, std::move(rt_v6_console));
+                check(res.status == 0
+                          && res.out.find("[protocol v6, method hello-tpm]") != std::string::npos,
+                      "Expected [protocol v6, method hello-tpm] in pre-reservation rejection log");
+            }
+
+            {
+                auto duplex = std::make_shared<InMemoryDuplexPipe>();
+                auto stdin_sync = std::make_shared<StreamSync>();
+                ThreadSafeLineStream jsonl_out;
+                ThreadSafeLineStream jsonl_err;
+
+                pyloros::ProxyRuntime rt_tpm;
+                rt_tpm.override_listen_port = static_cast<std::uint16_t>(0);
+                rt_tpm.list_readers = [] { return std::vector<std::string>{}; };
+                rt_tpm.command_in = std::make_shared<SyncInputStream>(stdin_sync);
+                rt_tpm.hello_pipe = duplex->proxy_endpoints();
+
+                std::thread proxy_thread([&] {
+                    const std::array<std::string_view, 7> args{
+                        "--config", conf_hello, "--approval-mode", "jsonl", "--jsonl-events", "4", "--hello-tpm"};
+                    check(pyloros::run_proxy_cli(args, jsonl_out, jsonl_err, std::move(rt_tpm)) == 0,
+                          "serve-proxy --hello-tpm exited non-zero");
+                });
+                struct TpmProxyJoinGuard {
+                    std::shared_ptr<StreamSync> sync;
+                    std::shared_ptr<InMemoryDuplexPipe> pipe;
+                    std::thread& thread;
+                    ~TpmProxyJoinGuard() noexcept
+                    {
+                        try {
+                            push_stream_text(sync, "{\"type\":\"shutdown\"}\n");
+                            close_stream(sync);
+                            pipe->tray_to_proxy.close();
+                            pipe->proxy_to_tray.close();
+                        } catch (...) {
+                        }
+                        if (thread.joinable()) {
+                            thread.join();
+                        }
+                    }
+                } join_guard{stdin_sync, duplex, proxy_thread};
+
+                const auto next_jsonl_line = [&]() { return jsonl_out.next_line(); };
+                const std::string ready_line = next_jsonl_line();
+                const auto colon = ready_line.rfind(':');
+                const auto quote = ready_line.find('"', colon);
+                const auto live_port = static_cast<std::uint16_t>(
+                    std::stoi(ready_line.substr(colon + 1, quote - colon - 1)));
+
+                const auto extract_id_and_digest = [](const std::string& line) {
+                    const auto id_pos = line.find("\"id\":");
+                    check(id_pos != std::string::npos, "Missing id in TPM requested JSONL");
+                    const std::uint64_t id = std::stoull(line.substr(id_pos + 5));
+                    const auto dg_pos = line.find("\"op_digest\":\"");
+                    check(dg_pos != std::string::npos, "Missing op_digest in TPM requested JSONL");
+                    return std::pair{id, line.substr(dg_pos + 13, 64)};
+                };
+                const auto hex_to_digest = [](std::string_view h) {
+                    const auto fp = rr::parse_fingerprint_hex(h);
+                    hello::Digest d{};
+                    std::ranges::copy(fp, d.begin());
+                    return d;
+                };
+
+                const op::PamOperation pam_op{"sudo", "alice", "alice", "/dev/pts/4"};
+                hp::HelloClientEndpoint hep;
+                hep.connect_host = "127.0.0.1";
+                hep.port = live_port;
+                hep.server_dns_name = "reader.home.internal";
+                hep.host_header = "reader.home.internal:8443";
+                hep.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                hep.operation = pam_op;
+
+                // 1) Protocol 6 TPM Auth happy path (K11-K13):
+                {
+                    hp::HelloPendingAttempt att(
+                        "reader.home.internal", "alice", 1, srv_spki,
+                        std::string(hello::default_rp_id), std::string(hello::default_origin),
+                        cred_id, user_handle, hello_pub, sim_tpm.tpm_public_key,
+                        pyloros::piv::generate_challenge(), 5s);
+                    auto fut = std::async(std::launch::async, [&] {
+                        return hp::request_remote_hello_tpm_auth(hep, att);
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    check(req_line.find("\"protocol\":6,\"method\":\"hello-tpm\",\"purpose\":\"auth\"")
+                              != std::string::npos,
+                          "TPM auth requested JSONL missing protocol 6 / hello-tpm");
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    duplex->tray_send(hello::PipeFrame{id, hello::PipeApprove{hex_to_digest(dg)}});
+                    const auto get_frame = duplex->tray_recv();
+                    check(get_frame.has_value()
+                              && std::holds_alternative<hello::PipeTpmGetAssertion>(get_frame->payload),
+                          "Expected PipeTpmGetAssertion (0x07)");
+                    const auto& get_req = std::get<hello::PipeTpmGetAssertion>(get_frame->payload);
+                    const auto [ad, hsig] = sign_hello_w(get_req.challenge_w);
+                    const auto tsig = sim_tpm.sign_tpm_challenge(get_req.tpm_challenge);
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeTpmAssertionResult{
+                            hello::PipeResultStatus::ok, cred_id, {}, ad, hsig, tsig},
+                    });
+                    const auto hres = fut.get();
+                    const std::string app_line = next_jsonl_line();
+                    check(hres.verified && hres.http_status == 200
+                              && app_line.find("\"type\":\"approved\"") != std::string::npos,
+                          "TPM auth happy path over serve-proxy --hello-tpm failed");
+                }
+
+                // 2) Protocol 6 TPM Auth negative cases (reject during prompt, wrong frame, user_cancelled):
+                auto start_tpm_auth = [&]() {
+                    auto att = std::make_shared<hp::HelloPendingAttempt>(
+                        "reader.home.internal", "alice", 1, srv_spki,
+                        std::string(hello::default_rp_id), std::string(hello::default_origin),
+                        cred_id, user_handle, hello_pub, sim_tpm.tpm_public_key,
+                        pyloros::piv::generate_challenge(), 5s);
+                    auto fut = std::async(std::launch::async, [hep, att] {
+                        return hp::request_remote_hello_tpm_auth(hep, *att);
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    duplex->tray_send(hello::PipeFrame{id, hello::PipeApprove{hex_to_digest(dg)}});
+                    check(duplex->tray_recv().has_value(), "Expected PipeTpmGetAssertion");
+                    return std::pair{std::move(fut), id};
+                };
+                {
+                    auto [fut, id] = start_tpm_auth();
+                    push_stream_text(stdin_sync, "{\"type\":\"reject\",\"id\":" + std::to_string(id) + "}\n");
+                    check(duplex->tray_recv().has_value(), "Expected PipeCancel on TPM auth reject");
+                    check(fut.get().http_status == 403 && next_jsonl_line().find("\"rejected\"") != std::string::npos,
+                          "TPM auth reject must return 403");
+                    std::this_thread::sleep_for(2100ms);
+                }
+                {
+                    auto [fut, id] = start_tpm_auth();
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeCredentialResult{hello::PipeResultStatus::user_cancelled, {}, {}},
+                    });
+                    check(duplex->tray_recv().has_value(), "Expected PipeCancel on wrong TPM auth frame");
+                    check(fut.get().http_status == 502 && next_jsonl_line().find("protocol error") != std::string::npos,
+                          "Wrong frame during TPM auth must return 502");
+                    std::this_thread::sleep_for(2100ms);
+                }
+                {
+                    auto [fut, id] = start_tpm_auth();
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeTpmAssertionResult{hello::PipeResultStatus::user_cancelled, {}, {}, {}, {}, {}},
+                    });
+                    check(fut.get().http_status == 403 && next_jsonl_line().find("\"rejected\"") != std::string::npos,
+                          "TPM auth user_cancelled must return 403");
+                    std::this_thread::sleep_for(2100ms);
+                }
+
+                // 3) Protocol 6 2-step TPM Activation Enrollment happy path (K1-K10, R3-R4):
+                hp::HelloTpmEnrollEndpoint teep;
+                teep.connect_host = "127.0.0.1";
+                teep.port = live_port;
+                teep.server_dns_name = "reader.home.internal";
+                teep.host_header = "reader.home.internal:8443";
+                teep.credentials = {ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                teep.account = "alice";
+                teep.user_handle = user_handle;
+                teep.confirmed_ek_spki_sha256 = sim_tpm.ek_spki_sha256;
+                teep.trusted_ek_root_certs_der = {sim_tpm.ek_root_ca_der};
+                teep.registration_nonce = pyloros::piv::generate_challenge();
+                teep.confirmation_nonce = pyloros::piv::generate_challenge();
+                teep.timeout = 5s;
+                {
+                    auto fut = std::async(std::launch::async, [&] {
+                        return hp::request_remote_hello_tpm_enrollment(teep);
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    check(req_line.find("\"protocol\":6,\"method\":\"hello-tpm\",\"purpose\":\"enroll\"")
+                              != std::string::npos,
+                          "TPM enroll requested JSONL missing protocol 6 / hello-tpm");
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    duplex->tray_send(hello::PipeFrame{id, hello::PipeApprove{hex_to_digest(dg)}});
+
+                    const auto make_frame = duplex->tray_recv();
+                    check(make_frame.has_value()
+                              && std::holds_alternative<hello::PipeTpmMakeCredential>(make_frame->payload),
+                          "Expected PipeTpmMakeCredential (0x09)");
+                    const auto& make_req = std::get<hello::PipeTpmMakeCredential>(make_frame->payload);
+                    const auto [cert_info, cert_sig] = sim_tpm.certify_key(make_req.certify_challenge);
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeTpmCredentialResult{
+                            hello::PipeResultStatus::ok,
+                            cred_id,
+                            build_reg_ad(cred_id),
+                            sim_tpm.ek_spki_der,
+                            {sim_tpm.ek_leaf_cert_der, sim_tpm.ek_issuer_cert_der},
+                            sim_tpm.aik_public_area,
+                            sim_tpm.tpm_public_area,
+                            cert_info,
+                            cert_sig,
+                        },
+                    });
+
+                    const auto act_frame = duplex->tray_recv();
+                    check(act_frame.has_value() && act_frame->request_id == id
+                              && std::holds_alternative<hello::PipeTpmActivateConfirm>(act_frame->payload),
+                          "Expected PipeTpmActivateConfirm (0x0b)");
+                    const auto& act_req = std::get<hello::PipeTpmActivateConfirm>(act_frame->payload);
+                    const auto recovered_secret = sim_tpm.activate_credential(act_req.activation_blob);
+                    const auto [ad2, hsig2] = sign_hello_w(act_req.challenge_w);
+                    const auto tsig2 = sim_tpm.sign_tpm_challenge(act_req.tpm_confirm_challenge);
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeTpmActivateResult{
+                            hello::PipeResultStatus::ok,
+                            recovered_secret,
+                            cred_id,
+                            user_handle,
+                            ad2,
+                            hsig2,
+                            tsig2,
+                        },
+                    });
+
+                    const auto eres = fut.get();
+                    const std::string app_line = next_jsonl_line();
+                    check(eres.completed && eres.http_status == 200
+                              && eres.credential_id == cred_id
+                              && eres.public_key == hello_pub
+                              && eres.tpm_public_key == sim_tpm.tpm_public_key
+                              && eres.ek_spki_sha256 == sim_tpm.ek_spki_sha256
+                              && app_line.find("\"type\":\"approved\"") != std::string::npos,
+                          "Full 2-step TPM activation enrollment over serve-proxy --hello-tpm failed");
+                }
+
+                // 4) Protocol 6 TPM Enrollment negative cases covering every branch of execute_hello_tpm_enroll_ceremony:
+                auto start_tpm_enroll_step1 = [&](hp::HelloTpmEnrollEndpoint ep_case) {
+                    ep_case.registration_nonce = pyloros::piv::generate_challenge();
+                    ep_case.confirmation_nonce = pyloros::piv::generate_challenge();
+                    auto fut = std::async(std::launch::async, [ep_case] {
+                        return hp::request_remote_hello_tpm_enrollment(ep_case);
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    duplex->tray_send(hello::PipeFrame{id, hello::PipeApprove{hex_to_digest(dg)}});
+                    const auto make_frame = duplex->tray_recv();
+                    check(make_frame.has_value()
+                              && std::holds_alternative<hello::PipeTpmMakeCredential>(make_frame->payload),
+                          "Expected PipeTpmMakeCredential");
+                    return std::tuple{std::move(fut), id, std::get<hello::PipeTpmMakeCredential>(make_frame->payload)};
+                };
+                const auto send_valid_step1_tpm_cred = [&](std::uint64_t id,
+                                                           const hello::PipeTpmMakeCredential& make_req) {
+                    const auto [cert_info, cert_sig] = sim_tpm.certify_key(make_req.certify_challenge);
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeTpmCredentialResult{
+                            hello::PipeResultStatus::ok,
+                            cred_id,
+                            build_reg_ad(cred_id),
+                            sim_tpm.ek_spki_der,
+                            {sim_tpm.ek_leaf_cert_der, sim_tpm.ek_issuer_cert_der},
+                            sim_tpm.aik_public_area,
+                            sim_tpm.tpm_public_area,
+                            cert_info,
+                            cert_sig,
+                        },
+                    });
+                };
+
+                // 4a) Step 1 reject while MakeCredential prompt open -> 403
+                {
+                    auto [fut, id, _] = start_tpm_enroll_step1(teep);
+                    push_stream_text(stdin_sync, "{\"type\":\"reject\",\"id\":" + std::to_string(id) + "}\n");
+                    check(duplex->tray_recv().has_value(), "Expected PipeCancel on TPM enroll Step 1 reject");
+                    check(fut.get().http_status == 403 && next_jsonl_line().find("\"rejected\"") != std::string::npos,
+                          "TPM enroll Step 1 reject must return 403");
+                    std::this_thread::sleep_for(2100ms);
+                }
+                // 4b) Step 1 wrong frame -> 502
+                {
+                    auto [fut, id, _] = start_tpm_enroll_step1(teep);
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeAssertionResult{hello::PipeResultStatus::user_cancelled, {}, {}, {}, {}},
+                    });
+                    check(duplex->tray_recv().has_value(), "Expected PipeCancel on TPM enroll Step 1 wrong frame");
+                    check(fut.get().http_status == 502 && next_jsonl_line().find("protocol error") != std::string::npos,
+                          "TPM enroll Step 1 wrong frame must return 502");
+                    std::this_thread::sleep_for(2100ms);
+                }
+                // 4c) Step 1 user_cancelled -> 403
+                {
+                    auto [fut, id, _] = start_tpm_enroll_step1(teep);
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeTpmCredentialResult{
+                            hello::PipeResultStatus::user_cancelled, {}, {}, {}, {}, {}, {}, {}, {}},
+                    });
+                    check(fut.get().http_status == 403 && next_jsonl_line().find("\"rejected\"") != std::string::npos,
+                          "TPM enroll Step 1 user_cancelled must return 403");
+                    std::this_thread::sleep_for(2100ms);
+                }
+                // 4d) Step 1 unconfirmed EK (K2) -> client aborts TLS -> !activate_req.has_value() -> PipeCancel + JSONL failed!
+                {
+                    hp::HelloTpmEnrollEndpoint unconfirmed_ep = teep;
+                    unconfirmed_ep.confirmed_ek_spki_sha256.reset();
+                    unconfirmed_ep.registration_nonce = pyloros::piv::generate_challenge();
+                    unconfirmed_ep.confirmation_nonce = pyloros::piv::generate_challenge();
+                    auto fut = std::async(std::launch::async, [unconfirmed_ep] {
+                        expect_throws(
+                            [&] { static_cast<void>(hp::request_remote_hello_tpm_enrollment(unconfirmed_ep)); },
+                            "not confirmed", "Expected UntrustedEndorsementKeyError");
+                    });
+                    const std::string req_line = next_jsonl_line();
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    duplex->tray_send(hello::PipeFrame{id, hello::PipeApprove{hex_to_digest(dg)}});
+                    const auto make_frame = duplex->tray_recv();
+                    check(make_frame.has_value(), "Expected PipeTpmMakeCredential");
+                    send_valid_step1_tpm_cred(id, std::get<hello::PipeTpmMakeCredential>(make_frame->payload));
+                    fut.get();
+                    const auto cancel_frame = duplex->tray_recv();
+                    const std::string fail_line = next_jsonl_line();
+                    check(cancel_frame.has_value()
+                              && std::holds_alternative<hello::PipeCancel>(cancel_frame->payload)
+                              && fail_line.find("enrollment activation failed") != std::string::npos,
+                          "K2 abort after Step 1 must emit PipeCancel + JSONL failed");
+                    std::this_thread::sleep_for(2100ms);
+                }
+                // 4e) Raw mTLS Step 2 activate with wrong credential_id -> activate_req->credential_id != verified_reg.credential_id -> 400!
+                {
+                    const auto n1 = pyloros::piv::generate_challenge();
+                    auto n2 = n1;
+                    n2[0] ^= 0x33;
+                    const auto step1_raw = hp::format_hello_tpm_enroll_request(
+                        "reader.home.internal:8443", n1, "alice", user_handle);
+                    const auto wrong_act_raw = hp::format_hello_tpm_activate_request(
+                        "reader.home.internal:8443", n2, "alice", hello::Bytes{0xde, 0xad},
+                        hello::Bytes{0x01, 0x02, 0x03, 0x04});
+                    const rr::TlsCredentials raw_creds{ca.cert_pem, client_cert.cert_pem, client_cert.key_pem};
+                    std::optional<rt::detail::ProxyConnection> raw_conn;
+                    raw_conn.emplace(raw_creds, "127.0.0.1", live_port, std::chrono::steady_clock::now() + 5s);
+                    raw_conn->handshake("reader.home.internal");
+                    rt::detail::write_tls_message(raw_conn->session(), step1_raw.bytes);
+                    const std::string req_line = next_jsonl_line();
+                    const auto [id, dg] = extract_id_and_digest(req_line);
+                    push_stream_text(stdin_sync,
+                                     "{\"type\":\"displayed\",\"id\":" + std::to_string(id)
+                                         + ",\"op_digest\":\"" + dg + "\"}\n");
+                    duplex->tray_send(hello::PipeFrame{id, hello::PipeApprove{hex_to_digest(dg)}});
+                    const auto make_frame = duplex->tray_recv();
+                    check(make_frame.has_value(), "Expected PipeTpmMakeCredential");
+                    send_valid_step1_tpm_cred(id, std::get<hello::PipeTpmMakeCredential>(make_frame->payload));
+                    rt::detail::TlsHttpStream raw_stream(
+                        raw_conn->session(), hp::max_hello_tpm_http_message_size);
+                    check(rt::detail::extract_http_status_code(
+                              rt::detail::read_http_response_message(raw_stream, raw_conn->bio_context())) == 102,
+                          "Expected 102");
+                    check(rt::detail::extract_http_status_code(
+                              rt::detail::read_http_response_message(raw_stream, raw_conn->bio_context())) == 200,
+                          "Expected 200 tpm-attested");
+                    rt::detail::write_tls_message(
+                        raw_conn->session(), wrong_act_raw.bytes, hp::max_hello_tpm_http_message_size);
+                    check(rt::detail::extract_http_status_code(
+                              rt::detail::read_http_response_message(raw_stream, raw_conn->bio_context())) == 400,
+                          "Mismatched Step 2 activate credential_id must return 400");
+                    check(duplex->tray_recv().has_value()
+                              && next_jsonl_line().find("enrollment activation failed") != std::string::npos,
+                          "Expected PipeCancel + JSONL failed on mismatched activate credential_id");
+                    raw_conn.reset();
+                    std::this_thread::sleep_for(2100ms);
+                }
+                // 4f) Step 2 reject while PipeTpmActivateConfirm is open -> 403
+                {
+                    auto [fut, id, make_req] = start_tpm_enroll_step1(teep);
+                    send_valid_step1_tpm_cred(id, make_req);
+                    check(duplex->tray_recv().has_value(), "Expected PipeTpmActivateConfirm");
+                    push_stream_text(stdin_sync, "{\"type\":\"reject\",\"id\":" + std::to_string(id) + "}\n");
+                    check(duplex->tray_recv().has_value(), "Expected PipeCancel on Step 2 reject");
+                    check(fut.get().http_status == 403 && next_jsonl_line().find("\"rejected\"") != std::string::npos,
+                          "TPM enroll Step 2 reject must return 403");
+                    std::this_thread::sleep_for(2100ms);
+                }
+                // 4g) Step 2 wrong frame -> 502
+                {
+                    auto [fut, id, make_req] = start_tpm_enroll_step1(teep);
+                    send_valid_step1_tpm_cred(id, make_req);
+                    check(duplex->tray_recv().has_value(), "Expected PipeTpmActivateConfirm");
+                    duplex->tray_send(hello::PipeFrame{
+                        id,
+                        hello::PipeAssertionResult{hello::PipeResultStatus::user_cancelled, {}, {}, {}, {}},
+                    });
+                    check(duplex->tray_recv().has_value(), "Expected PipeCancel on Step 2 wrong frame");
+                    check(fut.get().http_status == 502 && next_jsonl_line().find("protocol error") != std::string::npos,
+                          "TPM enroll Step 2 wrong frame must return 502");
+                    std::this_thread::sleep_for(2100ms);
+                }
+                // 4h) Step 2 user_cancelled -> 403, and mismatched credential_id -> 502
+                {
+                    auto [fut1, id1, make_req1] = start_tpm_enroll_step1(teep);
+                    send_valid_step1_tpm_cred(id1, make_req1);
+                    check(duplex->tray_recv().has_value(), "Expected PipeTpmActivateConfirm");
+                    duplex->tray_send(hello::PipeFrame{
+                        id1,
+                        hello::PipeTpmActivateResult{
+                            hello::PipeResultStatus::user_cancelled, {}, {}, {}, {}, {}, {}},
+                    });
+                    check(fut1.get().http_status == 403 && next_jsonl_line().find("\"rejected\"") != std::string::npos,
+                          "TPM enroll Step 2 user_cancelled must return 403");
+                    std::this_thread::sleep_for(2100ms);
+
+                    auto [fut2, id2, make_req2] = start_tpm_enroll_step1(teep);
+                    send_valid_step1_tpm_cred(id2, make_req2);
+                    const auto act_frame = duplex->tray_recv();
+                    check(act_frame.has_value(), "Expected PipeTpmActivateConfirm");
+                    const auto& act_req = std::get<hello::PipeTpmActivateConfirm>(act_frame->payload);
+                    const auto recovered_secret = sim_tpm.activate_credential(act_req.activation_blob);
+                    const auto [ad2, hsig2] = sign_hello_w(act_req.challenge_w);
+                    const auto tsig2 = sim_tpm.sign_tpm_challenge(act_req.tpm_confirm_challenge);
+                    duplex->tray_send(hello::PipeFrame{
+                        id2,
+                        hello::PipeTpmActivateResult{
+                            hello::PipeResultStatus::ok,
+                            recovered_secret,
+                            hello::Bytes{0xaa, 0xbb},
+                            user_handle,
+                            ad2,
+                            hsig2,
+                            tsig2,
+                        },
+                    });
+                    check(fut2.get().http_status == 502
+                              && next_jsonl_line().find("credential mismatch") != std::string::npos,
+                          "TPM enroll Step 2 mismatched credential_id must return 502");
+                    std::this_thread::sleep_for(2100ms);
+                }
+
+                push_stream_text(stdin_sync, "{\"type\":\"shutdown\"}\n");
+                close_stream(stdin_sync);
+                proxy_thread.join();
             }
         }
 

@@ -4465,6 +4465,176 @@ void test_readerless_and_hello_transport_dispatch()
             });
         check(silent_resp.http_status == 200, "Silent ApprovalController handle_hello_request failed");
     }
+
+    // 3. RemoteReaderServer Protocol 6 error & exchange_tpm_activation edge cases (400 malformed,
+    //    426 when supports_windows_hello_tpm=false, 422 unauthorized client, 500 unreserved/throw,
+    //    Step 2 activate reused nonce / wrong account / wrong purpose / pipelined trailing bytes).
+    {
+        auto ca = make_test_ca("Pyloros Hello TPM Transport CA");
+        const auto srv_cert = issue_leaf_cert(ca, "reader", "reader.home.internal", "serverAuth");
+        const auto cli_cert = issue_leaf_cert(ca, "host-a", "host-a.home.internal", "clientAuth");
+        const auto no_hello_cert = issue_leaf_cert(ca, "host-b", "host-b.home.internal", "clientAuth");
+        const TlsCredentials srv_creds{ca.cert_pem, srv_cert.cert_pem, srv_cert.key_pem};
+        const TlsCredentials cli_creds{ca.cert_pem, cli_cert.cert_pem, cli_cert.key_pem};
+        const TlsCredentials no_hello_creds{ca.cert_pem, no_hello_cert.cert_pem, no_hello_cert.key_pem};
+
+        ClientAllowlist allow;
+        allow.enroll(cli_cert.fingerprint, "host-a", true);
+        allow.enroll(no_hello_cert.fingerprint, "host-b", false);
+
+        const auto n1 = pyloros::piv::generate_challenge();
+        const auto valid_v6_enroll = hp::format_hello_tpm_enroll_request(
+            "reader.home.internal:8443", n1, "alice", std::array<std::uint8_t, 4>{1, 2, 3, 4});
+
+        // supports_windows_hello=true but supports_windows_hello_tpm=false -> 426 with ProtocolVersion::v6!
+        {
+            std::vector<PreReservationRejection> rejections;
+            std::mutex rej_mu;
+            ServerConfig cfg_no_tpm;
+            cfg_no_tpm.listen_host = kLoopback;
+            cfg_no_tpm.listen_port = 0;
+            cfg_no_tpm.expected_host_header = "reader.home.internal:8443";
+            cfg_no_tpm.credentials = srv_creds;
+            cfg_no_tpm.supports_windows_hello = true;
+            cfg_no_tpm.supports_windows_hello_tpm = false;
+            cfg_no_tpm.on_pre_reservation_rejection = [&](const PreReservationRejection& r) {
+                std::scoped_lock lock(rej_mu);
+                rejections.push_back(r);
+            };
+            cfg_no_tpm.hello_handler = [](const rt::HelloTransportContext&) -> rt::HelloProxyResponse {
+                return {503, "Unexpected"};
+            };
+            RemoteReaderServer srv_no_tpm(
+                std::move(cfg_no_tpm), allow, pyloros::remote_transport::with_approval,
+                [](const ApprovalRequest&) -> ProxyResponse { return {503, "Unexpected", std::nullopt}; });
+            srv_no_tpm.start();
+            const auto r426 = raw_mtls_exchange(
+                srv_no_tpm.bound_port(), cli_creds, {wire_text(valid_v6_enroll.bytes)});
+            const auto parsed_426 = rr::parse_error_response(as_bytes(r426));
+            check(parsed_426.status_code == 426 && parsed_426.protocol_v6_confirmed,
+                  "Protocol 6 without supports_windows_hello_tpm must return 426 with X-Pyloros-Protocol: 6");
+            srv_no_tpm.stop();
+            std::scoped_lock lock(rej_mu);
+            check(!rejections.empty() && rejections.back().http_status == 426
+                      && rejections.back().protocol == rr::ProtocolVersion::v6,
+                  "Expected ProtocolVersion::v6 in 426 pre-reservation rejection");
+        }
+
+        std::atomic<int> mode{0};
+        std::vector<PreReservationRejection> rejections;
+        std::mutex rej_mu;
+        ServerConfig cfg;
+        cfg.listen_host = kLoopback;
+        cfg.listen_port = 0;
+        cfg.expected_host_header = "reader.home.internal:8443";
+        cfg.credentials = srv_creds;
+        cfg.supports_windows_hello = true;
+        cfg.supports_windows_hello_tpm = true;
+        cfg.on_pre_reservation_rejection = [&](const PreReservationRejection& r) {
+            std::scoped_lock lock(rej_mu);
+            rejections.push_back(r);
+        };
+        cfg.hello_handler = [&](const rt::HelloTransportContext& ctx) -> rt::HelloProxyResponse {
+            const int m = mode.load();
+            if (m == 0) {
+                return rt::HelloProxyResponse{200, "OK", hp::HelloResponseStage::asserted, {0x01}};
+            }
+            if (m == 1) {
+                throw std::runtime_error("tpm boom");
+            }
+            check(ctx.on_reserved(5s), "Protocol 6 on_reserved failed");
+            const hello::Bytes offer_stub{0x11, 0x22, 0x33};
+            const auto activate = ctx.exchange_tpm_activation(offer_stub);
+            if (!activate.has_value()) {
+                return rt::HelloProxyResponse{400, "Bad Request"};
+            }
+            return rt::HelloProxyResponse{200, "OK", hp::HelloResponseStage::confirmed, {0x44}};
+        };
+
+        RemoteReaderServer srv(
+            std::move(cfg), allow, pyloros::remote_transport::with_approval,
+            [](const ApprovalRequest&) -> ProxyResponse { return {503, "Unexpected", std::nullopt}; });
+        srv.start();
+
+        // Malformed Protocol 6 request -> 400 with X-Pyloros-Protocol: 6
+        const std::string bad_v6 =
+            "POST /v1/pyloros/challenge HTTP/1.1\r\n"
+            "Host: reader.home.internal:8443\r\n"
+            "X-Pyloros-Protocol: 6\r\n"
+            "X-Pyloros-Hello-Purpose: invalid\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            "Content-Length: 32\r\n\r\n"
+            + std::string(32, 'B');
+        const auto r400 = raw_mtls_exchange(srv.bound_port(), cli_creds, {bad_v6});
+        check(rr::parse_error_response(as_bytes(r400)).status_code == 400
+                  && rr::parse_error_response(as_bytes(r400)).protocol_v6_confirmed,
+              "Malformed Protocol 6 request must return HTTP 400 with X-Pyloros-Protocol: 6");
+
+        // Client without allow_windows_hello -> 422 with X-Pyloros-Protocol: 6
+        const auto r422 = raw_mtls_exchange(
+            srv.bound_port(), no_hello_creds, {wire_text(valid_v6_enroll.bytes)});
+        check(rr::parse_error_response(as_bytes(r422)).status_code == 422
+                  && rr::parse_error_response(as_bytes(r422)).protocol_v6_confirmed,
+              "Unauthorized Protocol 6 client must receive HTTP 422 with X-Pyloros-Protocol: 6");
+
+        // Unreserved 200 & throwing handler -> 500 with X-Pyloros-Protocol: 6
+        mode.store(0);
+        check(rr::parse_error_response(
+                  as_bytes(raw_mtls_exchange(srv.bound_port(), cli_creds, {wire_text(valid_v6_enroll.bytes)})))
+                  .status_code == 500,
+              "Unreserved Protocol 6 200 must fail closed with 500");
+        mode.store(1);
+        check(rr::parse_error_response(
+                  as_bytes(raw_mtls_exchange(srv.bound_port(), cli_creds, {wire_text(valid_v6_enroll.bytes)})))
+                  .status_code == 500,
+              "Throwing Protocol 6 handler must fail closed with 500");
+
+        // Step 2 exchange_tpm_activation edge cases:
+        mode.store(2);
+        const hello::Bytes blob{0xaa, 0xbb};
+        const auto reused_nonce_act = hp::format_hello_tpm_activate_request(
+            "reader.home.internal:8443", n1, "alice", std::array<std::uint8_t, 2>{9, 9}, blob);
+        check(raw_mtls_exchange(
+                  srv.bound_port(), cli_creds,
+                  {wire_text(valid_v6_enroll.bytes), wire_text(reused_nonce_act.bytes)})
+                  .find("HTTP/1.1 400 Bad Request") != std::string::npos,
+              "Step 2 activate reusing Step 1 nonce must fail with 400");
+
+        auto n2 = n1;
+        n2[0] ^= 0xff;
+        const auto wrong_user_act = hp::format_hello_tpm_activate_request(
+            "reader.home.internal:8443", n2, "bob", std::array<std::uint8_t, 2>{9, 9}, blob);
+        check(raw_mtls_exchange(
+                  srv.bound_port(), cli_creds,
+                  {wire_text(valid_v6_enroll.bytes), wire_text(wrong_user_act.bytes)})
+                  .find("HTTP/1.1 400 Bad Request") != std::string::npos,
+              "Step 2 activate for different account must fail with 400");
+
+        const auto wrong_purpose_act = hp::format_hello_tpm_enroll_request(
+            "reader.home.internal:8443", n2, "alice", std::array<std::uint8_t, 4>{1, 2, 3, 4});
+        check(raw_mtls_exchange(
+                  srv.bound_port(), cli_creds,
+                  {wire_text(valid_v6_enroll.bytes), wire_text(wrong_purpose_act.bytes)})
+                  .find("HTTP/1.1 400 Bad Request") != std::string::npos,
+              "Step 2 non-activate purpose must fail with 400");
+
+        const auto valid_act = hp::format_hello_tpm_activate_request(
+            "reader.home.internal:8443", n2, "alice", std::array<std::uint8_t, 2>{9, 9}, blob);
+        check(raw_mtls_exchange(
+                  srv.bound_port(), cli_creds,
+                  {wire_text(valid_v6_enroll.bytes), wire_text(valid_act.bytes) + "EXTRA"})
+                  .find("HTTP/1.1 400 Bad Request") != std::string::npos,
+              "Step 2 activate pipelined trailing bytes must fail with 400");
+
+        // Valid Step 2 activate succeeds with 200 confirmed:
+        check(raw_mtls_exchange(
+                  srv.bound_port(), cli_creds,
+                  {wire_text(valid_v6_enroll.bytes), wire_text(valid_act.bytes)})
+                  .find("X-Pyloros-Hello-Stage: confirmed") != std::string::npos,
+              "Valid Step 2 activate must return 200 confirmed");
+
+        srv.stop();
+    }
 }
 
 void test_require_operation_policy_mtls()
