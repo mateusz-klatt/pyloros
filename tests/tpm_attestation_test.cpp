@@ -1,3 +1,4 @@
+#include "hello_tpm_vectors.hpp"
 #include "pyloros/tpm_attestation.hpp"
 #include "tpm_attestation_vectors.hpp"
 
@@ -1010,6 +1011,33 @@ void test_endorsement_keys_and_make_credential()
     check(foreign_failed, "Activation challenge accepted for foreign AIK name");
 }
 
+void test_independent_tpm_spec_vectors()
+{
+    const auto ek_spki = from_hex(hello_tpm_vectors::ek_spki_der);
+    const auto expected_fp = as_array<32>(from_hex(hello_tpm_vectors::ek_spki_sha256));
+    check(tpm::endorsement_key_sha256(ek_spki) == expected_fp,
+          "Independent EK SPKI SHA-256 vector mismatch");
+
+    const auto good_aik = from_hex(hello_tpm_vectors::good_aik_area);
+    const auto challenge = tpm::make_credential_challenge(ek_spki, good_aik);
+    // Raw TPM2B_ID_OBJECT (2 + 2 + 32 + 34 = 70) || TPM2B_ENCRYPTED_SECRET (2 + 256 = 258) = 328 bytes.
+    check(challenge.blob.size() == 328 && challenge.blob[0] == 0x00 && challenge.blob[1] == 68
+              && challenge.blob[2] == 0x00 && challenge.blob[3] == 32
+              && challenge.blob[70] == 0x01 && challenge.blob[71] == 0x00,
+          "Unexpected TPM2_MakeCredential wire layout for independent RSA-2048 EK/AIK");
+
+    for (const auto& tc : hello_tpm_vectors::bad_aik_cases) {
+        const auto bad_aik = from_hex(tc.attestation_area);
+        bool refused = false;
+        try {
+            static_cast<void>(tpm::make_credential_challenge(ek_spki, bad_aik));
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        check(refused, std::string("Independent bad AIK was accepted: ") + std::string(tc.name));
+    }
+}
+
 } // namespace
 
 int main()
@@ -1025,6 +1053,7 @@ int main()
         test_certificate_limits();
         test_chain();
         test_endorsement_keys_and_make_credential();
+        test_independent_tpm_spec_vectors();
         std::cout << "TPM attestation tests passed\n";
         return 0;
     } catch (const std::exception& error) {
