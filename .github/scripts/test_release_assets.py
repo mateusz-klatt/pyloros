@@ -3,6 +3,7 @@
 from contextlib import redirect_stdout
 import copy
 import hashlib
+from http.client import IncompleteRead
 import io
 import json
 import os
@@ -76,8 +77,8 @@ class FakeGitHub:
             if failure == "starter":
                 asset.update(state="starter", size=0, digest=None)
                 raise HTTPError(url, 502, "Upstream unavailable", {}, None)
-            if failure == "uploaded":
-                raise TimeoutError("The upload was committed but its response was lost")
+            if isinstance(failure, Exception):
+                raise failure
             if failure == "forbidden":
                 del self.assets[name]
                 raise HTTPError(url, 403, "Forbidden", {}, None)
@@ -146,10 +147,13 @@ class ReleaseAssetsTest(unittest.TestCase):
         self.assertEqual(self.api.uploads, [first, *self.assets])
 
     def test_lost_response_does_not_repeat_a_committed_upload(self):
-        self.api.fail_next_upload = "uploaded"
-        self.assertEqual(self.upload(), 42)
-        self.assertEqual(self.api.uploads, list(self.assets))
-        self.assertEqual(self.api.deletions, [])
+        for error in (TimeoutError("The response was lost"), IncompleteRead(b"{")):
+            with self.subTest(error=error):
+                self.api = FakeGitHub()
+                self.api.fail_next_upload = error
+                self.assertEqual(self.upload(), 42)
+                self.assertEqual(self.api.uploads, list(self.assets))
+                self.assertEqual(self.api.deletions, [])
 
     def test_interrupted_create_resumes_without_a_second_draft(self):
         self.api.fail_create_response = True

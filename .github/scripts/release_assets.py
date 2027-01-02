@@ -3,6 +3,7 @@
 import argparse
 from dataclasses import dataclass
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -178,7 +179,7 @@ def upload_asset(api: GitHub, release_id: int, intent: DraftIntent,
             error.close()
             if error.code not in RETRYABLE_UPLOAD_ERRORS:
                 raise
-        except (URLError, TimeoutError, ConnectionError):
+        except (URLError, TimeoutError, ConnectionError, HTTPException):
             pass
         else:
             verify_uploaded(uploaded, asset)
@@ -262,7 +263,7 @@ def main() -> None:
     intent = DraftIntent(tag, commit, prerelease == "true", run_id, digest)
     try:
         release_id = upload_draft(GitHub(os.environ["GITHUB_TOKEN"]), intent, assets)
-    except (ValueError, HTTPError, URLError, TimeoutError, ConnectionError) as error:
+    except (ValueError, HTTPError, URLError, TimeoutError, ConnectionError, HTTPException) as error:
         sys.exit(f"Draft upload stopped: {error}. Rerun only the draft upload job from the same workflow run.")
     report_draft(release_id, intent, assets)
 
