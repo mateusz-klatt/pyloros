@@ -708,6 +708,12 @@ void test_tpm_dual_key_challenges_wire_and_pipe_frames()
     trail_conf.push_back(0);
     expect_throws([&] { static_cast<void>(hello::decode_wire_tpm_activation_confirmation(trail_conf)); },
                   "trailing 0x05");
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::encode_wire_tpm_activation_confirmation(
+                hello::WireTpmActivationConfirmation{t_confirm, base_assertion, {}}));
+        },
+        "Empty tpm_signature in WireTpmActivationConfirmation encode");
 
     // Pipe frames 0x07..0x0c round-trip, directional helper, and validation bounds.
     const std::vector<hello::PipeFrame> tpm_frames{
