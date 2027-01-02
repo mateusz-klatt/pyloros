@@ -97,13 +97,14 @@ Before cutting `v1.0.0`, the C++20 production codebase went through internal rev
 All prebuilt CLI and C SDK release binaries embed OpenSSL 3 statically (`-DOPENSSL_USE_STATIC_LIBS=ON`):
 
 - **`mateusz-klatt/pyloros` CLI and C SDK archives:** `pylorosctl` / `pylorosctl.exe` and `libpyloros.so` / `libpyloros.dylib` / `pyloros.dll` across `linux_amd64`, `linux_arm64`, `darwin_arm64`, `darwin_amd64`, and `windows_amd64`.
-- **Downstream packages redistributing those binaries:** `ie.klatt.pyloros:pyloros` native JARs on Maven Central (`mateusz-klatt/pyloros-java`), the `Pyloros` NuGet package, and the `Pyloros.Tray` Windows installer bundling `pylorosctl.exe` (`mateusz-klatt/pyloros-dotnet`).
+- **Downstream packages redistributing those binaries:** `ie.klatt.pyloros:pyloros` native JARs on Maven Central (`mateusz-klatt/pyloros-java`), and the `Pyloros.Tray` Windows installer bundling `pylorosctl.exe` (`mateusz-klatt/pyloros-dotnet`).
+- **Programs that use the `Pyloros` NuGet package:** the package contains only managed code. The program brings the library from the C SDK archive itself, so its author must replace that file and the SHA-256 that the program expects.
 
 Because OpenSSL is linked statically into those artifacts, operating-system OpenSSL updates on end-user machines do **not** patch them. By contrast, `pam_pyloros.so` — both in the prebuilt `pyloros-pam_<version>_linux_amd64.tar.gz` / `pyloros-pam_<version>_linux_arm64.tar.gz` archives and when built from source against the host distribution's shared OpenSSL (the default when `-DOPENSSL_USE_STATIC_LIBS=ON` is not set) — links dynamically against `libssl.so.3` and `libcrypto.so.3`, so it receives distro OpenSSL updates automatically without rebuilding Pyloros.
 
 Release builds take static OpenSSL 3 from these sources:
 
-- **`linux_amd64` and `linux_arm64`:** Ubuntu 24.04 apt `libssl-dev`, which Ubuntu maintains.
+- **`linux_amd64` and `linux_arm64`:** Ubuntu 24.04 apt `libssl-dev`, which Ubuntu maintains. Ubuntu adds security fixes without changing the version text, so these files always say `OpenSSL 3.0.13`. The release runner logs show the exact package version.
 - **`darwin_arm64` and `darwin_amd64`:** Homebrew `openssl@3`.
 - **`windows_amd64`:** the official source archive of an OpenSSL LTS release, pinned by SHA-256 and built in the release workflow by `.github/scripts/windows_openssl.py`. A release stops before signing if OpenSSL has published a newer patch release of that series, or if support for the series has ended. The signed files must contain exactly the pinned version. See [Updating OpenSSL for Windows](docs/release.md#updating-openssl-for-windows).
 
