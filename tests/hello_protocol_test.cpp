@@ -838,6 +838,32 @@ void test_live_mtls_protocol_v5_auth_and_enrollment()
                   "V17: rotated CA/cert/port with same server key and DNS SAN must verify");
         }
 
+        // Silent prompt callback (on_approval_prompt = {}) on 102 -> 200 auth response + 422 auth response.
+        {
+            hp::HelloClientEndpoint silent_ep = auth_ep;
+            silent_ep.on_approval_prompt = {};
+            hp::HelloPendingAttempt attempt(
+                "reader.home.internal", "alice", 1, srv1_spki,
+                std::string(hello::default_rp_id), std::string(hello::default_origin),
+                enrolled_cred_id, enrolled_handle, hello_key.public_key,
+                pyloros::piv::generate_challenge(), 5s);
+            const auto res = hp::request_remote_hello_auth(silent_ep, attempt);
+            check(res.verified && res.reserved && res.http_status == 200,
+                  "Auth without on_approval_prompt callback must still verify");
+        }
+        mode.store(6);
+        {
+            hp::HelloPendingAttempt attempt(
+                "reader.home.internal", "alice", 1, srv1_spki,
+                std::string(hello::default_rp_id), std::string(hello::default_origin),
+                enrolled_cred_id, enrolled_handle, hello_key.public_key,
+                pyloros::piv::generate_challenge(), 5s);
+            const auto res422 = hp::request_remote_hello_auth(auth_ep, attempt);
+            check(!res422.verified && !res422.reserved && res422.http_status == 422,
+                  "Auth HTTP 422 response must verify v5 header and return status 422");
+        }
+        mode.store(0);
+
         // V17 negative: unknown CA1 against CA2 server fails TLS handshake!
         {
             hp::HelloClientEndpoint untrusted_ep = auth_ep;
@@ -949,6 +975,8 @@ void test_hello_pipe_io_and_broker()
                   "Windows Hello pipe", "Zero handle accepted");
     expect_throws([] { static_cast<void>(pyloros::open_hello_pipe_handles("abc", "1")); },
                   "Windows Hello pipe", "Non-numeric handle accepted");
+    expect_throws([] { static_cast<void>(pyloros::open_hello_pipe_handles("12abc", "1")); },
+                  "Windows Hello pipe", "Trailing handle characters accepted");
     expect_throws([] { static_cast<void>(pyloros::open_hello_pipe_handles("42", "42")); },
                   "distinct", "Identical in/out handles accepted");
 
@@ -1002,6 +1030,13 @@ void test_hello_pipe_io_and_broker()
         const auto got = broker.wait_for_frame(11, std::chrono::steady_clock::now() + 3s, [] { return false; });
         check(got.has_value() && got->request_id == 11, "Win32 pipe broker did not receive matching frame");
 
+        // Deadline timeout (with and without abort predicate) & non-matching end_request while pipe stays open.
+        broker.end_request(999);
+        const auto timed_out = broker.wait_for_frame(11, std::chrono::steady_clock::now() + 25ms, {});
+        check(!timed_out.has_value() && !broker.closed(), "Win32 timeout should return nullopt without closing broker");
+        const auto aborted = broker.wait_for_frame(11, std::chrono::steady_clock::now() + 3s, [] { return true; });
+        check(!aborted.has_value(), "Win32 abort predicate must return nullopt immediately");
+
         broker.write_frame(hello::PipeFrame{11, hello::PipeCancel{hello::PipeCancelReason::rejected}});
         std::array<std::uint8_t, 64> out_buf{};
         DWORD rd = 0;
@@ -1036,7 +1071,12 @@ void test_hello_pipe_io_and_broker()
         const std::array<std::uint8_t, 1> one_byte{0x01};
         expect_throws([&] { ep2.write(one_byte); },
                       "output pipe write failed", "Writing to broken Win32 output pipe must throw");
-        ep2.close();
+        {
+            pyloros::HelloPipeBroker stop_while_open(std::move(ep2));
+            std::this_thread::sleep_for(20ms);
+            stop_while_open.stop();
+            check(stop_while_open.closed(), "Stopped Win32 pipe broker must report closed");
+        }
         ::CloseHandle(p_in_w);
     }
 #else

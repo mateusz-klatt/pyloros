@@ -1152,6 +1152,18 @@ remote_transport::HelloSlotOutcome execute_hello_ceremony(
     }
 }
 
+remote_transport::HelloProxyResponse handle_proxy_hello_request(
+    remote_transport::ApprovalController& approval,
+    HelloPipeBroker& broker,
+    const remote_transport::HelloTransportContext& ctx)
+{
+    const auto run_slot =
+        [&broker, &ctx](const remote_transport::HelloSlotSession& session) {
+            return execute_hello_ceremony(broker, ctx, session);
+        };
+    return approval.handle_hello_request(ctx, run_slot);
+}
+
 struct ProxyOptions {
     std::string config_path;
     std::optional<std::string> reader;
@@ -1402,13 +1414,12 @@ static int serve_proxy(std::span<const std::string_view> args,
         !console.jsonl || console.events == JsonlEvents::operation || console.events == JsonlEvents::hello;
     if (hello_broker.has_value()) {
         server_config.supports_windows_hello = true;
-        server_config.hello_handler = [&approval, &broker = *hello_broker](
-                                          const remote_transport::HelloTransportContext& ctx) {
-            return approval.handle_hello_request(
-                ctx, [&broker, &ctx](const remote_transport::HelloSlotSession& session) {
-                    return execute_hello_ceremony(broker, ctx, session);
-                });
-        };
+        HelloPipeBroker* const broker_ptr = &*hello_broker;
+        const auto hello_handler =
+            [&approval, broker_ptr](const remote_transport::HelloTransportContext& ctx) {
+                return handle_proxy_hello_request(approval, *broker_ptr, ctx);
+            };
+        server_config.hello_handler = hello_handler;
     }
     const auto log_rejection = [&console, &rejections, &diagnostics](
                                    const remote_transport::PreReservationRejection& rejection) {

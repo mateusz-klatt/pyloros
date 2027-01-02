@@ -1,7 +1,3 @@
-#include "../src/remote_socket_internal.hpp"
-#include "emv_fixture.hpp"
-#include "pyloros/remote_transport.hpp"
-
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -9,6 +5,13 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#endif
+
+#include "../src/remote_socket_internal.hpp"
+#include "emv_fixture.hpp"
+#include "pyloros/remote_transport.hpp"
+
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -1387,7 +1390,7 @@ void test_security_framing_validation_and_connection_cap()
         }
 
         // stop() ends the wait early. The best of five rounds is compared, so one slow round is no failure.
-        auto fastest_stop = std::chrono::steady_clock::duration::max();
+        auto fastest_stop = (std::chrono::steady_clock::duration::max)();
         for (int round = 0; round < 5; ++round) {
             RemoteReaderServer stopped(single_cfg, allowlist, dummy_handler);
             stopped.start();
@@ -4189,12 +4192,14 @@ void test_readerless_and_hello_transport_dispatch()
 
         // Observer rejecting synchronously during requested event (e.g. U7 op_digest failure) skips callback!
         bool callback_called_after_sync_reject = false;
+        ApprovalController* sync_rej_ptr = nullptr;
         ApprovalController sync_rej_ctrl(
-            [&](const ApprovalEvent& ev) {
-                if (ev.kind == ApprovalEventKind::requested) {
-                    static_cast<void>(sync_rej_ctrl.reject_request(ev.request_id));
+            [&sync_rej_ptr](const ApprovalEvent& ev) {
+                if (ev.kind == ApprovalEventKind::requested && sync_rej_ptr != nullptr) {
+                    static_cast<void>(sync_rej_ptr->reject_request(ev.request_id));
                 }
             });
+        sync_rej_ptr = &sync_rej_ctrl;
         const auto sync_rej_res = sync_rej_ctrl.handle_hello_request(
             ctx, [&](const rt::HelloSlotSession&) -> rt::HelloSlotOutcome {
                 callback_called_after_sync_reject = true;

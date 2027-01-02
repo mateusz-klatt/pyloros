@@ -67,7 +67,7 @@ public:
 private:
     struct State {
         HelloPipeEndpoints endpoints;
-        mutable std::mutex mutex;
+        std::mutex mutex;
         std::mutex write_mutex;
         std::condition_variable cv;
         std::deque<hello::PipeFrame> inbound;

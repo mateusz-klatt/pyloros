@@ -59,21 +59,21 @@ bool is_tray_to_proxy_frame(const hello::PipePayload& payload) noexcept
 struct SharedWinPipe {
     HANDLE in_handle{INVALID_HANDLE_VALUE};
     HANDLE out_handle{INVALID_HANDLE_VALUE};
+    HANDLE stop_event{nullptr};
     std::mutex close_mutex;
 
     ~SharedWinPipe()
     {
         close_both();
+        ::CloseHandle(in_handle);
+        ::CloseHandle(stop_event);
     }
 
     void close_both() noexcept
     {
         std::scoped_lock lock(close_mutex);
-        if (in_handle != INVALID_HANDLE_VALUE && in_handle != nullptr) {
-            ::CloseHandle(in_handle);
-            in_handle = INVALID_HANDLE_VALUE;
-        }
-        if (out_handle != INVALID_HANDLE_VALUE && out_handle != nullptr) {
+        static_cast<void>(::SetEvent(stop_event));
+        if (out_handle != INVALID_HANDLE_VALUE) {
             ::CloseHandle(out_handle);
             out_handle = INVALID_HANDLE_VALUE;
         }
@@ -89,7 +89,6 @@ HANDLE parse_validated_win_pipe_handle(std::string_view text)
     require(ptr == text.data() + text.size(), "Trailing characters in Windows Hello pipe handle");
     require(raw > 0, "Zero Windows Hello pipe handle");
     const HANDLE handle = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(raw));
-    require(handle != INVALID_HANDLE_VALUE, "Invalid Windows Hello pipe handle");
     require(::GetFileType(handle) == FILE_TYPE_PIPE,
             "Windows Hello pipe handle does not refer to an anonymous pipe");
     require(::SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != 0,
@@ -158,25 +157,42 @@ HelloPipeEndpoints open_hello_pipe_handles(std::string_view in_handle_text,
     require(in_handle_text != out_handle_text, "Windows Hello input and output handles must be distinct");
     const HANDLE in_h = parse_validated_win_pipe_handle(in_handle_text);
     const HANDLE out_h = parse_validated_win_pipe_handle(out_handle_text);
+    const HANDLE stop_ev = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    require(stop_ev != nullptr, "Could not create Windows Hello pipe stop event");
     auto shared = std::make_shared<SharedWinPipe>();
     shared->in_handle = in_h;
     shared->out_handle = out_h;
+    shared->stop_event = stop_ev;
 
     HelloPipeEndpoints endpoints;
     endpoints.read = [shared](std::uint8_t* dst, std::size_t max_bytes) -> std::size_t {
         const DWORD chunk = static_cast<DWORD>((std::min<std::size_t>)(max_bytes, 65536));
-        DWORD got = 0;
-        if (::ReadFile(shared->in_handle, dst, chunk, &got, nullptr) == 0) {
-            return 0;
+        for (;;) {
+            DWORD avail = 0;
+            if (::PeekNamedPipe(shared->in_handle, nullptr, 0, nullptr, &avail, nullptr) == 0) {
+                return 0;
+            }
+            if (avail > 0) {
+                DWORD got = 0;
+                static_cast<void>(::ReadFile(shared->in_handle, dst, (std::min)(chunk, avail), &got, nullptr));
+                return static_cast<std::size_t>(got);
+            }
+            if (::WaitForSingleObject(shared->stop_event, 15) == WAIT_OBJECT_0) {
+                return 0;
+            }
         }
-        return static_cast<std::size_t>(got);
     };
     endpoints.write = [shared](std::span<const std::uint8_t> src) {
         std::size_t written = 0;
         while (written < src.size()) {
             const DWORD chunk = static_cast<DWORD>((std::min<std::size_t>)(src.size() - written, 65536));
+            HANDLE out_snapshot = INVALID_HANDLE_VALUE;
+            {
+                std::scoped_lock lock(shared->close_mutex);
+                out_snapshot = shared->out_handle;
+            }
             DWORD sent = 0;
-            require(::WriteFile(shared->out_handle, src.data() + written, chunk, &sent, nullptr) != 0 && sent > 0,
+            require(::WriteFile(out_snapshot, src.data() + written, chunk, &sent, nullptr) != 0,
                     "Windows Hello output pipe write failed");
             written += static_cast<std::size_t>(sent);
         }

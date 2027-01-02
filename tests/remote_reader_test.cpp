@@ -1865,13 +1865,18 @@ void test_protocol_v4_responses()
         "POST /v1/pyloros/challenge HTTP/1.1\r\n"
         "Host: reader.home.internal:8443\r\n"
         "X-Pyloros-Protocol: 5\r\n"
+        "X-Pyloros-Operation: 010101047375646f040a2f6465762f7074732f33\r\n"
+        "X-Pyloros-Token-Kinds: piv-p256\r\n"
         "Content-Type: application/octet-stream\r\n"
         "Content-Length: 32\r\n\r\n"
         + std::string(32, 'N');
     const auto parsed_v5 = reader::parse_versioned_challenge_request(to_bytes(raw_v5_req), "reader.home.internal:8443");
     check(parsed_v5.status == reader::RequestParseStatus::upgrade_required
-              && parsed_v5.version == ProtocolVersion::v5,
-          "Protocol 5 request must report upgrade_required with version v5 to legacy parser");
+              && parsed_v5.version == ProtocolVersion::v5
+              && parsed_v5.challenge == Challenge{}
+              && !parsed_v5.requested_token_kinds.has_value()
+              && !parsed_v5.operation.has_value(),
+          "Protocol 5 request must report upgrade_required with version v5 and carry no legacy data");
 
     reader::Fingerprint fp_a{};
     fp_a.fill(0x11);

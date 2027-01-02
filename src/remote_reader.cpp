@@ -776,7 +776,7 @@ VersionedChallengeRequest parse_versioned_challenge_request(View raw, std::strin
             return {RequestParseStatus::ok, ProtocolVersion::v3, validated.challenge, requested};
         }
         if (proto->second == protocol_version_v5) {
-            return {RequestParseStatus::upgrade_required, ProtocolVersion::v5, validated.challenge, std::nullopt};
+            return {RequestParseStatus::upgrade_required, ProtocolVersion::v5, {}, std::nullopt};
         }
         return {RequestParseStatus::upgrade_required, ProtocolVersion::v2, {}, std::nullopt};
     } catch (const std::runtime_error&) {
