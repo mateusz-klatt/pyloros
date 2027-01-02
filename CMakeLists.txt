@@ -103,6 +103,10 @@ add_library(pyloros_operation STATIC src/operation.cpp)
 target_include_directories(pyloros_operation PUBLIC include)
 target_link_libraries(pyloros_operation PRIVATE pyloros_account_name OpenSSL::Crypto)
 
+add_library(pyloros_hello STATIC src/hello.cpp)
+target_include_directories(pyloros_hello PUBLIC include src)
+target_link_libraries(pyloros_hello PUBLIC pyloros_piv PRIVATE pyloros_account_name OpenSSL::Crypto)
+
 add_library(pyloros_remote_reader STATIC src/remote_reader.cpp)
 target_include_directories(pyloros_remote_reader PUBLIC include)
 target_link_libraries(pyloros_remote_reader PUBLIC pyloros_token pyloros_operation PRIVATE OpenSSL::SSL OpenSSL::Crypto)
@@ -195,6 +199,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_library(pyloros_bindings STATIC src/bindings.cpp)
     target_include_directories(pyloros_bindings PUBLIC include)
     target_link_libraries(pyloros_bindings PUBLIC pyloros_account_name)
+    add_library(pyloros_hello_bindings STATIC src/hello_bindings.cpp)
+    target_include_directories(pyloros_hello_bindings PUBLIC include src)
+    target_link_libraries(pyloros_hello_bindings PUBLIC pyloros_hello pyloros_account_name PRIVATE OpenSSL::Crypto)
     add_library(pyloros_deadline STATIC src/deadline_supervisor.cpp)
     target_include_directories(pyloros_deadline PUBLIC include)
     target_link_libraries(pyloros_deadline PRIVATE pyloros_account_name)
@@ -250,6 +257,11 @@ if(BUILD_TESTING)
 
     add_test(NAME hello_vectors
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/hello_vectors.py" --check)
+
+    add_executable(hello_test tests/hello_test.cpp)
+    target_include_directories(hello_test PRIVATE tests)
+    target_link_libraries(hello_test PRIVATE pyloros_hello pyloros_operation pyloros_pki OpenSSL::Crypto)
+    add_test(NAME hello_crypto COMMAND hello_test)
 
     add_executable(remote_reader_test tests/remote_reader_test.cpp)
     target_link_libraries(remote_reader_test PRIVATE pyloros_remote_reader OpenSSL::SSL OpenSSL::Crypto)
@@ -372,6 +384,16 @@ if(BUILD_TESTING)
         target_include_directories(bindings_cli_test PRIVATE src)
         target_link_libraries(bindings_cli_test PRIVATE pyloros_bindings pyloros_token OpenSSL::Crypto)
         add_test(NAME account_bindings_cli COMMAND bindings_cli_test)
+
+        add_executable(hello_bindings_test tests/hello_bindings_test.cpp)
+        target_link_options(hello_bindings_test PRIVATE
+            "LINKER:--wrap=mkdir" "LINKER:--wrap=open" "LINKER:--wrap=fstat" "LINKER:--wrap=openat"
+            "LINKER:--wrap=fsync" "LINKER:--wrap=fchmod" "LINKER:--wrap=renameat" "LINKER:--wrap=unlinkat"
+            "LINKER:--wrap=read" "LINKER:--wrap=__read_chk" "LINKER:--wrap=write" "LINKER:--wrap=fcntl"
+            "LINKER:--wrap=fdopendir" "LINKER:--wrap=readdir")
+        target_include_directories(hello_bindings_test PRIVATE src tests)
+        target_link_libraries(hello_bindings_test PRIVATE pyloros_hello_bindings pyloros_bindings pyloros_token)
+        add_test(NAME hello_account_bindings COMMAND hello_bindings_test)
     endif()
 
     if(TARGET pyloros_deadline)
@@ -427,6 +449,7 @@ add_pyloros_fuzz_target(http pyloros_remote_reader)
 add_pyloros_fuzz_target(config pyloros_remote_config)
 add_pyloros_fuzz_target(piv pyloros_piv)
 add_pyloros_fuzz_target(operation pyloros_operation)
+add_pyloros_fuzz_target(hello pyloros_hello)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_pyloros_fuzz_target(supervisor pyloros_deadline)
 endif()

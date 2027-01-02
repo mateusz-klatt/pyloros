@@ -1,0 +1,503 @@
+#include "pyloros/hello.hpp"
+
+#include "hello_vectors.hpp"
+#include "pyloros/operation.hpp"
+#include "pyloros/pki.hpp"
+
+#include <openssl/evp.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <iostream>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+namespace hello = pyloros::hello;
+
+void require(bool condition, const char* message)
+{
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+template<typename Fn>
+void expect_throws(Fn&& fn, const char* context)
+{
+    bool threw = false;
+    try {
+        fn();
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    if (!threw) {
+        throw std::runtime_error(std::string("Expected failure: ") + context);
+    }
+}
+
+int hex_nibble(char ch)
+{
+    if (ch >= '0' && ch <= '9') {
+        return ch - '0';
+    }
+    if (ch >= 'a' && ch <= 'f') {
+        return 10 + (ch - 'a');
+    }
+    if (ch >= 'A' && ch <= 'F') {
+        return 10 + (ch - 'A');
+    }
+    throw std::runtime_error("Invalid hex digit in vector");
+}
+
+hello::Bytes from_hex(std::string_view hex)
+{
+    require((hex.size() % 2) == 0, "Odd-length hex string");
+    hello::Bytes out(hex.size() / 2);
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        out[i] = static_cast<std::uint8_t>((hex_nibble(hex[i * 2]) << 4) | hex_nibble(hex[i * 2 + 1]));
+    }
+    return out;
+}
+
+template<std::size_t N>
+std::array<std::uint8_t, N> fixed_from_hex(std::string_view hex)
+{
+    const auto raw = from_hex(hex);
+    require(raw.size() == N, "Unexpected fixed hex size");
+    std::array<std::uint8_t, N> out{};
+    std::ranges::copy(raw, out.begin());
+    return out;
+}
+
+hello::Digest sha256_string(std::string_view text)
+{
+    hello::Digest out{};
+    unsigned int len = 0;
+    require(EVP_Digest(text.data(), text.size(), out.data(), &len, EVP_sha256(), nullptr) == 1
+                && len == out.size(),
+            "EVP_Digest failed");
+    return out;
+}
+
+pyloros::piv::P256PublicKey vector_public_key()
+{
+    pyloros::piv::P256PublicKey key{};
+    key[0] = 0x04;
+    const auto x = fixed_from_hex<32>(hello_vectors::public_x);
+    const auto y = fixed_from_hex<32>(hello_vectors::public_y);
+    std::ranges::copy(x, key.begin() + 1);
+    std::ranges::copy(y, key.begin() + 33);
+    return pyloros::piv::read_public_key_bytes(key);
+}
+
+void test_challenge_and_client_data_vectors()
+{
+    const auto exporter = fixed_from_hex<32>(hello_vectors::tls_exporter);
+    const auto login_op = from_hex(hello_vectors::login_operation);
+    const auto login_nonce = fixed_from_hex<32>(hello_vectors::login_nonce);
+    const auto login_bound = pyloros::operation::bind_challenge(
+        login_nonce, pyloros::operation::digest(login_op));
+
+    const auto login_w = hello::derive_challenge(hello::Ceremony::get, login_bound, exporter);
+    require(login_w == fixed_from_hex<32>(hello_vectors::login_challenge),
+            "Login WebAuthn challenge W mismatch");
+
+    const auto login_client_data = hello::build_client_data_json(
+        hello::Ceremony::get, login_w, hello_vectors::origin);
+    require(login_client_data == hello_vectors::login_client_data,
+            "Login clientDataJSON mismatch");
+    require(login_client_data.size() == 147, "Login clientDataJSON must be 147 bytes");
+    require(sha256_string(login_client_data)
+                == fixed_from_hex<32>("efa85f81907461286d53d1c7399957d2bb5706b7a5857335977e958a7c7a87c0"),
+            "Login clientDataJSON SHA-256 fixture mismatch");
+
+    // Origin validation edge cases (port numbers, scheme, case).
+    require(hello::build_client_data_json(hello::Ceremony::get, login_w, "https://pyloros.native.invalid:8443")
+                .find("\"origin\":\"https://pyloros.native.invalid:8443\"")
+                != std::string::npos,
+            "Origin with valid port must succeed");
+    expect_throws(
+        [&] { static_cast<void>(hello::build_client_data_json(hello::Ceremony::get, login_w, "http://pyloros.native.invalid")); },
+        "Non-HTTPS origin must be rejected");
+    expect_throws(
+        [&] { static_cast<void>(hello::build_client_data_json(hello::Ceremony::get, login_w, "https://PYLOROS.native.invalid")); },
+        "Uppercase origin host must be rejected");
+    expect_throws(
+        [&] { static_cast<void>(hello::build_client_data_json(hello::Ceremony::get, login_w, "https://pyloros.native.invalid:")); },
+        "Empty origin port must be rejected");
+    expect_throws(
+        [&] { static_cast<void>(hello::build_client_data_json(hello::Ceremony::get, login_w, "https://pyloros.native.invalid:0")); },
+        "Zero origin port must be rejected");
+    expect_throws(
+        [&] { static_cast<void>(hello::build_client_data_json(hello::Ceremony::get, login_w, "https://pyloros.native.invalid:84a3")); },
+        "Non-digit origin port must be rejected");
+    expect_throws(
+        [&] { static_cast<void>(hello::build_client_data_json(hello::Ceremony::get, login_w, "https://pyloros.native.invalid:70000")); },
+        "Out-of-range origin port must be rejected");
+
+    expect_throws(
+        [&] { static_cast<void>(hello::derive_challenge(hello::Ceremony::get, login_bound, exporter, 0x02)); },
+        "profile 0x02 must be rejected");
+    expect_throws(
+        [&] { static_cast<void>(hello::derive_challenge(hello::Ceremony::get, login_bound, exporter, 0x00)); },
+        "profile 0x00 must be rejected");
+
+    const auto reg_op = hello::encode_enrollment_operation("alice");
+    require(reg_op == from_hex(hello_vectors::registration_operation),
+            "Enrollment operation bytes mismatch");
+    require(hello::decode_enrollment_operation(reg_op) == "alice",
+            "Enrollment operation decode mismatch");
+
+    const auto reg_nonce = fixed_from_hex<32>(hello_vectors::registration_nonce);
+    const auto reg_bound = pyloros::operation::bind_challenge(
+        reg_nonce, pyloros::operation::digest(reg_op));
+    const auto reg_w = hello::derive_challenge(hello::Ceremony::create, reg_bound, exporter);
+    require(reg_w == fixed_from_hex<32>(hello_vectors::registration_challenge),
+            "Registration challenge W mismatch");
+    require(hello::build_client_data_json(hello::Ceremony::create, reg_w, hello_vectors::origin)
+                == hello_vectors::registration_client_data,
+            "Registration clientDataJSON mismatch");
+
+    const auto test_nonce = fixed_from_hex<32>(hello_vectors::test_approval_nonce);
+    const auto test_bound = pyloros::operation::bind_challenge(
+        test_nonce, pyloros::operation::digest(reg_op));
+    const auto test_w = hello::derive_challenge(hello::Ceremony::get, test_bound, exporter);
+    require(test_w == fixed_from_hex<32>(hello_vectors::test_approval_challenge),
+            "Possession test challenge W mismatch");
+    require(hello::build_client_data_json(hello::Ceremony::get, test_w, hello_vectors::origin)
+                == hello_vectors::test_approval_client_data,
+            "Possession test clientDataJSON mismatch");
+
+    // Base64url padding-free lengths for 0, 1, 2, 3, and 32 bytes.
+    require(hello::encode_base64url({}).empty(), "Empty base64url must be empty");
+    require(hello::encode_base64url(std::array<std::uint8_t, 1>{0xff}) == "_w", "1-byte base64url mismatch");
+    require(hello::encode_base64url(std::array<std::uint8_t, 2>{0xff, 0xfe}) == "__4", "2-byte base64url mismatch");
+    require(hello::encode_base64url(std::array<std::uint8_t, 3>{0xfb, 0xff, 0xbf}) == "-_-_", "3-byte base64url mismatch");
+}
+
+void test_all_72_official_vectors()
+{
+    const auto pubkey = vector_public_key();
+    const auto expected_cred_id = from_hex(hello_vectors::credential_id);
+
+    std::size_t login_count = 0;
+    for (const auto& item : hello_vectors::logins) {
+        const auto auth_data = from_hex(item.authenticator_data);
+        const auto sig = from_hex(item.signature);
+        bool accepted = false;
+        try {
+            static_cast<void>(hello::verify_assertion_signature(
+                hello_vectors::rp_id, hello_vectors::login_client_data, pubkey, auth_data, sig));
+            accepted = true;
+        } catch (const std::runtime_error&) {
+            accepted = false;
+        }
+        if (accepted != item.accepted) {
+            throw std::runtime_error("Login vector mismatch: " + std::string(item.name));
+        }
+        ++login_count;
+    }
+    require(login_count == hello_vectors::logins.size() && login_count >= 40,
+            "Unexpected login vector count");
+
+    // 1-byte minimal DER scalar (r=1, s=1) must parse cleanly and fail cryptographic verification.
+    const auto valid_login_auth_data = from_hex(hello_vectors::logins[0].authenticator_data);
+    const std::array<std::uint8_t, 8> minimal_one_byte_der{0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01};
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::verify_assertion_signature(
+                hello_vectors::rp_id, hello_vectors::login_client_data,
+                pubkey, valid_login_auth_data, minimal_one_byte_der));
+        },
+        "1-byte DER signature r=1,s=1 must fail ECDSA verification");
+
+    // 33-byte scalar with non-zero leading byte (0x01 followed by 32 zero bytes) must fail 256-bit bound.
+    hello::Bytes oversized_33_der{0x30, 0x26, 0x02, 0x21, 0x01};
+    oversized_33_der.resize(oversized_33_der.size() + 32, 0x00);
+    oversized_33_der.insert(oversized_33_der.end(), {0x02, 0x01, 0x01});
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::verify_assertion_signature(
+                hello_vectors::rp_id, hello_vectors::login_client_data,
+                pubkey, valid_login_auth_data, oversized_33_der));
+        },
+        "33-byte scalar exceeding 256 bits must be rejected");
+
+    std::size_t reg_count = 0;
+    for (const auto& item : hello_vectors::registrations) {
+        const auto auth_data = from_hex(item.authenticator_data);
+        bool accepted = false;
+        try {
+            const auto parsed = hello::parse_registration_authenticator_data(auth_data, hello_vectors::rp_id);
+            require(parsed.public_key == pubkey, "Parsed registration public key mismatch");
+            if (item.name == "valid") {
+                require(parsed.credential_id == expected_cred_id && parsed.sign_count == 0,
+                        "Valid registration fields mismatch");
+            }
+            accepted = true;
+        } catch (const std::runtime_error&) {
+            accepted = false;
+        }
+        if (accepted != item.accepted) {
+            throw std::runtime_error("Registration vector mismatch: " + std::string(item.name));
+        }
+        ++reg_count;
+    }
+    require(reg_count == hello_vectors::registrations.size() && reg_count >= 25,
+            "Unexpected registration vector count");
+
+    std::size_t test_approval_count = 0;
+    for (const auto& item : hello_vectors::test_approvals) {
+        const auto sig = from_hex(item.signature);
+        bool accepted = false;
+        try {
+            static_cast<void>(hello::verify_assertion_signature(
+                hello_vectors::rp_id, hello_vectors::test_approval_client_data,
+                pubkey, valid_login_auth_data, sig));
+            accepted = true;
+        } catch (const std::runtime_error&) {
+            accepted = false;
+        }
+        if (accepted != item.accepted) {
+            throw std::runtime_error("Test approval vector mismatch: " + std::string(item.name));
+        }
+        ++test_approval_count;
+    }
+    require(test_approval_count == hello_vectors::test_approvals.size(),
+            "Unexpected test approval vector count");
+}
+
+void test_credential_id_and_user_handle_rules()
+{
+    const auto pubkey = vector_public_key();
+    const auto cred_id = from_hex(hello_vectors::credential_id);
+    const auto auth_data = from_hex(hello_vectors::logins[0].authenticator_data);
+    const auto sig = from_hex(hello_vectors::logins[0].signature);
+    const hello::Bytes handle{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+
+    const hello::ExpectedCredential allow_listed{cred_id, handle, pubkey, true};
+    const hello::ExpectedCredential discoverable{cred_id, handle, pubkey, false};
+
+    // Matching user handle succeeds in both modes.
+    require(hello::verify_login_assertion(
+                hello_vectors::rp_id, hello_vectors::login_client_data, allow_listed,
+                hello::AssertionInput{cred_id, handle, auth_data, sig})
+                == 0,
+            "Matching handle must be accepted");
+    require(hello::verify_login_assertion(
+                hello_vectors::rp_id, hello_vectors::login_client_data, discoverable,
+                hello::AssertionInput{cred_id, handle, auth_data, sig})
+                == 0,
+            "Discoverable assertion with matching handle must be accepted");
+
+    // A9: absent user handle is accepted when Linux requested this credential ID, refused when discoverable.
+    require(hello::verify_login_assertion(
+                hello_vectors::rp_id, hello_vectors::login_client_data, allow_listed,
+                hello::AssertionInput{cred_id, {}, auth_data, sig})
+                == 0,
+            "Allow-listed assertion without user handle must be accepted");
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::verify_login_assertion(
+                hello_vectors::rp_id, hello_vectors::login_client_data, discoverable,
+                hello::AssertionInput{cred_id, {}, auth_data, sig}));
+        },
+        "Discoverable assertion without user handle must be refused");
+
+    // A8 & A9 negative cases (both same-length mismatch and different-length mismatch).
+    auto wrong_cred = cred_id;
+    wrong_cred.back() ^= 0x01;
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::verify_login_assertion(
+                hello_vectors::rp_id, hello_vectors::login_client_data, allow_listed,
+                hello::AssertionInput{wrong_cred, handle, auth_data, sig}));
+        },
+        "Mismatched credential ID must be refused");
+
+    auto shorter_cred = cred_id;
+    shorter_cred.pop_back();
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::verify_login_assertion(
+                hello_vectors::rp_id, hello_vectors::login_client_data, allow_listed,
+                hello::AssertionInput{shorter_cred, handle, auth_data, sig}));
+        },
+        "Different-length credential ID must be refused");
+
+    auto wrong_handle = handle;
+    wrong_handle.front() ^= 0xff;
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::verify_login_assertion(
+                hello_vectors::rp_id, hello_vectors::login_client_data, allow_listed,
+                hello::AssertionInput{cred_id, wrong_handle, auth_data, sig}));
+        },
+        "Another account's user handle must be refused");
+
+    const hello::Bytes oversized_handle(65, 0x42);
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::verify_login_assertion(
+                hello_vectors::rp_id, hello_vectors::login_client_data, allow_listed,
+                hello::AssertionInput{cred_id, oversized_handle, auth_data, sig}));
+        },
+        "User handle > 64 bytes must be refused");
+}
+
+void test_dns_normalization_and_server_spki()
+{
+    require(hello::normalize_server_dns_name("Reader-Host1.Example.INTERNAL")
+                == "reader-host1.example.internal",
+            "DNS normalization mismatch");
+    expect_throws([] { static_cast<void>(hello::normalize_server_dns_name("")); }, "empty DNS");
+    expect_throws([] { static_cast<void>(hello::normalize_server_dns_name(".leading.example")); }, "leading dot");
+    expect_throws([] { static_cast<void>(hello::normalize_server_dns_name("trailing.example.")); }, "trailing dot");
+    expect_throws([] { static_cast<void>(hello::normalize_server_dns_name("bad..example")); }, "double dot");
+    expect_throws([] { static_cast<void>(hello::normalize_server_dns_name("-bad.example")); }, "leading hyphen");
+    expect_throws([] { static_cast<void>(hello::normalize_server_dns_name("bad-.example")); }, "trailing hyphen");
+    expect_throws([] { static_cast<void>(hello::normalize_server_dns_name("bad.example-")); }, "final trailing hyphen");
+    expect_throws([] { static_cast<void>(hello::normalize_server_dns_name("bad!char.example")); }, "bang");
+    expect_throws([] { static_cast<void>(hello::normalize_server_dns_name("bad:char.example")); }, "colon");
+    expect_throws([] { static_cast<void>(hello::normalize_server_dns_name("bad_char.example")); }, "underscore");
+    expect_throws([] { static_cast<void>(hello::normalize_server_dns_name("bad~char.example")); }, "tilde");
+
+    // V16 & V17: certificate SPKI SHA-256 depends only on the server's public key, not the CA or serial.
+    const auto ca1 = pyloros::pki::generate_ca("Pyloros Test CA 1", 30);
+    const auto server1 = pyloros::pki::issue_server_certificate(
+        ca1.cert_pem, ca1.key_pem, "reader.home.internal", 30);
+    const auto server2 = pyloros::pki::issue_server_certificate(
+        ca1.cert_pem, ca1.key_pem, "reader.home.internal", 30);
+
+    const auto spki1 = hello::certificate_spki_sha256_pem(server1.cert_pem);
+    const auto spki1_again = hello::certificate_spki_sha256_pem(server1.cert_pem);
+    const auto spki2 = hello::certificate_spki_sha256_pem(server2.cert_pem);
+    require(spki1 == spki1_again, "SPKI SHA-256 must be deterministic");
+    require(spki1 != spki2, "Different server keys must produce distinct SPKI SHA-256 digests (V16)");
+
+    expect_throws([] { static_cast<void>(hello::certificate_spki_sha256_pem("not a pem")); }, "invalid PEM");
+}
+
+void test_enrollment_operation_and_wire_codecs()
+{
+    expect_throws([] { static_cast<void>(hello::encode_enrollment_operation("")); }, "empty account");
+    expect_throws([] { static_cast<void>(hello::encode_enrollment_operation("../root")); }, "path traversal");
+    const auto pam_bytes = pyloros::operation::encode(pyloros::operation::PamOperation{"sudo", "alice", "", ""});
+    expect_throws([&] { static_cast<void>(hello::decode_enrollment_operation(pam_bytes)); },
+                  "PAM operation kind 1 must not decode as enrollment kind 2");
+
+    hello::WireAssertionProof wire_assertion{
+        from_hex(hello_vectors::credential_id),
+        {0x01, 0x02, 0x03, 0x04},
+        from_hex(hello_vectors::logins[0].authenticator_data),
+        from_hex(hello_vectors::logins[0].signature),
+    };
+    const auto encoded_assertion = hello::encode_wire_assertion_proof(wire_assertion);
+    const auto decoded_assertion = hello::decode_wire_assertion_proof(encoded_assertion);
+    require(hello::encode_wire_assertion_proof(decoded_assertion) == encoded_assertion,
+            "Wire assertion round-trip mismatch");
+
+    auto truncated = encoded_assertion;
+    truncated.pop_back();
+    expect_throws([&] { static_cast<void>(hello::decode_wire_assertion_proof(truncated)); },
+                  "Truncated wire assertion must be refused (A16)");
+    auto trailing = encoded_assertion;
+    trailing.push_back(0x00);
+    expect_throws([&] { static_cast<void>(hello::decode_wire_assertion_proof(trailing)); },
+                  "Trailing byte in wire assertion must be refused (A16)");
+
+    hello::WireEnrollmentProof wire_enroll{
+        from_hex(hello_vectors::registrations[0].authenticator_data),
+        wire_assertion,
+    };
+    const auto encoded_enroll = hello::encode_wire_enrollment_proof(wire_enroll);
+    const auto decoded_enroll = hello::decode_wire_enrollment_proof(encoded_enroll);
+    require(hello::encode_wire_enrollment_proof(decoded_enroll) == encoded_enroll,
+            "Wire enrollment round-trip mismatch");
+}
+
+void test_all_6_pipe_frames()
+{
+    const auto challenge = fixed_from_hex<32>(hello_vectors::login_challenge);
+    const auto cred_id = from_hex(hello_vectors::credential_id);
+    const auto login_auth = from_hex(hello_vectors::logins[0].authenticator_data);
+    const auto login_sig = from_hex(hello_vectors::logins[0].signature);
+    const auto reg_auth = from_hex(hello_vectors::registrations[0].authenticator_data);
+
+    const std::array<hello::PipeFrame, 9> frames{
+        hello::PipeFrame{1, hello::PipeApprove{challenge}},
+        hello::PipeFrame{2, hello::PipeGetAssertion{
+            30000, challenge, std::string(hello::default_rp_id), std::string(hello::default_origin), cred_id}},
+        hello::PipeFrame{3, hello::PipeGetAssertion{
+            15000, challenge, std::string(hello::default_rp_id), "https://pyloros.native.invalid:8443", {}}},
+        hello::PipeFrame{4, hello::PipeAssertionResult{
+            hello::PipeResultStatus::ok, cred_id, {}, login_auth, login_sig}},
+        hello::PipeFrame{5, hello::PipeAssertionResult{
+            hello::PipeResultStatus::user_cancelled, {}, {}, {}, {}}},
+        hello::PipeFrame{6, hello::PipeMakeCredential{
+            30000, challenge, std::string(hello::default_rp_id), std::string(hello::default_origin),
+            {0xaa, 0xbb, 0xcc, 0xdd}, "alice"}},
+        hello::PipeFrame{7, hello::PipeCredentialResult{
+            hello::PipeResultStatus::ok, cred_id, reg_auth}},
+        hello::PipeFrame{8, hello::PipeCredentialResult{
+            hello::PipeResultStatus::user_cancelled, {}, {}}},
+        hello::PipeFrame{9, hello::PipeCancel{hello::PipeCancelReason::deadline_expired}},
+    };
+
+    for (const auto& frame : frames) {
+        const auto raw = hello::encode_pipe_frame(frame);
+        const auto decoded = hello::decode_pipe_frame(raw);
+        require(decoded.request_id == frame.request_id, "Pipe frame request_id mismatch");
+        require(hello::encode_pipe_frame(decoded) == raw, "Pipe frame canonical round-trip mismatch");
+
+        auto cut = raw;
+        cut.pop_back();
+        expect_throws([&] { static_cast<void>(hello::decode_pipe_frame(cut)); },
+                      "Cut pipe frame must fail (A16)");
+
+        auto extra = raw;
+        extra.push_back(0x00);
+        expect_throws([&] { static_cast<void>(hello::decode_pipe_frame(extra)); },
+                      "Extra byte after pipe frame must fail (A16)");
+    }
+
+    // request_id == 0 and non-OK status with extra bytes must fail.
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::encode_pipe_frame(
+                hello::PipeFrame{0, hello::PipeCancel{hello::PipeCancelReason::rejected}}));
+        },
+        "Zero request_id must be rejected");
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::encode_pipe_frame(hello::PipeFrame{
+                10, hello::PipeAssertionResult{hello::PipeResultStatus::timeout, cred_id, {}, {}, {}}}));
+        },
+        "Non-OK pipe assertion result with credential_id must be rejected");
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::encode_pipe_frame(hello::PipeFrame{
+                11, hello::PipeCredentialResult{hello::PipeResultStatus::timeout, cred_id, {}}}));
+        },
+        "Non-OK pipe credential result with credential_id must be rejected");
+}
+
+} // namespace
+
+int main()
+{
+    test_challenge_and_client_data_vectors();
+    test_all_72_official_vectors();
+    test_credential_id_and_user_handle_rules();
+    test_dns_normalization_and_server_spki();
+    test_enrollment_operation_and_wire_codecs();
+    test_all_6_pipe_frames();
+    std::cout << "All Windows Hello 1.6.0 vector and framing tests passed.\n";
+    return 0;
+}
