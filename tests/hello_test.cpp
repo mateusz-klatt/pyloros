@@ -1,5 +1,6 @@
 #include "pyloros/hello.hpp"
 
+#include "hello_tpm_vectors.hpp"
 #include "hello_vectors.hpp"
 #include "pyloros/operation.hpp"
 #include "pyloros/pki.hpp"
@@ -797,6 +798,142 @@ void test_tpm_dual_key_challenges_wire_and_pipe_frames()
         "Non-OK PipeTpmActivateResult with credential_id");
 }
 
+void test_independent_tpm_spec_vectors()
+{
+    auto bytes_to_digest = [](std::string_view hex) {
+        const auto raw = from_hex(hex);
+        require(raw.size() == 32, "Expected 32-byte digest vector");
+        hello::Digest out{};
+        std::ranges::copy(raw, out.begin());
+        return out;
+    };
+    auto bytes_to_p256 = [](std::string_view hex) {
+        const auto raw = from_hex(hex);
+        require(raw.size() == 65, "Expected 65-byte P-256 public key vector");
+        pyloros::piv::P256PublicKey out{};
+        std::ranges::copy(raw, out.begin());
+        return out;
+    };
+
+    const auto c_login = bytes_to_digest(hello_tpm_vectors::bound_login_c);
+    const auto c_reg1 = bytes_to_digest(hello_tpm_vectors::bound_reg1_c);
+    const auto c_reg2 = bytes_to_digest(hello_tpm_vectors::bound_reg2_c);
+    const auto exporter_e = bytes_to_digest(hello_tpm_vectors::exporter_e);
+    auto bad_exporter_e = exporter_e;
+    bad_exporter_e.back() = 0x3e;
+    pyloros::operation::Challenge next_nonce{};
+    for (std::size_t i = 0; i < next_nonce.size(); ++i) {
+        next_nonce[i] = static_cast<std::uint8_t>(0x40 + i);
+    }
+    const auto c_next_login = pyloros::operation::bind_challenge(
+        next_nonce, pyloros::operation::digest(from_hex(hello_vectors::login_operation)));
+
+    require(hello::derive_tpm_challenge(hello::TpmChallengePurpose::approve, c_login, exporter_e)
+                == bytes_to_digest(hello_tpm_vectors::expected_t_get),
+            "Independent T_get challenge vector mismatch");
+    require(hello::derive_tpm_challenge(hello::TpmChallengePurpose::certify, c_reg1, exporter_e)
+                == bytes_to_digest(hello_tpm_vectors::expected_t_cert),
+            "Independent T_cert challenge vector mismatch");
+    require(hello::derive_tpm_challenge(hello::TpmChallengePurpose::enroll_confirm, c_reg2, exporter_e)
+                == bytes_to_digest(hello_tpm_vectors::expected_t_confirm),
+            "Independent T_confirm challenge vector mismatch");
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::derive_tpm_challenge(
+                hello::TpmChallengePurpose::approve, c_login, exporter_e, 0x02));
+        },
+        "profile=0x02 TPM challenge derivation must throw");
+    require(hello::derive_tpm_challenge(hello::TpmChallengePurpose::approve, c_login, bad_exporter_e)
+                == bytes_to_digest(hello_tpm_vectors::expected_t_bad_exporter),
+            "Independent bad-exporter TPM challenge vector mismatch");
+    require(hello::derive_tpm_challenge(hello::TpmChallengePurpose::approve, c_next_login, exporter_e)
+                == bytes_to_digest(hello_tpm_vectors::expected_t_bad_nonce),
+            "Independent bad-nonce TPM challenge vector mismatch");
+
+    const auto cred_id = from_hex(hello_tpm_vectors::credential_id);
+    const auto handle = from_hex(hello_tpm_vectors::user_handle);
+    const auto get_ad = from_hex(hello_tpm_vectors::get_authenticator_data);
+    const auto reg_ad = from_hex(hello_tpm_vectors::reg_authenticator_data);
+    const auto hello_pub = bytes_to_p256(hello_tpm_vectors::hello_public_key);
+    const auto tpm_pub = bytes_to_p256(hello_tpm_vectors::tpm_public_key);
+    const auto hello_sig = from_hex(hello_tpm_vectors::hello_login_signature);
+    const auto tpm_sig = from_hex(hello_tpm_vectors::tpm_login_signature);
+    const auto tpm_confirm_sig = from_hex(hello_tpm_vectors::tpm_confirm_signature);
+    const auto t_get = bytes_to_digest(hello_tpm_vectors::expected_t_get);
+    const auto sample_secret = bytes_to_digest(hello_tpm_vectors::sample_secret);
+    const auto expected_hello = hello::ExpectedCredential{cred_id, handle, hello_pub, true};
+
+    for (const auto& tc : hello_tpm_vectors::dual_login_cases) {
+        const auto sig = from_hex(tc.tpm_signature);
+        const auto& key_to_check = tc.same_as_hello_key ? hello_pub : tpm_pub;
+        const std::string label = "Independent TPM dual login vector: " + std::string(tc.name);
+        if (tc.accepted) {
+            require(hello::verify_dual_tpm_login_assertion(
+                        hello_tpm_vectors::rp_id, hello_tpm_vectors::login_client_data, expected_hello,
+                        key_to_check, t_get,
+                        hello::AssertionInput{cred_id, handle, get_ad, hello_sig}, sig)
+                        == 0,
+                    label.c_str());
+        } else {
+            expect_throws(
+                [&] {
+                    static_cast<void>(hello::verify_dual_tpm_login_assertion(
+                        hello_tpm_vectors::rp_id, hello_tpm_vectors::login_client_data, expected_hello,
+                        key_to_check, t_get,
+                        hello::AssertionInput{cred_id, handle, get_ad, hello_sig}, sig));
+                },
+                label.c_str());
+        }
+    }
+
+    // Wire 0x03, 0x04 (0 and 2 certs), 0x05 byte-for-byte match against independent Python generator.
+    const auto expected_03 = from_hex(hello_tpm_vectors::wire_tpm_assertion_03);
+    const auto dec_03 = hello::decode_wire_tpm_assertion_proof(expected_03);
+    require(hello::encode_wire_tpm_assertion_proof(dec_03) == expected_03,
+            "Independent wire 0x03 mismatch");
+
+    const auto expected_04_0 = from_hex(hello_tpm_vectors::wire_tpm_attestation_04_no_certs);
+    const auto dec_04_0 = hello::decode_wire_tpm_attestation_offer(expected_04_0);
+    require(dec_04_0.endorsement_certificates.empty()
+                && dec_04_0.registration_authenticator_data == reg_ad
+                && dec_04_0.endorsement_spki_der == from_hex(hello_tpm_vectors::ek_spki_der)
+                && dec_04_0.attestation_public_area == from_hex(hello_tpm_vectors::good_aik_area)
+                && hello::encode_wire_tpm_attestation_offer(dec_04_0) == expected_04_0,
+            "Independent wire 0x04 (0 certs) mismatch");
+
+    const auto expected_04_2 = from_hex(hello_tpm_vectors::wire_tpm_attestation_04_two_certs);
+    const auto dec_04_2 = hello::decode_wire_tpm_attestation_offer(expected_04_2);
+    require(dec_04_2.endorsement_certificates.size() == 2
+                && dec_04_2.endorsement_certificates[0] == from_hex(hello_tpm_vectors::ek_cert_a)
+                && dec_04_2.endorsement_certificates[1] == from_hex(hello_tpm_vectors::ek_cert_b)
+                && hello::encode_wire_tpm_attestation_offer(dec_04_2) == expected_04_2,
+            "Independent wire 0x04 (2 certs) mismatch");
+
+    const auto expected_05 = from_hex(hello_tpm_vectors::wire_tpm_confirmed_05);
+    const auto dec_05 = hello::decode_wire_tpm_activation_confirmation(expected_05);
+    require(dec_05.activated_secret == sample_secret
+                && dec_05.tpm_signature == tpm_confirm_sig
+                && hello::encode_wire_tpm_activation_confirmation(dec_05) == expected_05,
+            "Independent wire 0x05 mismatch");
+
+    // Pipe frames 0x07..0x0c exact bytes and direction checks.
+    for (const auto& pc : hello_tpm_vectors::pipe_frame_cases) {
+        const auto encoded = from_hex(pc.encoded);
+        const auto body = std::span<const std::uint8_t>(encoded).subspan(4);
+        const auto decoded = hello::decode_pipe_frame_body(body);
+        require(hello::is_tray_to_proxy_payload(decoded.payload) == pc.tray_to_proxy,
+                "Independent pipe frame direction mismatch");
+        require(hello::encode_pipe_frame(decoded) == encoded,
+                "Independent pipe frame encoding mismatch");
+    }
+
+    // Confirm encode_wire_tpm_assertion_proof matches vector directly from fields too.
+    require(hello::encode_wire_tpm_assertion_proof(
+                hello::WireTpmAssertionProof{hello::WireAssertionProof{cred_id, handle, get_ad, hello_sig}, tpm_sig})
+                == expected_03,
+            "Independent wire 0x03 field encoding mismatch");
+}
+
 } // namespace
 
 int main()
@@ -808,6 +945,7 @@ int main()
     test_enrollment_operation_and_wire_codecs();
     test_all_6_pipe_frames();
     test_tpm_dual_key_challenges_wire_and_pipe_frames();
+    test_independent_tpm_spec_vectors();
     std::cout << "All Windows Hello 1.6.0 vector and framing tests passed.\n";
     return 0;
 }
