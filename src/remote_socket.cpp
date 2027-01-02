@@ -373,7 +373,10 @@ void configure_socket_cloexec(NativeSocket)
 
 NativeSocket create_stream_socket(int family, int socktype, int protocol) noexcept
 {
-    return ::socket(family, socktype, protocol);
+    // A child process that inherits the socket keeps the connection open after we close it, and the
+    // proxy then waits for a token that nobody needs. accept() copies this setting from the listener.
+    return ::WSASocketW(family, socktype, protocol, nullptr, 0,
+                        WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
 }
 #else
 void ensure_socket_runtime()

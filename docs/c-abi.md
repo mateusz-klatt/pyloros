@@ -166,6 +166,11 @@ with a hard admission limit. Count every worker until actual exit, including
 cancelled jobs blocked in DNS. Reject excess starts with `E_CAPACITY`. Pin the
 library before starting workers so that unloaded code cannot run.
 
+Do not let child processes inherit the sockets of an attempt. A child that
+holds the connection keeps it open after a cancel, and the reader stays busy.
+macOS can only set this after it has created the socket. A process that the
+application starts in that moment can still inherit it.
+
 * `attempt_release` invalidates the handle and cancels outstanding work.
   It never joins. A later call with the same handle returns `E_HANDLE`.
 * `client_close` rejects new starts with `E_CLOSED` and waits at most
