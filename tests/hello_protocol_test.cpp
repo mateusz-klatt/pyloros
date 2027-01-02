@@ -211,10 +211,14 @@ std::string issue_server_cert_with_existing_key(const pki::KeyPairPem& ca_pair,
     ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 77);
     X509_gmtime_adj(X509_getm_notBefore(cert.get()), -60);
     X509_gmtime_adj(X509_getm_notAfter(cert.get()), 86400 * 30);
-    X509_NAME* subj = X509_get_subject_name(cert.get());
-    X509_NAME_add_entry_by_txt(
-        subj, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(dns_san.data()),
-        static_cast<int>(dns_san.size()), -1, 0);
+    OpenSslPtr<X509_NAME, X509_NAME_free> subj(X509_NAME_new(), X509_NAME_free);
+    check(subj != nullptr
+              && X509_NAME_add_entry_by_txt(
+                     subj.get(), "CN", MBSTRING_ASC,
+                     reinterpret_cast<const unsigned char*>(dns_san.data()),
+                     static_cast<int>(dns_san.size()), -1, 0) == 1
+              && X509_set_subject_name(cert.get(), subj.get()) == 1,
+          "set_subject failed");
     check(X509_set_issuer_name(cert.get(), X509_get_subject_name(ca_cert.get())) == 1, "set_issuer failed");
     check(X509_set_pubkey(cert.get(), srv_key.get()) == 1, "set_pubkey failed");
 
@@ -462,7 +466,8 @@ void test_pending_attempt_verification_rules()
         hp::HelloPendingAttempt attempt(
             "Reader.Home.Internal", "alice", 3, spki,
             std::string(hello::default_rp_id), std::string(hello::default_origin),
-            cred_id, user_handle, enrolled_key.public_key, nonce, 5s, clock);
+            cred_id, user_handle, enrolled_key.public_key, nonce, 5s, clock,
+            [] { return true; });
         check(attempt.expected_server_dns() == "reader.home.internal"
                   && attempt.target_account() == "alice"
                   && attempt.expected_generation() == 3
