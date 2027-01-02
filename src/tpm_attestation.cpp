@@ -291,9 +291,9 @@ Certificates read_certificates(std::span<const Bytes> encoded)
 
 ObjectId object_id(const char* text)
 {
-    ObjectId id(OBJ_txt2obj(text, 1), ASN1_OBJECT_free);
-    require(id != nullptr, "Could not prepare an object identifier");
-    return id;
+    ASN1_OBJECT* const raw = OBJ_txt2obj(text, 1);
+    require(raw != nullptr, "Could not prepare an object identifier");
+    return ObjectId(raw, ASN1_OBJECT_free);
 }
 
 bool has_attestation_usage(const X509* certificate)
