@@ -761,6 +761,39 @@ int main()
             check(res_422.status == 1 && res_422.out.empty() && scoped_calls.load() == 0
                       && res_422.err == "pylorosctl: Remote reader refused the requested token profile (HTTP 422).\n",
                   "HTTP 422 profile refusal should return clear error before reservation");
+
+            // V7: remote verify fails closed when windows_hello = required, and stays on Protocol 3 when optional.
+            const std::string hello_opt_conf = dir.write(
+                "hello_opt.conf",
+                "connect_host = 127.0.0.1\n"
+                "port = " + std::to_string(server.bound_port()) + "\n"
+                "server_dns_name = reader.home.internal\n"
+                "host_header = reader.home.internal:8443\n"
+                "ca_cert = " + ca_path + "\n"
+                "client_cert = " + cli_cert_path + "\n"
+                "client_key = " + cli_key_path + "\n"
+                "timeout_ms = 5000\n"
+                "windows_hello = optional\n");
+            mode.store(0);
+            const auto res_hello_opt = run({"verify", "--config", hello_opt_conf, "--key", piv_spec});
+            check(res_hello_opt.status == 0 && server_protocol_v3(),
+                  "remote verify with windows_hello = optional must use Protocol 3");
+
+            const std::string hello_req_conf = dir.write(
+                "hello_req.conf",
+                "connect_host = 127.0.0.1\n"
+                "port = " + std::to_string(server.bound_port()) + "\n"
+                "server_dns_name = reader.home.internal\n"
+                "host_header = reader.home.internal:8443\n"
+                "ca_cert = " + ca_path + "\n"
+                "client_cert = " + cli_cert_path + "\n"
+                "client_key = " + cli_key_path + "\n"
+                "timeout_ms = 45000\n"
+                "windows_hello = required\n");
+            expect_throws(
+                [&] { return run({"verify", "--config", hello_req_conf, "--key", piv_spec}); },
+                "windows_hello = required disables card verification",
+                "remote verify accepted windows_hello = required");
         }
 
         server.stop();

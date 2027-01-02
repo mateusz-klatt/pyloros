@@ -1054,12 +1054,93 @@ void test_windows_share_mode_and_rotation(const TempDir& dir)
 
 } // namespace
 
+void test_windows_hello_config(const TempDir& dir)
+{
+    const std::string base_client =
+        "connect_host = 127.0.0.1\n"
+        "port = 8443\n"
+        "server_dns_name = reader.home.internal\n"
+        "ca_cert = /etc/pyloros/ca.pem\n"
+        "client_cert = /etc/pyloros/client.pem\n"
+        "client_key = /etc/pyloros/client.key\n";
+
+    check(rc::load_client_config(dir.write("hello-default.conf", base_client)).windows_hello
+              == rc::WindowsHelloPolicy::off,
+          "windows_hello default must be off");
+    check(rc::load_client_config(dir.write("hello-off.conf", base_client + "windows_hello = off\n")).windows_hello
+              == rc::WindowsHelloPolicy::off,
+          "windows_hello = off parse failed");
+    check(rc::load_client_config(dir.write("hello-opt.conf", base_client + "windows_hello = optional\n")).windows_hello
+              == rc::WindowsHelloPolicy::optional,
+          "windows_hello = optional parse failed");
+    check(rc::load_client_config(dir.write("hello-req.conf", base_client + "windows_hello = required\n")).windows_hello
+              == rc::WindowsHelloPolicy::required,
+          "windows_hello = required parse failed");
+    expect_rejection(
+        [&] { return rc::load_client_config(dir.write("hello-bad.conf", base_client + "windows_hello = always\n")); },
+        "expected off, optional, or required", "Invalid windows_hello value accepted");
+    expect_rejection(
+        [&] {
+            return rc::load_client_config(
+                dir.write("hello-dup.conf", base_client + "windows_hello = off\nwindows_hello = optional\n"));
+        },
+        "Duplicate configuration key", "Duplicate windows_hello key accepted");
+
+    const std::string fp1(64, 'a');
+    const std::string fp2(64, 'b');
+    const std::string base_proxy =
+        "listen_host = 127.0.0.1\n"
+        "listen_port = 8443\n"
+        "expected_host_header = reader.home.internal:8443\n"
+        "ca_cert = /etc/pyloros/ca.pem\n"
+        "server_cert = /etc/pyloros/server.pem\n"
+        "server_key = /etc/pyloros/server.key\n"
+        "allow_client = " + fp1 + " host-one\n"
+        "allow_client = " + fp2 + " host-two\n";
+
+    const auto p_default = rc::load_proxy_config(dir.write("proxy-hello-def.conf", base_proxy));
+    check(!rc::any_windows_hello_allowed(p_default), "Default proxy config must not allow Windows Hello");
+
+    const auto p_one = rc::load_proxy_config(
+        dir.write("proxy-hello-one.conf", base_proxy + "allow_windows_hello = host-two\n"));
+    check(rc::any_windows_hello_allowed(p_one), "any_windows_hello_allowed should return true");
+    check(!p_one.allowed_clients[0].allow_windows_hello && p_one.allowed_clients[1].allow_windows_hello,
+          "allow_windows_hello did not match exact host alias");
+
+    rr::ClientAllowlist allowlist;
+    rc::populate_client_allowlist(p_one, allowlist);
+    check(!allowlist.allows_windows_hello(p_one.allowed_clients[0].fingerprint)
+              && allowlist.allows_windows_hello(p_one.allowed_clients[1].fingerprint),
+          "populate_client_allowlist did not propagate allow_windows_hello");
+
+    expect_rejection(
+        [&] {
+            return rc::load_proxy_config(
+                dir.write("proxy-hello-unknown.conf", base_proxy + "allow_windows_hello = ghost-host\n"));
+        },
+        "unknown allow_client host", "Unknown allow_windows_hello alias accepted");
+    expect_rejection(
+        [&] {
+            return rc::load_proxy_config(
+                dir.write("proxy-hello-dup.conf",
+                          base_proxy + "allow_windows_hello = host-one\nallow_windows_hello = host-one\n"));
+        },
+        "Duplicate allow_windows_hello", "Duplicate allow_windows_hello alias accepted");
+    expect_rejection(
+        [&] {
+            return rc::load_proxy_config(
+                dir.write("proxy-hello-ws.conf", base_proxy + "allow_windows_hello = host one\n"));
+        },
+        "Invalid allow_windows_hello host name", "Multi-token allow_windows_hello accepted");
+}
+
 int main()
 {
     try {
         const TempDir dir;
         test_client_config(dir);
         test_proxy_config_and_allowlist(dir);
+        test_windows_hello_config(dir);
         test_load_tls_credentials(dir);
         test_config_paths_are_ascii();
         test_windows_path_shapes();

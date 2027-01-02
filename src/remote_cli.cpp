@@ -142,6 +142,10 @@ int run_remote_verify(std::span<const std::string_view> args, std::ostream& out,
     }
 
     const auto config = remote_config::load_client_config(options.config_path);
+    if (config.windows_hello == remote_config::WindowsHelloPolicy::required) {
+        throw std::runtime_error(
+            "remote verify checks card keys only; windows_hello = required disables card verification");
+    }
     remote_transport::ClientEndpoint endpoint;
     endpoint.connect_host = config.connect_host;
     endpoint.port = config.port;

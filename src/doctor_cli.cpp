@@ -315,6 +315,12 @@ std::optional<std::string> check_proxy_config(const std::string& path,
             out << "[INFO] Proxy listen_host '" << config.listen_host
                 << "' is network-bound; restrict access to a private LAN or VPN.\n";
         }
+        if (remote_config::any_windows_hello_allowed(config)
+            && config.request_timeout < std::chrono::milliseconds{30000}) {
+            out << "[WARN] Proxy request_timeout_ms: " << config.request_timeout.count()
+                << " ms is short for Windows Hello prompts (30000 ms recommended)\n";
+            ++counts.warnings;
+        }
         const auto expected_dns = host_from_header(config.expected_host_header);
         check_ca_and_leaf(creds, "Proxy", true, expected_dns, now_ts, out, counts);
         return config.reader;
@@ -406,6 +412,12 @@ void check_remote_config(const std::string& path,
         const auto fp = remote_reader::fingerprint_hex(remote_reader::certificate_sha256_pem(creds.cert_pem));
         out << "[OK]   Remote config: connect " << config.connect_host << ':' << config.port
             << " (server " << config.server_dns_name << ")\n";
+        if (config.windows_hello != remote_config::WindowsHelloPolicy::off
+            && config.timeout < std::chrono::milliseconds{40000}) {
+            out << "[WARN] Remote timeout_ms: " << config.timeout.count()
+                << " ms is short for Windows Hello prompts (40000 ms recommended)\n";
+            ++counts.warnings;
+        }
         out << "[OK]   Remote client fingerprint: " << fp << '\n';
         check_ca_and_leaf(creds, "Remote", false, std::nullopt, now_ts, out, counts);
         if (probe) {

@@ -1,5 +1,6 @@
 #include "bindings.hpp"
 #include "emv_fixture.hpp"
+#include "hello_bindings.hpp"
 #include "pyloros/pcsc.hpp"
 #include "pyloros/piv.hpp"
 #include "pyloros/token.hpp"
@@ -38,6 +39,8 @@ unsigned uid_read_calls = 0;
 unsigned uid_match_calls = 0;
 unsigned with_card_calls = 0;
 std::array<std::uint8_t, 32> last_piv_digest{};
+std::optional<pyloros::HelloKeyRecord> fake_hello_record{};
+bool fake_hello_throw = false;
 
 std::string key_to_pem(EVP_PKEY* key)
 {
@@ -214,6 +217,24 @@ std::array<std::uint8_t, 32> take_pam_test_piv_digest()
     const auto digest = last_piv_digest;
     last_piv_digest.fill(0);
     return digest;
+}
+
+void set_pam_test_hello_record(std::optional<pyloros::HelloKeyRecord> record)
+{
+    fake_hello_record = std::move(record);
+    fake_hello_throw = false;
+}
+
+void set_pam_test_hello_throw(bool should_throw) noexcept
+{
+    fake_hello_throw = should_throw;
+}
+
+void bump_pam_test_hello_generation() noexcept
+{
+    if (fake_hello_record.has_value()) {
+        ++fake_hello_record->generation;
+    }
 }
 
 pyloros::ApduExchange make_pam_test_remote_exchange(std::string_view mode)
@@ -545,6 +566,21 @@ uid_t supervisor_owner_uid() noexcept
         return ::geteuid() == 0 ? static_cast<uid_t>(1) : static_cast<uid_t>(0);
     }
     return ::geteuid();
+}
+
+std::optional<HelloKeyRecord> find_hello_record(std::string_view user, std::string_view server_dns_name)
+{
+    if (fake_hello_throw) {
+        throw std::runtime_error("Simulated damaged Windows Hello record");
+    }
+    if (!fake_hello_record.has_value()) {
+        return std::nullopt;
+    }
+    const auto normalized = hello::normalize_server_dns_name(server_dns_name);
+    if (fake_hello_record->account == user && fake_hello_record->server_dns_name == normalized) {
+        return fake_hello_record;
+    }
+    return std::nullopt;
 }
 
 } // namespace pyloros

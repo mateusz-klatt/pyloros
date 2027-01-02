@@ -11,6 +11,7 @@
 #include "bindings.hpp"
 #include "bindings_cli.hpp"
 #include "deadline_cli.hpp"
+#include "hello_cli.hpp"
 #include "input_file.hpp"
 #include "pyloros/piv.hpp"
 #include "pyloros/token.hpp"
@@ -61,6 +62,7 @@ constexpr auto command_usages = std::to_array<CommandUsage>({
     {"enroll-key", enroll_key_usage},
     {"list-keys", list_keys_usage},
     {"revoke-key", revoke_key_usage},
+    {"hello", hello_usage},
 #endif
     {"doctor", doctor_usage},
     {"serve-proxy", proxy_usage},
@@ -198,7 +200,7 @@ int enroll_key_command(std::span<const std::string_view> args, std::ostream& out
 // that verifies something must not report success then without doing it.
 bool asks_for_help(std::span<const std::string_view> args)
 {
-    constexpr std::array<std::string_view, 4> with_subcommands{"emv", "piv", "pki", "remote"};
+    constexpr std::array<std::string_view, 5> with_subcommands{"emv", "hello", "piv", "pki", "remote"};
     const std::size_t position = std::ranges::find(with_subcommands, args.front()) == with_subcommands.end() ? 1 : 2;
     return args.size() > 1 && args.size() <= position + 1 && is_help(args.back());
 }
@@ -228,6 +230,9 @@ std::optional<int> dispatch_subcommand(std::span<const std::string_view> args,
         return run_remote_cli(rest, out, err);
     }
 #ifdef __linux__
+    if (cmd == "hello") {
+        return run_hello_cli(rest, out, err);
+    }
     if (cmd == "serve-deadline") {
         return run_deadline_cli(rest, out, err);
     }

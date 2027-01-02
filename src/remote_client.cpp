@@ -16,19 +16,23 @@ namespace {
 
 using detail::BioContext;
 using detail::OpenSslPtr;
+using detail::ProxyConnection;
 using detail::SockLen;
 using detail::SocketHandle;
 using detail::TimePoint;
 using detail::TlsHttpStream;
 using detail::View;
 using detail::attach_socket_bio;
+using detail::checked_endpoint_host_header;
 using detail::configure_socket_cloexec;
 using detail::create_stream_socket;
 using detail::derive_comparison_code;
 using detail::disable_socket_sigpipe;
 using detail::ensure_socket_runtime;
+using detail::extract_http_status_code;
 using detail::init_socket_bio_method;
 using detail::invalid_socket;
+using detail::read_http_response_message;
 using detail::remaining_until;
 using detail::require_condition;
 using detail::resolve_tcp_addresses;
@@ -57,18 +61,6 @@ private:
     remote_reader::PendingAttempt& attempt_;
     bool released_{false};
 };
-
-int extract_http_status_code(View raw)
-{
-    std::string text(raw.size(), '\0');
-    for (std::size_t i = 0; i < raw.size(); ++i) {
-        text[i] = static_cast<char>(raw[i]);
-    }
-    const std::string_view view(text);
-    const auto line_end = view.find("\r\n");
-    require_condition(line_end != std::string_view::npos, "Malformed HTTP response status line");
-    return remote_reader::detail::parse_http_status_code(view.substr(0, line_end));
-}
 
 std::size_t count_addresses(const addrinfo* head) noexcept
 {
@@ -114,32 +106,11 @@ SocketHandle connect_tcp(const std::string& host, std::uint16_t port, TimePoint 
     throw std::runtime_error("Could not connect to remote reader");
 }
 
-piv::Bytes read_response_message(TlsHttpStream& stream, const BioContext& bio_ctx)
-{
-    try {
-        return stream.read_message();
-    } catch (...) {
-        if (bio_ctx.timed_out) {
-            throw RemoteTimeoutError("Remote reader operation timed out");
-        }
-        throw;
-    }
-}
-
 // Check the endpoint and return the Host header for its requests.
 std::string checked_host_header(const ClientEndpoint& endpoint)
 {
-    require_condition(remote_reader::detail::is_clean_header_token(endpoint.connect_host),
-                      "Invalid remote reader connect host");
-    require_condition(endpoint.port != 0, "Remote reader port must be non-zero");
-    require_condition(remote_reader::detail::is_clean_header_token(endpoint.server_dns_name),
-                      "Invalid remote reader DNS name");
-    const std::string host_header = endpoint.host_header.empty()
-        ? (endpoint.server_dns_name + ":" + std::to_string(endpoint.port))
-        : endpoint.host_header;
-    require_condition(remote_reader::detail::is_clean_header_token(host_header),
-                      "Invalid remote reader Host header");
-    return host_header;
+    return checked_endpoint_host_header(
+        endpoint.connect_host, endpoint.port, endpoint.server_dns_name, endpoint.host_header);
 }
 
 // Freeze the protocol and the description before connecting. A prompt callback can
@@ -178,59 +149,99 @@ std::string handshake_error(const SSL* ssl, bool timed_out)
     return verified == X509_V_OK ? message : message + ": " + X509_verify_cert_error_string(verified);
 }
 
-// One mTLS 1.3 connection to the proxy.
-class ProxyConnection {
-public:
-    ProxyConnection(const ClientEndpoint& endpoint, TimePoint deadline)
-        : context_(remote_reader::detail::create_mtls_context(endpoint.credentials, false)),
-          socket_(connect_tcp(endpoint.connect_host, endpoint.port, deadline)),
-          bio_context_{socket_.get(), deadline, nullptr}
-    {
-    }
-    // The session keeps a pointer to bio_context_, so a connection cannot move.
-    ProxyConnection(const ProxyConnection&) = delete;
-    ProxyConnection& operator=(const ProxyConnection&) = delete;
-    ProxyConnection(ProxyConnection&&) = delete;
-    ProxyConnection& operator=(ProxyConnection&&) = delete;
-
-    void handshake(const std::string& server_dns_name)
-    {
-        init_socket_bio_method(bio_method_);
-        ssl_.reset(SSL_new(context_.get()));
-        require_condition(ssl_ != nullptr, "Could not allocate OpenSSL client SSL session");
-        attach_socket_bio(ssl_.get(), bio_method_.get(), bio_context_);
-        remote_reader::detail::configure_client_hostname_check(ssl_.get(), server_dns_name);
-        if (SSL_connect(ssl_.get()) != 1) {
-            throw std::runtime_error(handshake_error(ssl_.get(), bio_context_.timed_out));
-        }
-        require_condition(SSL_version(ssl_.get()) == TLS1_3_VERSION, "Client did not negotiate TLS 1.3");
-    }
-
-    [[nodiscard]] SSL* session() const noexcept { return ssl_.get(); }
-    [[nodiscard]] const BioContext& bio_context() const noexcept { return bio_context_; }
-
-private:
-    // The session uses all other members, so it is the last one here and the first one to go.
-    remote_reader::detail::SslCtxPtr context_;
-    OpenSslPtr<BIO_METHOD, BIO_meth_free> bio_method_{nullptr, BIO_meth_free};
-    SocketHandle socket_;
-    BioContext bio_context_;
-    OpenSslPtr<SSL, SSL_free> ssl_{nullptr, SSL_free};
-};
-
 } // namespace
+
+namespace detail {
+
+int extract_http_status_code(View raw)
+{
+    std::string text(raw.size(), '\0');
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        text[i] = static_cast<char>(raw[i]);
+    }
+    const std::string_view view(text);
+    const auto line_end = view.find("\r\n");
+    require_condition(line_end != std::string_view::npos, "Malformed HTTP response status line");
+    return remote_reader::detail::parse_http_status_code(view.substr(0, line_end));
+}
+
+piv::Bytes read_http_response_message(TlsHttpStream& stream, const BioContext& bio_ctx)
+{
+    try {
+        return stream.read_message();
+    } catch (...) {
+        if (bio_ctx.timed_out) {
+            throw RemoteTimeoutError("Remote reader operation timed out");
+        }
+        throw;
+    }
+}
+
+std::string checked_endpoint_host_header(std::string_view connect_host,
+                                         std::uint16_t port,
+                                         std::string_view server_dns_name,
+                                         std::string_view host_header)
+{
+    require_condition(remote_reader::detail::is_clean_header_token(connect_host),
+                      "Invalid remote reader connect host");
+    require_condition(port != 0, "Remote reader port must be non-zero");
+    require_condition(remote_reader::detail::is_clean_header_token(server_dns_name),
+                      "Invalid remote reader DNS name");
+    const std::string resolved = host_header.empty()
+        ? (std::string(server_dns_name) + ":" + std::to_string(port))
+        : std::string(host_header);
+    require_condition(remote_reader::detail::is_clean_header_token(resolved),
+                      "Invalid remote reader Host header");
+    return resolved;
+}
+
+ProxyConnection::ProxyConnection(const remote_reader::TlsCredentials& credentials,
+                                 const std::string& connect_host,
+                                 std::uint16_t port,
+                                 TimePoint deadline)
+    : context_(remote_reader::detail::create_mtls_context(credentials, false)),
+      socket_(connect_tcp(connect_host, port, deadline)),
+      bio_context_{socket_.get(), deadline, nullptr}
+{
+}
+
+void ProxyConnection::handshake(const std::string& server_dns_name)
+{
+    init_socket_bio_method(bio_method_);
+    ssl_.reset(SSL_new(context_.get()));
+    require_condition(ssl_ != nullptr, "Could not allocate OpenSSL client SSL session");
+    attach_socket_bio(ssl_.get(), bio_method_.get(), bio_context_);
+    remote_reader::detail::configure_client_hostname_check(ssl_.get(), server_dns_name);
+    if (SSL_connect(ssl_.get()) != 1) {
+        throw std::runtime_error(handshake_error(ssl_.get(), bio_context_.timed_out));
+    }
+    require_condition(SSL_version(ssl_.get()) == TLS1_3_VERSION, "Client did not negotiate TLS 1.3");
+}
+
+SSL* ProxyConnection::session() const noexcept
+{
+    return ssl_.get();
+}
+
+const BioContext& ProxyConnection::bio_context() const noexcept
+{
+    return bio_context_;
+}
+
+} // namespace detail
 
 int probe_remote_reader(const ClientEndpoint& endpoint, std::chrono::milliseconds timeout, ProbeStep& step)
 {
     step = ProbeStep::connect;
     const auto request_bytes = remote_reader::format_probe_request(checked_host_header(endpoint));
-    ProxyConnection connection(endpoint, std::chrono::steady_clock::now() + timeout);
+    ProxyConnection connection(
+        endpoint.credentials, endpoint.connect_host, endpoint.port, std::chrono::steady_clock::now() + timeout);
     step = ProbeStep::handshake;
     connection.handshake(endpoint.server_dns_name);
     step = ProbeStep::answer;
     write_tls_message(connection.session(), request_bytes);
     TlsHttpStream stream(connection.session());
-    const int status = extract_http_status_code(read_response_message(stream, connection.bio_context()));
+    const int status = extract_http_status_code(read_http_response_message(stream, connection.bio_context()));
     static_cast<void>(SSL_shutdown(connection.session()));
     return status;
 }
@@ -245,7 +256,7 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
     const auto server_dns = endpoint.server_dns_name;
 
     const auto deadline = attempt.deadline();
-    ProxyConnection connection(endpoint, deadline);
+    ProxyConnection connection(endpoint.credentials, endpoint.connect_host, endpoint.port, deadline);
     connection.handshake(server_dns);
     SSL* const ssl = connection.session();
     write_tls_message(ssl, request.bytes);
@@ -254,7 +265,7 @@ remote_reader::ExchangeResult request_remote_proof(const ClientEndpoint& endpoin
     bool saw_reserved_102 = false;
     piv::Bytes response_bytes;
     for (;;) {
-        auto message = read_response_message(stream, connection.bio_context());
+        auto message = read_http_response_message(stream, connection.bio_context());
         const int status = extract_http_status_code(message);
         if (status >= 100 && status <= 199) {
             require_condition(status == 102, "Unexpected HTTP 1xx informational response");

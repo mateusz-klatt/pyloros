@@ -157,9 +157,21 @@ endfunction()
 
 add_pyloros_remote_client(pyloros_remote_client)
 
+add_library(pyloros_hello_protocol STATIC src/hello_protocol.cpp)
+target_include_directories(pyloros_hello_protocol PUBLIC include PRIVATE src)
+target_link_libraries(pyloros_hello_protocol PUBLIC pyloros_hello pyloros_operation pyloros_remote_client
+                                             PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+if(WIN32)
+    target_link_libraries(pyloros_hello_protocol PRIVATE ws2_32)
+endif()
+
+add_library(pyloros_hello_pipe_io STATIC src/hello_pipe_io.cpp)
+target_include_directories(pyloros_hello_pipe_io PUBLIC include src)
+target_link_libraries(pyloros_hello_pipe_io PUBLIC pyloros_hello PRIVATE Threads::Threads)
+
 add_library(pyloros_remote_transport STATIC src/remote_transport.cpp)
 target_include_directories(pyloros_remote_transport PUBLIC include)
-target_link_libraries(pyloros_remote_transport PUBLIC pyloros_remote_client pyloros_pilot_reader
+target_link_libraries(pyloros_remote_transport PUBLIC pyloros_remote_client pyloros_pilot_reader pyloros_hello_protocol
                                                PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 if(PYLOROS_TEST_HOOKS)
     target_compile_definitions(pyloros_remote_transport PUBLIC PYLOROS_ENABLE_TEST_HOOKS)
@@ -171,7 +183,7 @@ endif()
 add_executable(pylorosctl src/main.cpp src/cli.cpp src/doctor_cli.cpp src/emv_cli.cpp src/piv_cli.cpp src/pki_cli.cpp src/proxy_cli.cpp src/remote_cli.cpp)
 target_compile_definitions(pylorosctl PRIVATE PYLOROS_VERSION="${PROJECT_VERSION}")
 target_link_libraries(pylorosctl PRIVATE pyloros_diagnostics pyloros_pki pyloros_remote_config
-                                         pyloros_remote_transport OpenSSL::Crypto)
+                                         pyloros_remote_transport pyloros_hello_pipe_io OpenSSL::Crypto)
 if(WIN32)
     enable_language(RC)
     set(PYLOROS_VERSION_TWEAK "${PROJECT_VERSION_TWEAK}")
@@ -210,8 +222,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_library(pyloros_deadline STATIC src/deadline_supervisor.cpp)
     target_include_directories(pyloros_deadline PUBLIC include)
     target_link_libraries(pyloros_deadline PRIVATE pyloros_account_name)
-    target_sources(pylorosctl PRIVATE src/bindings_cli.cpp src/deadline_cli.cpp)
-    target_link_libraries(pylorosctl PRIVATE pyloros_bindings pyloros_deadline)
+    target_sources(pylorosctl PRIVATE src/bindings_cli.cpp src/deadline_cli.cpp src/hello_cli.cpp)
+    target_link_libraries(pylorosctl PRIVATE pyloros_bindings pyloros_hello_bindings pyloros_hello_protocol
+                                             pyloros_deadline)
 endif()
 
 if(PYLOROS_BUILD_PAM)
@@ -221,8 +234,9 @@ if(PYLOROS_BUILD_PAM)
     set_target_properties(pam_pyloros PROPERTIES PREFIX "")
     target_include_directories(pam_pyloros PRIVATE src "${PAM_INCLUDE_DIR}")
     target_link_libraries(pam_pyloros PRIVATE
-        pyloros_diagnostics pyloros_pcsc pyloros_pilot_reader pyloros_bindings pyloros_deadline pyloros_token
-        pyloros_remote_config pyloros_remote_client "${PAM_LIBRARY}")
+        pyloros_diagnostics pyloros_pcsc pyloros_pilot_reader pyloros_bindings pyloros_hello_bindings
+        pyloros_deadline pyloros_token pyloros_remote_config pyloros_remote_client pyloros_hello_protocol
+        "${PAM_LIBRARY}")
     target_link_options(pam_pyloros PRIVATE
         "LINKER:-z,nodelete"
         "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/pam_pyloros.map")
@@ -302,6 +316,16 @@ if(BUILD_TESTING)
                 --executable "$<TARGET_FILE:remote_client_test>"
                 --system "${CMAKE_SYSTEM_NAME}")
 
+    add_executable(hello_protocol_test tests/hello_protocol_test.cpp)
+    target_include_directories(hello_protocol_test PRIVATE src tests)
+    target_link_libraries(hello_protocol_test PRIVATE pyloros_hello_protocol pyloros_remote_transport
+                                                      pyloros_hello_pipe_io pyloros_pki
+                                                      OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+    if(WIN32)
+        target_link_libraries(hello_protocol_test PRIVATE ws2_32)
+    endif()
+    add_test(NAME hello_protocol_mtls COMMAND hello_protocol_test)
+
     add_executable(remote_transport_test tests/remote_transport_test.cpp)
     target_link_libraries(remote_transport_test PRIVATE pyloros_remote_transport OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
     if(WIN32)
@@ -338,9 +362,10 @@ if(BUILD_TESTING)
     add_test(NAME doctor_cli COMMAND doctor_cli_test)
 
     add_executable(proxy_cli_test tests/proxy_cli_test.cpp src/proxy_cli.cpp)
-    target_include_directories(proxy_cli_test PRIVATE src)
+    target_include_directories(proxy_cli_test PRIVATE src tests)
     target_link_libraries(proxy_cli_test PRIVATE pyloros_diagnostics pyloros_remote_config
-                                                 pyloros_remote_transport OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+                                                 pyloros_remote_transport pyloros_hello_pipe_io
+                                                 OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
     if(WIN32)
         target_link_libraries(proxy_cli_test PRIVATE ws2_32)
     endif()
@@ -349,7 +374,8 @@ if(BUILD_TESTING)
         add_executable(proxy_process_test tests/proxy_process_test.cpp src/proxy_cli.cpp)
         target_include_directories(proxy_process_test PRIVATE src)
         target_link_libraries(proxy_process_test PRIVATE pyloros_diagnostics pyloros_pki pyloros_remote_config
-                                                         pyloros_remote_transport OpenSSL::SSL OpenSSL::Crypto
+                                                         pyloros_remote_transport pyloros_hello_pipe_io
+                                                         OpenSSL::SSL OpenSSL::Crypto
                                                          Threads::Threads ws2_32)
         add_test(NAME proxy_process COMMAND proxy_process_test)
     endif()
@@ -378,7 +404,8 @@ if(BUILD_TESTING)
     endif()
 
     if(TARGET pyloros_bindings)
-        target_link_libraries(cli_test PRIVATE pyloros_bindings pyloros_token)
+        target_link_libraries(cli_test PRIVATE pyloros_bindings pyloros_hello_bindings pyloros_hello_protocol
+                                               pyloros_remote_config pyloros_token)
         add_executable(bindings_test tests/bindings_test.cpp tests/bindings_io.cpp)
         target_link_options(bindings_test PRIVATE
             "LINKER:--wrap=open" "LINKER:--wrap=fstat" "LINKER:--wrap=openat" "LINKER:--wrap=fsync"
@@ -402,6 +429,13 @@ if(BUILD_TESTING)
         target_include_directories(hello_bindings_test PRIVATE src tests)
         target_link_libraries(hello_bindings_test PRIVATE pyloros_hello_bindings pyloros_bindings pyloros_token)
         add_test(NAME hello_account_bindings COMMAND hello_bindings_test)
+
+        add_executable(hello_cli_test tests/hello_cli_test.cpp src/hello_cli.cpp)
+        target_include_directories(hello_cli_test PRIVATE src tests)
+        target_link_libraries(hello_cli_test PRIVATE pyloros_hello_bindings pyloros_bindings pyloros_hello_protocol
+                                                     pyloros_remote_config pyloros_remote_transport
+                                                     pyloros_pki OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+        add_test(NAME hello_cli COMMAND hello_cli_test)
     endif()
 
     if(TARGET pyloros_deadline)
@@ -422,13 +456,13 @@ if(BUILD_TESTING)
         target_include_directories(pam_test_module PRIVATE src "${PAM_INCLUDE_DIR}")
         target_link_libraries(pam_test_module PRIVATE
             pyloros_diagnostics pyloros_account_name pyloros_pilot_reader pyloros_deadline pyloros_token
-            pyloros_remote_config pyloros_remote_client OpenSSL::Crypto "${PAM_LIBRARY}")
+            pyloros_remote_config pyloros_remote_client pyloros_hello_protocol OpenSSL::Crypto "${PAM_LIBRARY}")
         target_link_options(pam_test_module PRIVATE "LINKER:-z,nodelete" "LINKER:--wrap=pam_get_user"
                             "LINKER:--wrap=pam_get_item" "LINKER:--wrap=pam_syslog")
         add_executable(pam_test tests/pam_test.cpp)
         target_include_directories(pam_test PRIVATE src "${PAM_INCLUDE_DIR}")
         target_link_libraries(pam_test PRIVATE pam_test_module pyloros_deadline pyloros_remote_transport
-            OpenSSL::SSL OpenSSL::Crypto Threads::Threads "${PAM_LIBRARY}")
+            pyloros_pki OpenSSL::SSL OpenSSL::Crypto Threads::Threads "${PAM_LIBRARY}")
         add_test(NAME isolated_pam_stack COMMAND pam_test $<TARGET_FILE:pam_test_module>)
         add_test(NAME pam_module_exports COMMAND "${CMAKE_COMMAND}"
             "-DMODULE=$<TARGET_FILE:pam_pyloros>"

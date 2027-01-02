@@ -570,6 +570,53 @@ int main()
                       && res.out.find("[FAIL] Remote config:") != std::string::npos,
                   "Missing proxy and remote configs must both report [FAIL]");
         }
+        // U14: Windows Hello timeout budget warnings in doctor (< 40000 ms client, < 30000 ms proxy).
+        {
+            const auto remote_hello_short = temp.write(
+                "remote_hello_short.conf",
+                "connect_host = 127.0.0.1\nport = 8443\nserver_dns_name = reader.home.internal\n"
+                "ca_cert = " + ca_pem.string() + "\nclient_cert = " + cli_pem.string()
+                    + "\nclient_key = " + cli_key.string() + "\ntimeout_ms = 15000\nwindows_hello = optional\n");
+            const auto warn_cli = run_doctor({"--remote-config", remote_hello_short.string()}, ok_rt);
+            check(warn_cli.status == 0
+                      && warn_cli.out.find("[WARN] Remote timeout_ms: 15000 ms is short for Windows Hello prompts")
+                             != std::string::npos
+                      && warn_cli.out.find("Doctor OK (1 warning(s)).") != std::string::npos,
+                  "Doctor must warn when windows_hello is enabled with timeout_ms < 40000");
+
+            const auto remote_hello_ok = temp.write(
+                "remote_hello_ok.conf",
+                "connect_host = 127.0.0.1\nport = 8443\nserver_dns_name = reader.home.internal\n"
+                "ca_cert = " + ca_pem.string() + "\nclient_cert = " + cli_pem.string()
+                    + "\nclient_key = " + cli_key.string() + "\ntimeout_ms = 45000\nwindows_hello = required\n");
+            const auto ok_cli = run_doctor({"--remote-config", remote_hello_ok.string()}, ok_rt);
+            check(ok_cli.status == 0 && ok_cli.out.find("is short for Windows Hello prompts") == std::string::npos,
+                  "Doctor must not warn when windows_hello timeout_ms >= 40000");
+
+            const std::string fp_hex = rr::fingerprint_hex(client.fingerprint);
+            const auto proxy_hello_short = temp.write(
+                "proxy_hello_short.conf",
+                "listen_host = 127.0.0.1\nlisten_port = 8443\nexpected_host_header = reader.home.internal:8443\n"
+                "ca_cert = " + ca_pem.string() + "\nserver_cert = " + srv_pem.string()
+                    + "\nserver_key = " + srv_key.string() + "\nrequest_timeout_ms = 10000\n"
+                    + "allow_client = " + fp_hex + " workstation-1\nallow_windows_hello = workstation-1\n");
+            const auto warn_prx = run_doctor({"--proxy-config", proxy_hello_short.string()}, ok_rt);
+            check(warn_prx.status == 0
+                      && warn_prx.out.find("[WARN] Proxy request_timeout_ms: 10000 ms is short for Windows Hello prompts")
+                             != std::string::npos
+                      && warn_prx.out.find("Doctor OK (1 warning(s)).") != std::string::npos,
+                  "Doctor must warn when allow_windows_hello is active with request_timeout_ms < 30000");
+
+            const auto proxy_hello_ok = temp.write(
+                "proxy_hello_ok.conf",
+                "listen_host = 127.0.0.1\nlisten_port = 8443\nexpected_host_header = reader.home.internal:8443\n"
+                "ca_cert = " + ca_pem.string() + "\nserver_cert = " + srv_pem.string()
+                    + "\nserver_key = " + srv_key.string() + "\nrequest_timeout_ms = 35000\n"
+                    + "allow_client = " + fp_hex + " workstation-1\nallow_windows_hello = workstation-1\n");
+            const auto ok_prx = run_doctor({"--proxy-config", proxy_hello_ok.string()}, ok_rt);
+            check(ok_prx.status == 0 && ok_prx.out.find("is short for Windows Hello prompts") == std::string::npos,
+                  "Doctor must not warn when request_timeout_ms >= 30000");
+        }
 #ifdef _WIN32
         // 6. Windows key-file ACL enforcement in doctor (fail-closed: status 1 on violation).
         {

@@ -939,6 +939,25 @@ void test_config_and_file_security(const PkiFixtures& pki)
     // Missing config -> E_CONFIG
     check(open_path(dir.path / "missing.conf", &client) == PYLOROS_E_CONFIG && client == 0, "missing config");
 
+    // V7 / V12: windows_hello = optional is accepted over Protocol 3, while windows_hello = required fails closed with E_CONFIG.
+    const auto hello_opt_conf = dir.path / "hello_opt.conf";
+    write_file_mode(
+        hello_opt_conf,
+        make_conf(ca_path.string(), cert_path.string(), key_path.string()) + "windows_hello = optional\n",
+        0644);
+    check(open_path(hello_opt_conf, &client) == PYLOROS_OK && client != 0,
+          "windows_hello = optional rejected by C ABI");
+    check(pyloros_client_release(client) == PYLOROS_OK, "release hello_opt client");
+
+    const auto hello_req_conf = dir.path / "hello_req.conf";
+    write_file_mode(
+        hello_req_conf,
+        make_conf(ca_path.string(), cert_path.string(), key_path.string()) + "windows_hello = required\n",
+        0644);
+    client = 0x7777;
+    check(open_path(hello_req_conf, &client) == PYLOROS_E_CONFIG && client == 0,
+          "windows_hello = required accepted by C ABI");
+
     // Relative TLS path inside config -> E_CONFIG
     const auto rel_conf = dir.path / "rel_tls.conf";
     write_file_mode(rel_conf, make_conf("ca.pem", cert_path.string(), key_path.string()), 0644);

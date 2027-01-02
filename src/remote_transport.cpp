@@ -147,8 +147,8 @@ std::string encode_hex_bytes(const std::uint8_t* data, std::size_t count)
     constexpr std::string_view hex{"0123456789abcdef"};
     std::string out(count * 2, '0');
     for (std::size_t i = 0; i < count; ++i) {
-        out[i * 2] = hex[(data[i] >> 4U) & 0x0fU];
-        out[i * 2 + 1] = hex[data[i] & 0x0fU];
+        out.data()[i * 2] = hex[(data[i] >> 4U) & 0x0fU];
+        out.data()[i * 2 + 1] = hex[data[i] & 0x0fU];
     }
     return out;
 }
@@ -318,6 +318,19 @@ ApprovalChallengeHandler make_pilot_handler(pilot_reader::PilotReader& reader)
 ApprovalController::ApprovalController(pilot_reader::PilotReader& reader,
                                        ApprovalEventObserver observer,
                                        ApprovalControllerOptions options)
+    : ApprovalController(&reader, std::move(observer), std::move(options))
+{
+}
+
+ApprovalController::ApprovalController(ApprovalEventObserver observer,
+                                       ApprovalControllerOptions options)
+    : ApprovalController(nullptr, std::move(observer), std::move(options))
+{
+}
+
+ApprovalController::ApprovalController(pilot_reader::PilotReader* reader,
+                                       ApprovalEventObserver observer,
+                                       ApprovalControllerOptions options)
     : reader_(reader),
       observer_(std::move(observer)),
       clock_(options.clock ? std::move(options.clock)
@@ -348,18 +361,22 @@ std::optional<ApprovalPrompt> ApprovalController::active_request() const
 struct ApprovalController::AttemptProbeState {
     std::atomic<bool> rejected{false};
     std::mutex mutex{};
-    const ApprovalRequest* request{nullptr};
+    bool closed{false};
+    std::function<bool()> check_disconnected{};
 
-    explicit AttemptProbeState(const ApprovalRequest& req) noexcept : request(&req) {}
+    explicit AttemptProbeState(std::function<bool()> fn) noexcept
+        : check_disconnected(std::move(fn))
+    {
+    }
 
     [[nodiscard]] bool transport_gone()
     {
         std::scoped_lock lock(mutex);
-        if (request == nullptr) {
+        if (closed) {
             return true;
         }
-        if (request->check_disconnected && request->check_disconnected()) {
-            request = nullptr;
+        if (check_disconnected && check_disconnected()) {
+            closed = true;
             return true;
         }
         return false;
@@ -368,9 +385,21 @@ struct ApprovalController::AttemptProbeState {
     void close() noexcept
     {
         std::scoped_lock lock(mutex);
-        request = nullptr;
+        closed = true;
     }
 };
+
+std::uint64_t ApprovalController::try_acquire_slot()
+{
+    std::scoped_lock lock(mutex_);
+    const bool in_cooldown = cooldown_until_.has_value() && clock_() < *cooldown_until_;
+    if (in_flight_ || in_cooldown) {
+        return 0;
+    }
+    cooldown_until_.reset();
+    in_flight_ = true;
+    return ++next_id_;
+}
 
 bool ApprovalController::reject_target(std::optional<std::uint64_t> expected_id)
 {
@@ -381,17 +410,20 @@ bool ApprovalController::reject_target(std::optional<std::uint64_t> expected_id)
             return std::nullopt;
         }
         first = !active_->state->rejected.exchange(true);
-        return active_->request_id;
+        return active_->reader_request_id;
     };
     const auto target_id = mark_rejected();
     if (!target_id.has_value()) {
         return false;
     }
-    // Release ApprovalController::mutex_ before calling reader_.disconnect() so an injected
+    // Release ApprovalController::mutex_ before calling reader_->disconnect() so an injected
     // PilotReader clock querying active_request() can never invert the lock order.
     // APDU admission observes state->rejected directly after PilotReader::mutex_, and calling
-    // reader_.disconnect() also wakes any waiting reader before reject returns.
-    static_cast<void>(reader_.disconnect(*target_id));
+    // reader_->disconnect() also wakes any waiting reader before reject returns.
+    // Windows Hello requests store an empty reader_request_id and never touch PilotReader (U6).
+    if (reader_ != nullptr && !target_id->empty()) {
+        static_cast<void>(reader_->disconnect(*target_id));
+    }
     return first;
 }
 
@@ -405,11 +437,11 @@ bool ApprovalController::reject_request(std::uint64_t request_id)
     return reject_target(request_id);
 }
 
-bool ApprovalController::finish_active_slot(bool reserved, bool reader_signed_ok)
+bool ApprovalController::finish_active_slot(bool reserved, bool approved_ok)
 {
     std::scoped_lock lock(mutex_);
     const bool was_rejected = active_.has_value() && active_->state->rejected.load();
-    const bool approved = reader_signed_ok && !was_rejected;
+    const bool approved = approved_ok && !was_rejected;
     active_.reset();
     if (reserved && !approved && post_cancel_cooldown_ > std::chrono::milliseconds::zero()) {
         cooldown_until_ = clock_() + post_cancel_cooldown_;
@@ -428,19 +460,21 @@ void ApprovalController::notify(const ApprovalRequest& request, ApprovalEvent ev
     }
 }
 
+void ApprovalController::notify_hello(const HelloTransportContext& context, ApprovalEvent event) const
+{
+    if (observer_) {
+        event.allowed_token_kinds = 0;
+        event.protocol = ProtocolVersion::v5;
+        event.deadline = context.deadline;
+        event.is_windows_hello = true;
+        event.hello_purpose = context.request.purpose;
+        observer_(event);
+    }
+}
+
 ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
 {
-    std::uint64_t numeric_id = 0;
-    std::string request_id;
-    {
-        std::scoped_lock lock(mutex_);
-        const bool in_cooldown = cooldown_until_.has_value() && clock_() < *cooldown_until_;
-        if (!in_flight_ && !in_cooldown) {
-            cooldown_until_.reset();
-            in_flight_ = true;
-            numeric_id = ++next_id_;
-        }
-    }
+    const std::uint64_t numeric_id = try_acquire_slot();
     if (numeric_id == 0) {
         notify(request, ApprovalEvent{
             ApprovalEventKind::busy,
@@ -473,6 +507,24 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         ~ProbeCloseGuard() noexcept { state->close(); }
     };
 
+    if (reader_ == nullptr) {
+        bool reserved_entered = false;
+        bool signed_ok = false;
+        bool was_rejected = false;
+        {
+            const SlotGuard guard(this, reserved_entered, signed_ok, was_rejected);
+        }
+        notify(request, ApprovalEvent{
+            ApprovalEventKind::failed,
+            request.authorized_client_host,
+            request.comparison_code,
+            remaining_until(request.deadline),
+            numeric_id,
+            pilot_reader::FailureCategory::reader_unavailable,
+        });
+        return {503, "Service Unavailable", std::nullopt};
+    }
+
     bool reserved_entered = false;
     bool signed_ok = false;
     bool was_rejected = false;
@@ -481,8 +533,8 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         // Created right after the gate, so a failure while preparing the request
         // still clears in_flight_ instead of leaving the reader busy.
         const SlotGuard guard(this, reserved_entered, signed_ok, was_rejected);
-        request_id = "proxy-" + std::to_string(numeric_id);
-        const auto probe_state = std::make_shared<AttemptProbeState>(request);
+        const std::string request_id = "proxy-" + std::to_string(numeric_id);
+        const auto probe_state = std::make_shared<AttemptProbeState>(request.check_disconnected);
         const ProbeCloseGuard probe_guard{probe_state};
         pilot_reader::SignRequest sign_req;
         sign_req.request_id = request_id;
@@ -503,7 +555,7 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
             reserved_entered = true;
             const auto remaining = remaining_until(request.deadline);
             if (request.on_reserved && !request.on_reserved(remaining)) {
-                static_cast<void>(reader_.disconnect(request_id));
+                static_cast<void>(reader_->disconnect(request_id));
                 return;
             }
             {
@@ -540,7 +592,7 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
             notify(request, std::move(tap_again));
         };
         sign_req.on_tap_again = ask_for_another_tap;
-        result = reader_.sign_fresh_presentation(sign_req);
+        result = reader_->sign_fresh_presentation(sign_req);
         signed_ok = (result.outcome == presentation::Outcome::signed_ok);
         run_before_slot_finish_hook_for_tests();
     }
@@ -566,6 +618,122 @@ ProxyResponse ApprovalController::handle_request(const ApprovalRequest& request)
         result.pcsc_status,
     });
     return pilot_response(result, request.protocol);
+}
+
+HelloProxyResponse ApprovalController::handle_hello_request(const HelloTransportContext& context,
+                                                            const HelloSlotCallback& callback)
+{
+    require_condition(static_cast<bool>(callback), "Windows Hello slot callback must be provided");
+    const std::uint64_t numeric_id = try_acquire_slot();
+    if (numeric_id == 0) {
+        notify_hello(context, ApprovalEvent{
+            ApprovalEventKind::busy,
+            context.authorized_client_host,
+            {},
+            std::chrono::milliseconds::zero(),
+            0,
+        });
+        return HelloProxyResponse{409, "Conflict"};
+    }
+
+    struct SlotGuard {
+        ApprovalController* self;
+        const bool& reserved;
+        const bool& succeeded;
+        bool& was_rejected;
+        SlotGuard(ApprovalController* target, const bool& res, const bool& ok, bool& rej) noexcept
+            : self(target), reserved(res), succeeded(ok), was_rejected(rej)
+        {
+        }
+        SlotGuard(const SlotGuard&) = delete;
+        SlotGuard& operator=(const SlotGuard&) = delete;
+        SlotGuard(SlotGuard&&) = delete;
+        SlotGuard& operator=(SlotGuard&&) = delete;
+        ~SlotGuard() noexcept { was_rejected = self->finish_active_slot(reserved, succeeded); }
+    };
+
+    struct ProbeCloseGuard {
+        std::shared_ptr<AttemptProbeState> state;
+        ~ProbeCloseGuard() noexcept { state->close(); }
+    };
+
+    bool reserved_entered = false;
+    bool approved_ok = false;
+    bool was_rejected = false;
+    HelloSlotOutcome outcome{};
+    {
+        const SlotGuard guard(this, reserved_entered, approved_ok, was_rejected);
+        const auto remaining = remaining_until(context.deadline);
+        if (remaining <= std::chrono::milliseconds::zero()) {
+            outcome.response = HelloProxyResponse{504, "Gateway Timeout"};
+            outcome.terminal_event = ApprovalEventKind::expired;
+        } else {
+            reserved_entered = true;
+            if (context.on_reserved && !context.on_reserved(remaining)) {
+                outcome.response = HelloProxyResponse{502, "Bad Gateway"};
+                outcome.terminal_event = ApprovalEventKind::failed;
+            } else {
+                const auto probe_state = std::make_shared<AttemptProbeState>(context.check_disconnected);
+                const ProbeCloseGuard probe_guard{probe_state};
+                const auto check_transport_gone = [probe_state] { return probe_state->transport_gone(); };
+                {
+                    std::scoped_lock lock(mutex_);
+                    active_ = ActiveSlot{
+                        numeric_id,
+                        {},
+                        ApprovalPrompt{
+                            context.authorized_client_host, context.comparison_code, remaining, numeric_id},
+                        context.deadline,
+                        probe_state,
+                    };
+                }
+                ApprovalEvent requested{
+                    ApprovalEventKind::requested,
+                    context.authorized_client_host,
+                    context.comparison_code,
+                    remaining,
+                    numeric_id,
+                };
+                requested.check_disconnected = check_transport_gone;
+                requested.operation = context.request.pam_operation;
+                requested.enroll_account = context.request.enroll_account;
+                notify_hello(context, std::move(requested));
+
+                if (!probe_state->rejected.load()) {
+                    outcome = callback(HelloSlotSession{
+                        numeric_id,
+                        context.deadline,
+                        &probe_state->rejected,
+                        check_transport_gone,
+                    });
+                    approved_ok = (outcome.response.http_status == 200);
+                }
+                run_before_slot_finish_hook_for_tests();
+            }
+        }
+    }
+
+    if (was_rejected) {
+        notify_hello(context, ApprovalEvent{
+            ApprovalEventKind::rejected,
+            context.authorized_client_host,
+            context.comparison_code,
+            std::chrono::milliseconds::zero(),
+            numeric_id,
+        });
+        return HelloProxyResponse{403, "Forbidden"};
+    }
+
+    ApprovalEvent terminal{
+        outcome.terminal_event,
+        context.authorized_client_host,
+        context.comparison_code,
+        remaining_until(context.deadline),
+        numeric_id,
+    };
+    terminal.hello_failure_reason = outcome.failure_reason;
+    notify_hello(context, std::move(terminal));
+    return outcome.response;
 }
 
 ApprovalChallengeHandler make_approval_handler(ApprovalController& controller)
@@ -718,6 +886,21 @@ struct RemoteReaderServer::Impl {
         }
     }
 
+    std::function<bool()> make_disconnect_probe(NativeSocket client_fd) const
+    {
+        return [client_fd, running_ptr = &running]() -> bool {
+            if (!running_ptr->load()) {
+                return true;
+            }
+            PollFd pfd{};
+            pfd.fd = client_fd;
+            pfd.events = POLLIN;
+            // Non-zero covers both readable/EOF/HUP/ERR (> 0) and terminal poll/WSAPoll errors (< 0),
+            // failing closed instead of treating a broken descriptor as healthy.
+            return poll_native_socket(&pfd, 1, 0) != 0;
+        };
+    }
+
     void handle_connection(SocketHandle client_socket, PreauthSlotGuard preauth_guard) const
     {
         try {
@@ -754,7 +937,8 @@ struct RemoteReaderServer::Impl {
             const auto raw_request = stream.read_message();
             require_condition(stream.empty(), "Unexpected trailing HTTP data");
             const auto response_bytes = dispatch_authorized_request(
-                ssl.get(), bio_ctx, client_socket.get(), raw_request, *authorized_host, request_deadline);
+                ssl.get(), stream, bio_ctx, client_socket.get(), client_fp,
+                raw_request, *authorized_host, request_deadline);
 
             const auto min_write_deadline = std::chrono::steady_clock::now() + short_grace;
             bio_ctx.deadline = (std::max)(request_deadline, min_write_deadline);
@@ -767,14 +951,117 @@ struct RemoteReaderServer::Impl {
         }
     }
 
+    piv::Bytes dispatch_hello_request(SSL* ssl,
+                                      TlsHttpStream& stream,
+                                      BioContext& bio_ctx,
+                                      NativeSocket client_fd,
+                                      const remote_reader::Fingerprint& client_fp,
+                                      View raw_request,
+                                      std::string_view authorized_host,
+                                      TimePoint deadline) const
+    {
+        const auto hello_req = hello_protocol::parse_hello_challenge_request(raw_request, expected_host, false);
+        if (!hello_req.valid) {
+            notify_pre_reservation_rejection(400, "Malformed Windows Hello request", authorized_host,
+                                             ProtocolVersion::v5);
+            return remote_reader::format_error_response(400, "Bad Request", ProtocolVersion::v5);
+        }
+        if (!config.supports_windows_hello || !config.hello_handler) {
+            notify_pre_reservation_rejection(426, "Windows Hello approval is not enabled", authorized_host,
+                                             ProtocolVersion::v5);
+            return remote_reader::format_error_response(426, "Upgrade Required", ProtocolVersion::v5);
+        }
+        if (!allowlist.allows_windows_hello(client_fp)) {
+            notify_pre_reservation_rejection(remote_reader::http_status_profile_denied,
+                                             "Client is not permitted to use Windows Hello",
+                                             authorized_host, ProtocolVersion::v5);
+            return remote_reader::format_error_response(
+                remote_reader::http_status_profile_denied, "Unprocessable Content", ProtocolVersion::v5);
+        }
+
+        try {
+            const auto initial_bound = operation::bind_challenge(hello_req.nonce, hello_req.operation_digest);
+            bool reserved = false;
+            HelloTransportContext ctx;
+            ctx.request = hello_req;
+            ctx.authorized_client_host = std::string(authorized_host);
+            ctx.comparison_code = derive_comparison_code(ssl, initial_bound);
+            ctx.deadline = deadline;
+            ctx.check_disconnected = make_disconnect_probe(client_fd);
+            const auto confirm_hello =
+                [ssl, &bio_ctx, deadline, &reserved](std::chrono::milliseconds remaining_ms) -> bool {
+                    if (reserved) {
+                        return false;
+                    }
+                    try {
+                        bio_ctx.deadline = deadline;
+                        write_tls_message(
+                            ssl, remote_reader::format_processing_response(remaining_ms, ProtocolVersion::v5));
+                        reserved = true;
+                        return true;
+                    } catch (const std::exception&) {
+                        return false;
+                    }
+                };
+            ctx.on_reserved = confirm_hello;
+            ctx.derive_exporter = [ssl](const piv::Challenge& bound_challenge) {
+                return hello_protocol::detail::derive_hello_exporter_from_ssl(ssl, bound_challenge);
+            };
+            const auto confirm_enroll =
+                [this, ssl, &stream, &bio_ctx, deadline, &hello_req](
+                    std::span<const std::uint8_t> reg_auth_data) -> std::optional<hello_protocol::ParsedHelloRequest> {
+                    try {
+                        bio_ctx.deadline = deadline;
+                        write_tls_message(
+                            ssl,
+                            hello_protocol::format_hello_stage_response(
+                                hello_protocol::HelloResponseStage::registered, reg_auth_data, false));
+                        const auto confirm_raw = stream.read_message();
+                        if (!stream.empty()) {
+                            return std::nullopt;
+                        }
+                        auto confirm = hello_protocol::parse_hello_challenge_request(
+                            confirm_raw, expected_host, true);
+                        if (!confirm.valid
+                            || confirm.purpose != hello_protocol::HelloPurpose::confirm
+                            || confirm.enroll_account != hello_req.enroll_account
+                            || confirm.nonce == hello_req.nonce) {
+                            return std::nullopt;
+                        }
+                        return confirm;
+                    } catch (...) {
+                        return std::nullopt;
+                    }
+                };
+            ctx.exchange_enrollment_confirm = confirm_enroll;
+
+            const auto response = config.hello_handler(ctx);
+            if (response.http_status != 200) {
+                return remote_reader::format_error_response(
+                    response.http_status, response.reason, ProtocolVersion::v5);
+            }
+            require_condition(reserved, "Missing reservation");
+            return hello_protocol::format_hello_stage_response(response.stage, response.payload, true);
+        } catch (...) {
+            return remote_reader::format_error_response(500, "Internal Server Error", ProtocolVersion::v5);
+        }
+    }
+
     piv::Bytes dispatch_authorized_request(SSL* ssl,
+                                           TlsHttpStream& stream,
                                            BioContext& bio_ctx,
                                            NativeSocket client_fd,
+                                           const remote_reader::Fingerprint& client_fp,
                                            View raw_request,
                                            std::string_view authorized_host,
                                            TimePoint deadline) const
     {
         const auto parsed = remote_reader::parse_versioned_challenge_request(raw_request, expected_host);
+        if (parsed.status == remote_reader::RequestParseStatus::upgrade_required
+            && parsed.version == ProtocolVersion::v5) {
+            return dispatch_hello_request(
+                ssl, stream, bio_ctx, client_fd, client_fp, raw_request, authorized_host, deadline);
+        }
         if (parsed.status == remote_reader::RequestParseStatus::bad_request) {
             notify_pre_reservation_rejection(400, "Malformed challenge request", authorized_host);
             return remote_reader::format_error_response(400, "Bad Request");
@@ -807,17 +1094,7 @@ struct RemoteReaderServer::Impl {
             req.authorized_client_host = std::string(authorized_host);
             req.comparison_code = derive_comparison_code(ssl, req.challenge);
             req.deadline = deadline;
-            req.check_disconnected = [client_fd, running_ptr = &running]() -> bool {
-                if (!running_ptr->load()) {
-                    return true;
-                }
-                PollFd pfd{};
-                pfd.fd = client_fd;
-                pfd.events = POLLIN;
-                // Non-zero covers both readable/EOF/HUP/ERR (> 0) and terminal poll/WSAPoll errors (< 0),
-                // failing closed instead of treating a broken descriptor as healthy.
-                return poll_native_socket(&pfd, 1, 0) != 0;
-            };
+            req.check_disconnected = make_disconnect_probe(client_fd);
             bool reserved = false;
             const auto confirm_reservation =
                 [ssl, &bio_ctx, deadline, protocol, &reserved](std::chrono::milliseconds remaining_ms) -> bool {
