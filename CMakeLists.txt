@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(pyloros VERSION 1.5.1 LANGUAGES CXX)
+project(pyloros VERSION 1.5.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -252,6 +252,9 @@ if(BUILD_TESTING)
     add_executable(operation_test tests/operation_test.cpp)
     target_link_libraries(operation_test PRIVATE pyloros_operation pyloros_account_name)
     add_test(NAME operation COMMAND operation_test)
+
+    add_test(NAME hello_vectors
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/hello_vectors.py" --check)
 
     add_executable(tpm_attestation_test tests/tpm_attestation_test.cpp)
     target_link_libraries(tpm_attestation_test PRIVATE pyloros_tpm_attestation OpenSSL::Crypto)

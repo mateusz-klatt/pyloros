@@ -68,6 +68,13 @@ Windows prompt as a reason to cancel.
    and protect any evidence needed to re-evaluate trust. Keep native records
    outside the [card binding files](../src/bindings.cpp). Older readers
    reject an entire file containing an unknown profile.
+6. The reader identity has two parts: `server_dns_name` from `remote.conf` in
+   lower case ASCII, and the SHA-256 of the DER SubjectPublicKeyInfo of the
+   proxy certificate. Linux selects the record by account and name. After the
+   normal certificate and name checks, and before it sends the credential ID
+   or the challenge, it compares the public key. Another key ends the attempt
+   without a prompt and without a card. 1.6.0 never updates the stored key by
+   itself: `root` revokes the registration and registers again.
 
 ## One approval
 
@@ -105,8 +112,9 @@ Windows prompt as a reason to cancel.
 5. Linux performs [assertion verification](https://www.w3.org/TR/webauthn-3/#sctn-verifying-assertion)
    using the stored key. Check the exact ID, any returned handle and the RP
    ID hash. Restrict this trial to 37 bytes of authenticator data with flags
-   exactly `0x05` (UP and UV) and a valid ES256 signature in DER form. Use
-   the same fixed UTF-8 [client data](https://learn.microsoft.com/en-us/windows/win32/api/webauthn/ns-webauthn-webauthn_client_data)
+   exactly `0x05` (UP and UV) and a valid ES256 signature in strict DER
+   form, with `r` and `s` from 1 to one less than the group order. A high
+   `s` is valid. Use the same fixed UTF-8 [client data](https://learn.microsoft.com/en-us/windows/win32/api/webauthn/ns-webauthn-webauthn_client_data)
    on Windows and Linux, including `webauthn.get`, the pinned origin and
    the challenge. Verify interoperability with the fixture below before
    integration. Keep incoming JSON, CBOR and attestation parsing outside
@@ -185,6 +193,20 @@ for the possession test with a fresh nonce and the `get` construction.
 Recompute `C` and the exporter context for each step. Test that neither
 result can satisfy a login or enroll a key for another account.
 
+The profile of 1.6.0 accepts only this form of authenticator data at registration:
+
+* The flags are exactly `0x45` (UP, UV and attested credential data).
+  Refuse extension data and bytes after the public key.
+* The credential ID has 1 to 1023 bytes. The separate user handle has
+  1 to 64 bytes.
+* The public key is a point on P-256 in the canonical COSE form of
+  77 bytes, `{1: 2, 3: -7, -1: 1, -2: x, -3: y}`.
+* Any counter and any AAGUID are allowed. They prove nothing. A later policy
+  with attestation has its own rules for the AAGUID.
+
+The [test vectors](../tests/hello_vectors.hpp) cover a login, a registration
+and the possession test.
+
 ## Native trial on Windows 11
 
 One isolated local trial used Windows 11, WebAuthn API version 9, the
@@ -229,23 +251,8 @@ evidence is unavailable, keep this policy disabled.
 
 ## Compatibility and acceptance
 
-| Request | Expected result |
-| --- | --- |
-| Existing PIV or EMV with old and new peers | Preserve the current protocol, profile mask and display checks. Exercise both upgrade orders. |
-| Rollback to 1.5.x with native credentials on disk | Restore the previous configuration and confirm existing cards still work. |
-| C ABI, Java, .NET or CLI verification by default | Keep protocol 3. No Hello response can satisfy a card request. |
-| Local PAM or `supervisor=` with only a native enrollment | Treat the account as having no local card binding. |
-| Hello with a card-only client, proxy or display | Refuse before invoking a credential. Never retry as a card or with an older protocol. |
-| Both a card and Hello enrolled | Request only the selected method. Denial ends the attempt. |
-| Hello with all capable peers | Complete a round trip without a PC/SC reader. Verify denial and cancellation before and during the prompt. |
-| TPM required with a UV-only registration | Refuse even if Hello succeeds. Test a valid attested key and its revocation on physical hardware. |
-
-Vary one input at a time in the verifier tests. Reject a different RP,
-account, credential, policy or user handle, missing UP or UV, forbidden
-backup flags, expired attempts, revoked keys, replay and malformed lengths.
-Exercise zero, increasing and decreasing counters. Counter changes alone
-must never authorize or reject a request. Race two replies and confirm
-that at most one can succeed.
+[Acceptance tests](hello-acceptance.md) lists the cases that a release has to
+pass, including old and new versions together.
 
 Use a distinct versioned proof and authenticated local exchange. Keep
 assertions and challenges off the existing JSONL display channel. Measure
