@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(pyloros VERSION 1.5.1 LANGUAGES CXX)
+project(pyloros VERSION 1.5.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -102,6 +102,11 @@ add_library(pyloros_account_name STATIC src/account_name.cpp)
 add_library(pyloros_operation STATIC src/operation.cpp)
 target_include_directories(pyloros_operation PUBLIC include)
 target_link_libraries(pyloros_operation PRIVATE pyloros_account_name OpenSSL::Crypto)
+
+# A prototype for 1.7.0. Only its tests use it.
+add_library(pyloros_tpm_attestation STATIC src/tpm_attestation.cpp)
+target_include_directories(pyloros_tpm_attestation PUBLIC include)
+target_link_libraries(pyloros_tpm_attestation PRIVATE OpenSSL::Crypto)
 
 add_library(pyloros_remote_reader STATIC src/remote_reader.cpp)
 target_include_directories(pyloros_remote_reader PUBLIC include)
@@ -247,6 +252,13 @@ if(BUILD_TESTING)
     add_executable(operation_test tests/operation_test.cpp)
     target_link_libraries(operation_test PRIVATE pyloros_operation pyloros_account_name)
     add_test(NAME operation COMMAND operation_test)
+
+    add_test(NAME hello_vectors
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/hello_vectors.py" --check)
+
+    add_executable(tpm_attestation_test tests/tpm_attestation_test.cpp)
+    target_link_libraries(tpm_attestation_test PRIVATE pyloros_tpm_attestation OpenSSL::Crypto)
+    add_test(NAME tpm_attestation COMMAND tpm_attestation_test)
 
     add_executable(remote_reader_test tests/remote_reader_test.cpp)
     target_link_libraries(remote_reader_test PRIVATE pyloros_remote_reader OpenSSL::SSL OpenSSL::Crypto)
@@ -424,6 +436,7 @@ add_pyloros_fuzz_target(http pyloros_remote_reader)
 add_pyloros_fuzz_target(config pyloros_remote_config)
 add_pyloros_fuzz_target(piv pyloros_piv)
 add_pyloros_fuzz_target(operation pyloros_operation)
+add_pyloros_fuzz_target(tpm_attestation pyloros_tpm_attestation)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_pyloros_fuzz_target(supervisor pyloros_deadline)
 endif()

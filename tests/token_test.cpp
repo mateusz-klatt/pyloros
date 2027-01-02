@@ -142,27 +142,39 @@ struct SyntheticEmvCard {
         return sig;
     }
 
-    Bytes build_dynamic_signature(std::uint8_t format, const Bytes& dynamic_data,
-                                  const Bytes& context_tail) const
+    // The last 21 bytes of a block are the hash and the trailer.
+    std::size_t hash_offset() const { return public_key.modulus.size() - 21; }
+
+    // What the card signs, still without the hash.
+    Bytes dynamic_block(std::uint8_t format, const Bytes& dynamic_data) const
     {
-        const std::size_t mod_len = public_key.modulus.size();
-        const std::size_t pad_body_len = mod_len - 21;
-        require(4 + dynamic_data.size() <= pad_body_len, "Dynamic data too large for synthetic key");
-        Bytes block(mod_len, 0xbb);
+        require(4 + dynamic_data.size() <= hash_offset(), "Dynamic data too large for synthetic key");
+        Bytes block(public_key.modulus.size(), 0xbb);
         block[0] = 0x6a;
         block[1] = format;
         block[2] = 0x01; // SHA-1
         block[3] = static_cast<std::uint8_t>(dynamic_data.size());
         std::ranges::copy(dynamic_data, block.begin() + 4);
+        block.back() = 0xbc;
+        return block;
+    }
 
-        Bytes to_hash(block.begin() + 1, block.begin() + static_cast<std::ptrdiff_t>(pad_body_len));
+    Bytes sign_block(Bytes block, const Bytes& context_tail) const
+    {
+        const auto hash = block.begin() + static_cast<std::ptrdiff_t>(hash_offset());
+        Bytes to_hash(block.begin() + 1, hash);
         to_hash.insert(to_hash.end(), context_tail.begin(), context_tail.end());
         std::array<std::uint8_t, 20> sha1{};
         require(EVP_Q_digest(nullptr, "SHA1", nullptr, to_hash.data(), to_hash.size(), sha1.data(), nullptr) == 1,
                 "SHA-1 failed");
-        std::ranges::copy(sha1, block.begin() + static_cast<std::ptrdiff_t>(pad_body_len));
-        block.back() = 0xbc;
+        std::ranges::copy(sha1, hash);
         return raw_rsa_sign(block);
+    }
+
+    Bytes build_dynamic_signature(std::uint8_t format, const Bytes& dynamic_data,
+                                  const Bytes& context_tail) const
+    {
+        return sign_block(dynamic_block(format, dynamic_data), context_tail);
     }
 
     std::vector<Bytes> mastercard_replies(const pyloros::emv::Challenge& un) const
@@ -449,6 +461,61 @@ void test_unified_auto_detect_and_multi_key_account()
     static_cast<void>(rogue);
 }
 
+// Each block has one wrong value. Its hash and its signature are right, so nothing else can refuse it.
+void test_signed_block()
+{
+    const SyntheticEmvCard card;
+    const pyloros::emv::Challenge challenge{0xa1, 0xb2, 0xc3, 0xd4};
+    const Bytes mastercard_context(challenge.begin(), challenge.end());
+    const Bytes card_auth_data{0x01, 0x02, 0x03, 0x04, 0x05};
+    auto visa_context = mastercard_context;
+    visa_context.insert(visa_context.end(), {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x85});
+    visa_context.insert(visa_context.end(), card_auth_data.begin(), card_auth_data.end());
+    const auto verify_mastercard = [&](const Bytes& block) {
+        pyloros::emv::verify_challenge(card.public_key, challenge,
+                                       {Profile::mastercard_cda, card.sign_block(block, mastercard_context), {}});
+    };
+    const auto verify_visa = [&](const Bytes& block) {
+        pyloros::emv::verify_challenge(card.public_key, challenge,
+                                       {Profile::visa_fdda, card.sign_block(block, visa_context), card_auth_data});
+    };
+
+    // Dynamic number with its length, cryptogram type, cryptogram and transaction hash.
+    Bytes data{0x04, 0x11, 0x22, 0x33, 0x44, 0x80};
+    data.insert(data.end(), 28, 0x55);
+    const auto good = card.dynamic_block(0x05, data);
+    verify_mastercard(good);
+    const auto refuse = [&](std::size_t position, std::uint8_t value, std::string_view reason) {
+        auto block = good;
+        block[position] = value;
+        expect_throws([&] { verify_mastercard(block); }, reason);
+    };
+    refuse(0, 0x6b, "signature header");
+    refuse(1, 0x95, "signature format"); // the format of Visa
+    refuse(2, 0x02, "dynamic signature digest");
+    refuse(4 + data.size(), 0xba, "dynamic signature padding");
+    refuse(card.hash_offset() - 1, 0xba, "dynamic signature padding");
+    refuse(good.size() - 1, 0xbd, "signature trailer");
+
+    // The number has 2 to 8 bytes, and the type has to be that of an ARQC.
+    refuse(4, 1, "CDA dynamic number");
+    refuse(4, 9, "CDA dynamic number");
+    refuse(4, 5, "CDA payload length");
+    refuse(9, 0x00, "not an ARQC");
+    refuse(9, 0x40, "not an ARQC");
+    refuse(9, 0xc0, "not an ARQC");
+    auto longer = data;
+    longer.push_back(0x55);
+    expect_throws([&] { verify_mastercard(card.dynamic_block(0x05, longer)); }, "CDA payload length");
+    expect_throws([&] { verify_mastercard(card.dynamic_block(0x05, {})); }, "Missing CDA dynamic data");
+
+    // The data may fill the whole block, but no more.
+    auto full = card.dynamic_block(0x95, Bytes(card.hash_offset() - 4, 0x55));
+    verify_visa(full);
+    ++full[3];
+    expect_throws([&] { verify_visa(full); }, "dynamic data length");
+}
+
 } // namespace
 
 int main()
@@ -458,6 +525,7 @@ int main()
         test_derive_emv_challenge();
         test_denied_profiles_stop_discovery();
         test_unified_auto_detect_and_multi_key_account();
+        test_signed_block();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

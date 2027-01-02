@@ -181,6 +181,7 @@ def build(out_dir: Path) -> None:
         # Error messages name the source file. Keep the build directory out of them, so that
         # every build gives the same files. OpenSSL records the flags of Configure, but not these.
         env["CL"] = f'/experimental:deterministic /pathmap:"{source}"=.'
+        env.pop("_CL_", None)  # The compiler reads this after the command line, so it could change any option.
         stage = work / "stage"
         run_step(
             [PERL, "Configure", *CONFIGURE_OPTIONS, f"--prefix={PREFIX}", f"--openssldir={OPENSSLDIR}"],
