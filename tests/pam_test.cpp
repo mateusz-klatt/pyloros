@@ -1,7 +1,12 @@
 #include "deadline_supervisor.hpp"
+#include "hello_bindings.hpp"
 #include "remote_tls_internal.hpp"
+#include "pyloros/hello.hpp"
+#include "pyloros/hello_protocol.hpp"
+#include "pyloros/operation.hpp"
 #include "pyloros/pcsc.hpp"
 #include "pyloros/pilot_reader.hpp"
+#include "pyloros/pki.hpp"
 #include "pyloros/remote_reader.hpp"
 #include "pyloros/remote_transport.hpp"
 
@@ -48,6 +53,9 @@ unsigned take_pam_test_uid_calls();
 unsigned take_pam_test_with_card_calls();
 std::array<std::uint8_t, 32> take_pam_test_piv_digest();
 pyloros::ApduExchange make_pam_test_remote_exchange(std::string_view mode);
+void set_pam_test_hello_record(std::optional<pyloros::HelloKeyRecord> record);
+void set_pam_test_hello_throw(bool should_throw) noexcept;
+void bump_pam_test_hello_generation() noexcept;
 
 namespace {
 
@@ -1189,6 +1197,9 @@ void test_remote_proxy_stack(const fs::path& directory, const fs::path& module,
                                             unavailable_text));
 
         // 7. Strict H-2 config & binding validation fails closed before contacting network or PC/SC.
+        static_cast<void>(check_remote_info("Remote PAM rejects account without binding", "another-user",
+                                            remote_required, PAM_AUTH_ERR, "No Pyloros account binding for the user",
+                                            false));
         static_cast<void>(check_remote_info("Remote PAM rejects legacy UID account", "enrolled-user",
                                             remote_required, PAM_AUTH_ERR, remote_uid_failure, false));
         static_cast<void>(check_remote_info("Remote PAM rejects empty key binding", "piv-empty-keys",
@@ -1891,6 +1902,403 @@ void test_supervised_stack(const fs::path& directory, const std::string& auth,
                      std::vector<std::string>{"Pyloros: the reader service is not working."});
 }
 
+void test_remote_windows_hello_stack(const fs::path& directory, const std::string& auth)
+{
+    using namespace std::chrono_literals;
+    namespace hello = pyloros::hello;
+    namespace hp = pyloros::hello_protocol;
+    namespace op = pyloros::operation;
+    namespace pki = pyloros::pki;
+    namespace rr = pyloros::remote_reader;
+    namespace rt = pyloros::remote_transport;
+
+    struct ResetHelloGuard {
+        ~ResetHelloGuard() noexcept { set_pam_test_hello_record(std::nullopt); }
+    } reset_guard;
+
+    const auto ca = pki::generate_ca("Pyloros PAM Hello CA", 30);
+    const auto srv = pki::issue_server_certificate(
+        ca.cert_pem, ca.key_pem, "reader.home.internal", 30);
+    const auto srv_rotated_key = pki::issue_server_certificate(
+        ca.cert_pem, ca.key_pem, "reader.home.internal", 30);
+    const auto cli = pki::issue_client_certificate(
+        ca.cert_pem, ca.key_pem, "workstation-1", 30);
+    const auto cli_expiring = pki::issue_client_certificate(
+        ca.cert_pem, ca.key_pem, "workstation-expiring", 10);
+
+    const auto ca_path = directory / "hello-ca.pem";
+    const auto cli_cert_path = directory / "hello-cli.pem";
+    const auto cli_key_path = directory / "hello-cli.key";
+    const auto exp_cert_path = directory / "hello-cli-exp.pem";
+    const auto exp_key_path = directory / "hello-cli-exp.key";
+    {
+        std::ofstream(ca_path) << ca.cert_pem;
+        std::ofstream(cli_cert_path) << cli.cert_pem;
+        std::ofstream(cli_key_path) << cli.key_pem;
+        std::ofstream(exp_cert_path) << cli_expiring.cert_pem;
+        std::ofstream(exp_key_path) << cli_expiring.key_pem;
+        ::chmod(ca_path.c_str(), 0644);
+        ::chmod(cli_cert_path.c_str(), 0644);
+        ::chmod(cli_key_path.c_str(), 0600);
+        ::chmod(exp_cert_path.c_str(), 0644);
+        ::chmod(exp_key_path.c_str(), 0600);
+    }
+
+    using PkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+    using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
+    PkeyPtr hello_ec(EVP_EC_gen("prime256v1"), &EVP_PKEY_free);
+    PkeyPtr rogue_ec(EVP_EC_gen("prime256v1"), &EVP_PKEY_free);
+    if (!hello_ec || !rogue_ec) {
+        throw std::runtime_error("Failed to generate PAM Hello test EC keys");
+    }
+    const auto pub_from_evp = [](EVP_PKEY* k) {
+        BioPtr b(BIO_new(BIO_s_mem()), &BIO_free);
+        if (!b || PEM_write_bio_PUBKEY(b.get(), k) != 1) {
+            throw std::runtime_error("PEM_write_bio_PUBKEY failed");
+        }
+        const char* d = nullptr;
+        const long n = BIO_get_mem_data(b.get(), &d);
+        return pyloros::piv::read_public_key_pem(std::string_view(d, static_cast<std::size_t>(n)));
+    };
+    const auto hello_pub = pub_from_evp(hello_ec.get());
+    const hello::Bytes cred_id{0xaa, 0xbb, 0xcc, 0x11};
+    const hello::Bytes user_handle{0x01, 0x02, 0x03, 0x04, 0x05};
+    const auto srv_spki = hello::certificate_spki_sha256_pem(srv.cert_pem);
+
+    const auto make_record = [&](std::string_view account, std::string_view dns = "reader.home.internal") {
+        pyloros::HelloKeyRecord r;
+        r.generation = 1;
+        r.account = std::string(account);
+        r.server_dns_name = std::string(dns);
+        r.server_spki_sha256 = srv_spki;
+        r.rp_id = std::string(hello::default_rp_id);
+        r.origin = std::string(hello::default_origin);
+        r.user_handle = user_handle;
+        r.credential_id = cred_id;
+        r.public_key = hello_pub;
+        return r;
+    };
+
+    const auto sign_w = [](EVP_PKEY* signer, const hello::Digest& w) {
+        hello::Digest rp_hash{};
+        unsigned int md_len = 0;
+        EVP_Digest(hello::default_rp_id.data(), hello::default_rp_id.size(),
+                   rp_hash.data(), &md_len, EVP_sha256(), nullptr);
+        hello::Bytes ad(37, 0);
+        std::ranges::copy(rp_hash, ad.begin());
+        ad[32] = hello::assertion_flags;
+        const std::string cd = hello::build_client_data_json(hello::Ceremony::get, w, hello::default_origin);
+        hello::Digest ch{};
+        EVP_Digest(cd.data(), cd.size(), ch.data(), &md_len, EVP_sha256(), nullptr);
+        std::array<std::uint8_t, 69> msg{};
+        std::ranges::copy(ad, msg.begin());
+        std::ranges::copy(ch, msg.begin() + 37);
+        std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+        EVP_DigestSignInit(ctx.get(), nullptr, EVP_sha256(), nullptr, signer);
+        std::size_t slen = 0;
+        EVP_DigestSign(ctx.get(), nullptr, &slen, msg.data(), msg.size());
+        hello::Bytes sig(slen);
+        EVP_DigestSign(ctx.get(), sig.data(), &slen, msg.data(), msg.size());
+        sig.resize(slen);
+        return std::pair{std::move(ad), std::move(sig)};
+    };
+
+    rr::ClientAllowlist allow;
+    allow.enroll(cli.fingerprint, "workstation-1", true);
+    allow.enroll(cli_expiring.fingerprint, "workstation-expiring", true);
+
+    std::atomic<int> hello_mode{0};
+    // 0 = valid, 1 = rogue signature, 2 = bump generation mid-flight (A15),
+    // 3 = hold for timeout, 100+status = HTTP error (reserved if >= 1000)
+    std::atomic<int> card_handler_calls{0};
+    std::atomic<int> hello_handler_calls{0};
+
+    rt::ServerConfig srv_cfg;
+    srv_cfg.listen_host = "127.0.0.1";
+    srv_cfg.listen_port = 0;
+    srv_cfg.expected_host_header = "reader.home.internal:8443";
+    srv_cfg.credentials = {ca.cert_pem, srv.cert_pem, srv.key_pem};
+    srv_cfg.supports_operation_binding = true;
+    srv_cfg.supports_windows_hello = true;
+    srv_cfg.hello_handler = [&](const rt::HelloTransportContext& ctx) -> rt::HelloProxyResponse {
+        ++hello_handler_calls;
+        const int m = hello_mode.load();
+        if (m >= 2000) {
+            static_cast<void>(ctx.on_reserved(5s));
+            return rt::HelloProxyResponse{m - 2000, "Scripted"};
+        }
+        if (m >= 1000) {
+            return rt::HelloProxyResponse{m - 1000, "Scripted"};
+        }
+        if (m == 6) {
+            std::this_thread::sleep_for(450ms);
+            return rt::HelloProxyResponse{504, "Gateway Timeout"};
+        }
+        if (!ctx.on_reserved(5s)) {
+            return rt::HelloProxyResponse{502, "Bad Gateway"};
+        }
+        if (m == 3) {
+            std::this_thread::sleep_for(450ms);
+            return rt::HelloProxyResponse{504, "Gateway Timeout"};
+        }
+        if (m == 2) {
+            bump_pam_test_hello_generation();
+        } else if (m == 4) {
+            set_pam_test_hello_record(std::nullopt);
+        } else if (m == 5) {
+            auto changed_cred = make_record("multi-user");
+            changed_cred.credential_id.back() ^= 0xff;
+            set_pam_test_hello_record(std::move(changed_cred));
+        }
+        const auto bound_c = op::bind_challenge(ctx.request.nonce, ctx.request.operation_digest);
+        const auto exp_e = ctx.derive_exporter(bound_c);
+        const auto w = hello::derive_challenge(hello::Ceremony::get, bound_c, exp_e);
+        auto* const signer = (m == 1) ? rogue_ec.get() : hello_ec.get();
+        const auto [ad, sig] = sign_w(signer, w);
+        auto wire = hello::encode_wire_assertion_proof(hello::WireAssertionProof{cred_id, {}, ad, sig});
+        return rt::HelloProxyResponse{200, "OK", hp::HelloResponseStage::asserted, std::move(wire)};
+    };
+
+    rt::RemoteReaderServer server(
+        std::move(srv_cfg), allow, rt::with_approval,
+        [&](const rt::ApprovalRequest& req) -> rt::ProxyResponse {
+            ++card_handler_calls;
+            static_cast<void>(req.on_reserved(5s));
+            auto ex = make_pam_test_remote_exchange("emv-mc-valid");
+            return rt::ProxyResponse{200, "OK", pyloros::token::sign_challenge(ex, req.challenge)};
+        });
+    server.start();
+
+    const auto write_hello_conf = [&](const std::string& name, std::uint16_t port, std::string_view policy,
+                                      int timeout_ms = 5000,
+                                      const fs::path& cert_p = {}, const fs::path& key_p = {}) {
+        const auto p = directory / name;
+        std::ofstream(p)
+            << "connect_host = 127.0.0.1\n"
+            << "port = " << port << "\n"
+            << "server_dns_name = reader.home.internal\n"
+            << "host_header = reader.home.internal:8443\n"
+            << "ca_cert = " << ca_path.string() << "\n"
+            << "client_cert = " << (cert_p.empty() ? cli_cert_path : cert_p).string() << "\n"
+            << "client_key = " << (key_p.empty() ? cli_key_path : key_p).string() << "\n"
+            << "timeout_ms = " << timeout_ms << "\n"
+            << "windows_hello = " << policy << "\n";
+        ::chmod(p.c_str(), 0644);
+        return p;
+    };
+
+    const auto conf_off = write_hello_conf("hello-off.conf", server.bound_port(), "off");
+    const auto conf_opt = write_hello_conf("hello-opt.conf", server.bound_port(), "optional");
+    const auto conf_req = write_hello_conf("hello-req.conf", server.bound_port(), "required");
+    const auto conf_short = write_hello_conf("hello-short.conf", server.bound_port(), "required", 250);
+    const auto conf_expiring = write_hello_conf(
+        "hello-expiring.conf", server.bound_port(), "required", 5000, exp_cert_path, exp_key_path);
+
+    // 1. V9: Hello-only account ("hello-only-user") fails local PC/SC PAM as an account without a key!
+    set_pam_test_hello_record(make_record("hello-only-user"));
+    check(directory, "V9: local PAM ignores Windows Hello enrollment", "present", "hello-only-user",
+          auth + "\n", PAM_AUTH_ERR, "No Pyloros account binding for the user", 0, 0);
+
+    // 2. V6 + U11: Hello-only account succeeds over Protocol 5 under optional and required,
+    //    and shows the Windows Hello comparison code prompt (plus expiry notice when <30d)!
+    hello_mode.store(0);
+    for (const auto& cfg_p : {conf_opt, conf_req, conf_expiring}) {
+        write_policy_and_case(directory, "present",
+                              auth + " remote=" + cfg_p.string() + "\nauth required pam_permit.so\n");
+        CapturedInfo shown;
+        const pam_conv conv{capture_info_prompt, &shown};
+        const int st = run_pam_conversation(directory, "hello-only-user", 0, conv);
+        verify_pam_outcome("V6: Hello-only PAM login", st, PAM_SUCCESS, {}, 0);
+        if (shown.messages.empty()
+            || !shown.messages.front().starts_with("Pyloros: Windows Hello request code ")) {
+            throw std::runtime_error("U11: PAM prompt did not name Windows Hello");
+        }
+        if (cfg_p == conf_expiring && shown.messages.size() != 2) {
+            throw std::runtime_error("Hello PAM login omitted expiring client certificate warning");
+        }
+    }
+    if (card_handler_calls.load() != 0) {
+        throw std::runtime_error("Hello-only PAM login contacted the card handler");
+    }
+
+    // 3. V2 / V8 / V12: windows_hello = off ignores Hello store (even if corrupt!) and uses card (Protocol 4)!
+    set_pam_test_hello_throw(true);
+    check(directory, "V8/V12: windows_hello = off ignores Hello store and uses card", "present",
+          "multi-user", auth + " remote=" + conf_off.string() + "\nauth required pam_permit.so\n",
+          PAM_SUCCESS);
+    if (card_handler_calls.exchange(0) != 1) {
+        throw std::runtime_error("windows_hello = off did not authenticate via card");
+    }
+
+    // 4. V15: Damaged/unreadable Hello store under optional or required refuses immediately (even with card)!
+    for (const auto& cfg_p : {conf_opt, conf_req}) {
+        set_pam_test_hello_throw(true);
+        check_messages(
+            directory, "V15: damaged Hello store refuses even when account has card",
+            "present", "multi-user", auth + " remote=" + cfg_p.string() + "\n",
+            PAM_AUTH_ERR, "Cannot verify the Pyloros Windows Hello account binding", {},
+            {"Pyloros: the Windows Hello enrollment record for this account cannot be read."});
+    }
+    if (card_handler_calls.load() != 0) {
+        throw std::runtime_error("V15: damaged Hello store fell back to card");
+    }
+
+    // 5. V11 / V18: Account with card only (or Hello record for a DIFFERENT reader DNS) under optional uses card!
+    set_pam_test_hello_record(make_record("multi-user", "other.reader.internal"));
+    check(directory, "V11: card-only for this reader uses Protocol 4 under optional", "present",
+          "multi-user", auth + " remote=" + conf_opt.string() + "\nauth required pam_permit.so\n",
+          PAM_SUCCESS);
+    if (card_handler_calls.exchange(0) != 1) {
+        throw std::runtime_error("V11: optional did not use card when no Hello record existed for reader");
+    }
+
+    // 6. V13 / V18: Under windows_hello = required, missing record (or record for another reader) refuses even with card!
+    check_messages(
+        directory, "V13: required refuses account without Hello record for this reader even with card",
+        "present", "multi-user", auth + " remote=" + conf_req.string() + "\n",
+        PAM_AUTH_ERR, "No Pyloros Windows Hello enrollment for this account and reader", {},
+        {"Pyloros: this account has no Windows Hello enrollment for this reader."});
+    if (card_handler_calls.load() != 0) {
+        throw std::runtime_error("V13: required fell back to card");
+    }
+
+    // 7. V5 + U11 + A15: Account with BOTH card and Hello ("multi-user") chooses Hello before connecting,
+    //    and on ANY refusal (403, 409, 422, 426, 502, 503, 504, 400, bad sig, A15 mid-flight revocation,
+    //    PAM_CONV_ERR, timeout) NEVER falls back to card!
+    set_pam_test_hello_record(make_record("multi-user"));
+    struct HelloErrCase {
+        int mode;
+        const char* log;
+        const char* msg;
+        bool expect_prompt;
+    };
+    for (const auto& c : {
+             HelloErrCase{1403, "Pyloros remote reader refused this host's certificate",
+                          "Pyloros: this host is not allowed to use the reader.", false},
+             HelloErrCase{2403, "Pyloros remote reader rejected the Windows Hello request",
+                          "Pyloros: Windows Hello approval was rejected or cancelled at the reader.", true},
+             HelloErrCase{1409, "Pyloros remote reader is busy with another request",
+                          "Pyloros: the reader is busy with another request. Try again.", false},
+             HelloErrCase{1422, "Pyloros remote reader does not allow Windows Hello for this host",
+                          "Pyloros: the reader policy does not allow Windows Hello for this host.", false},
+             HelloErrCase{1426, "Pyloros remote reader does not support Windows Hello approval",
+                          "Pyloros: the reader does not support Windows Hello approval. Upgrade the reader host.", false},
+             HelloErrCase{2502, "Pyloros remote reader could not complete Windows Hello verification",
+                          "Pyloros: Windows Hello verification failed at the reader.", true},
+             HelloErrCase{2503, "Pyloros remote reader reported Windows Hello unavailable",
+                          "Pyloros: Windows Hello is unavailable on the reader host.", true},
+             HelloErrCase{2504, "Pyloros remote reader timed out waiting for Windows Hello approval",
+                          "Pyloros: Windows Hello approval timed out.", true},
+             HelloErrCase{1400, "Cannot contact the Pyloros remote reader",
+                          "Pyloros: the reader returned an error.", false},
+             HelloErrCase{1, "Cannot verify the Pyloros Windows Hello assertion",
+                          "Pyloros: Windows Hello assertion was not accepted for this account.", true},
+             HelloErrCase{2, "Cannot verify the Pyloros Windows Hello assertion",
+                          "Pyloros: Windows Hello assertion was not accepted for this account.", true},
+             HelloErrCase{4, "Cannot verify the Pyloros Windows Hello assertion",
+                          "Pyloros: Windows Hello assertion was not accepted for this account.", true},
+             HelloErrCase{5, "Cannot verify the Pyloros Windows Hello assertion",
+                          "Pyloros: Windows Hello assertion was not accepted for this account.", true},
+         }) {
+        set_pam_test_hello_record(make_record("multi-user"));
+        hello_mode.store(c.mode);
+        write_policy_and_case(directory, "present", auth + " remote=" + conf_opt.string() + "\n");
+        CapturedInfo shown;
+        const pam_conv conv{capture_info_prompt, &shown};
+        const int st = run_pam_conversation(directory, "multi-user", 0, conv);
+        verify_pam_outcome("V5/U11 Hello refusal", st, PAM_AUTH_ERR, c.log, 0);
+        if (shown.messages.empty() == c.expect_prompt
+            || shown.errors != std::vector<std::string>{c.msg}
+            || card_handler_calls.load() != 0) {
+            throw std::runtime_error("V5/U11: unexpected prompt/error or card fallback on mode "
+                                     + std::to_string(c.mode));
+        }
+    }
+
+    // Failing PAM conversation on Hello prompt + local timeout after 102 + unreachable proxy before 102.
+    set_pam_test_hello_record(make_record("multi-user"));
+    hello_mode.store(0);
+    {
+        write_policy_and_case(directory, "present", auth + " remote=" + conf_opt.string() + "\n");
+        RejectedConversation failing;
+        const pam_conv conv{fail_conversation, &failing};
+        const int st = run_pam_conversation(directory, "multi-user", 0, conv);
+        verify_pam_outcome("Hello PAM_CONV_ERR", st, PAM_AUTH_ERR,
+                           "Cannot show the Pyloros Windows Hello approval code to the user", 0);
+    }
+    hello_mode.store(3);
+    {
+        write_policy_and_case(directory, "present", auth + " remote=" + conf_short.string() + "\n");
+        CapturedInfo shown;
+        const pam_conv conv{capture_info_prompt, &shown};
+        const int st = run_pam_conversation(directory, "multi-user", 0, conv);
+        verify_pam_outcome("Hello local timeout after 102", st, PAM_AUTH_ERR,
+                           "Pyloros remote reader timed out waiting for Windows Hello approval", 0);
+        if (shown.messages.size() != 1
+            || shown.errors != std::vector<std::string>{"Pyloros: Windows Hello approval timed out."}) {
+            throw std::runtime_error("Hello local timeout after 102 showed unexpected PAM conversation messages");
+        }
+    }
+    hello_mode.store(6);
+    {
+        write_policy_and_case(directory, "present", auth + " remote=" + conf_short.string() + "\n");
+        CapturedInfo shown;
+        const pam_conv conv{capture_info_prompt, &shown};
+        const int st = run_pam_conversation(directory, "multi-user", 0, conv);
+        verify_pam_outcome("Hello local timeout before 102", st, PAM_AUTH_ERR,
+                           "Cannot contact the Pyloros remote reader", 0);
+        if (!shown.messages.empty()
+            || shown.errors != std::vector<std::string>{
+                   "Pyloros: cannot reach the reader. Check that the reader service is running."}) {
+            throw std::runtime_error("Hello local timeout before 102 showed unexpected PAM conversation messages");
+        }
+    }
+
+    // 8. V16: Rotated server keypair (same DNS SAN + valid CA) refused BEFORE sending Protocol 5 request!
+    {
+        std::atomic<int> rotated_calls{0};
+        rt::ServerConfig rot_cfg;
+        rot_cfg.listen_host = "127.0.0.1";
+        rot_cfg.listen_port = 0;
+        rot_cfg.expected_host_header = "reader.home.internal:8443";
+        rot_cfg.credentials = {
+            ca.cert_pem, srv_rotated_key.cert_pem, srv_rotated_key.key_pem};
+        rot_cfg.supports_windows_hello = true;
+        rot_cfg.hello_handler = [&](const rt::HelloTransportContext&) -> rt::HelloProxyResponse {
+            ++rotated_calls;
+            return rt::HelloProxyResponse{503, "Unexpected"};
+        };
+        rt::RemoteReaderServer rot_srv(
+            std::move(rot_cfg), allow, rt::with_approval,
+            [&](const rt::ApprovalRequest&) -> rt::ProxyResponse {
+                ++rotated_calls;
+                return {503, "Unexpected", std::nullopt};
+            });
+        rot_srv.start();
+        const auto conf_rot = write_hello_conf("hello-rotated.conf", rot_srv.bound_port(), "optional");
+        check_messages(
+            directory, "V16: changed server SPKI refused before sending Hello request",
+            "present", "multi-user", auth + " remote=" + conf_rot.string() + "\n",
+            PAM_AUTH_ERR, "Pyloros remote reader public key does not match the Windows Hello enrollment",
+            {}, {"Pyloros: the reader's public key changed since Windows Hello enrollment. "
+                 "An administrator must revoke and re-enroll this key."});
+        const auto rot_port = rot_srv.bound_port();
+        rot_srv.stop();
+        if (rotated_calls.load() != 0 || card_handler_calls.load() != 0) {
+            throw std::runtime_error("V16: request bytes or card fallback occurred after SPKI mismatch");
+        }
+        // Unreachable stopped port on Hello path:
+        const auto conf_down = write_hello_conf("hello-down.conf", rot_port, "required", 250);
+        check_messages(
+            directory, "Hello unreachable reader", "present", "multi-user",
+            auth + " remote=" + conf_down.string() + "\n",
+            PAM_AUTH_ERR, "Cannot contact the Pyloros remote reader",
+            {}, {"Pyloros: cannot reach the reader. Check that the reader service is running."});
+    }
+
+    server.stop();
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -2007,6 +2415,7 @@ int main(int argc, char** argv)
         test_piv_stack(directory, auth, required, reader_failure, binding_failure);
         test_remote_proxy_stack(directory, module, options_failure, binding_failure);
         test_supervised_stack(directory, auth, options_failure);
+        test_remote_windows_hello_stack(directory, auth);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

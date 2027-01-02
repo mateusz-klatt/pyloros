@@ -1,5 +1,6 @@
 #pragma once
 
+#include "hello_pipe_io.hpp"
 #include "pyloros/pilot_reader.hpp"
 #include "pyloros/remote_transport.hpp"
 
@@ -18,13 +19,21 @@
 
 namespace pyloros {
 
+#ifdef _WIN32
 inline constexpr std::string_view proxy_usage =
     "       pylorosctl serve-proxy --config <proxy.conf> [--reader <exact PC/SC name>] [--check-config]\n"
-    "                              [--approval-mode console|jsonl] [--jsonl-events 1|2|3]\n";
+    "                              [--approval-mode console|jsonl] [--jsonl-events 1|2|3|4]\n"
+    "                              [--hello-in-handle <handle> --hello-out-handle <handle>]\n";
+#else
+inline constexpr std::string_view proxy_usage =
+    "       pylorosctl serve-proxy --config <proxy.conf> [--reader <exact PC/SC name>] [--check-config]\n"
+    "                              [--approval-mode console|jsonl] [--jsonl-events 1|2|3|4]\n"
+    "                              [--hello-in-fd <fd> --hello-out-fd <fd>]\n";
+#endif
 
 class LineWriter;
 
-enum class JsonlEvents { basic, tap_again, operation };
+enum class JsonlEvents { basic, tap_again, operation, hello };
 
 struct ProxyConsole {
     std::ostream& out;
@@ -74,6 +83,8 @@ struct ProxyRuntime {
     // Called last with the exit status when a write is still blocked. The writer
     // thread then still refers to the output stream, which must stay alive.
     std::function<void(int)> on_output_stalled{};
+    // Optional injected framed pipe endpoints for in-process JSONL v4 Windows Hello tests.
+    std::optional<HelloPipeEndpoints> hello_pipe{};
 };
 
 int run_proxy_cli(std::span<const std::string_view> args,

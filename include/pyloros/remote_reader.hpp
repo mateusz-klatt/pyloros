@@ -28,6 +28,7 @@ inline constexpr std::string_view protocol_version_header{"X-Pyloros-Protocol"};
 inline constexpr std::string_view protocol_version_v2{"2"};
 inline constexpr std::string_view protocol_version_v3{"3"};
 inline constexpr std::string_view protocol_version_v4{"4"};
+inline constexpr std::string_view protocol_version_v5{"5"};
 // Reserved for connection checks: no proxy may ever support it.
 inline constexpr std::string_view protocol_version_probe{"probe"};
 inline constexpr std::string_view token_kinds_header{"X-Pyloros-Token-Kinds"};
@@ -85,6 +86,7 @@ enum class ProtocolVersion {
     v2 = 2,
     v3 = 3,
     v4 = 4,
+    v5 = 5,
 };
 
 enum class RequestParseStatus {
@@ -107,6 +109,7 @@ struct ParsedErrorResponse {
     int status_code{0};
     bool protocol_v3_confirmed{false};
     bool protocol_v4_confirmed{false};
+    bool protocol_v5_confirmed{false};
 };
 
 // The digest comes from exactly the bytes encoded in X-Pyloros-Operation.
@@ -168,15 +171,17 @@ std::chrono::milliseconds parse_processing_response(std::span<const std::uint8_t
 // Thread-safe allowlist of enrolled client leaf certificate SHA-256 fingerprints.
 class ClientAllowlist {
 public:
-    void enroll(const Fingerprint& fingerprint, std::string host_name);
+    void enroll(const Fingerprint& fingerprint, std::string host_name, bool allow_windows_hello = false);
     bool revoke(const Fingerprint& fingerprint);
     bool rotate(const Fingerprint& old_fingerprint, const Fingerprint& new_fingerprint, std::string host_name);
     std::optional<std::string> lookup(const Fingerprint& fingerprint) const;
+    [[nodiscard]] bool allows_windows_hello(const Fingerprint& fingerprint) const;
 
 private:
     struct Entry {
         Fingerprint fingerprint{};
         std::string host_name;
+        bool allow_windows_hello{false};
     };
 
     mutable std::mutex mutex_;

@@ -1,13 +1,15 @@
 #include "bindings.hpp"
 #include "deadline_supervisor.hpp"
+#include "hello_bindings.hpp"
 #include "pyloros/diagnostics.hpp"
+#include "pyloros/hello_protocol.hpp"
 #include "pyloros/operation.hpp"
 #include "pyloros/pcsc.hpp"
 #include "pyloros/pilot_reader.hpp"
 #include "pyloros/piv.hpp"
+#include "pyloros/remote_client.hpp"
 #include "pyloros/remote_config.hpp"
 #include "pyloros/remote_reader.hpp"
-#include "pyloros/remote_client.hpp"
 #include "pyloros/token.hpp"
 
 #include <security/pam_ext.h>
@@ -260,6 +262,39 @@ RemoteStatusText remote_status_text(int http_status, bool reserved) noexcept
     }
 }
 
+RemoteStatusText remote_hello_status_text(int http_status, bool reserved) noexcept
+{
+    switch (http_status) {
+    case 403:
+        if (reserved) {
+            return {"Pyloros remote reader rejected the Windows Hello request",
+                    "Pyloros: Windows Hello approval was rejected or cancelled at the reader."};
+        }
+        return {"Pyloros remote reader refused this host's certificate",
+                "Pyloros: this host is not allowed to use the reader."};
+    case 426:
+        return {"Pyloros remote reader does not support Windows Hello approval",
+                "Pyloros: the reader does not support Windows Hello approval. Upgrade the reader host."};
+    case 409:
+        return {"Pyloros remote reader is busy with another request",
+                "Pyloros: the reader is busy with another request. Try again."};
+    case pyloros::remote_reader::http_status_profile_denied:
+        return {"Pyloros remote reader does not allow Windows Hello for this host",
+                "Pyloros: the reader policy does not allow Windows Hello for this host."};
+    case 502:
+        return {"Pyloros remote reader could not complete Windows Hello verification",
+                "Pyloros: Windows Hello verification failed at the reader."};
+    case 503:
+        return {"Pyloros remote reader reported Windows Hello unavailable",
+                "Pyloros: Windows Hello is unavailable on the reader host."};
+    case 504:
+        return {"Pyloros remote reader timed out waiting for Windows Hello approval",
+                "Pyloros: Windows Hello approval timed out."};
+    default:
+        return {"Cannot contact the Pyloros remote reader", "Pyloros: the reader returned an error."};
+    }
+}
+
 [[noreturn]] void reject_undescribed_login(pam_handle_t* pamh, const char*& failure_message)
 {
     failure_message = "Cannot describe the PAM operation for the Pyloros reader";
@@ -276,25 +311,47 @@ std::string operation_item(pam_handle_t* pamh, int type)
     return value == nullptr ? std::string{} : std::string(static_cast<const char*>(value));
 }
 
-int authenticate_remote_keys(pam_handle_t* pamh,
-                             std::string_view user,
-                             std::span<const pyloros::token::EnrolledKey> keys,
-                             const std::string& config_path,
-                             const char*& failure_message)
+pyloros::operation::PamOperation extract_pam_operation(pam_handle_t* pamh,
+                                                       std::string_view user,
+                                                       const char*& failure_message)
 {
-    pyloros::remote_transport::ClientEndpoint endpoint;
     try {
         // Use exactly the account whose enrollment was looked up. Validate all
         // fields before loading credentials or connecting to the reader.
-        auto& operation = endpoint.operation.emplace();
+        pyloros::operation::PamOperation operation;
         operation.account = user;
         operation.service = operation_item(pamh, PAM_SERVICE);
         operation.requester = operation_item(pamh, PAM_RUSER);
         operation.tty = operation_item(pamh, PAM_TTY);
         static_cast<void>(pyloros::operation::encode(operation));
+        return operation;
     } catch (const std::runtime_error&) {
         reject_undescribed_login(pamh, failure_message);
     }
+}
+
+void show_remote_unreachable(pam_handle_t* pamh,
+                             bool prompt_shown,
+                             std::chrono::sys_seconds not_after,
+                             const char*& failure_message)
+{
+    // The proxy only sends the code to a host whose certificate it has accepted.
+    if (prompt_shown || not_after > current_time()) {
+        show_result(pamh, "Pyloros: cannot reach the reader. Check that the reader service is running.");
+        return;
+    }
+    failure_message = "The Pyloros client certificate of this host has expired";
+    show_result(pamh, "Pyloros: this host's certificate has expired. Renew it.");
+}
+
+int authenticate_remote_keys_with_config(pam_handle_t* pamh,
+                                         const pyloros::operation::PamOperation& operation,
+                                         std::span<const pyloros::token::EnrolledKey> keys,
+                                         const pyloros::remote_config::ClientConfig& config,
+                                         const char*& failure_message)
+{
+    pyloros::remote_transport::ClientEndpoint endpoint;
+    endpoint.operation = operation;
     pyloros::remote_reader::TokenKindMask profiles = 0;
     for (const auto& key : keys) {
         profiles |= pyloros::remote_reader::token_kind_bit(key.kind);
@@ -302,8 +359,6 @@ int authenticate_remote_keys(pam_handle_t* pamh,
     endpoint.allowed_token_kinds = profiles;
 
     failure_message = "Cannot load the Pyloros remote reader configuration";
-    const auto config = pyloros::remote_config::load_client_config(config_path);
-    pyloros::remote_config::require_absolute_client_paths(config);
     auto credentials = pyloros::remote_config::load_tls_credentials(
         config.ca_cert_path, config.client_cert_path, config.client_key_path,
         pyloros::remote_config::KeyFilePolicy::owner_only);
@@ -345,15 +400,6 @@ int authenticate_remote_keys(pam_handle_t* pamh,
 
     constexpr auto contact_failure = "Cannot contact the Pyloros remote reader";
     failure_message = contact_failure;
-    const auto show_unreachable = [&] {
-        // The proxy only sends the code to a host whose certificate it has accepted.
-        if (prompt_state.prompt_shown || not_after > current_time()) {
-            show_result(pamh, "Pyloros: cannot reach the reader. Check that the reader service is running.");
-            return;
-        }
-        failure_message = "The Pyloros client certificate of this host has expired";
-        show_result(pamh, "Pyloros: this host's certificate has expired. Renew it.");
-    };
     const auto result = [&] {
         try {
             return pyloros::remote_transport::request_remote_proof(endpoint, attempt);
@@ -362,7 +408,7 @@ int authenticate_remote_keys(pam_handle_t* pamh,
                 failure_message = "Pyloros remote reader timed out waiting for the token";
                 show_result(pamh, "Pyloros: no token was presented in time.");
             } else {
-                show_unreachable();
+                show_remote_unreachable(pamh, prompt_state.prompt_shown, not_after, failure_message);
             }
             throw;
         } catch (...) {
@@ -370,7 +416,7 @@ int authenticate_remote_keys(pam_handle_t* pamh,
             // reader could not be reached (proxy down, TLS or certificate failure,
             // or a lost connection after reservation).
             if (failure_message == contact_failure) {
-                show_unreachable();
+                show_remote_unreachable(pamh, prompt_state.prompt_shown, not_after, failure_message);
             }
             throw;
         }
@@ -390,14 +436,164 @@ int authenticate_remote_keys(pam_handle_t* pamh,
     return PAM_SUCCESS;
 }
 
+int authenticate_remote_hello(pam_handle_t* pamh,
+                              const pyloros::operation::PamOperation& operation,
+                              const pyloros::remote_config::ClientConfig& config,
+                              const pyloros::HelloKeyRecord& record,
+                              const char*& failure_message)
+{
+    failure_message = "Cannot load the Pyloros remote reader configuration";
+    auto credentials = pyloros::remote_config::load_tls_credentials(
+        config.ca_cert_path, config.client_cert_path, config.client_key_path,
+        pyloros::remote_config::KeyFilePolicy::owner_only);
+
+    pyloros::hello_protocol::HelloClientEndpoint endpoint;
+    endpoint.connect_host = config.connect_host;
+    endpoint.port = config.port;
+    endpoint.server_dns_name = config.server_dns_name;
+    endpoint.host_header = config.host_header;
+    endpoint.credentials = std::move(credentials);
+    endpoint.operation = operation;
+    const CredentialsGuard cleanse_credentials(endpoint.credentials);
+    const auto not_after = pyloros::remote_reader::certificate_not_after(endpoint.credentials.cert_pem);
+    // The user must see the code before tapping, so a request whose code cannot be shown is abandoned.
+    struct PromptState {
+        pam_handle_t* pamh;
+        const char** failure_message;
+        bool prompt_shown;
+    };
+    PromptState prompt_state{pamh, &failure_message, false};
+    endpoint.on_approval_prompt = [&prompt_state](const pyloros::remote_transport::ApprovalPrompt& prompt) {
+        const int shown = pam_info(
+            prompt_state.pamh,
+            "Pyloros: Windows Hello request code %s via reader %s (%llds). "
+            "Approve with Windows Hello only if the reader shows the same code.",
+            prompt.comparison_code.c_str(),
+            prompt.peer_host.c_str(),
+            whole_seconds(prompt.remaining));
+        if (shown != PAM_SUCCESS) {
+            *prompt_state.failure_message = "Cannot show the Pyloros Windows Hello approval code to the user";
+            throw std::runtime_error("PAM conversation failed while showing the Windows Hello approval code");
+        }
+        prompt_state.prompt_shown = true;
+    };
+
+    const auto nonce = pyloros::piv::generate_challenge();
+    const auto recheck_record = [account = operation.account,
+                                 dns = config.server_dns_name,
+                                 gen = record.generation,
+                                 cred = record.credential_id]() -> bool {
+        const auto latest = pyloros::find_hello_record(account, dns);
+        return latest.has_value() && latest->generation == gen && latest->credential_id == cred;
+    };
+    pyloros::hello_protocol::HelloPendingAttempt attempt(
+        config.server_dns_name,
+        operation.account,
+        record.generation,
+        record.server_spki_sha256,
+        record.rp_id,
+        record.origin,
+        record.credential_id,
+        record.user_handle,
+        record.public_key,
+        nonce,
+        config.timeout,
+        {},
+        recheck_record,
+        true);
+
+    constexpr auto contact_failure = "Cannot contact the Pyloros remote reader";
+    failure_message = contact_failure;
+    const auto result = [&] {
+        try {
+            return pyloros::hello_protocol::request_remote_hello_auth(endpoint, attempt);
+        } catch (const pyloros::hello_protocol::ServerKeyChangedError&) {
+            failure_message = "Pyloros remote reader public key does not match the Windows Hello enrollment";
+            show_result(pamh, "Pyloros: the reader's public key changed since Windows Hello enrollment. "
+                              "An administrator must revoke and re-enroll this key.");
+            throw;
+        } catch (const pyloros::remote_transport::RemoteTimeoutError&) {
+            if (prompt_state.prompt_shown) {
+                failure_message = "Pyloros remote reader timed out waiting for Windows Hello approval";
+                show_result(pamh, "Pyloros: Windows Hello approval timed out.");
+            } else {
+                show_remote_unreachable(pamh, prompt_state.prompt_shown, not_after, failure_message);
+            }
+            throw;
+        } catch (...) {
+            if (failure_message == contact_failure) {
+                show_remote_unreachable(pamh, prompt_state.prompt_shown, not_after, failure_message);
+            }
+            throw;
+        }
+    }();
+    if (result.http_status != 200) {
+        const auto text = remote_hello_status_text(result.http_status, result.reserved);
+        failure_message = text.log;
+        show_result(pamh, text.user);
+        throw std::runtime_error("Remote reader returned non-200 Windows Hello status");
+    }
+    failure_message = "Cannot verify the Pyloros Windows Hello assertion";
+    if (!result.verified) {
+        show_result(pamh, "Pyloros: Windows Hello assertion was not accepted for this account.");
+        throw std::runtime_error("Remote Windows Hello assertion verification failed");
+    }
+    warn_before_expiry(pamh, not_after);
+    return PAM_SUCCESS;
+}
+
+int authenticate_remote(pam_handle_t* pamh,
+                        std::string_view user,
+                        const std::string& config_path,
+                        const char*& failure_message)
+{
+    const auto operation = extract_pam_operation(pamh, user, failure_message);
+
+    failure_message = "Cannot load the Pyloros remote reader configuration";
+    const auto config = pyloros::remote_config::load_client_config(config_path);
+    pyloros::remote_config::require_absolute_client_paths(config);
+
+    if (config.windows_hello != pyloros::remote_config::WindowsHelloPolicy::off) {
+        failure_message = "Cannot verify the Pyloros Windows Hello account binding";
+        std::optional<pyloros::HelloKeyRecord> hello_record;
+        try {
+            hello_record = pyloros::find_hello_record(user, config.server_dns_name);
+        } catch (...) {
+            show_result(pamh, "Pyloros: the Windows Hello enrollment record for this account cannot be read.");
+            throw;
+        }
+        if (hello_record.has_value()) {
+            return authenticate_remote_hello(pamh, operation, config, *hello_record, failure_message);
+        }
+        if (config.windows_hello == pyloros::remote_config::WindowsHelloPolicy::required) {
+            failure_message = "No Pyloros Windows Hello enrollment for this account and reader";
+            show_result(pamh, "Pyloros: this account has no Windows Hello enrollment for this reader.");
+            throw std::runtime_error("No required Windows Hello enrollment");
+        }
+    }
+
+    failure_message = "Cannot verify the Pyloros account binding";
+    const auto binding = pyloros::load_binding(user);
+    if (binding.kind == pyloros::BindingKind::none) {
+        failure_message = "No Pyloros account binding for the user";
+        throw std::runtime_error("No account binding");
+    }
+    if (binding.kind != pyloros::BindingKind::keys) {
+        failure_message = "Remote Pyloros mode requires a cryptographic key binding";
+        throw std::runtime_error("Legacy UID binding is not allowed in remote mode");
+    }
+    validate_enrolled_keys(binding.keys);
+    return authenticate_remote_keys_with_config(pamh, operation, binding.keys, config, failure_message);
+}
+
 void populate_attempt_id(std::string& out)
 {
     constexpr std::string_view hex = "0123456789abcdef";
     const auto bytes = pyloros::piv::generate_challenge();
     out.resize(32);
     for (std::size_t i = 0; i < 16; ++i) {
-        out[i * 2] = hex[bytes[i] >> 4];
-        out[i * 2 + 1] = hex[bytes[i] & 0x0f];
+        out.data()[i * 2] = hex[bytes[i] >> 4];
+        out.data()[i * 2 + 1] = hex[bytes[i] & 0x0f];
     }
 }
 
@@ -531,20 +727,14 @@ extern "C" int pam_sm_authenticate(pam_handle_t* pamh, int, int argc, const char
             return authenticate_supervised(pamh, user, *options.supervisor_socket_path,
                                            options.local_timeout, failure_message);
         }
+        if (options.remote_config_path.has_value()) {
+            return authenticate_remote(pamh, user, *options.remote_config_path, failure_message);
+        }
         failure_message = "Cannot verify the Pyloros account binding";
         const auto binding = pyloros::load_binding(user);
         if (binding.kind == pyloros::BindingKind::none) {
             failure_message = "No Pyloros account binding for the user";
             throw std::runtime_error("No account binding");
-        }
-        if (options.remote_config_path.has_value()) {
-            if (binding.kind != pyloros::BindingKind::keys) {
-                failure_message = "Remote Pyloros mode requires a cryptographic key binding";
-                throw std::runtime_error("Legacy UID binding is not allowed in remote mode");
-            }
-            validate_enrolled_keys(binding.keys);
-            return authenticate_remote_keys(
-                pamh, user, binding.keys, *options.remote_config_path, failure_message);
         }
         if (binding.kind == pyloros::BindingKind::keys) {
             validate_enrolled_keys(binding.keys);

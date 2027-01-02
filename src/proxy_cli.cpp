@@ -2,8 +2,12 @@
 #include "tls_credentials_guard.hpp"
 
 #include "pyloros/diagnostics.hpp"
+#include "pyloros/hello.hpp"
+#include "pyloros/hello_protocol.hpp"
 #include "pyloros/operation.hpp"
 #include "pyloros/remote_config.hpp"
+
+#include <openssl/crypto.h>
 
 #include <algorithm>
 #include <atomic>
@@ -16,6 +20,7 @@
 #include <iomanip>
 #include <iostream>
 #include <istream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -226,7 +231,7 @@ void lowercase_ascii(std::string_view input, std::string& out)
     out.resize(input.size());
     for (std::size_t i = 0; i < input.size(); ++i) {
         const char ch = input[i];
-        out[i] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+        out.data()[i] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
     }
 }
 
@@ -510,8 +515,11 @@ class ServerStopGuard {
 public:
     ServerStopGuard(remote_transport::RemoteReaderServer& server,
                     ProxyConsole& console,
-                    remote_transport::ApprovalController& approval) noexcept
-        : server_(server), console_(console), approval_(approval) {}
+                    remote_transport::ApprovalController& approval,
+                    HelloPipeBroker* hello_broker = nullptr) noexcept
+        : server_(server), console_(console), approval_(approval), hello_broker_(hello_broker)
+    {
+    }
     ServerStopGuard(const ServerStopGuard&) = delete;
     ServerStopGuard& operator=(const ServerStopGuard&) = delete;
     ServerStopGuard(ServerStopGuard&&) = delete;
@@ -520,6 +528,9 @@ public:
     ~ServerStopGuard() noexcept
     {
         close_jsonl_commands(console_, approval_);
+        if (hello_broker_ != nullptr) {
+            hello_broker_->stop();
+        }
         server_.stop();
     }
 
@@ -527,6 +538,7 @@ private:
     remote_transport::RemoteReaderServer& server_;
     ProxyConsole& console_;
     remote_transport::ApprovalController& approval_;
+    HelloPipeBroker* hello_broker_{nullptr};
 };
 
 template<class PopLine, class Closed>
@@ -557,6 +569,10 @@ void write_profile_context(std::ostream& out,
                            remote_reader::ProtocolVersion protocol,
                            remote_reader::TokenKindMask allowed_token_kinds)
 {
+    if (protocol == remote_reader::ProtocolVersion::v5) {
+        out << " [protocol v5, method hello]";
+        return;
+    }
     // Render only the validated effective mask, never the incoming header text.
     out << " [protocol v" << static_cast<int>(protocol) << ", profiles "
         << (allowed_token_kinds == 0 ? "none" : remote_reader::format_token_kinds_header(allowed_token_kinds))
@@ -744,14 +760,8 @@ std::string_view event_name(remote_transport::ApprovalEventKind kind)
     }
 }
 
-std::optional<std::string> write_jsonl_operation(std::ostream& out, const remote_transport::ApprovalEvent& event)
+void write_pam_op_json(std::ostream& out, const operation::PamOperation& op, const std::string& digest)
 {
-    out << ",\"protocol\":" << std::to_string(static_cast<int>(event.protocol));
-    if (event.protocol != remote_reader::ProtocolVersion::v4) {
-        return std::nullopt;
-    }
-    const auto& op = event.operation.value();
-    const auto digest = remote_reader::fingerprint_hex(operation::digest(operation::encode(op)).bytes);
     out << ",\"op\":{\"kind\":\"pam\",\"service\":" << std::quoted(op.service);
     out << ",\"account\":" << std::quoted(op.account);
     if (!op.requester.empty()) {
@@ -761,6 +771,32 @@ std::optional<std::string> write_jsonl_operation(std::ostream& out, const remote
         out << ",\"tty\":" << std::quoted(op.tty);
     }
     out << "},\"op_digest\":" << std::quoted(digest);
+}
+
+std::optional<std::string> write_jsonl_operation(std::ostream& out, const remote_transport::ApprovalEvent& event)
+{
+    out << ",\"protocol\":" << std::to_string(static_cast<int>(event.protocol));
+    if (event.protocol == remote_reader::ProtocolVersion::v5) {
+        out << ",\"method\":\"hello\"";
+        if (event.hello_purpose == hello_protocol::HelloPurpose::enroll) {
+            const auto digest = remote_reader::fingerprint_hex(
+                operation::digest(hello::encode_enrollment_operation(event.enroll_account)).bytes);
+            out << ",\"purpose\":\"enroll\",\"op\":{\"kind\":\"enroll\",\"account\":"
+                << std::quoted(event.enroll_account) << "},\"op_digest\":" << std::quoted(digest);
+            return digest;
+        }
+        const auto& op = event.operation.value();
+        const auto digest = remote_reader::fingerprint_hex(operation::digest(operation::encode(op)).bytes);
+        out << ",\"purpose\":\"auth\"";
+        write_pam_op_json(out, op, digest);
+        return digest;
+    }
+    if (event.protocol != remote_reader::ProtocolVersion::v4) {
+        return std::nullopt;
+    }
+    const auto& op = event.operation.value();
+    const auto digest = remote_reader::fingerprint_hex(operation::digest(operation::encode(op)).bytes);
+    write_pam_op_json(out, op, digest);
     return digest;
 }
 
@@ -795,7 +831,8 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event,
     if (event.kind == requested || event.kind == tap_again) {
         out << ",\"remaining_ms\":" << std::to_string(event.remaining.count());
     }
-    if (event.kind == requested && console.events == JsonlEvents::operation) {
+    if (event.kind == requested
+        && (console.events == JsonlEvents::operation || console.events == JsonlEvents::hello)) {
         console.displayed_operation_digest = write_jsonl_operation(out, event);
     }
     if ((event.kind == failed || event.kind == tap_again)
@@ -804,6 +841,8 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event,
         if (event.pcsc_status.has_value()) {
             out << ",\"pcsc\":" << std::quoted(pcsc_status_text(*event.pcsc_status));
         }
+    } else if (event.kind == failed && !event.hello_failure_reason.empty()) {
+        out << ",\"reason\":" << std::quoted(event.hello_failure_reason);
     }
     out << "}\n";
     if (event.kind != requested) {
@@ -841,7 +880,7 @@ bool write_jsonl_approval_event(const remote_transport::ApprovalEvent& event,
 struct ConsoleApprovalObserver {
     ProxyConsole& console;
     RejectionLog& rejections;
-    remote_transport::ApprovalController& approval;
+    remote_transport::ApprovalController* const& approval;
 
     void operator()(const remote_transport::ApprovalEvent& event) const
     {
@@ -854,10 +893,292 @@ struct ConsoleApprovalObserver {
         }
         if (!reported && event.kind == remote_transport::ApprovalEventKind::requested) {
             // Cancel before polling for a tap, after the console lock has been released.
-            static_cast<void>(approval.reject_request(event.request_id));
+            static_cast<void>(approval->reject_request(event.request_id));
         }
     }
 };
+
+std::uint32_t clamp_remaining_ms_u32(presentation::TimePoint deadline) noexcept
+{
+    const auto ms = static_cast<long long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count());
+    constexpr auto max_u32 = static_cast<long long>(hello::max_pipe_remaining_ms);
+    return static_cast<std::uint32_t>(std::clamp<long long>(ms, 1, max_u32));
+}
+
+void try_send_pipe_cancel(HelloPipeBroker& broker,
+                          std::uint64_t request_id,
+                          hello::PipeCancelReason reason) noexcept
+{
+    try {
+        broker.write_frame(hello::PipeFrame{request_id, hello::PipeCancel{reason}});
+    } catch (...) {
+        // Pipe may already be closed when Tray exited (L3).
+    }
+}
+
+remote_transport::HelloSlotOutcome abort_hello_wait(
+    HelloPipeBroker& broker,
+    const remote_transport::HelloSlotSession& session)
+{
+    using remote_transport::ApprovalEventKind;
+    using remote_transport::HelloProxyResponse;
+    using remote_transport::HelloSlotOutcome;
+
+    if (session.rejected->load()) {
+        try_send_pipe_cancel(broker, session.request_id, hello::PipeCancelReason::rejected);
+        return HelloSlotOutcome{HelloProxyResponse{403, "Forbidden"}, ApprovalEventKind::rejected, {}};
+    }
+    if (session.check_disconnected()) {
+        try_send_pipe_cancel(broker, session.request_id, hello::PipeCancelReason::client_disconnected);
+        return HelloSlotOutcome{
+            HelloProxyResponse{502, "Bad Gateway"}, ApprovalEventKind::failed, "client disconnected"};
+    }
+    if (std::chrono::steady_clock::now() >= session.deadline) {
+        try_send_pipe_cancel(broker, session.request_id, hello::PipeCancelReason::deadline_expired);
+        return HelloSlotOutcome{HelloProxyResponse{504, "Gateway Timeout"}, ApprovalEventKind::expired, {}};
+    }
+    return HelloSlotOutcome{
+        HelloProxyResponse{502, "Bad Gateway"}, ApprovalEventKind::failed, "Windows Hello channel closed"};
+}
+
+remote_transport::HelloSlotOutcome map_hello_pipe_failure(hello::PipeResultStatus status)
+{
+    using remote_transport::ApprovalEventKind;
+    using remote_transport::HelloProxyResponse;
+    using remote_transport::HelloSlotOutcome;
+
+    if (status == hello::PipeResultStatus::user_cancelled
+        || status == hello::PipeResultStatus::session_locked) {
+        return HelloSlotOutcome{HelloProxyResponse{403, "Forbidden"}, ApprovalEventKind::rejected, {}};
+    }
+    if (status == hello::PipeResultStatus::timeout) {
+        return HelloSlotOutcome{HelloProxyResponse{504, "Gateway Timeout"}, ApprovalEventKind::expired, {}};
+    }
+    if (status == hello::PipeResultStatus::no_credential_or_unsupported) {
+        return HelloSlotOutcome{
+            HelloProxyResponse{503, "Service Unavailable"},
+            ApprovalEventKind::failed,
+            "Windows Hello unavailable"};
+    }
+    return HelloSlotOutcome{
+        HelloProxyResponse{502, "Bad Gateway"},
+        ApprovalEventKind::failed,
+        "Windows Hello exchange failed"};
+}
+
+struct RequestedPipeAssertion {
+    std::optional<hello::PipeAssertionResult> assertion;
+    remote_transport::HelloSlotOutcome failure;
+};
+
+RequestedPipeAssertion request_pipe_assertion(
+    HelloPipeBroker& broker,
+    const remote_transport::HelloSlotSession& session,
+    const std::function<bool()>& should_abort,
+    const hello::Digest& challenge_w,
+    const hello::Bytes& credential_id)
+{
+    using remote_transport::ApprovalEventKind;
+    using remote_transport::HelloProxyResponse;
+    using remote_transport::HelloSlotOutcome;
+
+    hello::PipeGetAssertion req;
+    req.remaining_ms = clamp_remaining_ms_u32(session.deadline);
+    req.challenge_w = challenge_w;
+    req.rp_id = std::string(hello::default_rp_id);
+    req.origin = std::string(hello::default_origin);
+    req.credential_id = credential_id;
+    broker.write_frame(hello::PipeFrame{session.request_id, std::move(req)});
+
+    const auto frame = broker.wait_for_frame(session.request_id, session.deadline, should_abort);
+    if (!frame.has_value()) {
+        return {std::nullopt, abort_hello_wait(broker, session)};
+    }
+    const auto* assertion = std::get_if<hello::PipeAssertionResult>(&frame->payload);
+    if (assertion == nullptr) {
+        try_send_pipe_cancel(broker, session.request_id, hello::PipeCancelReason::rejected);
+        HelloSlotOutcome err_out{HelloProxyResponse{502, "Bad Gateway"}, ApprovalEventKind::failed, "Windows Hello protocol error"};
+        return {std::nullopt, std::move(err_out)};
+    }
+    if (assertion->status != hello::PipeResultStatus::ok) {
+        return {std::nullopt, map_hello_pipe_failure(assertion->status)};
+    }
+    RequestedPipeAssertion ok_out;
+    ok_out.assertion = *assertion;
+    return ok_out;
+}
+
+remote_transport::HelloSlotOutcome execute_hello_auth_ceremony(
+    HelloPipeBroker& broker,
+    const remote_transport::HelloTransportContext& ctx,
+    const remote_transport::HelloSlotSession& session,
+    const std::function<bool()>& should_abort)
+{
+    using remote_transport::ApprovalEventKind;
+    using remote_transport::HelloProxyResponse;
+    using remote_transport::HelloSlotOutcome;
+
+    const auto bound_c = operation::bind_challenge(ctx.request.nonce, ctx.request.operation_digest);
+    const auto exporter_e = ctx.derive_exporter(bound_c);
+    const auto challenge_w = hello::derive_challenge(hello::Ceremony::get, bound_c, exporter_e);
+
+    auto [assertion, failure] = request_pipe_assertion(
+        broker, session, should_abort, challenge_w, ctx.request.credential_id);
+    if (!assertion.has_value()) {
+        return std::move(failure);
+    }
+
+    auto wire = hello::encode_wire_assertion_proof(hello::WireAssertionProof{
+        assertion->credential_id,
+        assertion->user_handle,
+        assertion->authenticator_data,
+        assertion->signature,
+    });
+    return HelloSlotOutcome{
+        HelloProxyResponse{200, "OK", hello_protocol::HelloResponseStage::asserted, std::move(wire)},
+        ApprovalEventKind::approved,
+        {},
+    };
+}
+
+remote_transport::HelloSlotOutcome execute_hello_enroll_ceremony(
+    HelloPipeBroker& broker,
+    const remote_transport::HelloTransportContext& ctx,
+    const remote_transport::HelloSlotSession& session,
+    const std::function<bool()>& should_abort)
+{
+    using remote_transport::ApprovalEventKind;
+    using remote_transport::HelloProxyResponse;
+    using remote_transport::HelloSlotOutcome;
+
+    const auto bound_c1 = operation::bind_challenge(ctx.request.nonce, ctx.request.operation_digest);
+    const auto exporter_e1 = ctx.derive_exporter(bound_c1);
+    const auto challenge_w1 = hello::derive_challenge(hello::Ceremony::create, bound_c1, exporter_e1);
+
+    hello::PipeMakeCredential make_req;
+    make_req.remaining_ms = clamp_remaining_ms_u32(session.deadline);
+    make_req.challenge_w = challenge_w1;
+    make_req.rp_id = std::string(hello::default_rp_id);
+    make_req.origin = std::string(hello::default_origin);
+    make_req.user_handle = ctx.request.user_handle;
+    make_req.account = ctx.request.enroll_account;
+    broker.write_frame(hello::PipeFrame{session.request_id, std::move(make_req)});
+
+    const auto reg_frame = broker.wait_for_frame(session.request_id, session.deadline, should_abort);
+    if (!reg_frame.has_value()) {
+        return abort_hello_wait(broker, session);
+    }
+    const auto* cred_res = std::get_if<hello::PipeCredentialResult>(&reg_frame->payload);
+    if (cred_res == nullptr) {
+        try_send_pipe_cancel(broker, session.request_id, hello::PipeCancelReason::rejected);
+        return HelloSlotOutcome{
+            HelloProxyResponse{502, "Bad Gateway"}, ApprovalEventKind::failed, "Windows Hello protocol error"};
+    }
+    if (cred_res->status != hello::PipeResultStatus::ok) {
+        return map_hello_pipe_failure(cred_res->status);
+    }
+
+    const auto verified_reg = hello::parse_registration_authenticator_data(
+        cred_res->authenticator_data, hello::default_rp_id);
+
+    const auto confirm_req = ctx.exchange_enrollment_confirm(cred_res->authenticator_data);
+    if (!confirm_req.has_value() || confirm_req->credential_id != verified_reg.credential_id) {
+        try_send_pipe_cancel(broker, session.request_id, hello::PipeCancelReason::client_disconnected);
+        return HelloSlotOutcome{
+            HelloProxyResponse{400, "Bad Request"},
+            ApprovalEventKind::failed,
+            "enrollment confirmation failed"};
+    }
+
+    const auto bound_c2 = operation::bind_challenge(confirm_req->nonce, confirm_req->operation_digest);
+    const auto exporter_e2 = ctx.derive_exporter(bound_c2);
+    const auto challenge_w2 = hello::derive_challenge(hello::Ceremony::get, bound_c2, exporter_e2);
+
+    auto [assertion, failure] = request_pipe_assertion(
+        broker, session, should_abort, challenge_w2, verified_reg.credential_id);
+    if (!assertion.has_value()) {
+        return std::move(failure);
+    }
+    if (assertion->credential_id != verified_reg.credential_id) {
+        return HelloSlotOutcome{
+            HelloProxyResponse{502, "Bad Gateway"},
+            ApprovalEventKind::failed,
+            "Windows Hello credential mismatch"};
+    }
+
+    auto wire = hello::encode_wire_assertion_proof(hello::WireAssertionProof{
+        assertion->credential_id,
+        assertion->user_handle,
+        assertion->authenticator_data,
+        assertion->signature,
+    });
+    return HelloSlotOutcome{
+        HelloProxyResponse{200, "OK", hello_protocol::HelloResponseStage::confirmed, std::move(wire)},
+        ApprovalEventKind::approved,
+        {},
+    };
+}
+
+remote_transport::HelloSlotOutcome execute_hello_ceremony(
+    HelloPipeBroker& broker,
+    const remote_transport::HelloTransportContext& ctx,
+    const remote_transport::HelloSlotSession& session)
+{
+    using remote_transport::ApprovalEventKind;
+    using remote_transport::HelloProxyResponse;
+    using remote_transport::HelloSlotOutcome;
+
+    struct BrokerRequestGuard {
+        HelloPipeBroker& broker;
+        std::uint64_t id;
+        ~BrokerRequestGuard() noexcept { broker.end_request(id); }
+    };
+
+    broker.begin_request(session.request_id);
+    const BrokerRequestGuard request_guard{broker, session.request_id};
+
+    const auto should_abort = [&session]() {
+        return session.rejected->load() || session.check_disconnected();
+    };
+
+    try {
+        const auto approve_frame = broker.wait_for_frame(session.request_id, session.deadline, should_abort);
+        if (!approve_frame.has_value()) {
+            return abort_hello_wait(broker, session);
+        }
+        const auto* approve = std::get_if<hello::PipeApprove>(&approve_frame->payload);
+        if (approve == nullptr
+            || CRYPTO_memcmp(approve->displayed_operation_digest.data(),
+                             ctx.request.operation_digest.bytes.data(),
+                             approve->displayed_operation_digest.size()) != 0) {
+            try_send_pipe_cancel(broker, session.request_id, hello::PipeCancelReason::rejected);
+            return HelloSlotOutcome{HelloProxyResponse{403, "Forbidden"}, ApprovalEventKind::rejected, {}};
+        }
+
+        if (ctx.request.purpose == hello_protocol::HelloPurpose::enroll) {
+            return execute_hello_enroll_ceremony(broker, ctx, session, should_abort);
+        }
+        return execute_hello_auth_ceremony(broker, ctx, session, should_abort);
+    } catch (...) {
+        try_send_pipe_cancel(broker, session.request_id, hello::PipeCancelReason::rejected);
+        HelloSlotOutcome ex_out{HelloProxyResponse{502, "Bad Gateway"}, ApprovalEventKind::failed, "Windows Hello exchange failed"};
+        return ex_out;
+    }
+}
+
+remote_transport::HelloProxyResponse handle_proxy_hello_request(
+    remote_transport::ApprovalController& approval,
+    HelloPipeBroker& broker,
+    const remote_transport::HelloTransportContext& ctx)
+{
+    const auto run_slot =
+        [&broker, &ctx](const remote_transport::HelloSlotSession& session) {
+            return execute_hello_ceremony(broker, ctx, session);
+        };
+    return approval.handle_hello_request(ctx, run_slot);
+}
 
 struct ProxyOptions {
     std::string config_path;
@@ -865,6 +1186,8 @@ struct ProxyOptions {
     bool check_config{false};
     std::optional<bool> jsonl;
     std::optional<JsonlEvents> events;
+    std::optional<std::string> hello_in;
+    std::optional<std::string> hello_out;
 };
 
 int proxy_help(std::ostream& err)
@@ -873,7 +1196,17 @@ int proxy_help(std::ostream& err)
     return 2;
 }
 
-bool parse_proxy_options(std::span<const std::string_view> args, ProxyOptions& options)
+#ifdef _WIN32
+constexpr std::string_view hello_in_flag{"--hello-in-handle"};
+constexpr std::string_view hello_out_flag{"--hello-out-handle"};
+#else
+constexpr std::string_view hello_in_flag{"--hello-in-fd"};
+constexpr std::string_view hello_out_flag{"--hello-out-fd"};
+#endif
+
+bool parse_proxy_options(std::span<const std::string_view> args,
+                         ProxyOptions& options,
+                         bool has_injected_hello_pipe)
 {
     while (!args.empty()) {
         const auto flag = args.front();
@@ -905,9 +1238,23 @@ bool parse_proxy_options(std::span<const std::string_view> args, ProxyOptions& o
                 options.events = JsonlEvents::tap_again;
             } else if (args[1] == "3") {
                 options.events = JsonlEvents::operation;
+            } else if (args[1] == "4") {
+                options.events = JsonlEvents::hello;
             } else {
                 return false;
             }
+            args = args.subspan(2);
+        } else if (flag == hello_in_flag) {
+            if (options.hello_in.has_value() || args.size() < 2 || args[1].empty()) {
+                return false;
+            }
+            options.hello_in = std::string(args[1]);
+            args = args.subspan(2);
+        } else if (flag == hello_out_flag) {
+            if (options.hello_out.has_value() || args.size() < 2 || args[1].empty()) {
+                return false;
+            }
+            options.hello_out = std::string(args[1]);
             args = args.subspan(2);
         } else if (flag == "--check-config") {
             if (options.check_config) {
@@ -920,6 +1267,18 @@ bool parse_proxy_options(std::span<const std::string_view> args, ProxyOptions& o
         }
     }
     const bool jsonl = options.jsonl.value_or(false);
+    if (options.hello_in.has_value() != options.hello_out.has_value()) {
+        return false;
+    }
+    const bool has_cli_hello_pipe = options.hello_in.has_value();
+    if (has_cli_hello_pipe && has_injected_hello_pipe) {
+        return false;
+    }
+    const bool has_hello_pipe = has_cli_hello_pipe || has_injected_hello_pipe;
+    const bool is_hello_events = (options.events == JsonlEvents::hello);
+    if (has_hello_pipe != is_hello_events) {
+        return false;
+    }
     return !options.config_path.empty() && !(options.check_config && jsonl)
         && !(options.events.has_value() && !jsonl);
 }
@@ -935,6 +1294,26 @@ void populate_server_config(const remote_config::ProxyConfig& config,
     out.max_connections = config.max_connections;
     out.handshake_timeout = config.handshake_timeout;
     out.request_timeout = config.request_timeout;
+}
+
+std::optional<std::string> choose_proxy_reader(
+    const ProxyRuntime& runtime,
+    const std::optional<std::string>& requested_reader,
+    bool allow_readerless_for_hello)
+{
+    if (requested_reader.has_value() || !allow_readerless_for_hello) {
+        return select_reader(runtime.list_readers(), requested_reader);
+    }
+    std::vector<std::string> readers;
+    try {
+        readers = runtime.list_readers();
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+    if (readers.size() == 1) {
+        return std::move(readers.front());
+    }
+    return std::nullopt;
 }
 
 } // namespace
@@ -976,8 +1355,17 @@ static int serve_proxy(std::span<const std::string_view> args,
                        bool& stalled)
 {
     ProxyOptions options;
-    if (!parse_proxy_options(args, options)) {
+    if (!parse_proxy_options(args, options, runtime.hello_pipe.has_value())) {
         return proxy_help(err);
+    }
+
+    std::optional<HelloPipeEndpoints> resolved_hello_pipe = std::move(runtime.hello_pipe);
+    if (options.hello_in.has_value()) {
+#ifdef _WIN32
+        resolved_hello_pipe = open_hello_pipe_handles(*options.hello_in, *options.hello_out);
+#else
+        resolved_hello_pipe = open_hello_pipe_fds(*options.hello_in, *options.hello_out);
+#endif
     }
 
     const auto config = remote_config::load_proxy_config(options.config_path);
@@ -996,9 +1384,13 @@ static int serve_proxy(std::span<const std::string_view> args,
         return 0;
     }
 
-    const auto selected_reader = select_reader(runtime.list_readers(), requested_reader);
+    const auto selected_reader = choose_proxy_reader(
+        runtime, requested_reader, remote_config::any_windows_hello_allowed(config));
     runtime.pilot_deps.poll_slice = config.poll_slice;
-    pilot_reader::PilotReader pilot(selected_reader, std::move(runtime.pilot_deps));
+    std::optional<pilot_reader::PilotReader> pilot;
+    if (selected_reader.has_value()) {
+        pilot.emplace(*selected_reader, std::move(runtime.pilot_deps));
+    }
 
     ProxyConsole console{out};
     console.jsonl = options.jsonl.value_or(false);
@@ -1015,11 +1407,36 @@ static int serve_proxy(std::span<const std::string_view> args,
     RejectionLog rejections{runtime.rejection_log_clock};
     const remote_transport::ApprovalControllerOptions approval_options{.refresh_baseline_after_prompt = console.jsonl};
     using remote_transport::ApprovalController;
-    ApprovalController approval(pilot, ConsoleApprovalObserver{console, rejections, approval}, approval_options);
+    std::optional<ApprovalController> approval_holder;
+    ApprovalController* approval_ptr = nullptr;
+    if (pilot.has_value()) {
+        approval_holder.emplace(
+            *pilot, ConsoleApprovalObserver{console, rejections, approval_ptr}, approval_options);
+    } else {
+        approval_holder.emplace(
+            ConsoleApprovalObserver{console, rejections, approval_ptr}, approval_options);
+    }
+    approval_ptr = &*approval_holder;
+    auto& approval = *approval_holder;
+
+    std::optional<HelloPipeBroker> hello_broker;
+    if (resolved_hello_pipe.has_value()) {
+        hello_broker.emplace(std::move(*resolved_hello_pipe));
+    }
 
     remote_transport::ServerConfig server_config;
     populate_server_config(config, runtime.override_listen_port, server_config);
-    server_config.supports_operation_binding = !console.jsonl || console.events == JsonlEvents::operation;
+    server_config.supports_operation_binding =
+        !console.jsonl || console.events == JsonlEvents::operation || console.events == JsonlEvents::hello;
+    if (hello_broker.has_value()) {
+        server_config.supports_windows_hello = true;
+        HelloPipeBroker* const broker_ptr = &*hello_broker;
+        const auto hello_handler =
+            [&approval, broker_ptr](const remote_transport::HelloTransportContext& ctx) {
+                return handle_proxy_hello_request(approval, *broker_ptr, ctx);
+            };
+        server_config.hello_handler = hello_handler;
+    }
     const auto log_rejection = [&console, &rejections, &diagnostics](
                                    const remote_transport::PreReservationRejection& rejection) {
         std::scoped_lock lock(console.mutex);
@@ -1041,7 +1458,8 @@ static int serve_proxy(std::span<const std::string_view> args,
     g_shutdown_requested.store(0);
     const SignalGuard signal_guard;
     {
-        const ServerStopGuard stop_guard(server, console, approval);
+        const ServerStopGuard stop_guard(
+            server, console, approval, hello_broker.has_value() ? &*hello_broker : nullptr);
         {
             std::scoped_lock lock(console.mutex);
             server.start();
@@ -1050,9 +1468,14 @@ static int serve_proxy(std::span<const std::string_view> args,
                 std::ostringstream ready;
                 ready << "{\"type\":\"ready\",\"listen\":" << std::quoted(listen) << "}\n";
                 events->post(std::move(ready).str());
+            } else if (selected_reader.has_value()) {
+                out << "Listening on " << config.listen_host << ':' << server.bound_port()
+                    << " for reader '" << *selected_reader << "' (" << config.allowed_clients.size()
+                    << " allowed client(s)).\n";
+                out.flush();
             } else {
                 out << "Listening on " << config.listen_host << ':' << server.bound_port()
-                    << " for reader '" << selected_reader << "' (" << config.allowed_clients.size()
+                    << " without a card reader (" << config.allowed_clients.size()
                     << " allowed client(s)).\n";
                 out.flush();
             }
