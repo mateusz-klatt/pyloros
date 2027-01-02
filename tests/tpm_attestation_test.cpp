@@ -5,6 +5,8 @@
 #include <openssl/core_names.h>
 #include <openssl/ec.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/param_build.h>
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
@@ -13,6 +15,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <exception>
 #include <functional>
@@ -708,6 +711,305 @@ void test_chain()
                       untrusted(X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION));
 }
 
+Bytes spki_der(EVP_PKEY* key)
+{
+    unsigned char* raw = nullptr;
+    const int len = i2d_PUBKEY(key, &raw);
+    check(len > 0 && raw != nullptr, "Could not encode SPKI DER");
+    Bytes out(raw, raw + len);
+    OPENSSL_free(raw);
+    return out;
+}
+
+Key custom_rsa_public_key(View modulus_be, unsigned long exponent)
+{
+    const OpenSslPtr<BIGNUM, BN_free> n(
+        BN_bin2bn(modulus_be.data(), static_cast<int>(modulus_be.size()), nullptr), BN_free);
+    const OpenSslPtr<OSSL_PARAM_BLD, OSSL_PARAM_BLD_free> bld(OSSL_PARAM_BLD_new(), OSSL_PARAM_BLD_free);
+    check(n != nullptr && bld != nullptr
+              && OSSL_PARAM_BLD_push_BN(bld.get(), OSSL_PKEY_PARAM_RSA_N, n.get()) == 1
+              && OSSL_PARAM_BLD_push_ulong(bld.get(), OSSL_PKEY_PARAM_RSA_E, exponent) == 1,
+          "Could not build custom RSA parameters");
+    const OpenSslPtr<OSSL_PARAM, OSSL_PARAM_free> params(OSSL_PARAM_BLD_to_param(bld.get()), OSSL_PARAM_free);
+    const OpenSslPtr<EVP_PKEY_CTX, EVP_PKEY_CTX_free> ctx(
+        EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr), EVP_PKEY_CTX_free);
+    EVP_PKEY* pkey = nullptr;
+    check(params != nullptr && ctx != nullptr
+              && EVP_PKEY_fromdata_init(ctx.get()) == 1
+              && EVP_PKEY_fromdata(ctx.get(), &pkey, EVP_PKEY_PUBLIC_KEY, params.get()) == 1,
+          "Could not materialize custom RSA public key");
+    return own(pkey);
+}
+
+// Simulated TPM2_ActivateCredential decryptor verifying that make_credential_challenge produces a standard
+// TCG TPM 2.0 TPM2B_ID_OBJECT || TPM2B_ENCRYPTED_SECRET bound to BOTH ek_private and aik_name (K5-K8).
+std::array<std::uint8_t, 32> simulate_tpm2_activate_credential(
+    EVP_PKEY* ek_private,
+    const tpm::Name& aik_name,
+    View blob)
+{
+    auto read_u16 = [](View& cur) -> std::uint16_t {
+        check(cur.size() >= 2, "Truncated u16 in activation blob");
+        const auto v = static_cast<std::uint16_t>((cur[0] << 8U) | cur[1]);
+        cur = cur.subspan(2);
+        return v;
+    };
+
+    View cur = blob;
+    const auto id_len = read_u16(cur);
+    check(cur.size() >= id_len, "Truncated TPM2B_ID_OBJECT");
+    View id_obj = cur.first(id_len);
+    cur = cur.subspan(id_len);
+    const auto enc_sec_len = read_u16(cur);
+    check(cur.size() == enc_sec_len, "TPM2B_ENCRYPTED_SECRET size mismatch");
+    View enc_sec = cur;
+
+    const auto hmac_len = read_u16(id_obj);
+    check(hmac_len == 32 && id_obj.size() > hmac_len, "Invalid integrityHMAC size");
+    View outer_hmac = id_obj.first(hmac_len);
+    View enc_identity = id_obj.subspan(hmac_len);
+
+    // 1. RSAES-OAEP-SHA256 decrypt seed with label "IDENTITY\0".
+    constexpr std::array<std::uint8_t, 9> identity_label{'I', 'D', 'E', 'N', 'T', 'I', 'T', 'Y', '\0'};
+    const OpenSslPtr<EVP_PKEY_CTX, EVP_PKEY_CTX_free> pctx(EVP_PKEY_CTX_new(ek_private, nullptr), EVP_PKEY_CTX_free);
+    check(pctx != nullptr && EVP_PKEY_decrypt_init(pctx.get()) == 1
+              && EVP_PKEY_CTX_set_rsa_padding(pctx.get(), RSA_PKCS1_OAEP_PADDING) == 1
+              && EVP_PKEY_CTX_set_rsa_oaep_md(pctx.get(), EVP_sha256()) == 1
+              && EVP_PKEY_CTX_set_rsa_mgf1_md(pctx.get(), EVP_sha256()) == 1,
+          "OAEP decrypt init failed");
+    auto* lbl = static_cast<unsigned char*>(OPENSSL_malloc(identity_label.size()));
+    std::memcpy(lbl, identity_label.data(), identity_label.size());
+    check(EVP_PKEY_CTX_set0_rsa_oaep_label(pctx.get(), lbl, static_cast<int>(identity_label.size())) == 1,
+          "OAEP set label failed");
+    std::size_t seed_len = 0;
+    check(EVP_PKEY_decrypt(pctx.get(), nullptr, &seed_len, enc_sec.data(), enc_sec.size()) == 1,
+          "OAEP decrypt size failed");
+    Bytes seed(seed_len);
+    check(EVP_PKEY_decrypt(pctx.get(), seed.data(), &seed_len, enc_sec.data(), enc_sec.size()) == 1,
+          "OAEP decrypt failed");
+    seed.resize(seed_len);
+
+    auto kdfa = [&](std::string_view label_nul, View ctx_u, std::uint32_t bits) -> Bytes {
+        Bytes in{0, 0, 0, 1};
+        for (char c : label_nul) {
+            in.push_back(static_cast<std::uint8_t>(c));
+        }
+        in.insert(in.end(), ctx_u.begin(), ctx_u.end());
+        in.push_back(static_cast<std::uint8_t>((bits >> 24U) & 0xffU));
+        in.push_back(static_cast<std::uint8_t>((bits >> 16U) & 0xffU));
+        in.push_back(static_cast<std::uint8_t>((bits >> 8U) & 0xffU));
+        in.push_back(static_cast<std::uint8_t>(bits & 0xffU));
+        Bytes mac(32);
+        unsigned int mac_len = 0;
+        check(HMAC(EVP_sha256(), seed.data(), static_cast<int>(seed.size()),
+                   in.data(), in.size(), mac.data(), &mac_len) != nullptr && mac_len == 32,
+              "KDFa HMAC failed");
+        mac.resize(bits / 8);
+        return mac;
+    };
+
+    // 2. Verify outerHMAC over enc_identity || aik_name.
+    const auto hmac_key = kdfa(std::string_view{"INTEGRITY\0", 10}, {}, 256);
+    const auto hmac_msg = join({enc_identity, aik_name});
+    Bytes calc_hmac(32);
+    unsigned int calc_hmac_len = 0;
+    check(HMAC(EVP_sha256(), hmac_key.data(), static_cast<int>(hmac_key.size()),
+               hmac_msg.data(), hmac_msg.size(), calc_hmac.data(), &calc_hmac_len) != nullptr,
+          "outerHMAC failed");
+    if (!std::ranges::equal(calc_hmac, outer_hmac)) {
+        throw std::runtime_error("TPM2_ActivateCredential integrity check failed");
+    }
+
+    // 3. AES-128-CFB decrypt cv (TPM2B_DIGEST).
+    const auto sym_key = kdfa(std::string_view{"STORAGE\0", 8}, aik_name, 128);
+    const std::array<std::uint8_t, 16> zero_iv{};
+    const OpenSslPtr<EVP_CIPHER_CTX, EVP_CIPHER_CTX_free> cctx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+    Bytes plain(enc_identity.size());
+    int p1 = 0;
+    int p2 = 0;
+    check(cctx != nullptr
+              && EVP_DecryptInit_ex(cctx.get(), EVP_aes_128_cfb128(), nullptr, sym_key.data(), zero_iv.data()) == 1
+              && EVP_DecryptUpdate(cctx.get(), plain.data(), &p1,
+                                   enc_identity.data(), static_cast<int>(enc_identity.size())) == 1
+              && EVP_DecryptFinal_ex(cctx.get(), plain.data() + p1, &p2) == 1,
+          "AES-128-CFB decrypt failed");
+    plain.resize(static_cast<std::size_t>(p1 + p2));
+    check(plain.size() == 34 && plain[0] == 0x00 && plain[1] == 32, "Recovered TPM2B_DIGEST malformed");
+    std::array<std::uint8_t, 32> out{};
+    std::ranges::copy(View(plain).subspan(2), out.begin());
+    return out;
+}
+
+void test_endorsement_keys_and_make_credential()
+{
+    const auto ek_spki = spki_der(keys().other.get());
+    const auto ek_fp = tpm::endorsement_key_sha256(ek_spki);
+    check(std::ranges::equal(ek_fp, digest(ek_spki, EVP_sha256())),
+          "endorsement_key_sha256 did not match SHA-256 of canonical SPKI DER");
+
+    // Endorsement SPKI rejection branches (K1, K2): empty, >4096, malformed, trailing, EC key, <2048, >4096 bits,
+    // non-byte-multiple bits (2049), wrong exponent, and non-canonical BER length.
+    auto expect_ek_throws = [](View der, std::string_view substr) {
+        try {
+            static_cast<void>(tpm::endorsement_key_sha256(der));
+        } catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()).find(substr) != std::string_view::npos,
+                  std::string("Unexpected EK error: ") + e.what());
+            return;
+        }
+        throw std::runtime_error("Expected endorsement_key_sha256 failure");
+    };
+
+    expect_ek_throws({}, "malformed");
+    expect_ek_throws(Bytes(4097, 0x30), "too long");
+    expect_ek_throws(Bytes{0x30, 0x03, 0x02, 0x01, 0x01}, "malformed");
+    auto trailing = ek_spki;
+    trailing.push_back(0x00);
+    expect_ek_throws(trailing, "malformed");
+
+    const auto ec_key = own(EVP_EC_gen("P-256"));
+    expect_ek_throws(spki_der(ec_key.get()), "not an RSA key");
+    expect_ek_throws(spki_der(keys().small.get()), "2048 to 4096 bits");
+
+    Bytes mod_4104(513, 0x00);
+    mod_4104[0] = 0x80;
+    mod_4104.back() = 0x01;
+    const auto rsa_4104 = custom_rsa_public_key(mod_4104, 65537);
+    expect_ek_throws(spki_der(rsa_4104.get()), "2048 to 4096 bits");
+
+    Bytes mod_2049(257, 0x00);
+    mod_2049[0] = 0x01;
+    mod_2049.back() = 0x01;
+    const auto rsa_2049 = custom_rsa_public_key(mod_2049, 65537);
+    expect_ek_throws(spki_der(rsa_2049.get()), "2048 to 4096 bits");
+
+    Bytes mod_2048(256, 0x00);
+    mod_2048[0] = 0x80;
+    mod_2048.back() = 0x01;
+    const auto rsa_exp3 = custom_rsa_public_key(mod_2048, 3);
+    expect_ek_throws(spki_der(rsa_exp3.get()), "exponent");
+
+    // Non-canonical BER outer SEQUENCE length: replace 30 82 HH LL with 30 83 00 HH LL.
+    check(ek_spki.size() > 4 && ek_spki[0] == 0x30 && ek_spki[1] == 0x82, "Expected 2-byte DER length");
+    Bytes ber_spki{0x30, 0x83, 0x00, ek_spki[2], ek_spki[3]};
+    ber_spki.insert(ber_spki.end(), ek_spki.begin() + 4, ek_spki.end());
+    expect_ek_throws(ber_spki, "canonical DER");
+
+    // Endorsement certificate chain checks (K3, K4).
+    const std::string root_name = "TPM Manufacturer Root";
+    const std::string issuer_name = "TPM Manufacturer Intermediate";
+    const std::vector<std::pair<std::string, std::string>> ca_ext{
+        {"basicConstraints", "critical,CA:TRUE"},
+        {"keyUsage", "critical,keyCertSign"},
+    };
+    const auto root_der = encode({keys().root.get(), keys().root.get(), root_name, root_name, ca_ext});
+    const auto issuer_der = encode({keys().issuer.get(), keys().root.get(), issuer_name, root_name, ca_ext});
+
+    auto make_ek_leaf = [&](EVP_PKEY* pub, const std::vector<std::pair<std::string, std::string>>& exts) {
+        return encode({pub, keys().issuer.get(), "TPM EK", issuer_name, exts});
+    };
+
+    // Valid EK certificate without EKU, and valid EK certificate with EKU 2.23.133.8.1 (+ extra EKU).
+    const auto valid_ek_no_eku = make_ek_leaf(
+        keys().other.get(),
+        {{"basicConstraints", "critical,CA:FALSE"}, {"keyUsage", "critical,keyEncipherment"}});
+    const std::vector<Bytes> chain_no_eku{valid_ek_no_eku, issuer_der};
+    const std::vector<Bytes> roots_ok{root_der};
+    tpm::verify_endorsement_certificates(ek_spki, chain_no_eku, roots_ok, now);
+
+    const auto valid_ek_with_eku = make_ek_leaf(
+        keys().other.get(),
+        {{"basicConstraints", "critical,CA:FALSE"},
+         {"keyUsage", "critical,keyEncipherment"},
+         {"extendedKeyUsage", "clientAuth,2.23.133.8.1"}});
+    const std::vector<Bytes> chain_with_eku{valid_ek_with_eku, issuer_der};
+    tpm::verify_endorsement_certificates(ek_spki, chain_with_eku, roots_ok, now);
+
+    auto expect_ek_cert_throws = [&](const Bytes& leaf, const std::vector<Bytes>& roots, std::string_view substr) {
+        try {
+            const std::vector<Bytes> chain{leaf, issuer_der};
+            tpm::verify_endorsement_certificates(ek_spki, chain, roots, now);
+        } catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()).find(substr) != std::string_view::npos,
+                  std::string("Unexpected EK cert error: ") + e.what());
+            return;
+        }
+        throw std::runtime_error("Expected verify_endorsement_certificates failure");
+    };
+
+    // Version 2 leaf rejected.
+    auto v2_ek = valid_ek_no_eku;
+    v2_ek[12] = X509_VERSION_2;
+    const View v2_signed = View(v2_ek).subspan(4, 4 + v2_ek[6] * 256U + v2_ek[7]);
+    std::ranges::copy(sign(keys().issuer.get(), v2_signed, EVP_sha256()), v2_ek.end() - 256);
+    expect_ek_cert_throws(v2_ek, {root_der}, "version 3");
+
+    // CA:TRUE or missing basicConstraints rejected.
+    expect_ek_cert_throws(
+        make_ek_leaf(keys().other.get(), {{"keyUsage", "critical,keyEncipherment"}}),
+        {root_der}, "not a CA");
+    expect_ek_cert_throws(
+        make_ek_leaf(keys().other.get(),
+                     {{"basicConstraints", "critical,CA:TRUE"}, {"keyUsage", "critical,keyEncipherment,keyCertSign"}}),
+        {root_der}, "not a CA");
+
+    // K4: certificate belongs to another EK, or leads to untrusted root.
+    expect_ek_cert_throws(
+        make_ek_leaf(keys().attestation.get(),
+                     {{"basicConstraints", "critical,CA:FALSE"}, {"keyUsage", "critical,keyEncipherment"}}),
+        {root_der}, "another endorsement key");
+    expect_ek_cert_throws(valid_ek_no_eku, {}, "not trusted");
+
+    // Missing keyUsage, or digitalSignature-only without keyEncipherment, or wrong EKU (AIK 2.23.133.8.3).
+    expect_ek_cert_throws(
+        make_ek_leaf(keys().other.get(), {{"basicConstraints", "critical,CA:FALSE"}}),
+        {root_der}, "key encipherment");
+    expect_ek_cert_throws(
+        make_ek_leaf(keys().other.get(),
+                     {{"basicConstraints", "critical,CA:FALSE"}, {"keyUsage", "critical,digitalSignature"}}),
+        {root_der}, "key encipherment");
+    expect_ek_cert_throws(
+        make_ek_leaf(keys().other.get(),
+                     {{"basicConstraints", "critical,CA:FALSE"},
+                      {"keyUsage", "critical,keyEncipherment"},
+                      {"extendedKeyUsage", "2.23.133.8.3"}}),
+        {root_der}, "not for an endorsement key");
+
+    // K5-K8: make_credential_challenge refuses unrestricted AIK BEFORE generating any challenge,
+    // and produces a valid TPM2_MakeCredential blob that decrypts ONLY for (ek_private, exact aik_name)!
+    const auto unrestricted_aik = rsa_area(keys().attestation.get(), "00040472", rsassa_sha256);
+    try {
+        static_cast<void>(tpm::make_credential_challenge(ek_spki, unrestricted_aik));
+        throw std::runtime_error("Unrestricted AIK was accepted in make_credential_challenge");
+    } catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()).find("not restricted") != std::string_view::npos,
+              "Unexpected unrestricted AIK error");
+    }
+
+    const auto valid_proof = make_proof({}).key;
+    const auto challenge1 = tpm::make_credential_challenge(ek_spki, valid_proof.attestation_area);
+    const auto challenge2 = tpm::make_credential_challenge(ek_spki, valid_proof.attestation_area);
+    check(challenge1.secret != challenge2.secret && challenge1.blob != challenge2.blob,
+          "make_credential_challenge must generate fresh secrets and OAEP seeds");
+
+    const auto recovered = simulate_tpm2_activate_credential(
+        keys().other.get(), valid_proof.name, challenge1.blob);
+    check(recovered == challenge1.secret,
+          "TPM2_ActivateCredential simulation did not recover the exact 32-byte secret");
+
+    // Foreign AIK name (1 bit flipped) MUST fail integrityHMAC verification!
+    auto foreign_aik_name = valid_proof.name;
+    foreign_aik_name.back() ^= 0x01;
+    bool foreign_failed = false;
+    try {
+        static_cast<void>(simulate_tpm2_activate_credential(
+            keys().other.get(), foreign_aik_name, challenge1.blob));
+    } catch (const std::runtime_error&) {
+        foreign_failed = true;
+    }
+    check(foreign_failed, "Activation challenge accepted for foreign AIK name");
+}
+
 } // namespace
 
 int main()
@@ -722,6 +1024,7 @@ int main()
         test_certificate();
         test_certificate_limits();
         test_chain();
+        test_endorsement_keys_and_make_credential();
         std::cout << "TPM attestation tests passed\n";
         return 0;
     } catch (const std::exception& error) {

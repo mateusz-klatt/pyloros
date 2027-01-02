@@ -49,6 +49,31 @@ struct Evidence {
 [[nodiscard]] Name verify_with_key(const Evidence& evidence, std::span<const std::uint8_t> attestation_area,
                                    const LoginKey& login_key, const std::array<std::uint8_t, 32>& challenge);
 
+// Encrypted credential-activation challenge (TPM2B_ID_OBJECT || TPM2B_ENCRYPTED_SECRET) bound to both
+// the TPM's RSA endorsement key and the validated RSA attestation key (K5-K8).
+struct ActivationChallenge {
+    std::array<std::uint8_t, 32> secret{};
+    Bytes blob;
+};
+
+// Validate canonical DER SubjectPublicKeyInfo of an RSA 2048..4096 endorsement key (exponent 65537)
+// and return its SHA-256 fingerprint (K1, K2).
+[[nodiscard]] std::array<std::uint8_t, 32> endorsement_key_sha256(
+    std::span<const std::uint8_t> endorsement_spki_der);
+
+// Verify that the endorsement certificate chain leads from endorsement_spki_der to one of trusted_roots
+// at the given time, ignoring system roots (K3, K4).
+void verify_endorsement_certificates(std::span<const std::uint8_t> endorsement_spki_der,
+                                     std::span<const Bytes> certificates,
+                                     std::span<const Bytes> trusted_roots,
+                                     std::time_t time);
+
+// Validate endorsement_spki_der and attestation_area (K5-K7) before generating a fresh 32-byte secret
+// and building the raw TPM2B_ID_OBJECT || TPM2B_ENCRYPTED_SECRET challenge for TPM2_ActivateCredential.
+[[nodiscard]] ActivationChallenge make_credential_challenge(
+    std::span<const std::uint8_t> endorsement_spki_der,
+    std::span<const std::uint8_t> attestation_area);
+
 // The values that Windows returns one by one in WEBAUTHN_COMMON_ATTESTATION, unchanged.
 struct Statement {
     std::string version;

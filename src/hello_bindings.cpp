@@ -24,7 +24,9 @@ namespace {
 constexpr detail::HelloBindingDirectory system_hello_store{"/etc/security/pyloros-hello", 0, 0};
 constexpr std::string_view hello_records_header = "PYLOROSHELLO1\n";
 constexpr std::string_view hello_state_header = "PYLOROSHELLOSTATE1\n";
+constexpr std::string_view hello_ek_header = "PYLOROSEK1\n";
 constexpr std::string_view state_file_name = ".state";
+constexpr std::string_view ek_file_name = ".eks";
 constexpr std::size_t max_hello_file_size = 65536;
 constexpr std::size_t max_accounts_scanned = 4096;
 constexpr std::size_t p256_public_key_size = 65;
@@ -122,14 +124,23 @@ bool decode_hex_into(std::string_view text, std::vector<std::uint8_t>& out)
 
 std::string_view policy_tag(HelloKeyPolicy policy)
 {
-    require_arg(policy == HelloKeyPolicy::hello_1_6, "Unsupported Windows Hello key policy.");
-    return "hello-v1";
+    if (policy == HelloKeyPolicy::hello_1_6) {
+        return "hello-v1";
+    }
+    if (policy == HelloKeyPolicy::hello_tpm_1_7) {
+        return "hello-tpm-v1";
+    }
+    throw std::invalid_argument("Unsupported Windows Hello key policy.");
 }
 
 bool parse_policy_tag(std::string_view text, HelloKeyPolicy& out) noexcept
 {
     if (text == "hello-v1") {
         out = HelloKeyPolicy::hello_1_6;
+        return true;
+    }
+    if (text == "hello-tpm-v1") {
+        out = HelloKeyPolicy::hello_tpm_1_7;
         return true;
     }
     return false;
@@ -156,24 +167,38 @@ void validate_record_for_enroll(const HelloKeyRecord& record)
                 "Windows Hello credential ID length out of range.");
     static_cast<void>(piv::read_public_key_bytes(record.public_key));
     static_cast<void>(policy_tag(record.policy));
+    if (record.policy == HelloKeyPolicy::hello_1_6) {
+        require_arg(!record.tpm_public_key.has_value(),
+                    "1.6.0 Windows Hello record must not carry TPM key fields.");
+        require_arg(!record.tpm_ek_spki_sha256.has_value(),
+                    "1.6.0 Windows Hello record must not carry TPM key fields.");
+    } else {
+        require_arg(record.tpm_public_key.has_value(),
+                    "TPM-attested Windows Hello record requires a TPM public key.");
+        require_arg(record.tpm_ek_spki_sha256.has_value(),
+                    "TPM-attested Windows Hello record requires a confirmed EK digest.");
+        static_cast<void>(piv::read_public_key_bytes(*record.tpm_public_key));
+        require_arg(!equal_constant_time(record.public_key, *record.tpm_public_key),
+                    "TPM approval public key must differ from the Windows Hello public key.");
+    }
 }
 
-bool split_fields(std::string_view line, std::span<std::string_view, 9> fields) noexcept
+std::size_t split_tab_fields(std::string_view line, std::span<std::string_view> fields) noexcept
 {
+    std::size_t count = 0;
     std::size_t start = 0;
-    for (std::size_t i = 0; i < 8; ++i) {
+    for (;;) {
         const auto tab = line.find('\t', start);
         if (tab == std::string_view::npos) {
-            return false;
+            fields[count++] = line.substr(start);
+            return count;
         }
-        fields[i] = line.substr(start, tab - start);
+        if (count + 1 == fields.size()) {
+            return 0;
+        }
+        fields[count++] = line.substr(start, tab - start);
         start = tab + 1;
     }
-    if (line.find('\t', start) != std::string_view::npos) {
-        return false;
-    }
-    fields[8] = line.substr(start);
-    return true;
 }
 
 bool parse_u64_strict(std::string_view text, std::uint64_t& value) noexcept
@@ -195,13 +220,18 @@ bool parse_u64_strict(std::string_view text, std::uint64_t& value) noexcept
 
 bool parse_record_line(std::string_view expected_account, std::string_view line, HelloKeyRecord& out)
 {
-    std::array<std::string_view, 9> fields{};
-    if (!split_fields(line, fields)) {
+    std::array<std::string_view, 11> fields{};
+    const auto field_count = split_tab_fields(line, fields);
+    if (field_count != 9 && field_count != 11) {
         return false;
     }
     HelloKeyRecord parsed;
     parsed.account = std::string(expected_account);
     if (!parse_policy_tag(fields[0], parsed.policy) || !parse_u64_strict(fields[1], parsed.generation)) {
+        return false;
+    }
+    const std::size_t expected_fields = parsed.policy == HelloKeyPolicy::hello_tpm_1_7 ? 11 : 9;
+    if (field_count != expected_fields) {
         return false;
     }
     parsed.server_dns_name = std::string(fields[2]);
@@ -222,6 +252,21 @@ bool parse_record_line(std::string_view expected_account, std::string_view line,
         return false;
     }
     std::ranges::copy(key_raw, parsed.public_key.begin());
+
+    if (parsed.policy == HelloKeyPolicy::hello_tpm_1_7) {
+        std::vector<std::uint8_t> tpm_key_raw;
+        std::vector<std::uint8_t> ek_raw;
+        if (!decode_hex_into(fields[9], tpm_key_raw) || tpm_key_raw.size() != p256_public_key_size
+            || !decode_hex_into(fields[10], ek_raw) || ek_raw.size() != sizeof(hello::Digest)) {
+            return false;
+        }
+        piv::P256PublicKey tpm_pub{};
+        std::ranges::copy(tpm_key_raw, tpm_pub.begin());
+        hello::Digest ek_digest{};
+        std::ranges::copy(ek_raw, ek_digest.begin());
+        parsed.tpm_public_key = tpm_pub;
+        parsed.tpm_ek_spki_sha256 = ek_digest;
+    }
 
     try {
         validate_record_for_enroll(parsed);
@@ -285,6 +330,65 @@ std::vector<std::uint8_t> serialize_records_payload(std::span<const HelloKeyReco
         append_hex(text, entry.credential_id);
         text.push_back('\t');
         append_hex(text, entry.public_key);
+        if (entry.policy == HelloKeyPolicy::hello_tpm_1_7) {
+            text.push_back('\t');
+            append_hex(text, *entry.tpm_public_key);
+            text.push_back('\t');
+            append_hex(text, *entry.tpm_ek_spki_sha256);
+        }
+        text.push_back('\n');
+    }
+    std::vector<std::uint8_t> raw(text.size());
+    std::ranges::transform(text, raw.begin(), [](char ch) { return static_cast<std::uint8_t>(ch); });
+    return raw;
+}
+
+std::vector<TrustedEndorsementKey> parse_trusted_eks_payload(std::string_view text)
+{
+    require(text.starts_with(hello_ek_header), "Invalid Windows Hello trusted EK header.");
+    auto remaining = text.substr(hello_ek_header.size());
+    require(!remaining.empty(), "Empty Windows Hello trusted EK file.");
+
+    std::vector<TrustedEndorsementKey> entries;
+    while (!remaining.empty()) {
+        require(entries.size() < max_trusted_endorsement_keys,
+                "Too many trusted TPM endorsement keys.");
+        const auto newline = remaining.find('\n');
+        require(newline != std::string_view::npos, "Truncated Windows Hello trusted EK line.");
+        const auto line = remaining.substr(0, newline);
+        std::array<std::string_view, 2> fields{};
+        require(split_tab_fields(line, fields) == 2, "Malformed Windows Hello trusted EK record.");
+        std::string normalized;
+        try {
+            normalized = hello::normalize_server_dns_name(fields[0]);
+        } catch (const std::exception&) {
+            throw std::runtime_error("Invalid server DNS name in trusted EK file.");
+        }
+        require(normalized == fields[0], "Server DNS name in trusted EK file must be lowercase ASCII.");
+        std::vector<std::uint8_t> ek_raw;
+        require(decode_hex_into(fields[1], ek_raw) && ek_raw.size() == sizeof(hello::Digest),
+                "Malformed EK SHA-256 digest in trusted EK file.");
+        TrustedEndorsementKey item;
+        item.server_dns_name = std::move(normalized);
+        std::ranges::copy(ek_raw, item.ek_spki_sha256.begin());
+        for (const auto& existing : entries) {
+            require(existing.server_dns_name != item.server_dns_name,
+                    "Duplicate reader host in trusted EK file.");
+        }
+        entries.push_back(std::move(item));
+        remaining.remove_prefix(newline + 1);
+    }
+    return entries;
+}
+
+std::vector<std::uint8_t> serialize_trusted_eks_payload(std::span<const TrustedEndorsementKey> entries)
+{
+    require(!entries.empty(), "Cannot serialize an empty trusted EK list.");
+    std::string text(hello_ek_header);
+    for (const auto& item : entries) {
+        text.append(item.server_dns_name);
+        text.push_back('\t');
+        append_hex(text, item.ek_spki_sha256);
         text.push_back('\n');
     }
     std::vector<std::uint8_t> raw(text.size());
@@ -540,7 +644,8 @@ std::vector<std::string> list_account_files_in_dir(int dir_fd)
             break;
         }
         const std::string_view name{entry->d_name};
-        if (name == "." || name == ".." || name == state_file_name || name.starts_with(".hello-tmp-")) {
+        if (name == "." || name == ".." || name == state_file_name || name == ek_file_name
+            || name.starts_with(".hello-tmp-")) {
             continue;
         }
         require(detail::valid_account_name(name),
@@ -679,6 +784,101 @@ std::size_t detail::revoke_all_hello_records(const HelloBindingDirectory& store,
     return records.size();
 }
 
+std::vector<TrustedEndorsementKey> detail::load_trusted_endorsement_keys(const HelloBindingDirectory& store)
+{
+    const Fd dir{open_verified_store(store, true, false, false)};
+    if (dir.get() < 0) {
+        return {};
+    }
+    bool exists = false;
+    const auto text = read_verified_file_text_in_dir(dir.get(), store, std::string(ek_file_name), exists);
+    if (!exists) {
+        return {};
+    }
+    return parse_trusted_eks_payload(text);
+}
+
+std::optional<hello::Digest> detail::find_trusted_endorsement_key(const HelloBindingDirectory& store,
+                                                                  std::string_view server_dns_name)
+{
+    const auto normalized = hello::normalize_server_dns_name(server_dns_name);
+    for (const auto& entry : load_trusted_endorsement_keys(store)) {
+        if (entry.server_dns_name == normalized) {
+            return entry.ek_spki_sha256;
+        }
+    }
+    return std::nullopt;
+}
+
+void detail::trust_endorsement_key(const HelloBindingDirectory& store,
+                                   std::string_view server_dns_name,
+                                   const hello::Digest& ek_spki_sha256,
+                                   bool create_store_if_missing)
+{
+    const auto normalized = hello::normalize_server_dns_name(server_dns_name);
+    std::uint8_t non_zero = 0;
+    for (std::uint8_t byte : ek_spki_sha256) {
+        non_zero |= byte;
+    }
+    require_arg(non_zero != 0, "Trusted EK SHA-256 digest must not be all zeros.");
+
+    const Fd dir{open_verified_store(store, false, create_store_if_missing, true)};
+    bool exists = false;
+    const auto text = read_verified_file_text_in_dir(dir.get(), store, std::string(ek_file_name), exists);
+    std::vector<TrustedEndorsementKey> entries = exists ? parse_trusted_eks_payload(text)
+                                                        : std::vector<TrustedEndorsementKey>{};
+
+    bool updated = false;
+    for (auto& item : entries) {
+        if (item.server_dns_name == normalized) {
+            item.ek_spki_sha256 = ek_spki_sha256;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        require(entries.size() < max_trusted_endorsement_keys,
+                "Too many trusted TPM endorsement keys.");
+        entries.push_back(TrustedEndorsementKey{normalized, ek_spki_sha256});
+        std::ranges::sort(entries, {}, &TrustedEndorsementKey::server_dns_name);
+    }
+
+    const auto payload = serialize_trusted_eks_payload(entries);
+    write_atomic_file_in_dir(dir.get(), store, std::string(ek_file_name), payload);
+}
+
+bool detail::untrust_endorsement_key(const HelloBindingDirectory& store, std::string_view server_dns_name)
+{
+    const auto normalized = hello::normalize_server_dns_name(server_dns_name);
+    const Fd dir{open_verified_store(store, true, false, true)};
+    if (dir.get() < 0) {
+        return false;
+    }
+    bool exists = false;
+    const auto text = read_verified_file_text_in_dir(dir.get(), store, std::string(ek_file_name), exists);
+    if (!exists) {
+        return false;
+    }
+    auto entries = parse_trusted_eks_payload(text);
+    const auto before = entries.size();
+    std::erase_if(entries, [&](const TrustedEndorsementKey& item) {
+        return item.server_dns_name == normalized;
+    });
+    if (entries.size() == before) {
+        return false;
+    }
+    if (entries.empty()) {
+        if (::unlinkat(dir.get(), std::string(ek_file_name).c_str(), 0) < 0) {
+            io_error("Remove Windows Hello trusted EK file");
+        }
+        sync_store_directory(dir.get());
+        return true;
+    }
+    const auto payload = serialize_trusted_eks_payload(entries);
+    write_atomic_file_in_dir(dir.get(), store, std::string(ek_file_name), payload);
+    return true;
+}
+
 std::vector<HelloKeyRecord> load_hello_records(std::string_view user)
 {
     return detail::load_hello_records(system_hello_store, user);
@@ -702,6 +902,28 @@ bool revoke_hello_record(std::string_view user, std::string_view server_dns_name
 std::size_t revoke_all_hello_records(std::string_view user)
 {
     return detail::revoke_all_hello_records(system_hello_store, user);
+}
+
+std::vector<TrustedEndorsementKey> load_trusted_endorsement_keys()
+{
+    return detail::load_trusted_endorsement_keys(system_hello_store);
+}
+
+std::optional<hello::Digest> find_trusted_endorsement_key(std::string_view server_dns_name)
+{
+    return detail::find_trusted_endorsement_key(system_hello_store, server_dns_name);
+}
+
+void trust_endorsement_key(std::string_view server_dns_name,
+                           const hello::Digest& ek_spki_sha256,
+                           bool create_store_if_missing)
+{
+    detail::trust_endorsement_key(system_hello_store, server_dns_name, ek_spki_sha256, create_store_if_missing);
+}
+
+bool untrust_endorsement_key(std::string_view server_dns_name)
+{
+    return detail::untrust_endorsement_key(system_hello_store, server_dns_name);
 }
 
 } // namespace pyloros

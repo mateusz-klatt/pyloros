@@ -46,15 +46,32 @@ inline constexpr std::uint8_t registration_flags =
 inline constexpr std::uint8_t wire_proof_version = 0x01;
 inline constexpr std::uint8_t wire_proof_kind_assertion = 0x01;
 inline constexpr std::uint8_t wire_proof_kind_enrollment = 0x02;
+inline constexpr std::uint8_t wire_proof_kind_tpm_assertion = 0x03;
+inline constexpr std::uint8_t wire_proof_kind_tpm_attestation = 0x04;
+inline constexpr std::uint8_t wire_proof_kind_tpm_confirmed = 0x05;
+
+inline constexpr std::size_t max_ek_spki_der_size = 2048;
+inline constexpr std::size_t max_ek_certificates = 4;
+inline constexpr std::size_t max_ek_certificate_size = 4096;
+inline constexpr std::size_t max_tpm_public_area_size = 1024;
+inline constexpr std::size_t max_tpm_certify_info_size = 1024;
+inline constexpr std::size_t max_tpm_rsa_signature_size = 512;
+inline constexpr std::size_t max_tpm_activation_blob_size = 2048;
 
 inline constexpr std::uint8_t pipe_protocol_version = 0x01;
 inline constexpr std::size_t min_pipe_frame_size = 10;
-inline constexpr std::size_t max_pipe_frame_size = 16384;
+inline constexpr std::size_t max_pipe_frame_size = 32768;
 inline constexpr std::uint32_t max_pipe_remaining_ms = 86'400'000;
 
 enum class Ceremony : std::uint8_t {
     get,
     create,
+};
+
+enum class TpmChallengePurpose : std::uint8_t {
+    approve,
+    certify,
+    enroll_confirm,
 };
 
 struct VerifiedRegistration {
@@ -90,6 +107,27 @@ struct WireEnrollmentProof {
     WireAssertionProof possession_proof;
 };
 
+struct WireTpmAssertionProof {
+    WireAssertionProof hello_proof;
+    Bytes tpm_signature;
+};
+
+struct WireTpmAttestationOffer {
+    Bytes registration_authenticator_data;
+    Bytes endorsement_spki_der;
+    std::vector<Bytes> endorsement_certificates;
+    Bytes attestation_public_area;
+    Bytes tpm_public_area;
+    Bytes tpm_certify_info;
+    Bytes tpm_certify_signature;
+};
+
+struct WireTpmActivationConfirmation {
+    Digest activated_secret{};
+    WireAssertionProof hello_proof;
+    Bytes tpm_signature;
+};
+
 enum class PipeFrameType : std::uint8_t {
     approve = 0x01,
     get_assertion = 0x02,
@@ -97,6 +135,12 @@ enum class PipeFrameType : std::uint8_t {
     make_credential = 0x04,
     credential_result = 0x05,
     cancel = 0x06,
+    tpm_get_assertion = 0x07,
+    tpm_assertion_result = 0x08,
+    tpm_make_credential = 0x09,
+    tpm_credential_result = 0x0a,
+    tpm_activate_confirm = 0x0b,
+    tpm_activate_result = 0x0c,
 };
 
 enum class PipeResultStatus : std::uint8_t {
@@ -154,12 +198,78 @@ struct PipeCancel {
     PipeCancelReason reason{PipeCancelReason::rejected};
 };
 
+struct PipeTpmGetAssertion {
+    std::uint32_t remaining_ms{0};
+    Digest challenge_w{};
+    Digest tpm_challenge{};
+    std::string rp_id;
+    std::string origin;
+    Bytes credential_id;
+};
+
+struct PipeTpmAssertionResult {
+    PipeResultStatus status{PipeResultStatus::error};
+    Bytes credential_id;
+    Bytes user_handle;
+    Bytes authenticator_data;
+    Bytes hello_signature;
+    Bytes tpm_signature;
+};
+
+struct PipeTpmMakeCredential {
+    std::uint32_t remaining_ms{0};
+    Digest challenge_w{};
+    Digest certify_challenge{};
+    std::string rp_id;
+    std::string origin;
+    Bytes user_handle;
+    std::string account;
+};
+
+struct PipeTpmCredentialResult {
+    PipeResultStatus status{PipeResultStatus::error};
+    Bytes credential_id;
+    Bytes authenticator_data;
+    Bytes endorsement_spki_der;
+    std::vector<Bytes> endorsement_certificates;
+    Bytes attestation_public_area;
+    Bytes tpm_public_area;
+    Bytes tpm_certify_info;
+    Bytes tpm_certify_signature;
+};
+
+struct PipeTpmActivateConfirm {
+    std::uint32_t remaining_ms{0};
+    Bytes activation_blob;
+    Digest challenge_w{};
+    Digest tpm_confirm_challenge{};
+    std::string rp_id;
+    std::string origin;
+    Bytes credential_id;
+};
+
+struct PipeTpmActivateResult {
+    PipeResultStatus status{PipeResultStatus::error};
+    Digest activated_secret{};
+    Bytes credential_id;
+    Bytes user_handle;
+    Bytes authenticator_data;
+    Bytes hello_signature;
+    Bytes tpm_signature;
+};
+
 using PipePayload = std::variant<PipeApprove,
                                  PipeGetAssertion,
                                  PipeAssertionResult,
                                  PipeMakeCredential,
                                  PipeCredentialResult,
-                                 PipeCancel>;
+                                 PipeCancel,
+                                 PipeTpmGetAssertion,
+                                 PipeTpmAssertionResult,
+                                 PipeTpmMakeCredential,
+                                 PipeTpmCredentialResult,
+                                 PipeTpmActivateConfirm,
+                                 PipeTpmActivateResult>;
 
 struct PipeFrame {
     std::uint64_t request_id{0};
@@ -181,6 +291,12 @@ struct PipeFrame {
                                       const piv::Challenge& bound_challenge,
                                       const ExporterOutput& exporter_output,
                                       std::uint8_t profile = native_assertion_profile);
+
+// Derive the domain-separated 32-byte challenge for the separate TPM P-256 Pyloros key (K9, K11-K13).
+[[nodiscard]] Digest derive_tpm_challenge(TpmChallengePurpose purpose,
+                                          const piv::Challenge& bound_challenge,
+                                          const ExporterOutput& exporter_output,
+                                          std::uint8_t profile = native_assertion_profile);
 
 // Unpadded RFC 4648 section 5 base64url encoding.
 [[nodiscard]] std::string encode_base64url(std::span<const std::uint8_t> data);
@@ -210,11 +326,36 @@ struct PipeFrame {
     const ExpectedCredential& expected,
     const AssertionInput& response);
 
+// Verify a strict DER ES256 signature by the enrolled TPM P-256 key over a domain-separated TPM challenge (K11-K13).
+void verify_tpm_approval_signature(
+    const piv::P256PublicKey& tpm_public_key,
+    const Digest& expected_tpm_challenge,
+    std::span<const std::uint8_t> der_signature);
+
+// Verify BOTH the Windows Hello assertion and the paired TPM P-256 signature for the same attempt (K11-K13).
+[[nodiscard]] std::uint32_t verify_dual_tpm_login_assertion(
+    std::string_view expected_rp_id,
+    std::string_view expected_client_data_json,
+    const ExpectedCredential& expected_hello,
+    const piv::P256PublicKey& expected_tpm_public_key,
+    const Digest& expected_tpm_challenge,
+    const AssertionInput& hello_response,
+    std::span<const std::uint8_t> tpm_der_signature);
+
 // Canonical binary framing for mTLS proof payloads (A16).
 [[nodiscard]] Bytes encode_wire_assertion_proof(const WireAssertionProof& proof);
 [[nodiscard]] WireAssertionProof decode_wire_assertion_proof(std::span<const std::uint8_t> raw);
 [[nodiscard]] Bytes encode_wire_enrollment_proof(const WireEnrollmentProof& proof);
 [[nodiscard]] WireEnrollmentProof decode_wire_enrollment_proof(std::span<const std::uint8_t> raw);
+[[nodiscard]] Bytes encode_wire_tpm_assertion_proof(const WireTpmAssertionProof& proof);
+[[nodiscard]] WireTpmAssertionProof decode_wire_tpm_assertion_proof(std::span<const std::uint8_t> raw);
+[[nodiscard]] Bytes encode_wire_tpm_attestation_offer(const WireTpmAttestationOffer& offer);
+[[nodiscard]] WireTpmAttestationOffer decode_wire_tpm_attestation_offer(std::span<const std::uint8_t> raw);
+[[nodiscard]] Bytes encode_wire_tpm_activation_confirmation(const WireTpmActivationConfirmation& confirmation);
+[[nodiscard]] WireTpmActivationConfirmation decode_wire_tpm_activation_confirmation(std::span<const std::uint8_t> raw);
+
+// Return true when the pipe payload is valid in the Pyloros.Tray -> serve-proxy direction (L1).
+[[nodiscard]] bool is_tray_to_proxy_payload(const PipePayload& payload) noexcept;
 
 // Authenticated local pipe framing between pylorosctl and Pyloros.Tray (L1-L3, A16).
 [[nodiscard]] Bytes encode_pipe_frame_body(const PipeFrame& frame);

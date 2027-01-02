@@ -4,12 +4,14 @@
 #include "pyloros/operation.hpp"
 #include "pyloros/pki.hpp"
 
+#include <openssl/ec.h>
 #include <openssl/evp.h>
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -525,6 +527,276 @@ void test_all_6_pipe_frames()
         "Mismatched credential_id in 0x05 credential_result decode must be rejected");
 }
 
+std::pair<pyloros::piv::P256PublicKey, hello::Bytes> sign_p256_der_for_test(std::span<const std::uint8_t> message)
+{
+    using KeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+    using CtxPtr = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
+    KeyPtr key(EVP_EC_gen("P-256"), &EVP_PKEY_free);
+    require(key != nullptr, "EVP_EC_gen failed");
+
+    std::size_t pt_len = 0;
+    require(EVP_PKEY_get_octet_string_param(key.get(), "encoded-pub-key", nullptr, 0, &pt_len) == 1
+                && pt_len == 65,
+            "encoded-pub-key size query failed");
+    pyloros::piv::P256PublicKey pub{};
+    require(EVP_PKEY_get_octet_string_param(key.get(), "encoded-pub-key", pub.data(), pub.size(), &pt_len) == 1,
+            "encoded-pub-key extraction failed");
+
+    CtxPtr mctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    std::size_t sig_len = 72;
+    hello::Bytes sig(sig_len);
+    require(mctx != nullptr
+                && EVP_DigestSignInit(mctx.get(), nullptr, EVP_sha256(), nullptr, key.get()) == 1
+                && EVP_DigestSign(mctx.get(), sig.data(), &sig_len, message.data(), message.size()) == 1,
+            "EVP_DigestSign failed");
+    sig.resize(sig_len);
+    return {pub, std::move(sig)};
+}
+
+void test_tpm_dual_key_challenges_wire_and_pipe_frames()
+{
+    pyloros::piv::Challenge bound_c{};
+    bound_c.fill(0x5a);
+    hello::ExporterOutput exporter_e{};
+    exporter_e.fill(0xa5);
+
+    // K9, K11-K13, R4: all 3 TPM domain challenges are deterministic, mutually distinct, and distinct from WebAuthn W!
+    const auto w_get = hello::derive_challenge(hello::Ceremony::get, bound_c, exporter_e);
+    const auto w_create = hello::derive_challenge(hello::Ceremony::create, bound_c, exporter_e);
+    const auto t_approve = hello::derive_tpm_challenge(hello::TpmChallengePurpose::approve, bound_c, exporter_e);
+    const auto t_certify = hello::derive_tpm_challenge(hello::TpmChallengePurpose::certify, bound_c, exporter_e);
+    const auto t_confirm =
+        hello::derive_tpm_challenge(hello::TpmChallengePurpose::enroll_confirm, bound_c, exporter_e);
+    require(t_approve != w_get && t_approve != w_create && t_approve != t_certify && t_approve != t_confirm
+                && t_certify != t_confirm,
+            "TPM domain-separated challenges collided");
+
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::derive_tpm_challenge(
+                hello::TpmChallengePurpose::approve, bound_c, exporter_e, 0x02));
+        },
+        "Unsupported profile in derive_tpm_challenge must throw");
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::derive_tpm_challenge(
+                static_cast<hello::TpmChallengePurpose>(99), bound_c, exporter_e));
+        },
+        "Unknown TPM challenge purpose must throw");
+
+    // K11, K12, K13: dual-key verification accepts matching Hello + TPM signatures and refuses missing/wrong/same key!
+    const auto hello_pub = vector_public_key();
+    const auto cred_id = from_hex(hello_vectors::credential_id);
+    const auto auth_data = from_hex(hello_vectors::logins[0].authenticator_data);
+    const auto hello_sig = from_hex(hello_vectors::logins[0].signature);
+    const hello::Bytes handle{0x10, 0x20, 0x30, 0x40};
+    const hello::ExpectedCredential expected_hello{cred_id, handle, hello_pub, true};
+
+    const auto [tpm_pub, tpm_sig] = sign_p256_der_for_test(t_approve);
+    hello::verify_tpm_approval_signature(tpm_pub, t_approve, tpm_sig);
+    require(hello::verify_dual_tpm_login_assertion(
+                hello_vectors::rp_id, hello_vectors::login_client_data, expected_hello,
+                tpm_pub, t_approve,
+                hello::AssertionInput{cred_id, handle, auth_data, hello_sig}, tpm_sig)
+                == 0,
+            "Valid dual Hello + TPM approval failed (K11)");
+
+    // K13: signature over enroll_confirm challenge (or wrong key) rejected for login approval!
+    const auto [other_tpm_pub, wrong_purpose_sig] = sign_p256_der_for_test(t_confirm);
+    expect_throws(
+        [&] { hello::verify_tpm_approval_signature(other_tpm_pub, t_approve, wrong_purpose_sig); },
+        "TPM signature over wrong purpose label must fail (K13)");
+    expect_throws(
+        [&] { hello::verify_tpm_approval_signature(other_tpm_pub, t_approve, tpm_sig); },
+        "TPM signature from wrong key must fail (K12)");
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::verify_dual_tpm_login_assertion(
+                hello_vectors::rp_id, hello_vectors::login_client_data, expected_hello,
+                hello_pub, t_approve,
+                hello::AssertionInput{cred_id, handle, auth_data, hello_sig}, tpm_sig));
+        },
+        "Identical Hello and TPM public keys must be refused (K10/K12)");
+
+    // Wire codecs 0x03 (WireTpmAssertionProof), 0x04 (WireTpmAttestationOffer), 0x05 (WireTpmActivationConfirmation).
+    const hello::WireAssertionProof base_assertion{cred_id, handle, auth_data, hello_sig};
+    const auto reg_auth = from_hex(hello_vectors::registrations[0].authenticator_data);
+
+    const hello::WireTpmAssertionProof w_assert{base_assertion, tpm_sig};
+    const auto enc_w_assert = hello::encode_wire_tpm_assertion_proof(w_assert);
+    const auto dec_w_assert = hello::decode_wire_tpm_assertion_proof(enc_w_assert);
+    require(hello::encode_wire_tpm_assertion_proof(dec_w_assert) == enc_w_assert,
+            "WireTpmAssertionProof round-trip mismatch");
+    for (auto bad : {hello::Bytes{0x01, 0x03},
+                     hello::Bytes{0x02, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+                     hello::Bytes{0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}) {
+        expect_throws([&] { static_cast<void>(hello::decode_wire_tpm_assertion_proof(bad)); }, "bad 0x03 header");
+    }
+    auto trail_assert = enc_w_assert;
+    trail_assert.push_back(0);
+    expect_throws([&] { static_cast<void>(hello::decode_wire_tpm_assertion_proof(trail_assert)); }, "trailing 0x03");
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::encode_wire_tpm_assertion_proof(hello::WireTpmAssertionProof{base_assertion, {}}));
+        },
+        "Empty TPM signature in WireTpmAssertionProof must throw");
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::encode_wire_tpm_assertion_proof(
+                hello::WireTpmAssertionProof{base_assertion, hello::Bytes(73, 0x30)}));
+        },
+        "Oversized TPM signature in WireTpmAssertionProof must throw");
+
+    for (const std::vector<hello::Bytes>& ek_certs :
+         {std::vector<hello::Bytes>{}, std::vector<hello::Bytes>{{0x30, 0x01, 0x05}, {0x30, 0x01, 0x06}}}) {
+        const hello::WireTpmAttestationOffer offer{
+            reg_auth, {0x30, 0x02, 0x01, 0x02}, ek_certs,
+            {0x00, 0x01}, {0x00, 0x23}, {0xff, 0x54, 0x43, 0x47}, {0xaa, 0xbb}};
+        const auto enc_offer = hello::encode_wire_tpm_attestation_offer(offer);
+        const auto dec_offer = hello::decode_wire_tpm_attestation_offer(enc_offer);
+        require(hello::encode_wire_tpm_attestation_offer(dec_offer) == enc_offer,
+                "WireTpmAttestationOffer round-trip mismatch");
+        auto cut = enc_offer;
+        cut.pop_back();
+        expect_throws([&] { static_cast<void>(hello::decode_wire_tpm_attestation_offer(cut)); }, "cut 0x04");
+        auto extra = enc_offer;
+        extra.push_back(0);
+        expect_throws([&] { static_cast<void>(hello::decode_wire_tpm_attestation_offer(extra)); }, "trailing 0x04");
+    }
+    for (auto bad : {hello::Bytes(10, 0x01),
+                     hello::Bytes(20, 0x02),
+                     hello::Bytes(20, 0x01)}) {
+        expect_throws([&] { static_cast<void>(hello::decode_wire_tpm_attestation_offer(bad)); }, "bad 0x04 header");
+    }
+    {
+        hello::WireTpmAttestationOffer too_many{
+            reg_auth, {0x30}, std::vector<hello::Bytes>(5, hello::Bytes{0x01}), {0x01}, {0x02}, {0x03}, {0x04}};
+        expect_throws([&] { static_cast<void>(hello::encode_wire_tpm_attestation_offer(too_many)); },
+                      ">4 EK certs in offer encode must throw");
+        auto enc_valid = hello::encode_wire_tpm_attestation_offer(hello::WireTpmAttestationOffer{
+            reg_auth, {0x30}, {}, {0x01}, {0x02}, {0x03}, {0x04}});
+        // cert_count byte sits right after [ver, kind, u16(reg), reg, u16(spki), spki] = 2 + 2 + reg.size() + 2 + 1.
+        enc_valid[7 + reg_auth.size()] = 5;
+        expect_throws([&] { static_cast<void>(hello::decode_wire_tpm_attestation_offer(enc_valid)); },
+                      ">4 EK certs in offer decode must throw");
+        // Also test read_u16_be_bytes < min_len (0 length spki) and > max_len (2049 length spki):
+        auto zero_spki = enc_valid;
+        zero_spki[4 + reg_auth.size()] = 0;
+        zero_spki[5 + reg_auth.size()] = 0;
+        expect_throws([&] { static_cast<void>(hello::decode_wire_tpm_attestation_offer(zero_spki)); },
+                      "0-byte SPKI in offer decode must throw");
+        auto huge_spki = enc_valid;
+        huge_spki[4 + reg_auth.size()] = 0x08;
+        huge_spki[5 + reg_auth.size()] = 0x01; // 2049 > 2048
+        expect_throws([&] { static_cast<void>(hello::decode_wire_tpm_attestation_offer(huge_spki)); },
+                      "Oversized SPKI in offer decode must throw");
+    }
+
+    const hello::WireTpmActivationConfirmation w_conf{t_confirm, base_assertion, tpm_sig};
+    const auto enc_conf = hello::encode_wire_tpm_activation_confirmation(w_conf);
+    const auto dec_conf = hello::decode_wire_tpm_activation_confirmation(enc_conf);
+    require(hello::encode_wire_tpm_activation_confirmation(dec_conf) == enc_conf,
+            "WireTpmActivationConfirmation round-trip mismatch");
+    for (auto bad : {hello::Bytes(20, 0x01),
+                     hello::Bytes(45, 0x02),
+                     hello::Bytes(45, 0x01)}) {
+        expect_throws([&] { static_cast<void>(hello::decode_wire_tpm_activation_confirmation(bad)); },
+                      "bad 0x05 header");
+    }
+    auto trail_conf = enc_conf;
+    trail_conf.push_back(0);
+    expect_throws([&] { static_cast<void>(hello::decode_wire_tpm_activation_confirmation(trail_conf)); },
+                  "trailing 0x05");
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::encode_wire_tpm_activation_confirmation(
+                hello::WireTpmActivationConfirmation{t_confirm, base_assertion, {}}));
+        },
+        "Empty tpm_signature in WireTpmActivationConfirmation encode");
+
+    // Pipe frames 0x07..0x0c round-trip, directional helper, and validation bounds.
+    const std::vector<hello::PipeFrame> tpm_frames{
+        hello::PipeFrame{21, hello::PipeTpmGetAssertion{
+            30000, w_get, t_approve, std::string(hello::default_rp_id), std::string(hello::default_origin), cred_id}},
+        hello::PipeFrame{22, hello::PipeTpmAssertionResult{
+            hello::PipeResultStatus::ok, cred_id, handle, auth_data, hello_sig, tpm_sig}},
+        hello::PipeFrame{23, hello::PipeTpmAssertionResult{
+            hello::PipeResultStatus::user_cancelled, {}, {}, {}, {}, {}}},
+        hello::PipeFrame{24, hello::PipeTpmMakeCredential{
+            45000, w_create, t_certify, std::string(hello::default_rp_id), std::string(hello::default_origin),
+            handle, "alice"}},
+        hello::PipeFrame{25, hello::PipeTpmCredentialResult{
+            hello::PipeResultStatus::ok, cred_id, reg_auth, {0x30, 0x01}, {{0x30, 0x02}},
+            {0x01}, {0x02}, {0x03}, {0x04}}},
+        hello::PipeFrame{26, hello::PipeTpmCredentialResult{
+            hello::PipeResultStatus::no_credential_or_unsupported, {}, {}, {}, {}, {}, {}, {}, {}}},
+        hello::PipeFrame{27, hello::PipeTpmActivateConfirm{
+            30000, {0xaa, 0xbb, 0xcc}, w_get, t_confirm, std::string(hello::default_rp_id),
+            std::string(hello::default_origin), cred_id}},
+        hello::PipeFrame{28, hello::PipeTpmActivateResult{
+            hello::PipeResultStatus::ok, t_confirm, cred_id, handle, auth_data, hello_sig, tpm_sig}},
+        hello::PipeFrame{29, hello::PipeTpmActivateResult{
+            hello::PipeResultStatus::user_cancelled,
+            {}, {}, {}, {}, {}, {}}},
+    };
+    for (const auto& f : tpm_frames) {
+        const auto raw = hello::encode_pipe_frame(f);
+        const auto dec = hello::decode_pipe_frame(raw);
+        require(hello::encode_pipe_frame(dec) == raw, "TPM pipe frame round-trip mismatch");
+    }
+
+    require(hello::is_tray_to_proxy_payload(hello::PipeApprove{})
+                && hello::is_tray_to_proxy_payload(hello::PipeAssertionResult{})
+                && hello::is_tray_to_proxy_payload(hello::PipeCredentialResult{})
+                && hello::is_tray_to_proxy_payload(hello::PipeTpmAssertionResult{})
+                && hello::is_tray_to_proxy_payload(hello::PipeTpmCredentialResult{})
+                && hello::is_tray_to_proxy_payload(hello::PipeTpmActivateResult{})
+                && !hello::is_tray_to_proxy_payload(hello::PipeGetAssertion{})
+                && !hello::is_tray_to_proxy_payload(hello::PipeMakeCredential{})
+                && !hello::is_tray_to_proxy_payload(hello::PipeCancel{})
+                && !hello::is_tray_to_proxy_payload(hello::PipeTpmGetAssertion{})
+                && !hello::is_tray_to_proxy_payload(hello::PipeTpmMakeCredential{})
+                && !hello::is_tray_to_proxy_payload(hello::PipeTpmActivateConfirm{}),
+            "is_tray_to_proxy_payload direction classification mismatch");
+
+    // Non-OK pipe result frames carrying proof bytes or non-zero secret must fail, and >4 EK certs must fail.
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::encode_pipe_frame(hello::PipeFrame{
+                30, hello::PipeTpmAssertionResult{hello::PipeResultStatus::error, cred_id, {}, {}, {}, {}}}));
+        },
+        "Non-OK PipeTpmAssertionResult with credential_id");
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::encode_pipe_frame(hello::PipeFrame{
+                31, hello::PipeTpmCredentialResult{
+                        hello::PipeResultStatus::error, cred_id, {}, {}, {}, {}, {}, {}, {}}}));
+        },
+        "Non-OK PipeTpmCredentialResult with credential_id");
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::encode_pipe_frame(hello::PipeFrame{
+                32, hello::PipeTpmCredentialResult{
+                        hello::PipeResultStatus::ok, cred_id, reg_auth, {0x30},
+                        std::vector<hello::Bytes>(5, hello::Bytes{0x01}), {1}, {2}, {3}, {4}}}));
+        },
+        ">4 EK certs in PipeTpmCredentialResult encode");
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::encode_pipe_frame(hello::PipeFrame{
+                33, hello::PipeTpmActivateResult{
+                        hello::PipeResultStatus::timeout, t_confirm, {}, {}, {}, {}, {}}}));
+        },
+        "Non-OK PipeTpmActivateResult with non-zero secret");
+    expect_throws(
+        [&] {
+            static_cast<void>(hello::encode_pipe_frame(hello::PipeFrame{
+                34, hello::PipeTpmActivateResult{
+                        hello::PipeResultStatus::timeout, {}, cred_id, {}, {}, {}, {}}}));
+        },
+        "Non-OK PipeTpmActivateResult with credential_id");
+}
+
 } // namespace
 
 int main()
@@ -535,6 +807,7 @@ int main()
     test_dns_normalization_and_server_spki();
     test_enrollment_operation_and_wire_codecs();
     test_all_6_pipe_frames();
+    test_tpm_dual_key_challenges_wire_and_pipe_frames();
     std::cout << "All Windows Hello 1.6.0 vector and framing tests passed.\n";
     return 0;
 }

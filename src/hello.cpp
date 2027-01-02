@@ -33,6 +33,9 @@ constexpr std::uint8_t uncompressed_point_tag = 0x04;
 
 constexpr std::string_view get_challenge_context{"Pyloros native WebAuthn get v1\0", 31};
 constexpr std::string_view create_challenge_context{"Pyloros native WebAuthn create v1\0", 34};
+constexpr std::string_view tpm_approve_context{"Pyloros native TPM approve v1\0", 30};
+constexpr std::string_view tpm_certify_context{"Pyloros native TPM certify v1\0", 30};
+constexpr std::string_view tpm_enroll_confirm_context{"Pyloros native TPM enroll confirm v1\0", 37};
 
 constexpr std::array<std::uint8_t, 10> cose_p256_prefix{
     0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20,
@@ -430,6 +433,23 @@ WireAssertionProof read_wire_assertion_body(View& cursor)
     return proof;
 }
 
+void write_u16_be_bytes(Bytes& out, View data, std::size_t min_len, std::size_t max_len)
+{
+    require(data.size() >= min_len, "Wire byte field length out of range");
+    require(data.size() <= max_len, "Wire byte field length out of range");
+    write_u16_be(out, data.size());
+    out.insert(out.end(), data.begin(), data.end());
+}
+
+Bytes read_u16_be_bytes(View& cursor, std::size_t min_len, std::size_t max_len)
+{
+    const std::size_t length = read_u16_be(cursor);
+    require(length >= min_len, "Wire byte field length out of range");
+    require(length <= max_len, "Wire byte field length out of range");
+    const auto slice = read_slice(cursor, length);
+    return {slice.begin(), slice.end()};
+}
+
 void encode_pipe_approve(Bytes& out, const PipeApprove& payload)
 {
     out.insert(out.end(), payload.displayed_operation_digest.begin(), payload.displayed_operation_digest.end());
@@ -517,6 +537,219 @@ void encode_pipe_cancel(Bytes& out, const PipeCancel& payload)
     out.push_back(reason_byte);
 }
 
+void encode_pipe_tpm_get_assertion(Bytes& out, const PipeTpmGetAssertion& payload)
+{
+    require(payload.remaining_ms >= 1, "Pipe remaining_ms out of range");
+    require(payload.remaining_ms <= max_pipe_remaining_ms, "Pipe remaining_ms out of range");
+    validate_rp_id(payload.rp_id);
+    validate_origin(payload.origin);
+    write_u32_le(out, payload.remaining_ms);
+    out.insert(out.end(), payload.challenge_w.begin(), payload.challenge_w.end());
+    out.insert(out.end(), payload.tpm_challenge.begin(), payload.tpm_challenge.end());
+    write_u16_le_ascii(out, payload.rp_id, 1, max_dns_name_size);
+    write_u16_le_ascii(out, payload.origin, 9, max_origin_size);
+    write_u16_le_bytes(out, payload.credential_id, 0, max_credential_id_size);
+}
+
+void encode_pipe_tpm_assertion_result(Bytes& out, const PipeTpmAssertionResult& payload)
+{
+    const auto status_byte = static_cast<std::uint8_t>(payload.status);
+    static_cast<void>(parse_pipe_status(status_byte));
+    out.push_back(status_byte);
+    if (payload.status != PipeResultStatus::ok) {
+        require(payload.credential_id.empty(), "Non-OK pipe TPM assertion result must not carry proof fields");
+        require(payload.user_handle.empty(), "Non-OK pipe TPM assertion result must not carry proof fields");
+        require(payload.authenticator_data.empty(), "Non-OK pipe TPM assertion result must not carry proof fields");
+        require(payload.hello_signature.empty(), "Non-OK pipe TPM assertion result must not carry proof fields");
+        require(payload.tpm_signature.empty(), "Non-OK pipe TPM assertion result must not carry proof fields");
+        return;
+    }
+    write_u16_le_bytes(out, payload.credential_id, min_credential_id_size, max_credential_id_size);
+    write_u16_le_bytes(out, payload.user_handle, 0, max_user_handle_size);
+    write_u16_le_bytes(out, payload.authenticator_data, assertion_authenticator_data_size, 4096);
+    write_u16_le_bytes(out, payload.hello_signature, 1, max_der_signature_size);
+    write_u16_le_bytes(out, payload.tpm_signature, 1, max_der_signature_size);
+}
+
+void encode_pipe_tpm_make_credential(Bytes& out, const PipeTpmMakeCredential& payload)
+{
+    require(payload.remaining_ms >= 1, "Pipe remaining_ms out of range");
+    require(payload.remaining_ms <= max_pipe_remaining_ms, "Pipe remaining_ms out of range");
+    validate_rp_id(payload.rp_id);
+    validate_origin(payload.origin);
+    require(detail::valid_account_name(payload.account), "Invalid account name in tpm_make_credential pipe frame");
+    write_u32_le(out, payload.remaining_ms);
+    out.insert(out.end(), payload.challenge_w.begin(), payload.challenge_w.end());
+    out.insert(out.end(), payload.certify_challenge.begin(), payload.certify_challenge.end());
+    write_u16_le_ascii(out, payload.rp_id, 1, max_dns_name_size);
+    write_u16_le_ascii(out, payload.origin, 9, max_origin_size);
+    write_u16_le_bytes(out, payload.user_handle, min_user_handle_size, max_user_handle_size);
+    write_u16_le_ascii(out, payload.account, 1, max_pipe_account_size);
+}
+
+void encode_pipe_tpm_credential_result(Bytes& out, const PipeTpmCredentialResult& payload)
+{
+    const auto status_byte = static_cast<std::uint8_t>(payload.status);
+    static_cast<void>(parse_pipe_status(status_byte));
+    out.push_back(status_byte);
+    if (payload.status != PipeResultStatus::ok) {
+        require(payload.credential_id.empty(), "Non-OK pipe TPM credential result must not carry proof fields");
+        require(payload.authenticator_data.empty(), "Non-OK pipe TPM credential result must not carry proof fields");
+        require(payload.endorsement_spki_der.empty(), "Non-OK pipe TPM credential result must not carry proof fields");
+        require(payload.endorsement_certificates.empty(), "Non-OK pipe TPM credential result must not carry proof fields");
+        require(payload.attestation_public_area.empty(), "Non-OK pipe TPM credential result must not carry proof fields");
+        require(payload.tpm_public_area.empty(), "Non-OK pipe TPM credential result must not carry proof fields");
+        require(payload.tpm_certify_info.empty(), "Non-OK pipe TPM credential result must not carry proof fields");
+        require(payload.tpm_certify_signature.empty(), "Non-OK pipe TPM credential result must not carry proof fields");
+        return;
+    }
+    write_u16_le_bytes(out, payload.credential_id, min_credential_id_size, max_credential_id_size);
+    write_u16_le_bytes(out, payload.authenticator_data, min_registration_authenticator_data_size, 4096);
+    verify_embedded_credential_id(payload.authenticator_data, payload.credential_id);
+    write_u16_le_bytes(out, payload.endorsement_spki_der, 1, max_ek_spki_der_size);
+    require(payload.endorsement_certificates.size() <= max_ek_certificates,
+            "Too many endorsement certificates in pipe frame");
+    out.push_back(static_cast<std::uint8_t>(payload.endorsement_certificates.size()));
+    for (const auto& cert : payload.endorsement_certificates) {
+        write_u16_le_bytes(out, cert, 1, max_ek_certificate_size);
+    }
+    write_u16_le_bytes(out, payload.attestation_public_area, 1, max_tpm_public_area_size);
+    write_u16_le_bytes(out, payload.tpm_public_area, 1, max_tpm_public_area_size);
+    write_u16_le_bytes(out, payload.tpm_certify_info, 1, max_tpm_certify_info_size);
+    write_u16_le_bytes(out, payload.tpm_certify_signature, 1, max_tpm_rsa_signature_size);
+}
+
+void encode_pipe_tpm_activate_confirm(Bytes& out, const PipeTpmActivateConfirm& payload)
+{
+    require(payload.remaining_ms >= 1, "Pipe remaining_ms out of range");
+    require(payload.remaining_ms <= max_pipe_remaining_ms, "Pipe remaining_ms out of range");
+    validate_rp_id(payload.rp_id);
+    validate_origin(payload.origin);
+    write_u32_le(out, payload.remaining_ms);
+    write_u16_le_bytes(out, payload.activation_blob, 1, max_tpm_activation_blob_size);
+    out.insert(out.end(), payload.challenge_w.begin(), payload.challenge_w.end());
+    out.insert(out.end(), payload.tpm_confirm_challenge.begin(), payload.tpm_confirm_challenge.end());
+    write_u16_le_ascii(out, payload.rp_id, 1, max_dns_name_size);
+    write_u16_le_ascii(out, payload.origin, 9, max_origin_size);
+    write_u16_le_bytes(out, payload.credential_id, min_credential_id_size, max_credential_id_size);
+}
+
+void encode_pipe_tpm_activate_result(Bytes& out, const PipeTpmActivateResult& payload)
+{
+    const auto status_byte = static_cast<std::uint8_t>(payload.status);
+    static_cast<void>(parse_pipe_status(status_byte));
+    out.push_back(status_byte);
+    if (payload.status != PipeResultStatus::ok) {
+        require(is_all_zero_32(payload.activated_secret),
+                "Non-OK pipe TPM activate result must not carry proof fields");
+        require(payload.credential_id.empty(), "Non-OK pipe TPM activate result must not carry proof fields");
+        require(payload.user_handle.empty(), "Non-OK pipe TPM activate result must not carry proof fields");
+        require(payload.authenticator_data.empty(), "Non-OK pipe TPM activate result must not carry proof fields");
+        require(payload.hello_signature.empty(), "Non-OK pipe TPM activate result must not carry proof fields");
+        require(payload.tpm_signature.empty(), "Non-OK pipe TPM activate result must not carry proof fields");
+        return;
+    }
+    out.insert(out.end(), payload.activated_secret.begin(), payload.activated_secret.end());
+    write_u16_le_bytes(out, payload.credential_id, min_credential_id_size, max_credential_id_size);
+    write_u16_le_bytes(out, payload.user_handle, 0, max_user_handle_size);
+    write_u16_le_bytes(out, payload.authenticator_data, assertion_authenticator_data_size, 4096);
+    write_u16_le_bytes(out, payload.hello_signature, 1, max_der_signature_size);
+    write_u16_le_bytes(out, payload.tpm_signature, 1, max_der_signature_size);
+}
+
+PipePayload decode_tpm_pipe_payload(PipeFrameType type, View& cursor)
+{
+    if (type == PipeFrameType::tpm_get_assertion) {
+        PipeTpmGetAssertion req;
+        req.remaining_ms = read_u32_le(cursor);
+        require(req.remaining_ms >= 1, "Pipe remaining_ms out of range");
+        require(req.remaining_ms <= max_pipe_remaining_ms, "Pipe remaining_ms out of range");
+        std::ranges::copy(read_slice(cursor, req.challenge_w.size()), req.challenge_w.begin());
+        std::ranges::copy(read_slice(cursor, req.tpm_challenge.size()), req.tpm_challenge.begin());
+        req.rp_id = read_u16_le_ascii(cursor, 1, max_dns_name_size);
+        req.origin = read_u16_le_ascii(cursor, 9, max_origin_size);
+        validate_rp_id(req.rp_id);
+        validate_origin(req.origin);
+        req.credential_id = read_u16_le_bytes(cursor, 0, max_credential_id_size);
+        return req;
+    }
+    if (type == PipeFrameType::tpm_assertion_result) {
+        PipeTpmAssertionResult res;
+        res.status = parse_pipe_status(read_slice(cursor, 1)[0]);
+        if (res.status == PipeResultStatus::ok) {
+            res.credential_id = read_u16_le_bytes(cursor, min_credential_id_size, max_credential_id_size);
+            res.user_handle = read_u16_le_bytes(cursor, 0, max_user_handle_size);
+            res.authenticator_data = read_u16_le_bytes(cursor, assertion_authenticator_data_size, 4096);
+            res.hello_signature = read_u16_le_bytes(cursor, 1, max_der_signature_size);
+            res.tpm_signature = read_u16_le_bytes(cursor, 1, max_der_signature_size);
+        }
+        return res;
+    }
+    if (type == PipeFrameType::tpm_make_credential) {
+        PipeTpmMakeCredential req;
+        req.remaining_ms = read_u32_le(cursor);
+        require(req.remaining_ms >= 1, "Pipe remaining_ms out of range");
+        require(req.remaining_ms <= max_pipe_remaining_ms, "Pipe remaining_ms out of range");
+        std::ranges::copy(read_slice(cursor, req.challenge_w.size()), req.challenge_w.begin());
+        std::ranges::copy(read_slice(cursor, req.certify_challenge.size()), req.certify_challenge.begin());
+        req.rp_id = read_u16_le_ascii(cursor, 1, max_dns_name_size);
+        req.origin = read_u16_le_ascii(cursor, 9, max_origin_size);
+        validate_rp_id(req.rp_id);
+        validate_origin(req.origin);
+        req.user_handle = read_u16_le_bytes(cursor, min_user_handle_size, max_user_handle_size);
+        req.account = read_u16_le_ascii(cursor, 1, max_pipe_account_size);
+        require(detail::valid_account_name(req.account), "Invalid account name in tpm_make_credential pipe frame");
+        return req;
+    }
+    if (type == PipeFrameType::tpm_credential_result) {
+        PipeTpmCredentialResult res;
+        res.status = parse_pipe_status(read_slice(cursor, 1)[0]);
+        if (res.status == PipeResultStatus::ok) {
+            res.credential_id = read_u16_le_bytes(cursor, min_credential_id_size, max_credential_id_size);
+            res.authenticator_data = read_u16_le_bytes(cursor, min_registration_authenticator_data_size, 4096);
+            verify_embedded_credential_id(res.authenticator_data, res.credential_id);
+            res.endorsement_spki_der = read_u16_le_bytes(cursor, 1, max_ek_spki_der_size);
+            const std::size_t cert_count = read_slice(cursor, 1)[0];
+            require(cert_count <= max_ek_certificates, "Too many endorsement certificates in pipe frame");
+            res.endorsement_certificates.reserve(cert_count);
+            for (std::size_t i = 0; i < cert_count; ++i) {
+                res.endorsement_certificates.push_back(read_u16_le_bytes(cursor, 1, max_ek_certificate_size));
+            }
+            res.attestation_public_area = read_u16_le_bytes(cursor, 1, max_tpm_public_area_size);
+            res.tpm_public_area = read_u16_le_bytes(cursor, 1, max_tpm_public_area_size);
+            res.tpm_certify_info = read_u16_le_bytes(cursor, 1, max_tpm_certify_info_size);
+            res.tpm_certify_signature = read_u16_le_bytes(cursor, 1, max_tpm_rsa_signature_size);
+        }
+        return res;
+    }
+    if (type == PipeFrameType::tpm_activate_confirm) {
+        PipeTpmActivateConfirm req;
+        req.remaining_ms = read_u32_le(cursor);
+        require(req.remaining_ms >= 1, "Pipe remaining_ms out of range");
+        require(req.remaining_ms <= max_pipe_remaining_ms, "Pipe remaining_ms out of range");
+        req.activation_blob = read_u16_le_bytes(cursor, 1, max_tpm_activation_blob_size);
+        std::ranges::copy(read_slice(cursor, req.challenge_w.size()), req.challenge_w.begin());
+        std::ranges::copy(read_slice(cursor, req.tpm_confirm_challenge.size()), req.tpm_confirm_challenge.begin());
+        req.rp_id = read_u16_le_ascii(cursor, 1, max_dns_name_size);
+        req.origin = read_u16_le_ascii(cursor, 9, max_origin_size);
+        validate_rp_id(req.rp_id);
+        validate_origin(req.origin);
+        req.credential_id = read_u16_le_bytes(cursor, min_credential_id_size, max_credential_id_size);
+        return req;
+    }
+    PipeTpmActivateResult res;
+    res.status = parse_pipe_status(read_slice(cursor, 1)[0]);
+    if (res.status == PipeResultStatus::ok) {
+        std::ranges::copy(read_slice(cursor, res.activated_secret.size()), res.activated_secret.begin());
+        res.credential_id = read_u16_le_bytes(cursor, min_credential_id_size, max_credential_id_size);
+        res.user_handle = read_u16_le_bytes(cursor, 0, max_user_handle_size);
+        res.authenticator_data = read_u16_le_bytes(cursor, assertion_authenticator_data_size, 4096);
+        res.hello_signature = read_u16_le_bytes(cursor, 1, max_der_signature_size);
+        res.tpm_signature = read_u16_le_bytes(cursor, 1, max_der_signature_size);
+    }
+    return res;
+}
+
 PipePayload decode_pipe_payload(PipeFrameType type, View& cursor)
 {
     if (type == PipeFrameType::approve) {
@@ -578,10 +811,13 @@ PipePayload decode_pipe_payload(PipeFrameType type, View& cursor)
         }
         return res;
     }
-    PipeCancel cancel;
-    const auto reason_slice = read_slice(cursor, 1);
-    cancel.reason = parse_cancel_reason(reason_slice[0]);
-    return cancel;
+    if (type == PipeFrameType::cancel) {
+        PipeCancel cancel;
+        const auto reason_slice = read_slice(cursor, 1);
+        cancel.reason = parse_cancel_reason(reason_slice[0]);
+        return cancel;
+    }
+    return decode_tpm_pipe_payload(type, cursor);
 }
 
 } // namespace
@@ -684,6 +920,31 @@ Digest derive_challenge(Ceremony ceremony,
 {
     require(profile == native_assertion_profile, "Unsupported Windows Hello profile");
     const auto context = ceremony == Ceremony::get ? get_challenge_context : create_challenge_context;
+    Bytes input;
+    input.reserve(context.size() + 1 + bound_challenge.size() + exporter_output.size());
+    std::ranges::transform(context, std::back_inserter(input),
+                           [](char ch) { return static_cast<std::uint8_t>(ch); });
+    input.push_back(profile);
+    input.insert(input.end(), bound_challenge.begin(), bound_challenge.end());
+    input.insert(input.end(), exporter_output.begin(), exporter_output.end());
+    return sha256(input);
+}
+
+Digest derive_tpm_challenge(TpmChallengePurpose purpose,
+                            const piv::Challenge& bound_challenge,
+                            const ExporterOutput& exporter_output,
+                            std::uint8_t profile)
+{
+    require(profile == native_assertion_profile, "Unsupported Windows Hello profile");
+    std::string_view context;
+    if (purpose == TpmChallengePurpose::approve) {
+        context = tpm_approve_context;
+    } else if (purpose == TpmChallengePurpose::certify) {
+        context = tpm_certify_context;
+    } else {
+        require(purpose == TpmChallengePurpose::enroll_confirm, "Unknown TPM challenge purpose");
+        context = tpm_enroll_confirm_context;
+    }
     Bytes input;
     input.reserve(context.size() + 1 + bound_challenge.size() + exporter_output.size());
     std::ranges::transform(context, std::back_inserter(input),
@@ -852,6 +1113,39 @@ std::uint32_t verify_login_assertion(
         response.authenticator_data, response.signature);
 }
 
+void verify_tpm_approval_signature(
+    const piv::P256PublicKey& tpm_public_key,
+    const Digest& expected_tpm_challenge,
+    View der_signature)
+{
+    validate_strict_der_p256_signature(der_signature);
+    const auto pkey = import_p256_public_key(tpm_public_key);
+    OpenSslPtr<EVP_MD_CTX, EVP_MD_CTX_free> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    require(ctx != nullptr, "Could not allocate TPM ES256 verification context");
+    require(EVP_DigestVerifyInit(ctx.get(), nullptr, EVP_sha256(), nullptr, pkey.get()) == 1,
+            "Could not initialize TPM ES256 signature verification");
+    require(EVP_DigestVerify(ctx.get(), der_signature.data(), der_signature.size(),
+                             expected_tpm_challenge.data(), expected_tpm_challenge.size()) == 1,
+            "TPM P-256 ES256 signature verification failed");
+}
+
+std::uint32_t verify_dual_tpm_login_assertion(
+    std::string_view expected_rp_id,
+    std::string_view expected_client_data_json,
+    const ExpectedCredential& expected_hello,
+    const piv::P256PublicKey& expected_tpm_public_key,
+    const Digest& expected_tpm_challenge,
+    const AssertionInput& hello_response,
+    View tpm_der_signature)
+{
+    require(!equal_constant_time(expected_hello.public_key, expected_tpm_public_key),
+            "TPM approval key must differ from the Windows Hello key");
+    const auto sign_count = verify_login_assertion(
+        expected_rp_id, expected_client_data_json, expected_hello, hello_response);
+    verify_tpm_approval_signature(expected_tpm_public_key, expected_tpm_challenge, tpm_der_signature);
+    return sign_count;
+}
+
 Bytes encode_wire_assertion_proof(const WireAssertionProof& proof)
 {
     Bytes out{wire_proof_version, wire_proof_kind_assertion};
@@ -902,6 +1196,103 @@ WireEnrollmentProof decode_wire_enrollment_proof(View raw)
     return WireEnrollmentProof{Bytes(reg.begin(), reg.end()), std::move(possession)};
 }
 
+Bytes encode_wire_tpm_assertion_proof(const WireTpmAssertionProof& proof)
+{
+    Bytes out{wire_proof_version, wire_proof_kind_tpm_assertion};
+    append_wire_assertion_body(out, proof.hello_proof);
+    write_u16_be_bytes(out, proof.tpm_signature, 1, max_der_signature_size);
+    return out;
+}
+
+WireTpmAssertionProof decode_wire_tpm_assertion_proof(View raw)
+{
+    require(raw.size() >= 13, "Invalid wire TPM assertion proof header");
+    require(raw[0] == wire_proof_version, "Invalid wire TPM assertion proof header");
+    require(raw[1] == wire_proof_kind_tpm_assertion, "Invalid wire TPM assertion proof header");
+    View cursor = raw.subspan(2);
+    WireTpmAssertionProof proof;
+    proof.hello_proof = read_wire_assertion_body(cursor);
+    proof.tpm_signature = read_u16_be_bytes(cursor, 1, max_der_signature_size);
+    require(cursor.empty(), "Trailing bytes in wire TPM assertion proof");
+    return proof;
+}
+
+Bytes encode_wire_tpm_attestation_offer(const WireTpmAttestationOffer& offer)
+{
+    Bytes out{wire_proof_version, wire_proof_kind_tpm_attestation};
+    write_u16_be_bytes(out, offer.registration_authenticator_data, min_registration_authenticator_data_size, 4096);
+    write_u16_be_bytes(out, offer.endorsement_spki_der, 1, max_ek_spki_der_size);
+    require(offer.endorsement_certificates.size() <= max_ek_certificates,
+            "Too many endorsement certificates in wire TPM offer");
+    out.push_back(static_cast<std::uint8_t>(offer.endorsement_certificates.size()));
+    for (const auto& cert : offer.endorsement_certificates) {
+        write_u16_be_bytes(out, cert, 1, max_ek_certificate_size);
+    }
+    write_u16_be_bytes(out, offer.attestation_public_area, 1, max_tpm_public_area_size);
+    write_u16_be_bytes(out, offer.tpm_public_area, 1, max_tpm_public_area_size);
+    write_u16_be_bytes(out, offer.tpm_certify_info, 1, max_tpm_certify_info_size);
+    write_u16_be_bytes(out, offer.tpm_certify_signature, 1, max_tpm_rsa_signature_size);
+    return out;
+}
+
+WireTpmAttestationOffer decode_wire_tpm_attestation_offer(View raw)
+{
+    require(raw.size() >= 20, "Invalid wire TPM attestation offer header");
+    require(raw[0] == wire_proof_version, "Invalid wire TPM attestation offer header");
+    require(raw[1] == wire_proof_kind_tpm_attestation, "Invalid wire TPM attestation offer header");
+    View cursor = raw.subspan(2);
+    WireTpmAttestationOffer offer;
+    offer.registration_authenticator_data =
+        read_u16_be_bytes(cursor, min_registration_authenticator_data_size, 4096);
+    offer.endorsement_spki_der = read_u16_be_bytes(cursor, 1, max_ek_spki_der_size);
+    const std::size_t cert_count = read_slice(cursor, 1)[0];
+    require(cert_count <= max_ek_certificates, "Too many endorsement certificates in wire TPM offer");
+    offer.endorsement_certificates.reserve(cert_count);
+    for (std::size_t i = 0; i < cert_count; ++i) {
+        offer.endorsement_certificates.push_back(read_u16_be_bytes(cursor, 1, max_ek_certificate_size));
+    }
+    offer.attestation_public_area = read_u16_be_bytes(cursor, 1, max_tpm_public_area_size);
+    offer.tpm_public_area = read_u16_be_bytes(cursor, 1, max_tpm_public_area_size);
+    offer.tpm_certify_info = read_u16_be_bytes(cursor, 1, max_tpm_certify_info_size);
+    offer.tpm_certify_signature = read_u16_be_bytes(cursor, 1, max_tpm_rsa_signature_size);
+    require(cursor.empty(), "Trailing bytes in wire TPM attestation offer");
+    return offer;
+}
+
+Bytes encode_wire_tpm_activation_confirmation(const WireTpmActivationConfirmation& confirmation)
+{
+    Bytes out{wire_proof_version, wire_proof_kind_tpm_confirmed};
+    out.insert(out.end(), confirmation.activated_secret.begin(), confirmation.activated_secret.end());
+    append_wire_assertion_body(out, confirmation.hello_proof);
+    write_u16_be_bytes(out, confirmation.tpm_signature, 1, max_der_signature_size);
+    return out;
+}
+
+WireTpmActivationConfirmation decode_wire_tpm_activation_confirmation(View raw)
+{
+    require(raw.size() >= 45, "Invalid wire TPM activation confirmation header");
+    require(raw[0] == wire_proof_version, "Invalid wire TPM activation confirmation header");
+    require(raw[1] == wire_proof_kind_tpm_confirmed, "Invalid wire TPM activation confirmation header");
+    View cursor = raw.subspan(2);
+    WireTpmActivationConfirmation confirmation;
+    std::ranges::copy(read_slice(cursor, confirmation.activated_secret.size()),
+                      confirmation.activated_secret.begin());
+    confirmation.hello_proof = read_wire_assertion_body(cursor);
+    confirmation.tpm_signature = read_u16_be_bytes(cursor, 1, max_der_signature_size);
+    require(cursor.empty(), "Trailing bytes in wire TPM activation confirmation");
+    return confirmation;
+}
+
+bool is_tray_to_proxy_payload(const PipePayload& payload) noexcept
+{
+    return std::holds_alternative<PipeApprove>(payload)
+        || std::holds_alternative<PipeAssertionResult>(payload)
+        || std::holds_alternative<PipeCredentialResult>(payload)
+        || std::holds_alternative<PipeTpmAssertionResult>(payload)
+        || std::holds_alternative<PipeTpmCredentialResult>(payload)
+        || std::holds_alternative<PipeTpmActivateResult>(payload);
+}
+
 Bytes encode_pipe_frame_body(const PipeFrame& frame)
 {
     require(frame.request_id != 0, "Pipe frame request_id must be non-zero");
@@ -921,8 +1312,20 @@ Bytes encode_pipe_frame_body(const PipeFrame& frame)
         encode_pipe_make_credential(out, *make);
     } else if (const auto* cred = std::get_if<PipeCredentialResult>(&frame.payload); cred != nullptr) {
         encode_pipe_credential_result(out, *cred);
+    } else if (const auto* cancel = std::get_if<PipeCancel>(&frame.payload); cancel != nullptr) {
+        encode_pipe_cancel(out, *cancel);
+    } else if (const auto* tpm_get = std::get_if<PipeTpmGetAssertion>(&frame.payload); tpm_get != nullptr) {
+        encode_pipe_tpm_get_assertion(out, *tpm_get);
+    } else if (const auto* tpm_assert = std::get_if<PipeTpmAssertionResult>(&frame.payload); tpm_assert != nullptr) {
+        encode_pipe_tpm_assertion_result(out, *tpm_assert);
+    } else if (const auto* tpm_make = std::get_if<PipeTpmMakeCredential>(&frame.payload); tpm_make != nullptr) {
+        encode_pipe_tpm_make_credential(out, *tpm_make);
+    } else if (const auto* tpm_cred = std::get_if<PipeTpmCredentialResult>(&frame.payload); tpm_cred != nullptr) {
+        encode_pipe_tpm_credential_result(out, *tpm_cred);
+    } else if (const auto* tpm_act = std::get_if<PipeTpmActivateConfirm>(&frame.payload); tpm_act != nullptr) {
+        encode_pipe_tpm_activate_confirm(out, *tpm_act);
     } else {
-        encode_pipe_cancel(out, std::get<PipeCancel>(frame.payload));
+        encode_pipe_tpm_activate_result(out, std::get<PipeTpmActivateResult>(frame.payload));
     }
 
     require(out.size() <= max_pipe_frame_size, "Encoded pipe frame exceeds size bounds");
@@ -947,7 +1350,7 @@ PipeFrame decode_pipe_frame_body(View body)
     const std::uint8_t raw_type = body[1];
     require(raw_type >= static_cast<std::uint8_t>(PipeFrameType::approve),
             "Unknown Windows Hello pipe frame type");
-    require(raw_type <= static_cast<std::uint8_t>(PipeFrameType::cancel),
+    require(raw_type <= static_cast<std::uint8_t>(PipeFrameType::tpm_activate_result),
             "Unknown Windows Hello pipe frame type");
 
     View cursor = body.subspan(2);

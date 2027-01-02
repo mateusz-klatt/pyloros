@@ -2,17 +2,23 @@
 
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/objects.h>
 #include <openssl/param_build.h>
+#include <openssl/rand.h>
+#include <openssl/rsa.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
 #include <openssl/x509v3.h>
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 
 namespace pyloros::tpm_attestation {
 namespace {
@@ -54,6 +60,11 @@ using OpenSslPtr = std::unique_ptr<T, decltype(Free)>;
 void free_certificates(STACK_OF(X509)* certificates)
 {
     sk_X509_pop_free(certificates, X509_free);
+}
+
+void free_openssl_bytes(unsigned char* bytes) noexcept
+{
+    OPENSSL_free(bytes);
 }
 
 using Certificate = OpenSslPtr<X509, X509_free>;
@@ -377,7 +388,237 @@ void check_chain(STACK_OF(X509)* certificates, std::span<const Bytes> trusted_ro
     }
 }
 
+void write_u16_be(Bytes& out, std::size_t value)
+{
+    out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xffU));
+    out.push_back(static_cast<std::uint8_t>(value & 0xffU));
+}
+
+void write_u32_be(Bytes& out, std::uint32_t value)
+{
+    out.push_back(static_cast<std::uint8_t>((value >> 24U) & 0xffU));
+    out.push_back(static_cast<std::uint8_t>((value >> 16U) & 0xffU));
+    out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xffU));
+    out.push_back(static_cast<std::uint8_t>(value & 0xffU));
+}
+
+PublicKey read_endorsement_spki(View der)
+{
+    constexpr std::uint32_t required_exponent = 65537;
+    require(!der.empty(), "The endorsement key is malformed");
+    require(der.size() <= max_certificate_size, "The endorsement key is too long");
+    const auto* cursor = der.data();
+    PublicKey key(d2i_PUBKEY(nullptr, &cursor, static_cast<long>(der.size())), EVP_PKEY_free);
+    require(key != nullptr, "The endorsement key is malformed");
+    require(cursor == der.data() + der.size(), "The endorsement key is malformed");
+    require(EVP_PKEY_is_a(key.get(), "RSA") == 1, "The endorsement key is not an RSA key");
+
+    BIGNUM* raw_n = nullptr;
+    BIGNUM* raw_e = nullptr;
+    require(EVP_PKEY_get_bn_param(key.get(), OSSL_PKEY_PARAM_RSA_N, &raw_n) == 1,
+            "Could not inspect the endorsement key");
+    const OpenSslPtr<BIGNUM, BN_free> modulus(raw_n, BN_free);
+    require(EVP_PKEY_get_bn_param(key.get(), OSSL_PKEY_PARAM_RSA_E, &raw_e) == 1,
+            "Could not inspect the endorsement key");
+    const OpenSslPtr<BIGNUM, BN_free> exponent(raw_e, BN_free);
+
+    const int bits = BN_num_bits(modulus.get());
+    require(bits >= 2048, "The endorsement key does not have 2048 to 4096 bits");
+    require(bits <= 4096, "The endorsement key does not have 2048 to 4096 bits");
+    require((bits % 8) == 0, "The endorsement key does not have 2048 to 4096 bits");
+    require(BN_is_word(exponent.get(), required_exponent) == 1,
+            "The endorsement key has another exponent than 65537");
+
+    unsigned char* canonical_ptr = nullptr;
+    const int canonical_len = i2d_PUBKEY(key.get(), &canonical_ptr);
+    const OpenSslPtr<unsigned char, &free_openssl_bytes> canonical_guard(canonical_ptr, &free_openssl_bytes);
+    require(canonical_len > 0, "Could not encode the endorsement key");
+    require(std::ranges::equal(View{canonical_ptr, static_cast<std::size_t>(canonical_len)}, der),
+            "The endorsement key is not in canonical DER form");
+    return key;
+}
+
+Hash hmac_sha256(View key, View message)
+{
+    Hash digest{};
+    unsigned int length = 0;
+    require(HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()),
+                 message.data(), message.size(), digest.data(), &length) != nullptr,
+            "Could not compute credential HMAC");
+    require(length == digest.size(), "Unexpected credential HMAC length");
+    return digest;
+}
+
+// TPM 2.0 Part 1 section 11.4.9.2 KDFa with SHA-256 (single counter iteration for <= 256 bits).
+Hash kdfa_sha256(View seed, std::string_view label_with_nul, View context_u, std::uint32_t bits)
+{
+    Bytes input;
+    input.reserve(4 + label_with_nul.size() + context_u.size() + 4);
+    write_u32_be(input, 1);
+    for (char ch : label_with_nul) {
+        input.push_back(static_cast<std::uint8_t>(ch));
+    }
+    input.insert(input.end(), context_u.begin(), context_u.end());
+    write_u32_be(input, bits);
+    return hmac_sha256(seed, input);
+}
+
+Bytes encrypt_aes_128_cfb_zero_iv(std::span<const std::uint8_t, 16> sym_key, View plaintext)
+{
+    const std::array<std::uint8_t, 16> zero_iv{};
+    const OpenSslPtr<EVP_CIPHER_CTX, EVP_CIPHER_CTX_free> ctx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+    require(ctx != nullptr, "Could not prepare credential encryption");
+    require(EVP_EncryptInit_ex(ctx.get(), EVP_aes_128_cfb128(), nullptr, sym_key.data(), zero_iv.data()) == 1,
+            "Could not prepare credential encryption");
+    Bytes out(plaintext.size());
+    int first_len = 0;
+    int final_len = 0;
+    require(EVP_EncryptUpdate(ctx.get(), out.data(), &first_len,
+                              plaintext.data(), static_cast<int>(plaintext.size())) == 1,
+            "Could not encrypt credential");
+    require(EVP_EncryptFinal_ex(ctx.get(), out.data() + first_len, &final_len) == 1,
+            "Could not finalize credential encryption");
+    out.resize(static_cast<std::size_t>(first_len + final_len));
+    return out;
+}
+
+Bytes oaep_encrypt_identity_seed(EVP_PKEY* ek, View seed)
+{
+    constexpr std::array<std::uint8_t, 9> identity_label{'I', 'D', 'E', 'N', 'T', 'I', 'T', 'Y', '\0'};
+    const OpenSslPtr<EVP_PKEY_CTX, EVP_PKEY_CTX_free> ctx(EVP_PKEY_CTX_new(ek, nullptr), EVP_PKEY_CTX_free);
+    require(ctx != nullptr, "Could not prepare endorsement key encryption");
+    require(EVP_PKEY_encrypt_init(ctx.get()) == 1, "Could not prepare endorsement key encryption");
+    require(EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_PKCS1_OAEP_PADDING) == 1,
+            "Could not set OAEP padding");
+    require(EVP_PKEY_CTX_set_rsa_oaep_md(ctx.get(), EVP_sha256()) == 1,
+            "Could not set OAEP hash");
+    require(EVP_PKEY_CTX_set_rsa_mgf1_md(ctx.get(), EVP_sha256()) == 1,
+            "Could not set OAEP MGF1 hash");
+
+    auto* label_copy = static_cast<unsigned char*>(OPENSSL_malloc(identity_label.size()));
+    OpenSslPtr<unsigned char, &free_openssl_bytes> label_guard(label_copy, &free_openssl_bytes);
+    require(label_copy != nullptr, "Could not allocate OAEP label");
+    std::memcpy(label_copy, identity_label.data(), identity_label.size());
+    require(EVP_PKEY_CTX_set0_rsa_oaep_label(ctx.get(), label_copy, static_cast<int>(identity_label.size())) == 1,
+            "Could not set OAEP label");
+    static_cast<void>(label_guard.release());
+
+    std::size_t out_len = 0;
+    require(EVP_PKEY_encrypt(ctx.get(), nullptr, &out_len, seed.data(), seed.size()) == 1,
+            "Could not size encrypted credential seed");
+    Bytes encrypted(out_len);
+    require(EVP_PKEY_encrypt(ctx.get(), encrypted.data(), &out_len, seed.data(), seed.size()) == 1,
+            "Could not encrypt credential seed");
+    encrypted.resize(out_len);
+    return encrypted;
+}
+
 } // namespace
+
+std::array<std::uint8_t, 32> endorsement_key_sha256(View endorsement_spki_der)
+{
+    static_cast<void>(read_endorsement_spki(endorsement_spki_der));
+    return sha256(endorsement_spki_der);
+}
+
+void verify_endorsement_certificates(View endorsement_spki_der,
+                                     std::span<const Bytes> certificates,
+                                     std::span<const Bytes> trusted_roots,
+                                     std::time_t time)
+{
+    static_cast<void>(read_endorsement_spki(endorsement_spki_der));
+    const auto parsed = read_certificates(certificates);
+    X509* leaf = sk_X509_value(parsed.get(), 0);
+    require(X509_get_version(leaf) == X509_VERSION_3,
+            "The endorsement certificate does not have version 3");
+    require((X509_get_extension_flags(leaf) & (EXFLAG_BCONS | EXFLAG_CA)) == EXFLAG_BCONS,
+            "The endorsement certificate does not say that it is not a CA");
+
+    unsigned char* leaf_spki_ptr = nullptr;
+    const int leaf_spki_len = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(leaf), &leaf_spki_ptr);
+    const OpenSslPtr<unsigned char, &free_openssl_bytes> leaf_spki_guard(leaf_spki_ptr, &free_openssl_bytes);
+    require(leaf_spki_len > 0, "Could not encode the endorsement certificate key");
+    require(std::ranges::equal(View{leaf_spki_ptr, static_cast<std::size_t>(leaf_spki_len)}, endorsement_spki_der),
+            "The endorsement certificate is for another endorsement key");
+
+    require((X509_get_extension_flags(leaf) & EXFLAG_KUSAGE) != 0,
+            "The endorsement certificate does not allow key encipherment");
+    require((X509_get_key_usage(leaf) & KU_KEY_ENCIPHERMENT) != 0,
+            "The endorsement certificate does not allow key encipherment");
+
+    const OpenSslPtr<EXTENDED_KEY_USAGE, EXTENDED_KEY_USAGE_free> usages(
+        static_cast<EXTENDED_KEY_USAGE*>(X509_get_ext_d2i(leaf, NID_ext_key_usage, nullptr, nullptr)),
+        EXTENDED_KEY_USAGE_free);
+    if (usages != nullptr) {
+        const auto ek_oid = object_id("2.23.133.8.1");
+        bool has_ek_usage = false;
+        for (int index = 0; index < sk_ASN1_OBJECT_num(usages.get()); ++index) {
+            if (OBJ_cmp(sk_ASN1_OBJECT_value(usages.get(), index), ek_oid.get()) == 0) {
+                has_ek_usage = true;
+            }
+        }
+        require(has_ek_usage, "The endorsement certificate is not for an endorsement key");
+    }
+
+    check_chain(parsed.get(), trusted_roots, time);
+}
+
+ActivationChallenge make_credential_challenge(View endorsement_spki_der, View attestation_area)
+{
+    const auto ek = read_endorsement_spki(endorsement_spki_der);
+    static_cast<void>(read_attestation_key(attestation_area));
+    const auto aik_name = make_name(attestation_area);
+
+    ActivationChallenge challenge;
+    Hash seed{};
+    Hash storage_kdf{};
+    Hash hmac_key{};
+    std::array<std::uint8_t, 34> cv_tpm2b{};
+    struct SensitiveGuard {
+        Hash& s1;
+        Hash& s2;
+        Hash& s3;
+        std::array<std::uint8_t, 34>& s4;
+        ~SensitiveGuard() noexcept
+        {
+            OPENSSL_cleanse(s1.data(), s1.size());
+            OPENSSL_cleanse(s2.data(), s2.size());
+            OPENSSL_cleanse(s3.data(), s3.size());
+            OPENSSL_cleanse(s4.data(), s4.size());
+        }
+    } guard{seed, storage_kdf, hmac_key, cv_tpm2b};
+
+    require(RAND_bytes(challenge.secret.data(), static_cast<int>(challenge.secret.size())) == 1,
+            "Could not generate credential secret");
+    require(RAND_bytes(seed.data(), static_cast<int>(seed.size())) == 1,
+            "Could not generate credential seed");
+
+    storage_kdf = kdfa_sha256(seed, std::string_view{"STORAGE\0", 8}, aik_name, 128);
+    cv_tpm2b[0] = 0x00;
+    cv_tpm2b[1] = static_cast<std::uint8_t>(challenge.secret.size());
+    std::ranges::copy(challenge.secret, cv_tpm2b.begin() + 2);
+    const auto enc_identity = encrypt_aes_128_cfb_zero_iv(
+        std::span<const std::uint8_t, 16>{storage_kdf.data(), 16}, cv_tpm2b);
+
+    hmac_key = kdfa_sha256(seed, std::string_view{"INTEGRITY\0", 10}, {}, 256);
+    Bytes hmac_input;
+    hmac_input.reserve(enc_identity.size() + aik_name.size());
+    hmac_input.insert(hmac_input.end(), enc_identity.begin(), enc_identity.end());
+    hmac_input.insert(hmac_input.end(), aik_name.begin(), aik_name.end());
+    const auto outer_hmac = hmac_sha256(hmac_key, hmac_input);
+
+    const auto encrypted_seed = oaep_encrypt_identity_seed(ek.get(), seed);
+
+    const std::size_t id_object_size = 2 + outer_hmac.size() + enc_identity.size();
+    challenge.blob.reserve(2 + id_object_size + 2 + encrypted_seed.size());
+    write_u16_be(challenge.blob, id_object_size);
+    write_u16_be(challenge.blob, outer_hmac.size());
+    challenge.blob.insert(challenge.blob.end(), outer_hmac.begin(), outer_hmac.end());
+    challenge.blob.insert(challenge.blob.end(), enc_identity.begin(), enc_identity.end());
+    write_u16_be(challenge.blob, encrypted_seed.size());
+    challenge.blob.insert(challenge.blob.end(), encrypted_seed.begin(), encrypted_seed.end());
+    return challenge;
+}
 
 Name verify_with_key(const Evidence& evidence, View attestation_area, const LoginKey& login_key, const Hash& challenge)
 {
